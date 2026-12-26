@@ -519,7 +519,7 @@ async fn create_worktree(
     if let Some(from) = &origin.from {
         create_branch(op, repo, from, existing.is_some(), made, &env).await?;
     }
-    let env = tree_env(ctx, op, repo, checkout, made, env).await?;
+    let env = tree_env(ctx, op, repo, checkout, env).await?;
     let entry = add(op, repo, made, &mut warnings, &env).await?;
     if existing.is_none()
         && let Some(base) = &origin.base
@@ -707,17 +707,15 @@ async fn create_branch(
     }
 }
 
-/// Modèle du tirer pour `worktree add`, qui écrit la branche dans le dossier réservé puis y lance filtres et
-/// `post-checkout` : relevé refait, commandes jugées depuis le nouvel arbre (`remote::programs_in_new_tree`,
-/// tous les chemins de la branche apportés), réglages de l'arbre (`remote::tree_set`). Crochets coupés si un
-/// `core.hooksPath` non de confiance les lit dans un arbre (la branche les apporte) ; ceux du dossier git,
-/// approuvés, tournent.
+/// Environnement de `worktree add`, qui lance filtres et `post-checkout` : relevé refait juste avant.
+/// Approuvé, `env` tel quel (crochets et configuration tournent, comme au terminal) ; sinon, la
+/// neutralisation de ce relevé-là, crochets coupés (`hook.<n>.command` compris) : l'emplacement a pu cesser
+/// d'être approuvé depuis le premier relevé.
 async fn tree_env(
     ctx: &OpCtx,
     op: &OpHandle,
     repo: &Path,
     checkout: &CheckoutRow,
-    made: &Made,
     env: Vec<(String, String)>,
 ) -> Result<Vec<(String, String)>, v1::Error> {
     let at = scm::read_location(
@@ -727,36 +725,12 @@ async fn tree_env(
         Queue::Interactive,
     );
     let at = op.or_cancelled(at).await??;
-    let reads = if at.approved {
-        scm::config::Neutral::default()
-    } else {
-        at.neutral.clone()
-    };
-    let branch = format!("refs/heads/{}", made.branch);
-    let tree = ["ls-tree", "-r", "-z", "--name-only", "--full-tree", &branch];
-    let listed = git::git_with(repo, &tree, &[], Mode::Read, &env).await?;
-    let paths = listed
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let incoming = scm::remote::Incoming::Paths(paths);
-    let judged =
-        scm::remote::programs_in_new_tree(repo, &made.path, &at.classified, &reads, &incoming);
-    op.or_cancelled(judged).await??;
-    let mut extra = scm::remote::tree_set();
-    if at
-        .classified
-        .hooks
-        .iter()
-        .any(|h| h.starts_with("core.hooksPath="))
-    {
-        extra.extend(scm::config::hooks_off(&at.classified));
+    if at.approved {
+        return Ok(env);
     }
-    let mut env = env;
-    let more = scm::exec::config_env(&env, &extra);
-    env.extend(more);
-    Ok(env)
+    let mut n = at.neutral.clone();
+    n.config.extend(scm::config::hooks_off(&at.classified));
+    Ok(n.env())
 }
 
 /// `git worktree add` dans le dossier réservé ; rend notre worktree tel que git le liste, jamais celui qu'un
@@ -1982,8 +1956,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Script `<dir>/bin/<name>` (hors de tout arbre) qui exécute `body` : une commande de la configuration
-    /// sans syntaxe du shell (`scm::config::command_words`). Rend son chemin.
+    /// Script `<dir>/bin/<name>` (hors de tout arbre) qui exécute `body`. Rend son chemin.
     #[cfg(unix)]
     fn script_outside(dir: &Path, name: &str, body: &str) -> String {
         use std::os::unix::fs::PermissionsExt;
@@ -2480,33 +2453,67 @@ pub(crate) mod tests {
         assert!(!dir.path().join("wt/repo/c").exists());
     }
 
-    /// Approuvé, un filtre qui lance un script de l'arbre : `worktree add` l'écrirait depuis la branche puis le
-    /// lancerait. Refusé (`use_terminal`), sans dossier ni script lancé.
+    /// Approuvé, un filtre qui lance un script de l'arbre et un `post-checkout` : `worktree add` les lance,
+    /// comme le terminal (spec §5.2, l.387).
     #[cfg(unix)]
     #[tokio::test]
-    async fn worktree_add_refuses_in_tree_programs() {
+    async fn approved_worktree_add_runs_tree_programs_and_hooks() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let (repo, ctx) = bench(dir.path());
-        let marker = dir.path().join("smudge");
+        let marker = |name: &str| dir.path().join(name);
         let script = repo.join("tools").join("s.sh");
         std::fs::create_dir_all(script.parent().unwrap()).unwrap();
         std::fs::write(
             &script,
-            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker("smudge").display()),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(repo.join(".gitattributes"), "f filter=x\n").unwrap();
-        std::fs::write(repo.join("f"), "x\n").unwrap();
+        // `z` après `tools/` : écrit, donc filtré, une fois le script là.
+        std::fs::write(repo.join(".gitattributes"), "z filter=x\n").unwrap();
+        std::fs::write(repo.join("z"), "x\n").unwrap();
         sh_git(&repo, &["add", "-A"]);
         sh_git(&repo, &["commit", "-q", "--no-verify", "-m", "f"]);
         sh_git(&repo, &["config", "filter.x.smudge", "./tools/s.sh"]);
+        script_outside(
+            dir.path(),
+            "pc",
+            &format!("touch '{}'", marker("pc").display()),
+        );
+        let hook = repo.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::copy(dir.path().join("bin/pc"), &hook).unwrap();
         approve(&ctx, &repo).await;
-        let e = made(&ctx, request("a")).await.unwrap_err();
-        assert_eq!(e.code, "use_terminal", "{}", e.message);
-        assert!(!marker.exists(), "script lancé");
-        assert!(!dir.path().join("wt/repo/a").exists());
+        made(&ctx, request("a")).await.unwrap();
+        assert!(marker("smudge").exists(), "filtre de l'arbre non lancé");
+        assert!(marker("pc").exists(), "post-checkout non lancé");
+        assert!(dir.path().join("wt/repo/a/z").exists());
+    }
+
+    /// #2 : approuvé au premier relevé, puis une clé `hook.w.command` ajoutée pendant la création (par le
+    /// `reference-transaction` de `git branch`) : relu avant `worktree add`, l'emplacement n'est plus
+    /// approuvé, et son `post-checkout` par configuration ne tourne pas.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_add_rereads_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let witness = dir.path().join("hook-w");
+        let w = script_outside(dir.path(), "w", &format!("touch '{}'", witness.display()));
+        let once = dir.path().join("posé");
+        let body = format!(
+            "[ -e '{once}' ] && exit 0\ntouch '{once}'\ngit config hook.w.command '{w}'\ngit config hook.w.event post-checkout",
+            once = once.display()
+        );
+        script_outside(dir.path(), "rt", &body);
+        let hook = repo.join(".git/hooks/reference-transaction");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::copy(dir.path().join("bin/rt"), &hook).unwrap();
+        approve(&ctx, &repo).await;
+        made(&ctx, request("a")).await.unwrap();
+        assert!(once.exists(), "reference-transaction non lancé");
+        assert!(!witness.exists(), "hook.w.command lancé sans approbation");
     }
 
     /// L'avance de la base apporte un crochet (`core.hooksPath` vers un dossier suivi) : l'approbation, prise

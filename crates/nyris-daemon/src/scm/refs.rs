@@ -18,7 +18,7 @@ use super::journal::{
     OP_REBASE, OP_RESET, OP_RESET_HARD, OP_RESET_MIXED, OP_REVERT, OP_STASH_APPLY, OP_STASH_DROP,
     OP_STASH_POP, OP_STASH_PUSH, OP_TAG_CREATE, OP_TAG_DELETE,
 };
-use super::remote::{Incoming, read};
+use super::remote::read;
 use crate::projects::err;
 use crate::projects::git::{self, GIT_TIMEOUT};
 use crate::projects::operations::{self, OpCtx, OpHandle};
@@ -317,7 +317,7 @@ async fn changed_by(
 }
 
 /// Chemins à prendre en instantané avant `req` : fichiers suivis modifiés (index ou disque) d'une
-/// réinitialisation dure ou d'un stash appliqué, plus ce que l'écriture apporte par-dessus un fichier non suivi
+/// réinitialisation dure ou d'un stash appliqué, indexés d'une réinitialisation mixte, plus ce que l'écriture apporte par-dessus un fichier non suivi
 /// ou ignoré qui existe (git les écrase sans rien dire) : ajoutés par la cible (réinitialisation dure ou
 /// `--keep`, fusion, rebase), par le commit choisi, rendus par le commit inversé, chemins du stash.
 async fn snapshot_paths(
@@ -333,6 +333,11 @@ async fn snapshot_paths(
     };
     let (mut paths, more) = match req.kind() {
         K::ResetHard => (dirty().await?, added(target_of(req).to_owned()).await?),
+        // m3 : l'index indexé (chemins où il diffère de HEAD) ; l'annulation le remet par l'instantané.
+        K::ResetMixed => {
+            let staged = [&DIFF[..], &["--cached", "HEAD", "--"]].concat();
+            (names(ws, &staged, n).await?, Vec::new())
+        }
         // `merge --no-overwrite-ignore` ne protège que l'avance rapide (la stratégie `ort` écrase).
         K::ResetKeep | K::Rebase | K::Merge => {
             (Vec::new(), added(target_of(req).to_owned()).await?)
@@ -357,15 +362,33 @@ async fn snapshot_paths(
         }
         _ => return Ok(Vec::new()),
     };
-    // Apportés : seulement ceux qu'un fichier occupe déjà (sinon rien à perdre).
-    let on_disk = |p: &String| std::fs::symlink_metadata(ws.join(p)).is_ok();
+    // Apportés : seulement ceux qu'un fichier occupe déjà (sinon rien à perdre), ou dont un dossier parent est
+    // un fichier ou un lien (RR1 : git l'efface pour y mettre le dossier).
     let stash = matches!(req.kind(), K::StashApply | K::StashPop);
     for p in more {
-        if (stash || on_disk(&p)) && !paths.contains(&p) {
+        let hit = if stash { Some(p) } else { occupied(ws, &p) };
+        if let Some(p) = hit.filter(|p| !paths.contains(p)) {
             paths.push(p);
         }
     }
     Ok(paths)
+}
+
+/// Ce que le disque porte déjà là où un geste écrit `rel` : `rel` lui-même (fichier, lien, ou dossier, que
+/// l'instantané déplie), ou le premier de ses dossiers parents qui n'est pas un dossier. `None` : rien.
+fn occupied(ws: &Path, rel: &str) -> Option<String> {
+    let mut at = String::new();
+    for part in rel.split('/') {
+        if !at.is_empty() {
+            at.push('/');
+        }
+        at.push_str(part);
+        let meta = std::fs::symlink_metadata(ws.join(&at)).ok()?;
+        if !meta.is_dir() || at.len() == rel.len() {
+            return Some(at);
+        }
+    }
+    None
 }
 
 /// Chemins du stash `entry`, non suivis compris.
@@ -381,47 +404,14 @@ async fn stash_paths(ws: &Path, entry: &str, n: &Neutral) -> Result<Vec<String>,
     names(ws, &[&show[..], &[entry]].concat(), n).await
 }
 
-/// Ce que `req` apporte dans l'arbre, pour la barrière (`tree_gate`) ; `None` : rien n'y change (branche,
-/// tag), pas de barrière. Extraire : tous les chemins de la cible (`ls-tree`) ; continuer, abandonner,
-/// passer : inconnus.
-async fn incoming_of(
-    req: &v1::GitRefOp,
-    ws: &Path,
-    n: &Neutral,
-) -> Result<Option<Incoming>, v1::Error> {
+/// `req` écrit l'arbre (barrière `tree_gate`) ; branches et tags sans extraction : non.
+fn moves_tree(req: &v1::GitRefOp) -> bool {
     use v1::GitRefKind as K;
-    let diff_to = |target: String| async move {
-        names(ws, &[&DIFF[..], &["HEAD", &target, "--"]].concat(), n).await
-    };
-    let tree_of = |rev: String| async move {
-        let sha = commit_sha(ws, &rev, n).await?;
-        names(
-            ws,
-            &["ls-tree", "-r", "-z", "--name-only", "--full-tree", &sha],
-            n,
-        )
-        .await
-    };
-    let paths = match req.kind() {
-        K::Checkout if !req.name.is_empty() => tree_of(format!("refs/heads/{}", req.name)).await?,
-        K::Checkout => tree_of(req.target.clone()).await?,
-        K::BranchCreate if req.checkout && !req.target.is_empty() => {
-            tree_of(req.target.clone()).await?
-        }
-        K::BranchCreate if req.checkout => Vec::new(),
-        K::StashPush => names(ws, &[&DIFF[..], &["HEAD", "--"]].concat(), n).await?,
-        K::StashApply | K::StashPop => stash_paths(ws, stash_entry(&req.name)?.0, n).await?,
-        K::ResetSoft | K::ResetMixed | K::ResetHard | K::ResetKeep | K::Merge | K::Rebase => {
-            diff_to(target_of(req).to_owned()).await?
-        }
-        K::CherryPick | K::Revert => {
-            let sha = commit_sha(ws, &req.target, n).await?;
-            changed_by(ws, &sha, "--diff-filter=ACDMRT", n).await?
-        }
-        K::Continue | K::Abort | K::Skip => return Ok(Some(Incoming::Unknown)),
-        _ => return Ok(None),
-    };
-    Ok(Some(Incoming::Paths(paths)))
+    match req.kind() {
+        K::BranchCreate => req.checkout,
+        K::BranchDelete | K::BranchRename | K::TagCreate | K::TagDelete | K::StashDrop => false,
+        _ => true,
+    }
 }
 
 /// Extraire un nom qui n'est une branche que sur un distant : `remote_only_branch` (le panneau propose d'en
@@ -466,19 +456,13 @@ async fn unmerged(ws: &Path, n: &Neutral) -> Result<bool, v1::Error> {
 
 /// Refus avant tout git qui met HEAD ou l'arbre sur un contenu venu d'ailleurs (opération de références,
 /// annulation, indexation qui écrit l'arbre) : une inclusion de configuration résolue dans un arbre
-/// (`remote::includes_in_tree`) → `include_in_tree` ; une commande de la configuration que le geste lancerait
-/// depuis l'arbre, `incoming` compris → `use_terminal`.
-pub(crate) async fn tree_gate(
-    ctx: &OpCtx,
-    g: &Gesture,
-    n: &Neutral,
-    incoming: &Incoming,
-) -> Result<(), v1::Error> {
+/// (`remote::includes_in_tree`) → `include_in_tree` : une cible suivie changée par le geste ajouterait une
+/// clé exécutable en route, avant le relevé refait. Les commandes approuvées tournent, comme au terminal.
+pub(crate) async fn tree_gate(ctx: &OpCtx, g: &Gesture, n: &Neutral) -> Result<(), v1::Error> {
     let main = super::undo::checkout_of(ctx, &g.checkout_id)
         .ok()
         .map(|(m, _)| m);
-    let checked =
-        super::remote::includes_in_tree(&g.path, main.as_deref(), &g.classified, n, Some(incoming));
+    let checked = super::remote::includes_in_tree(&g.path, main.as_deref(), &g.classified, n);
     checked.await.map_err(|e| match e.code.as_str() {
         "pull_include_in_tree" => err("include_in_tree", e.message),
         _ => e,
@@ -768,8 +752,8 @@ async fn locked(
     if kind == K::Checkout && !req.name.is_empty() {
         remote_only(ws, &req.name, &n).await?;
     }
-    if let Some(incoming) = incoming_of(req, ws, &n).await? {
-        tree_gate(ctx, g, &n, &incoming).await?;
+    if moves_tree(req) {
+        tree_gate(ctx, g, &n).await?;
     }
     if matches!(kind, K::Continue | K::Skip) {
         todo_gate(ws, state.as_deref(), &n).await?;

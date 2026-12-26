@@ -260,11 +260,9 @@ pub(crate) async fn stage(ctx: &OpCtx, req: v1::GitStage) -> Result<(), v1::Erro
                     .partition(|(_, s)| s.contains(&wanted));
                 let present: Vec<String> = present.into_iter().map(|(p, _)| p).collect();
                 let absent: Vec<String> = absent.into_iter().map(|(p, _)| p).collect();
-                // Écrit l'arbre avec les filtres : modèle du tirer (`remote::tree_moving`, `refs::tree_gate`),
-                // les chemins écrits apportés.
+                // Écrit l'arbre avec les filtres : modèle du tirer (`remote::tree_moving`, `refs::tree_gate`).
                 let n = super::remote::tree_moving(&g);
-                let incoming = super::remote::Incoming::Paths(present.clone());
-                super::refs::tree_gate(ctx, &g, &n, &incoming).await?;
+                super::refs::tree_gate(ctx, &g, &n).await?;
                 // Instantané d'abord : une résolution faite à la main dans l'éditeur revient par l'annulation.
                 let all: Vec<String> = present.iter().chain(&absent).cloned().collect();
                 let snap = snapshot::take(ws, &all, &n).await?;
@@ -375,8 +373,7 @@ pub(crate) async fn discard(ctx: &OpCtx, req: v1::GitDiscard) -> Result<(), v1::
     }
     // `restore` écrit l'arbre avec les filtres : modèle du tirer (`remote::tree_moving`, `refs::tree_gate`).
     let n = super::remote::tree_moving(&g);
-    let incoming = super::remote::Incoming::Paths(changed.clone());
-    super::refs::tree_gate(ctx, &g, &n, &incoming).await?;
+    super::refs::tree_gate(ctx, &g, &n).await?;
     let (root, list) = (ws.to_path_buf(), untracked.clone());
     let size = tokio::task::spawn_blocking(move || untracked_size(&root, &list))
         .await

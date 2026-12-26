@@ -77,6 +77,21 @@ pub(crate) fn inside(ws: &Path, rel: &Path) -> bool {
     true
 }
 
+/// Un dossier parent de `rel` est un fichier ordinaire, sans lien avant lui (RR1 : un fichier ignoré là où
+/// la cible met un dossier, ou l'inverse) : le chemin est absent, rien n'est suivi.
+fn under_file(ws: &Path, rel: &Path) -> bool {
+    let mut at = ws.to_path_buf();
+    for c in rel.parent().into_iter().flat_map(Path::components) {
+        at.push(c);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.is_dir() => {}
+            Ok(m) => return m.is_file(),
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 /// Ouvre `path` sans suivre de lien ni bloquer sur une FIFO ; fichier ordinaire seulement.
 pub(crate) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
@@ -141,6 +156,10 @@ fn expand(ws: &Path, paths: &[String]) -> Result<BTreeMap<String, Disk>, v1::Err
     while let Some(rel) = stack.pop() {
         let path = checked(&rel)?;
         if !inside(ws, &path) {
+            if under_file(ws, &path) {
+                found.insert(rel, Disk::Absent);
+                continue;
+            }
             return Err(invalid(format!("{rel} is outside the worktree")));
         }
         if found.len() >= PATHS_MAX {
@@ -366,13 +385,13 @@ pub(crate) async fn take(
     Ok(snaps)
 }
 
-/// Empreinte du disque à `rel` : `""` absent ; SHA-256 du mode et des octets (d'un lien : son texte). Un
-/// fichier de plus de `FILE_MAX` : taille et date. `None` : hors de l'arbre, spécial ou illisible — jamais
+/// Empreinte du disque à `rel` : `""` absent (un parent fichier compris) ; `dir` un dossier ; SHA-256 du mode
+/// et des octets (d'un lien : son texte). Un fichier de plus de `FILE_MAX` : taille et date. `None` : hors de l'arbre, spécial ou illisible — jamais
 /// égal à une empreinte scellée.
 fn fingerprint(ws: &Path, rel: &str) -> Option<String> {
     let path = checked(rel).ok()?;
     if !inside(ws, &path) {
-        return None;
+        return under_file(ws, &path).then(String::new);
     }
     let full = ws.join(&path);
     let meta = match std::fs::symlink_metadata(&full) {
@@ -380,6 +399,10 @@ fn fingerprint(ws: &Path, rel: &str) -> Option<String> {
         other => other.ok()?,
     };
     let mut hash = Sha256::new();
+    if meta.is_dir() {
+        // Un dossier a pris la place du fichier (RR1) : `put` le refuse s'il est encore là à la remise.
+        return Some("dir".into());
+    }
     if meta.file_type().is_symlink() {
         hash.update(format!("{MODE_LINK:o}\0"));
         hash.update(link_target(&full).ok()?);

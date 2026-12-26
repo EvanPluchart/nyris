@@ -139,9 +139,12 @@ pub(crate) fn plan(row: &UndoRow, now: &RefsNow) -> Result<Vec<Step>, v1::Error>
             std::iter::once(back()?).chain(restore).collect()
         }
         OP_RESET_HARD => vec![back()?, Step::Restore],
-        OP_RESET_MIXED => vec![Step::ResetMixed(
-            row.head_before.clone().ok_or_else(missing)?,
-        )],
+        // Puis l'index indexé d'avant (m3), pris en instantané.
+        OP_RESET_MIXED => {
+            let back = Step::ResetMixed(row.head_before.clone().ok_or_else(missing)?);
+            let restore = (!row.snapshot.is_empty()).then_some(Step::Restore);
+            std::iter::once(back).chain(restore).collect()
+        }
         OP_CHECKOUT => {
             let before = of(HEAD).and_then(|r| r.before.clone());
             let before = before.or_else(|| row.head_before.clone());
@@ -552,7 +555,7 @@ async fn undo_locked(
         return Ok(plan);
     }
     // Seules les étapes que git écrit dans l'arbre passent par la barrière (`refs::tree_gate`) ; `Restore`
-    // écrit des octets, sans filtre, mais ses chemins arrivent.
+    // écrit des octets, sans filtre.
     let moves = |s: &Step| {
         matches!(
             s,
@@ -560,8 +563,7 @@ async fn undo_locked(
         )
     };
     if steps.iter().any(moves) {
-        let incoming = incoming(&ws, &steps, &row, &neutral).await?;
-        super::refs::tree_gate(ctx, g, &neutral, &incoming).await?;
+        super::refs::tree_gate(ctx, g, &neutral).await?;
     }
     // Chemins modifiés depuis : refusés d'abord ; contenus des autres lus avant toute étape (un blob élagué
     // refuse tout sans rien avoir touché).
@@ -606,32 +608,6 @@ async fn undo_locked(
     ctx.projects.db().undo_delete(row.id).map_err(db_err)?;
     plan.done = true;
     Ok(plan)
-}
-
-/// Chemins que les étapes `steps` apportent dans l'arbre de `ws` : différence de HEAD à chaque cible, chemins
-/// d'un stash réappliqué, chemins remis.
-async fn incoming(
-    ws: &Path,
-    steps: &[Step],
-    row: &UndoRow,
-    n: &Neutral,
-) -> Result<super::remote::Incoming, v1::Error> {
-    let diff = ["diff", "--name-only", "-z", "--no-renames", "HEAD"];
-    let mut paths = Vec::new();
-    for step in steps {
-        paths.extend(match step {
-            Step::ResetKeep(t) | Step::ResetMixed(t) | Step::Checkout(t) => {
-                super::refs::names(ws, &[&diff[..], &[t.as_str(), "--"]].concat(), n).await?
-            }
-            Step::StashPop(sha) => {
-                let show = ["stash", "show", "--include-untracked", "--name-only", "-z"];
-                super::refs::names(ws, &[&show[..], &["--no-renames", sha]].concat(), n).await?
-            }
-            Step::Restore => row.snapshot.iter().map(|s| s.path.clone()).collect(),
-            _ => Vec::new(),
-        });
-    }
-    Ok(super::remote::Incoming::Paths(paths))
 }
 
 #[cfg(test)]
@@ -728,8 +704,13 @@ mod tests {
         }
         assert_eq!(
             planned(&row(OP_RESET_MIXED, moved, main())),
-            [ResetMixed(A.into())]
+            [ResetMixed(A.into()), Restore]
         );
+        let unstaged = UndoRow {
+            snapshot: Vec::new(),
+            ..row(OP_RESET_MIXED, moved, main())
+        };
+        assert_eq!(planned(&unstaged), [ResetMixed(A.into())]);
         assert_eq!(
             planned(&row(OP_RESET_HARD, moved, main())),
             [ResetKeep(A.into()), Restore]

@@ -316,8 +316,8 @@ pub(crate) enum Refresh {
     SkippedError,
     /// Emplacement non approuvé dont la configuration lance des commandes : rien n'est avancé.
     SkippedUntrusted,
-    /// Approuvé, mais un programme de sa configuration est dans l'arbre, ou une inclusion (`remote::
-    /// includes_in_tree`) : l'avance passe par un terminal.
+    /// Approuvé, mais une inclusion de sa configuration est dans un arbre (`remote::includes_in_tree`) :
+    /// l'avance passe par un terminal.
     SkippedTerminal,
     /// `merge` encore en cours après `MERGE_WAIT` : il change peut-être encore l'arbre.
     MergeStillRunning,
@@ -416,8 +416,8 @@ async fn advance(
     if !status.is_empty() {
         return Ok(Some(Refresh::SkippedDirtyWorktree));
     }
-    // Modèle du tirer : l'arbre de `owner` avance sur un contenu venu du distant. Une inclusion ou une
-    // commande de sa configuration dans un arbre : rien n'avance, le panneau renvoie au terminal.
+    // Modèle du tirer : une inclusion de configuration dans un arbre changerait la configuration en vigueur
+    // pendant l'avance ; rien n'avance, le panneau renvoie au terminal.
     let at = scm::read_location(
         projects,
         owner.path.clone(),
@@ -426,29 +426,7 @@ async fn advance(
     )
     .await?;
     let reads = neutral.clone().unwrap_or_default();
-    let changed = [
-        "diff",
-        "--name-only",
-        "-z",
-        "--no-renames",
-        &old,
-        &new,
-        "--",
-    ];
-    let changed = git::git_with(&owner.path, &changed, &[], Mode::Read, &env).await?;
-    let changed = changed
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let incoming = scm::remote::Incoming::Paths(changed);
-    let gate = scm::remote::includes_in_tree(
-        &owner.path,
-        Some(root),
-        &at.classified,
-        &reads,
-        Some(&incoming),
-    );
+    let gate = scm::remote::includes_in_tree(&owner.path, Some(root), &at.classified, &reads);
     if let Err(e) = gate.await {
         tracing::info!(code = %e.code, "avance de la base refusée : {}", e.message);
         return Ok(Some(Refresh::SkippedTerminal));
@@ -1040,11 +1018,11 @@ mod tests {
         assert_ne!(at("origin/main").await, before);
     }
 
-    /// Approuvé, un filtre qui lance un script de l'arbre : l'avance l'écrirait puis le lancerait. Rien
-    /// n'avance (`SkippedTerminal`), le script n'est jamais lancé.
+    /// Approuvé, un filtre qui lance un script de l'arbre : l'avance le lance, changé par l'amont, comme le
+    /// terminal (spec §5.2, l.387).
     #[cfg(unix)]
     #[tokio::test]
-    async fn refresh_refuses_in_tree_programs() {
+    async fn refresh_runs_approved_in_tree_programs() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let origin = repo(dir.path());
@@ -1054,8 +1032,8 @@ mod tests {
         std::fs::create_dir_all(script.parent().unwrap()).unwrap();
         std::fs::write(&script, "#!/bin/sh\ncat\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(origin.join(".gitattributes"), "f filter=x\n").unwrap();
-        std::fs::write(origin.join("f"), "un\n").unwrap();
+        std::fs::write(origin.join(".gitattributes"), "z filter=x\n").unwrap();
+        std::fs::write(origin.join("z"), "un\n").unwrap();
         sh_git(&origin, &["add", "-A"]);
         sh_git(&origin, &["commit", "-q", "-m", "filtre"]);
         let clone = clone(dir.path(), "clone");
@@ -1071,7 +1049,7 @@ mod tests {
             format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
         )
         .unwrap();
-        std::fs::write(origin.join("f"), "deux\n").unwrap();
+        std::fs::write(origin.join("z"), "deux\n").unwrap();
         sh_git(&origin, &["commit", "-q", "-am", "script changé"]);
         let base = pin(&clone, "origin/main").await.unwrap();
         fetch_base(&clone, &base, &Neutral::default())
@@ -1080,10 +1058,10 @@ mod tests {
         let before = commit(&clone, "main").await.unwrap();
         assert_eq!(
             refresh(&projects, "c", &clone, &base).await,
-            Some(Refresh::SkippedTerminal)
+            Some(Refresh::Updated)
         );
-        assert_eq!(commit(&clone, "main").await.unwrap(), before);
-        assert!(!marker.exists(), "script lancé");
+        assert_ne!(commit(&clone, "main").await.unwrap(), before);
+        assert!(marker.exists(), "script non lancé");
     }
 
     /// Avancer une base extraite nulle part écrit une branche que tous les worktrees partagent : le verrou

@@ -11,9 +11,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use super::Gesture;
 use super::admission::Queue;
-use super::config::{
-    Classified, ConfigEntry, Neutral, command_words, runs_on_tree_moves, walk_include,
-};
+use super::config::{Classified, Neutral, walk_include};
 use super::exec::{GitCmd, Kind};
 use super::journal::{self, HEAD, OP_PULL};
 use crate::projects::git::{self, GIT_TIMEOUT};
@@ -267,19 +265,13 @@ fn same_name(t: &Target, branch: &str) -> Result<(), v1::Error> {
 /// Arbres : `git::worktrees` du checkout principal `main` (git liste le dossier git à la place de l'arbre
 /// principal d'un `--separate-git-dir` ou d'un sous-module, que `worktrees` rend à sa racine), plus `path` et
 /// `main` ; la racine de `path` (`--show-toplevel`) doit en être, sinon refus. Chaque cible : `target_in_tree`.
-///
-/// `programs` (tout geste qui change l'arbre ; `None` : ni jugés, une récupération de fond) : aussi chaque
-/// commande de la configuration que ce geste peut lancer (`programs_judged`), `use_terminal` : git
-/// réécrirait un script de l'arbre puis le lancerait dans le même geste.
 pub(crate) async fn includes_in_tree(
     path: &Path,
     main: Option<&Path>,
     c: &Classified,
     n: &Neutral,
-    programs: Option<&Incoming>,
 ) -> Result<(), v1::Error> {
-    let commands = programs.is_some() && c.keys.iter().chain(&c.global).any(|e| tree_command(&e));
-    if c.include_targets.is_empty() && !commands {
+    if c.include_targets.is_empty() {
         return Ok(());
     }
     let (roots, git_dir) = tree_roots(path, main, n).await?;
@@ -289,48 +281,7 @@ pub(crate) async fn includes_in_tree(
             err("pull_include_in_tree", why)
         })?;
     }
-    match programs {
-        Some(incoming) => {
-            programs_judged(c, path, incoming, &roots, git_dir).map_err(program_refused)
-        }
-        None => Ok(()),
-    }
-}
-
-/// `worktree add` de `tree` (dossier réservé, encore vide) depuis le dépôt `repo` : ses commandes s'y
-/// lanceront sur le contenu de la branche (`incoming`, tous ses chemins) ; jugées comme dans un arbre.
-pub(crate) async fn programs_in_new_tree(
-    repo: &Path,
-    tree: &Path,
-    c: &Classified,
-    n: &Neutral,
-    incoming: &Incoming,
-) -> Result<(), v1::Error> {
-    if !c.keys.iter().chain(&c.global).any(|e| tree_command(&e)) {
-        return Ok(());
-    }
-    let (mut roots, git_dir) = tree_roots(repo, None, n).await?;
-    let new = identity(tree).map_err(|e| program_refused(format!("{}: {e}", tree.display())))?;
-    roots.push(new);
-    programs_judged(c, tree, incoming, &roots, git_dir).map_err(program_refused)
-}
-
-/// Chemins qu'un geste apporte ou change dans l'arbre, relatifs à sa racine ; `Unknown` : git ne les sait
-/// qu'en route (tirer, continuer, abandonner, passer), tout argument relatif est alors jugé.
-pub(crate) enum Incoming {
-    Unknown,
-    Paths(Vec<String>),
-}
-
-fn tree_command(e: &&ConfigEntry) -> bool {
-    runs_on_tree_moves(&e.key, &e.value)
-}
-
-fn program_refused(why: String) -> v1::Error {
-    err(
-        "use_terminal",
-        format!("config program {why}: use a terminal"),
-    )
+    Ok(())
 }
 
 /// Identités des arbres de travail du checkout (`git::worktrees` de `main`, plus `path` et `main`) et du
@@ -362,70 +313,6 @@ async fn tree_roots(
         )));
     }
     Ok((roots, git_dir))
-}
-
-/// Commandes de la configuration qu'un geste qui change l'arbre lance (`config::runs_on_tree_moves`),
-/// depuis `top` ou le haut de leur sous-module. Non de confiance : décomposées sans shell
-/// (`config::command_words`, refus sinon) ; le programme, s'il porte un `/`, hors de tout arbre
-/// (`target_in_tree`) ; chaque argument jugé de même s'il est absolu, existe déjà, ou est apporté par le
-/// geste (`incoming`). De confiance : le programme seul, s'il porte un `/`.
-fn programs_judged(
-    c: &Classified,
-    top: &Path,
-    incoming: &Incoming,
-    roots: &[(u64, u64)],
-    git_dir: (u64, u64),
-) -> Result<(), String> {
-    for e in c.keys.iter().filter(tree_command) {
-        let what = |why: String| format!("{}: {why}", e.key);
-        let (program, args) = command_words(&e.value).map_err(what)?;
-        let base = e.top.as_deref().unwrap_or(top);
-        if program.contains('/') {
-            target_in_tree(&base.join(&program), roots, git_dir).map_err(what)?;
-        }
-        for arg in args {
-            let path = base.join(&arg);
-            let relative = Path::new(&arg).is_relative();
-            // Le geste n'écrit que l'arbre relevé, jamais celui d'un sous-module.
-            let brought = relative
-                && e.top.is_none()
-                && match incoming {
-                    Incoming::Unknown => true,
-                    Incoming::Paths(list) => brought_by(list, &arg),
-                };
-            if !relative || brought || path.symlink_metadata().is_ok() {
-                target_in_tree(&path, roots, git_dir).map_err(what)?;
-            }
-        }
-    }
-    for e in c.global.iter().filter(tree_command) {
-        let program = e.value.split_whitespace().next().unwrap_or_default();
-        if program.contains('/') && !program.starts_with('~') {
-            let what = |why: String| format!("{}: {why}", e.key);
-            target_in_tree(&top.join(program), roots, git_dir).map_err(what)?;
-        }
-    }
-    Ok(())
-}
-
-/// `arg` (relatif) nomme un chemin de `list`, ou un dossier qui en contient un ; sans casse (`core.ignorecase`
-/// d'APFS). Un `..` : toujours vrai, jamais comparé.
-fn brought_by(list: &[String], arg: &str) -> bool {
-    use std::path::Component;
-    let arg = Path::new(arg);
-    if arg.components().any(|c| c == Component::ParentDir) {
-        return true;
-    }
-    let arg: std::path::PathBuf = arg
-        .components()
-        .filter(|c| *c != Component::CurDir)
-        .collect();
-    let arg = arg.to_string_lossy().to_ascii_lowercase();
-    let inside = format!("{arg}/");
-    list.iter().any(|p| {
-        let p = p.to_ascii_lowercase();
-        p == arg || p.starts_with(&inside)
-    })
 }
 
 /// `target` hors de tout arbre `roots` (identités `(dev, ino)`), ou dans le dossier git `git_dir` : par
@@ -541,8 +428,8 @@ async fn fetch(op: &OpHandle, g: &Gesture, wanted: &str) -> Result<(), v1::Error
 /// - toujours `--no-autostash`, `rebase.autoStash` et `merge.autoStash` à `false` (`req.autostash` ignoré) :
 ///   le `git stash apply` lancé après la mise à jour de l'arbre relirait la configuration apportée ; un arbre
 ///   sale qui bloque rend `dirty_worktree` ;
-/// - `rebase.backend=merge` (le moteur `apply` relirait la configuration dans son `git am`), crochets
-///   coupés, ni `gc`, ni maintenance, ni `fsmonitor` (`tree_moving`) ;
+/// - `rebase.backend=merge` (le moteur `apply` relirait la configuration dans son `git am`), ni `gc`, ni
+///   maintenance, ni `fsmonitor` (`tree_moving`) ; approuvé, les crochets tournent comme au terminal ;
 /// - quelle que soit l'issue, l'emplacement relevé à nouveau **avant** de rendre le verrou : une empreinte
 ///   changée le rend à approuver (`Checkout.git_trust`), et aucune relecture de fond ne lit la nouvelle
 ///   configuration sous l'ancien relevé.
@@ -565,14 +452,7 @@ async fn pull(
     let main = super::undo::checkout_of(ctx, &g.checkout_id)
         .ok()
         .map(|(m, _)| m);
-    includes_in_tree(
-        &g.path,
-        main.as_deref(),
-        &g.classified,
-        &n,
-        Some(&Incoming::Unknown),
-    )
-    .await?;
+    includes_in_tree(&g.path, main.as_deref(), &g.classified, &n).await?;
     let t = target(&g.path, &n, &req.remote).await?;
     let branch = branch_of(&t)?.to_owned();
     let full = format!("refs/heads/{branch}");
@@ -616,12 +496,12 @@ async fn pull(
 }
 
 /// Neutralisation d'un git qui met HEAD ou l'arbre sur un contenu qui peut venir d'un distant (tirer,
-/// opérations de références, annuler), approuvé ou non : celle du geste (`Gesture::writes`), puis crochets
-/// coupés (`hooks_off`), aucun remisage automatique, moteur `merge` du rebase sans fusion recréée ni autre
-/// branche déplacée, ni `gc`, ni maintenance, ni `fsmonitor`.
+/// opérations de références, annuler) : celle du geste (`Gesture::writes` : aucune approuvé, les crochets
+/// tournent comme au terminal, spec §5.2 ; sinon neutralisé, crochets coupés), puis aucun remisage
+/// automatique, moteur `merge` du rebase sans fusion recréée ni autre branche déplacée, ni `gc`, ni
+/// maintenance, ni `fsmonitor`.
 pub(crate) fn tree_moving(g: &Gesture) -> Neutral {
     let mut n = g.writes();
-    n.config.extend(super::config::hooks_off(&g.classified));
     n.config.extend(tree_set());
     n
 }

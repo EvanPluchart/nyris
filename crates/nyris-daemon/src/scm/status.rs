@@ -139,9 +139,10 @@ fn number(path: &Path) -> u32 {
         .unwrap_or_default()
 }
 
-/// Opération en cours dans le dossier git `git_dir` (ordre d'Orca) : `MERGE_HEAD` → `merge`,
-/// `rebase-merge/` → `rebase` (pas `msgnum` sur `end`), `rebase-apply/` → `am` s'il porte `applying`,
-/// sinon `rebase` (`next` sur `last`), `CHERRY_PICK_HEAD` → `cherry_pick`, `REVERT_HEAD` → `revert`.
+/// Opération en cours dans le dossier git `git_dir` : `rebase-merge/` → `rebase` (pas `msgnum` sur `end`),
+/// `rebase-apply/` → `am` s'il porte `applying`, sinon `rebase` (`next` sur `last`), `MERGE_HEAD` → `merge`,
+/// `CHERRY_PICK_HEAD` → `cherry_pick`, `REVERT_HEAD` → `revert`. Le rebase d'abord : une ligne `merge` (ou une
+/// fusion lancée à la main) pendant un rebase pose `MERGE_HEAD`, et c'est le rebase qui mène.
 pub(crate) fn detect_operation(git_dir: &Path) -> Option<v1::GitOperationState> {
     let op = |kind: &str, step: u32, total: u32| v1::GitOperationState {
         kind: kind.into(),
@@ -151,9 +152,7 @@ pub(crate) fn detect_operation(git_dir: &Path) -> Option<v1::GitOperationState> 
     };
     let merge = git_dir.join("rebase-merge");
     let apply = git_dir.join("rebase-apply");
-    if git_dir.join("MERGE_HEAD").is_file() {
-        Some(op("merge", 0, 0))
-    } else if merge.is_dir() {
+    if merge.is_dir() {
         Some(op(
             "rebase",
             number(&merge.join("msgnum")),
@@ -170,6 +169,8 @@ pub(crate) fn detect_operation(git_dir: &Path) -> Option<v1::GitOperationState> 
             number(&apply.join("next")),
             number(&apply.join("last")),
         ))
+    } else if git_dir.join("MERGE_HEAD").is_file() {
+        Some(op("merge", 0, 0))
     } else if git_dir.join("CHERRY_PICK_HEAD").is_file() {
         Some(op("cherry_pick", 0, 0))
     } else if git_dir.join("REVERT_HEAD").is_file() {
@@ -608,6 +609,26 @@ mod tests {
         assert_eq!((p.entries.len(), p.total), (1000, 1200));
     }
 
+    /// m5, vrai git : rebase arrêté (`break`), fusion sans commit lancée dedans (`MERGE_HEAD`) : un rebase.
+    #[test]
+    fn rebase_with_merge_head_is_a_rebase() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        sh_git(&repo, &["commit", "-q", "--allow-empty", "-m", "deux"]);
+        sh_git(&repo, &["branch", "autre", "HEAD~1"]);
+        sh_git(&repo, &["checkout", "-q", "autre"]);
+        std::fs::write(repo.join("f"), "f\n").unwrap();
+        sh_git(&repo, &["add", "f"]);
+        sh_git(&repo, &["commit", "-q", "-m", "f"]);
+        sh_git(&repo, &["checkout", "-q", "main"]);
+        let editor = "sequence.editor=sh -c 'echo break > \"$1\"' -";
+        sh_git(&repo, &["-c", editor, "rebase", "-q", "-i", "HEAD~1"]);
+        sh_git(&repo, &["merge", "-q", "--no-commit", "--no-ff", "autre"]);
+        let g = repo.join(".git");
+        assert!(g.join("MERGE_HEAD").is_file() && g.join("rebase-merge").is_dir());
+        assert_eq!(detect_operation(&g).unwrap().kind, "rebase");
+    }
+
     #[test]
     fn detects_operations() {
         let dir = tempfile::tempdir().unwrap();
@@ -618,8 +639,9 @@ mod tests {
         std::fs::write(g.join("rebase-merge/end"), "7\n").unwrap();
         let op = detect_operation(g).unwrap();
         assert_eq!((op.kind.as_str(), op.step, op.total), ("rebase", 3, 7));
+        // m5 : une fusion lancée pendant le rebase (ligne `merge`, ou à la main) : c'est le rebase qui mène.
         std::fs::write(g.join("MERGE_HEAD"), "abc\n").unwrap();
-        assert_eq!(detect_operation(g).unwrap().kind, "merge");
+        assert_eq!(detect_operation(g).unwrap().kind, "rebase");
         std::fs::remove_file(g.join("MERGE_HEAD")).unwrap();
         std::fs::remove_dir_all(g.join("rebase-merge")).unwrap();
         std::fs::create_dir(g.join("rebase-apply")).unwrap();
