@@ -770,10 +770,20 @@ pub(crate) async fn ref_op(
         op_id: op.op_id.clone(),
     };
     let ctx = ctx.clone();
+    let checkout_id = first.checkout_id.clone();
     // Hors de la requête, qui tient la barrière d'écriture.
     tokio::spawn(async move {
         let outcome = ran(&ctx, &op, &req, first, label).await;
         ctx.projects.scm.gesture_done(&ws_id);
+        // Restaurer ou supprimer un stash sous la tête laisse `refs/stash` à sa valeur : la veille ne le
+        // voit que si git réécrit le fichier (pas d'une table `reftable`, qu'elle ne lit pas). Les graphes
+        // relisent leur portée, sans flux neuf si son empreinte (liste des stashes comprise) n'a pas bougé.
+        if matches!(req.kind(), K::StashPop | K::StashDrop) {
+            ctx.projects
+                .scm
+                .graphs
+                .refs_changed(&ctx.projects, &checkout_id);
+        }
         if let Err(e) = &outcome {
             tracing::warn!(op = %op.op_id, code = %e.code, "git-ref : {}", e.message);
         }
@@ -862,10 +872,11 @@ async fn locked(
             "an operation is in progress: continue or abort it first",
         ));
     }
-    // Restaurer ou appliquer un stash par son sha : son rang lu sous le verrou commun, qui garde `refs/stash`.
+    // Restaurer, appliquer ou supprimer un stash par son sha : son rang lu sous le verrou commun, qui garde
+    // `refs/stash`. Une suppression reste à `stash@{0}` (`ref_args`) : un autre en tête, refusée.
     let resolved;
     let req = match kind {
-        K::StashPop | K::StashApply if !req.target.is_empty() => {
+        K::StashPop | K::StashApply | K::StashDrop if !req.target.is_empty() => {
             resolved = v1::GitRefOp {
                 name: stash_of(ws, &req.target, &n).await?,
                 ..req.clone()

@@ -1626,6 +1626,44 @@ async fn stash_apply_by_sha() {
     assert_eq!(std::fs::read_to_string(repo.join("f")).unwrap(), "ancien\n");
 }
 
+/// Supprimer un stash par son sha (`target`, celui que le graphe montre) : refusé s'il n'est plus en tête,
+/// rien touché. Restaurer `stash@{1}` par son sha ne bouge pas `refs/stash` : le graphe est relu quand
+/// même (génération + 1 sans ce stash).
+#[tokio::test]
+async fn stash_gestures_below_top_refresh_graph() {
+    use v1::GitRefKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    commit_file(&repo, "f", "un\n", "f");
+    std::fs::write(repo.join("f"), "ancien\n").unwrap();
+    common::git(&repo, &["stash", "push", "-q"]);
+    let old = out(&repo, &["rev-parse", "refs/stash"]);
+    std::fs::write(repo.join("g"), "récent\n").unwrap();
+    common::git(&repo, &["add", "g"]);
+    common::git(&repo, &["stash", "push", "-q"]);
+    let top = out(&repo, &["rev-parse", "refs/stash"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = added(&conn, &repo).await;
+    let info = conn
+        .git_graph_open(open_req(&a.ws, Default::default()))
+        .await
+        .unwrap();
+    complete(&conn, &info.graph_id).await;
+    let drop = ref_req(&a.ws, K::StashDrop, "", &old);
+    let e = ref_op(&conn, &mut events, drop).await.unwrap_err();
+    assert_eq!(e.code, "invalid_argument", "{}", e.message);
+    assert_eq!(out(&repo, &["rev-parse", "refs/stash"]), top, "rien touché");
+    let listed = |repo: &Path| out(repo, &["stash", "list", "--format=%H"]);
+    assert_eq!(listed(&repo).lines().count(), 2);
+    let pop = ref_req(&a.ws, K::StashPop, "", &old);
+    ref_op(&conn, &mut events, pop).await.unwrap();
+    assert_eq!(listed(&repo), top);
+    let page = generation(&conn, &mut events, &a.checkout, &info.graph_id, 2).await;
+    assert!(page.rows.iter().all(|r| hex(&r.sha) != old), "stash retiré");
+}
+
 /// Dépôt sans commit-graph : `commit_graph == false` ; « Accélérer le graphe » sans approbation sur un
 /// dépôt à crochet réussit (aucun crochet ne tourne : pas de `git_trust_required`), non journalisé ;
 /// `GitChanged{graph}`, puis `commit_graph == true`.
