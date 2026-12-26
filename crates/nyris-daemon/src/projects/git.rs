@@ -298,6 +298,24 @@ pub(crate) async fn run(
     limit: Duration,
     input: Option<Vec<u8>>,
 ) -> Result<Output, v1::Error> {
+    Ok(run_capped(cmd, limit, input, usize::MAX).await?.0)
+}
+
+/// Octets et `\n` d'une sortie, comptés en entier.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct Tally {
+    pub bytes: u64,
+    pub lines: u64,
+}
+
+/// `run`, mais stdout gardé jusqu'à `max` octets, le reste lu (git ne bloque jamais sur un tube plein) et
+/// seulement compté (`Tally`, tout stdout).
+pub(crate) async fn run_capped(
+    cmd: Command,
+    limit: Duration,
+    input: Option<Vec<u8>>,
+    max: usize,
+) -> Result<(Output, Tally), v1::Error> {
     let stdin = match input {
         Some(_) => Stdio::piped(),
         None => Stdio::null(),
@@ -315,17 +333,18 @@ pub(crate) async fn run(
             Ok(())
         };
         let (mut out, mut errs) = (Vec::new(), Vec::new());
-        let ((), status, ..) = tokio::try_join!(
+        let ((), status, tally, _) = tokio::try_join!(
             feed,
             child.wait(),
-            stdout.read_to_end(&mut out),
+            read_capped(&mut stdout, &mut out, max),
             stderr.read_to_end(&mut errs),
         )?;
-        Ok::<_, std::io::Error>(Output {
+        let out = Output {
             status,
             stdout: out,
             stderr: errs,
-        })
+        };
+        Ok::<_, std::io::Error>((out, tally))
     })
     .await;
     match waited {
@@ -334,6 +353,27 @@ pub(crate) async fn run(
             let _ = child.kill().await;
             Err(err("git_timeout", format!("git timed out after {limit:?}")))
         }
+    }
+}
+
+/// Lit `r` jusqu'au bout : `max` octets au plus gardés dans `out`, tout compté.
+async fn read_capped(
+    r: &mut (impl AsyncRead + Unpin),
+    out: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Tally> {
+    let mut buf = vec![0; 64 << 10];
+    let mut tally = Tally::default();
+    loop {
+        let n = r.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(tally);
+        }
+        let chunk = &buf[..n];
+        tally.bytes += n as u64;
+        tally.lines += chunk.iter().filter(|&&b| b == b'\n').count() as u64;
+        let room = max.saturating_sub(out.len()).min(n);
+        out.extend_from_slice(&chunk[..room]);
     }
 }
 

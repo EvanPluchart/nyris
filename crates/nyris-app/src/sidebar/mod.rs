@@ -210,6 +210,8 @@ fn refusal_text(e: &ClientError) -> String {
         }
         "undo_stale" => "L'historique a bougé depuis : commit fait dans le terminal ?".into(),
         "undo_unsupported" => "Cette annulation ne peut pas être annulée".into(),
+        // J5b : diff.
+        "stale_diff" => "Le fichier a changé depuis l'affichage du diff".into(),
         // J5a : indexer, abandonner, valider.
         "conflicts" if message.starts_with("conflict markers left in ") => {
             let path = message.trim_start_matches("conflict markers left in ");

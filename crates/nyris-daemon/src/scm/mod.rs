@@ -2,9 +2,11 @@
 //! version exigée (spec J5 §5.2).
 
 pub(crate) mod admission;
+pub(crate) mod blob;
 pub(crate) mod catfile;
 pub(crate) mod commit;
 pub(crate) mod config;
+pub(crate) mod diff;
 pub(crate) mod exec;
 pub(crate) mod graph;
 pub(crate) mod journal;
@@ -362,6 +364,19 @@ pub(crate) struct Reader {
     pub classified: Classified,
     pub approved: bool,
     pub neutral: Neutral,
+}
+
+/// Lecteur de l'espace `workspace_id` (J5b), sur le modèle de `Scm::status` : `status_lock` pris avant le
+/// relevé et rendu avec lui, à tenir jusqu'à la fin du dernier git (aucune lecture ne tourne avec une
+/// configuration plus neuve que son relevé), à lâcher avant le décodage. File `Interactive`.
+pub(crate) async fn reader(
+    ctx: &OpCtx,
+    workspace_id: &str,
+) -> Result<(Reader, OwnedMutexGuard<()>), v1::Error> {
+    let (path, checkout_id) = workspace_location(ctx, workspace_id)?;
+    let held = status::status_lock(&path).await?;
+    let r = read_location(&ctx.projects, path, checkout_id, Queue::Interactive).await?;
+    Ok((r, held))
 }
 
 /// Dossier et checkout de l'espace `workspace_id`, git assez récent.

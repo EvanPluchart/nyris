@@ -3926,3 +3926,512 @@ async fn discard_of_clean_path_refused() {
         .await;
     assert_eq!(code(plan), "nothing_to_undo", "ligne écrite au journal");
 }
+
+// J5b, tâche 2 : lectures du diff.
+
+fn source(ws: &str, kind: v1::DiffSourceKind, a: &str, b: &str) -> v1::DiffSource {
+    v1::DiffSource {
+        workspace_id: ws.into(),
+        kind: kind as i32,
+        a: a.into(),
+        b: b.into(),
+        ..Default::default()
+    }
+}
+
+fn diff_req(src: v1::DiffSource, path: &str) -> v1::GitDiffFile {
+    v1::GitDiffFile {
+        source: Some(src),
+        path: path.into(),
+        ..Default::default()
+    }
+}
+
+fn blob_req(ws: &str, rev: &str, path: &str) -> v1::GitBlobGet {
+    v1::GitBlobGet {
+        workspace_id: ws.into(),
+        rev_or_stage: rev.into(),
+        path: path.into(),
+        max_bytes: 0,
+    }
+}
+
+/// `(chemin, lettre, non suivi)` de chaque fichier listé.
+fn listed(s: &v1::DiffSummary) -> Vec<(&str, &str, bool)> {
+    let files = s.files.iter();
+    files
+        .map(|f| (f.path.as_str(), f.status.as_str(), f.untracked))
+        .collect()
+}
+
+fn text_of(p: &v1::DiffPatch) -> &str {
+    match &p.body {
+        Some(v1::diff_patch::Body::Text(t)) => t,
+        other => panic!("texte attendu : {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn diff_list_sources() {
+    use v1::DiffSourceKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "a.txt", "un\n");
+    committed(&repo, "b.txt", "b\n");
+    let c1 = out(&repo, &["rev-parse", "HEAD"]);
+    common::git(&repo, &["checkout", "-q", "-b", "feature"]);
+    committed(&repo, "f.txt", "f\n");
+    let c2 = out(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("a.txt"), "un\ndeux\n").unwrap();
+    std::fs::write(repo.join("b.txt"), "b2\n").unwrap();
+    common::git(&repo, &["add", "b.txt"]);
+    std::fs::write(repo.join("n.txt"), "x\ny\n").unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let list = |kind, x: &str, y: &str| conn.git_diff_list(source(&a.ws, kind, x, y));
+
+    let s = list(K::DiffSourceUnstaged, "", "").await.unwrap();
+    assert_eq!(listed(&s), [("a.txt", "M", false), ("n.txt", "A", true)]);
+    assert_eq!((s.files[0].additions, s.files[1].additions), (1, 2));
+    assert_eq!(
+        (s.old_rev.as_str(), s.new_rev.as_str(), s.total),
+        (":0", "", 2)
+    );
+    assert_eq!(
+        s.files[0].old_blob.len(),
+        40,
+        "--no-abbrev : {:?}",
+        s.files[0]
+    );
+
+    let s = list(K::DiffSourceStaged, "", "").await.unwrap();
+    assert_eq!(listed(&s), [("b.txt", "M", false)]);
+    assert_eq!(
+        (s.old_rev.as_str(), s.new_rev.as_str()),
+        (c2.as_str(), ":0")
+    );
+
+    let s = list(K::DiffSourceHead, "", "").await.unwrap();
+    assert_eq!(
+        listed(&s),
+        [
+            ("a.txt", "M", false),
+            ("b.txt", "M", false),
+            ("n.txt", "A", true)
+        ]
+    );
+    assert_eq!(s.old_rev, c2);
+
+    // Base détectée : `main`, dont `feature` part de `c1`.
+    let s = list(K::DiffSourceBranch, "", "").await.unwrap();
+    assert_eq!(
+        listed(&s),
+        [
+            ("a.txt", "M", false),
+            ("b.txt", "M", false),
+            ("f.txt", "A", false),
+            ("n.txt", "A", true)
+        ]
+    );
+    assert_eq!((s.old_rev.as_str(), s.new_rev.as_str()), (c1.as_str(), ""));
+
+    let s = list(K::DiffSourceCommit, &c2, "").await.unwrap();
+    assert_eq!(listed(&s), [("f.txt", "A", false)]);
+    assert_eq!(
+        (s.old_rev.as_str(), s.new_rev.as_str()),
+        (c1.as_str(), c2.as_str())
+    );
+
+    let s = list(K::DiffSourceRange, "main", "feature").await.unwrap();
+    assert_eq!(listed(&s), [("f.txt", "A", false)]);
+    assert_eq!(s.new_rev, c2);
+
+    assert_eq!(
+        code(list(K::DiffSourceRange, "--all", "x").await),
+        "invalid_argument"
+    );
+    assert_eq!(code(list(K::DiffSourceReview, "", "").await), "unsupported");
+}
+
+#[tokio::test]
+async fn diff_file_text_and_hunks() {
+    use v1::DiffSourceKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let lines: Vec<String> = (1..=20).map(|n| format!("l{n}\n")).collect();
+    committed(&repo, "a.txt", &lines.concat());
+    let mut changed = lines.clone();
+    changed[1] = "deux\n".into();
+    changed[17] = "dix-huit\n".into();
+    std::fs::write(repo.join("a.txt"), changed.concat()).unwrap();
+    std::fs::write(repo.join("neuf.txt"), "un\ndeux").unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let unstaged = || source(&a.ws, K::DiffSourceUnstaged, "", "");
+
+    let p = conn
+        .git_diff_file(diff_req(unstaged(), "a.txt"))
+        .await
+        .unwrap();
+    let text = text_of(&p);
+    assert!(
+        text.contains("\n+deux\n") && text.contains("\n-l18\n"),
+        "{text}"
+    );
+    assert_eq!(p.hunks.len(), 2, "{text}");
+    assert_eq!(p.hunks[0].line, 4);
+    let line = |n: u32| text.lines().nth(n as usize).unwrap();
+    assert!(
+        line(p.hunks[1].line).starts_with("@@ -15,6 +15,6 @@"),
+        "{text}"
+    );
+    // Côté worktree : le sha que git calcule pour son contenu.
+    assert_eq!((p.old_blob.len(), p.new_blob.len()), (40, 40));
+    assert_eq!(
+        (p.old_rev.as_str(), p.new_rev.as_str(), p.encoding.as_str()),
+        (":0", "", "")
+    );
+
+    let mut whole = diff_req(unstaged(), "a.txt");
+    whole.whole_file = true;
+    let p = conn.git_diff_file(whole).await.unwrap();
+    assert_eq!(p.hunks.len(), 1);
+    assert_eq!((p.hunks[0].old_lines, p.hunks[0].new_lines), (20, 20));
+
+    let p = conn
+        .git_diff_file(diff_req(unstaged(), "neuf.txt"))
+        .await
+        .unwrap();
+    let text = text_of(&p);
+    assert!(text.contains("new file mode 100644\n--- /dev/null\n+++ b/neuf.txt\n@@ -0,0 +1,2 @@\n+un\n+deux\n\\ No newline at end of file\n"), "{text}");
+    assert_eq!(p.hunks.len(), 1);
+
+    let r = conn.git_diff_file(diff_req(unstaged(), "../x")).await;
+    assert_eq!(code(r), "invalid_argument");
+}
+
+/// Chemin en conflit : `conflicts`, l'app ouvre la vue de conflit.
+#[tokio::test]
+async fn diff_file_conflict_opens_view() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    merge_conflict(&repo);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let src = source(&a.ws, v1::DiffSourceKind::DiffSourceUnstaged, "", "");
+    match conn.git_diff_file(diff_req(src.clone(), "f")).await {
+        Err(ClientError::Daemon(e)) => {
+            assert_eq!(
+                (e.code.as_str(), e.message.as_str()),
+                ("conflicts", "open the conflict view")
+            );
+        }
+        other => panic!("conflicts attendu : {other:?}"),
+    }
+    let s = conn.git_diff_list(src).await.unwrap();
+    let f: Vec<_> = s.files.iter().filter(|e| e.path == "f").collect();
+    assert_eq!(f.len(), 1, "{s:?}");
+    assert_eq!(f[0].status, "U");
+}
+
+#[tokio::test]
+async fn diff_file_windows1252() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    std::fs::write(repo.join("w.txt"), b"caf\xe9\n").unwrap();
+    common::git(&repo, &["add", "w.txt"]);
+    common::git(&repo, &["commit", "-q", "-m", "w"]);
+    std::fs::write(repo.join("w.txt"), b"th\xe9 \x80\n").unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let src = source(&a.ws, v1::DiffSourceKind::DiffSourceUnstaged, "", "");
+    let p = conn.git_diff_file(diff_req(src, "w.txt")).await.unwrap();
+    assert_eq!(p.encoding, "windows-1252");
+    let text = text_of(&p);
+    assert!(text.contains("\n-café\n+thé €\n"), "{text}");
+    assert_eq!(p.hunks.len(), 1);
+}
+
+#[tokio::test]
+async fn diff_file_too_large() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "big.txt", "petit\n");
+    let line = format!("{}\n", "x".repeat(99));
+    std::fs::write(repo.join("big.txt"), line.repeat(9 * 1024 * 1024 / 100)).unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let src = source(&a.ws, v1::DiffSourceKind::DiffSourceUnstaged, "", "");
+    // Réponse reçue : sa trame tient sous le plafond du protocole (16 Mio).
+    let p = conn.git_diff_file(diff_req(src, "big.txt")).await.unwrap();
+    match p.body {
+        Some(v1::diff_patch::Body::TooLarge(t)) => {
+            assert!(t.bytes > 8 << 20, "{t:?}");
+            assert!(t.lines > 90_000, "{t:?}");
+            assert_eq!(t.command, "git diff -- big.txt");
+        }
+        other => panic!("too_large attendu : {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn diff_file_binary_image() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let png = |n: usize| {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.resize(n, 0);
+        b
+    };
+    std::fs::write(repo.join("i.png"), png(100)).unwrap();
+    common::git(&repo, &["add", "i.png"]);
+    common::git(&repo, &["commit", "-q", "-m", "i"]);
+    std::fs::write(repo.join("i.png"), png(300)).unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let src = source(&a.ws, v1::DiffSourceKind::DiffSourceUnstaged, "", "");
+    let p = conn
+        .git_diff_file(diff_req(src.clone(), "i.png"))
+        .await
+        .unwrap();
+    match p.body {
+        Some(v1::diff_patch::Body::Binary(b)) => {
+            assert!(b.image);
+            assert_eq!(
+                (b.old_size, b.new_size, b.encoding.as_str()),
+                (100, 300, "")
+            );
+        }
+        other => panic!("binaire attendu : {other:?}"),
+    }
+    let s = conn.git_diff_list(src).await.unwrap();
+    let f = &s.files[0];
+    assert!(f.binary);
+    assert_eq!((f.old_size, f.new_size), (100, 300));
+}
+
+#[tokio::test]
+async fn blob_get_stages_and_worktree() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "a.txt", "un\n");
+    std::fs::write(repo.join("a.txt"), "deux\n").unwrap();
+    common::git(&repo, &["add", "a.txt"]);
+    std::fs::write(repo.join("a.txt"), "trois\n").unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let get = |rev: &str, path: &str| conn.git_blob_get(blob_req(&a.ws, rev, path));
+    let b = get(":0", "a.txt").await.unwrap();
+    assert_eq!(
+        (b.data.as_slice(), b.size, b.binary),
+        (&b"deux\n"[..], 5, false)
+    );
+    assert_eq!(b.sha, out(&repo, &["rev-parse", ":0:a.txt"]));
+    assert_eq!(get("HEAD", "a.txt").await.unwrap().data, b"un\n");
+    assert_eq!(get("", "a.txt").await.unwrap().data, b"trois\n");
+    assert_eq!(code(get("--", "a.txt").await), "invalid_argument");
+    assert_eq!(code(get("--output=x", "a.txt").await), "invalid_argument");
+    assert_eq!(code(get("", "../x").await), "invalid_argument");
+    assert!(!repo.join("x").exists());
+}
+
+#[tokio::test]
+async fn blob_over_10_mib_not_read() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let size = (10 << 20) + 1;
+    std::fs::write(repo.join("gros"), vec![b'a'; size]).unwrap();
+    common::git(&repo, &["add", "gros"]);
+    common::git(&repo, &["commit", "-q", "-m", "gros"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    for rev in ["HEAD", ""] {
+        let b = conn
+            .git_blob_get(blob_req(&a.ws, rev, "gros"))
+            .await
+            .unwrap();
+        assert!(b.too_large && b.data.is_empty(), "{rev:?}");
+        assert_eq!(b.size, size as u64, "{rev:?}");
+    }
+    let mut small = blob_req(&a.ws, "HEAD", "gros");
+    small.max_bytes = 10;
+    let b = conn.git_blob_get(small).await.unwrap();
+    assert!(b.too_large && b.data.is_empty());
+}
+
+#[tokio::test]
+async fn pruned_blob_is_stale_diff() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "p.txt", "élagué\n");
+    let sha = out(&repo, &["rev-parse", "HEAD:p.txt"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    std::fs::remove_file(repo.join(".git/objects").join(&sha[..2]).join(&sha[2..])).unwrap();
+    match conn.git_blob_get(blob_req(&a.ws, "HEAD", "p.txt")).await {
+        Err(ClientError::Daemon(e)) => {
+            assert_eq!(e.code, "stale_diff", "{}", e.message);
+        }
+        other => panic!("stale_diff attendu : {other:?}"),
+    }
+}
+
+/// Dépôt non approuvé : `core.fsmonitor` commande, `textconv` (`*.txt diff=x`), `clean` (`*.dat filter=x`) et
+/// un sous-module à `ignore = none` dont le filtre écrit un témoin : les lectures du diff réussissent sans rien
+/// lancer. Un `include.path` non approuvé : `git_config_unknown` partout, rien lancé (ruling B2). Approuvé, le
+/// filtre tourne (contrôle).
+#[tokio::test]
+async fn diff_reads_never_run_local_commands() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let bin = root.join("bin");
+    let w = |n: &str| root.join(format!("témoin-{n}"));
+    let edited = |repo: &Path| {
+        committed(repo, "a.txt", "a\n");
+        committed(repo, "b.dat", "b\n");
+        std::fs::write(repo.join("a.txt"), "c\n").unwrap();
+        std::fs::write(repo.join("b.dat"), "d\n").unwrap();
+    };
+    let r1 = common::git_repo(&root);
+    edited(&r1);
+    // Commits faits avant la configuration : `git commit` lancerait le filtre.
+    let sub = embedded_submodule(&root, &r1, "sub");
+    std::fs::write(
+        r1.join(".gitmodules"),
+        "[submodule \"sub\"]\n\tpath = sub\n\turl = ../source-sm\n\tignore = none\n",
+    )
+    .unwrap();
+    common::git(&r1, &["add", ".gitmodules"]);
+    common::git(&r1, &["commit", "-q", "-m", "gitmodules"]);
+    script(&bin.join("fsm"), &w("fsm"), "exit 1");
+    script(&bin.join("tc"), &w("tc"), "cat \"$1\"");
+    script(&bin.join("cl"), &w("cl"), "cat");
+    let set =
+        |repo: &Path, k: &str, v: &Path| common::git(repo, &["config", k, v.to_str().unwrap()]);
+    set(&r1, "core.fsmonitor", &bin.join("fsm"));
+    set(&r1, "diff.x.textconv", &bin.join("tc"));
+    set(&r1, "filter.x.clean", &bin.join("cl"));
+    std::fs::write(
+        r1.join(".git/info/attributes"),
+        "*.txt diff=x\n*.dat filter=x\n",
+    )
+    .unwrap();
+    script(&bin.join("cl-sub"), &w("cl-sub"), "cat");
+    set(&sub, "filter.z.clean", &bin.join("cl-sub"));
+    set(&sub, "core.fsmonitor", &bin.join("fsm"));
+    std::fs::write(sub.join(".git/info/attributes"), "* filter=z\n").unwrap();
+    std::fs::write(sub.join("s"), "t\n").unwrap();
+
+    std::fs::create_dir_all(root.join("r2")).unwrap();
+    let r2 = common::git_repo(&root.join("r2"));
+    edited(&r2);
+    script(&bin.join("cl-inc"), &w("cl-inc"), "cat");
+    let body = format!(
+        "[filter \"y\"]\n\tclean = {}\n",
+        bin.join("cl-inc").display()
+    );
+    std::fs::write(r2.join("inclus"), body).unwrap();
+    common::git(&r2, &["config", "include.path", "../inclus"]);
+    std::fs::write(r2.join(".git/info/attributes"), "*.dat filter=y\n").unwrap();
+
+    let conn = home.desktop_git().await;
+    let none = |what: &str| {
+        for n in ["fsm", "tc", "cl", "cl-sub", "cl-inc"] {
+            assert!(!w(n).exists(), "{what} : témoin {n} écrit");
+        }
+    };
+    let a1 = added(&conn, &r1).await;
+    let a2 = added(&conn, &r2).await;
+    for (a, refused) in [(&a1, false), (&a2, true)] {
+        let src = source(&a.ws, v1::DiffSourceKind::DiffSourceUnstaged, "", "");
+        let reads = [
+            conn.git_diff_list(src.clone()).await.map(drop),
+            conn.git_diff_file(diff_req(src.clone(), "a.txt"))
+                .await
+                .map(drop),
+            conn.git_diff_file(diff_req(src.clone(), "b.dat"))
+                .await
+                .map(drop),
+            conn.git_blob_get(blob_req(&a.ws, "", "a.txt"))
+                .await
+                .map(drop),
+            conn.git_blob_get(blob_req(&a.ws, ":0", "a.txt"))
+                .await
+                .map(drop),
+        ];
+        for (i, r) in reads.into_iter().enumerate() {
+            match (refused, r) {
+                (false, Ok(())) => {}
+                (true, Err(ClientError::Daemon(e))) => {
+                    assert_eq!(e.code, "git_config_unknown", "{i}")
+                }
+                (_, other) => panic!("lecture {i}, refus {refused} : {other:?}"),
+            }
+        }
+        none(if refused {
+            "include.path"
+        } else {
+            "non approuvé"
+        });
+    }
+    let s = conn
+        .git_diff_list(source(
+            &a1.ws,
+            v1::DiffSourceKind::DiffSourceUnstaged,
+            "",
+            "",
+        ))
+        .await
+        .unwrap();
+    assert!(
+        s.files.iter().all(|f| f.path != "sub"),
+        "sous-module parcouru : {s:?}"
+    );
+
+    approve(&conn, &a1).await;
+    let src = source(&a1.ws, v1::DiffSourceKind::DiffSourceUnstaged, "", "");
+    conn.git_diff_file(diff_req(src, "b.dat")).await.unwrap();
+    assert!(w("cl").exists(), "approuvé : le filtre n'a pas tourné");
+}
+
+#[tokio::test]
+async fn diff_needs_git_2_38() {
+    let mut home = Home::new().await;
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    let bin = home.dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'git version 2.37.1'; exit 0; fi\nexec '{}' \"$@\"\n",
+        real.trim()
+    );
+    std::fs::write(bin.join("git"), script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let conn = home.desktop_git_with(&[("PATH", OsStr::new(&path))]).await;
+    assert_eq!(
+        code(conn.git_diff_list(Default::default()).await),
+        "git_too_old"
+    );
+    assert_eq!(
+        code(conn.git_diff_file(Default::default()).await),
+        "git_too_old"
+    );
+    assert_eq!(
+        code(conn.git_blob_get(Default::default()).await),
+        "git_too_old"
+    );
+}

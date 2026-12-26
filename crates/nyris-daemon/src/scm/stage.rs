@@ -58,7 +58,7 @@ fn paths_ok(paths: &[String]) -> Result<(), v1::Error> {
     Ok(())
 }
 
-fn literal(path: &str) -> String {
+pub(crate) fn literal(path: &str) -> String {
     format!(":(literal){path}")
 }
 
@@ -129,7 +129,7 @@ async fn gitlinks(
     Ok(links.collect())
 }
 
-async fn unmerged(
+pub(crate) async fn unmerged(
     ws: &Path,
     paths: &[String],
     neutral: &Neutral,

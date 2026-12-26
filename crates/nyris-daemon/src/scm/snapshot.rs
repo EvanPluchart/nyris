@@ -135,7 +135,7 @@ fn file_mode(m: &std::fs::Metadata) -> u32 {
     MODE_FILE
 }
 
-fn link_target(path: &Path) -> std::io::Result<Vec<u8>> {
+pub(crate) fn link_target(path: &Path) -> std::io::Result<Vec<u8>> {
     let target = std::fs::read_link(path)?;
     #[cfg(unix)]
     {

@@ -999,12 +999,24 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             };
             previewed.map_or_else(Error, response::Result::MergePreview)
         }
+        Some(Method::GitDiffList(r)) => match git_ready(&state) {
+            Ok(()) => crate::scm::diff::list(&state.op_ctx(), r.source.unwrap_or_default()).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, response::Result::DiffSummary),
+        Some(Method::GitDiffFile(r)) => match git_ready(&state) {
+            Ok(()) => crate::scm::diff::file(&state.op_ctx(), r).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, response::Result::DiffPatch),
+        Some(Method::GitBlobGet(r)) => match git_ready(&state) {
+            Ok(()) => crate::scm::blob::get(&state.op_ctx(), r).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, response::Result::Blob),
         // J5b : routés, servis tâche par tâche.
         Some(
-            Method::GitDiffList(_)
-            | Method::GitDiffFile(_)
-            | Method::GitBlobGet(_)
-            | Method::ReviewNoteList(_)
+            Method::ReviewNoteList(_)
             | Method::ReviewNoteSet(_)
             | Method::GitConflictGet(_)
             | Method::GitConflictResolve(_),
@@ -1739,16 +1751,21 @@ mod tests {
         }
     }
 
-    /// Méthodes 58 à 64 de J5b : routées, pas encore servies (`unsupported`) ; `ReviewNoteSet` et
-    /// `GitConflictResolve` passent par la barrière d'écriture, les lectures non.
+    /// Méthodes 61 à 64 de J5b : routées, pas encore servies (`unsupported`) ; `ReviewNoteSet` et
+    /// `GitConflictResolve` passent par la barrière d'écriture, les lectures non. Les lectures du diff
+    /// (58 à 60) non plus.
     #[tokio::test]
     async fn j5b_requests_routed_but_unsupported() {
         let dir = tempfile::tempdir().unwrap();
         let state = bare_state(dir.path());
+        for read in [
+            Method::GitDiffList(Default::default()),
+            Method::GitDiffFile(Default::default()),
+            Method::GitBlobGet(Default::default()),
+        ] {
+            assert!(!mutates(Some(&read)), "{read:?}");
+        }
         let methods = [
-            (Method::GitDiffList(Default::default()), false),
-            (Method::GitDiffFile(Default::default()), false),
-            (Method::GitBlobGet(Default::default()), false),
             (Method::ReviewNoteList(Default::default()), false),
             (Method::ReviewNoteSet(Default::default()), true),
             (Method::GitConflictGet(Default::default()), false),

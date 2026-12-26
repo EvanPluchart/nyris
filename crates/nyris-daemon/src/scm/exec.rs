@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use super::admission::{Permit, Queue};
 use crate::projects::err;
-use crate::projects::git::{self, GIT_TIMEOUT, Mode, TRANSPORTS};
+use crate::projects::git::{self, GIT_TIMEOUT, Mode, TRANSPORTS, Tally};
 use crate::projects::redact::redact;
 
 /// Délai de `status` (et du diff) : un gros dépôt dépasse `GIT_TIMEOUT`.
@@ -137,19 +137,40 @@ impl GitCmd {
     /// l'état sous le même verrou (valeurs d'après du journal). Lâché avant, il le garde jusqu'à la mort
     /// de git, comme `run`.
     pub(crate) async fn run_keeping(
+        self,
+        lock: &mut Option<OwnedMutexGuard<()>>,
+        on_line: impl FnMut(&str),
+    ) -> Result<Output, v1::Error> {
+        Ok(self.launch(lock, on_line, usize::MAX).await?.0)
+    }
+
+    /// `run` d'un `Read` dont stdout n'est gardé que jusqu'à `max` octets ; le reste est lu et compté
+    /// (`Tally`, tout stdout) : un diff géant ne tient jamais en mémoire.
+    pub(crate) async fn run_capped(self, max: usize) -> Result<(Output, Tally), v1::Error> {
+        self.launch(&mut None, |_| {}, max).await
+    }
+
+    async fn launch(
         mut self,
         lock: &mut Option<OwnedMutexGuard<()>>,
         mut on_line: impl FnMut(&str),
-    ) -> Result<Output, v1::Error> {
+        max: usize,
+    ) -> Result<(Output, Tally), v1::Error> {
         let (kind, no_local, stdin) = (self.kind, self.no_local_push, self.stdin.take());
         let (cmd, slot) = self.prepare(false).await?;
         let Slot::Queue(permit) = slot else {
             unreachable!("prepare(false) admet par les files")
         };
         let masked = |line: &str| on_line(&redact(line, None));
+        let mut tally = Tally::default();
         let out = match kind {
             // `lock` et le créneau tenus jusqu'à la fin.
-            Kind::Read(limit) => git::run(cmd, limit, stdin).await,
+            Kind::Read(limit) => git::run_capped(cmd, limit, stdin, max)
+                .await
+                .map(|(out, t)| {
+                    tally = t;
+                    out
+                }),
             Kind::Write => git::run(cmd, GIT_TIMEOUT, stdin).await,
             Kind::Long => git::run_lines(cmd, lock, stdin, masked).await,
             Kind::Net => git::run_net(cmd, lock.take(), permit, masked).await,
@@ -169,7 +190,7 @@ impl GitCmd {
             return Err(err(git::failure_code(&said), redact(&said, None)));
         }
         let stderr = redact(&stderr, None).into_bytes();
-        Ok(Output { stderr, ..out })
+        Ok((Output { stderr, ..out }, tally))
     }
 
     /// Lecture dont la sortie est lue à mesure (`GitStream::next_record_capped`) : le graphe, `log -S`, toute
