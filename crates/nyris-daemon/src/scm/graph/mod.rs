@@ -56,6 +56,14 @@ const STORE_MAX: usize = 128 << 20;
 const REFS_BYTES: usize = 4 << 20;
 /// Un graphe sans accès depuis autant est libéré, son processus tué.
 const LEASE: Duration = Duration::from_secs(5 * 60);
+/// Graphes tenus au plus par le démon, et leurs octets (`Live::heap_bytes`) : au-delà, à chaque
+/// ouverture, les moins récemment lus sont libérés (jamais celui qu'on ouvre). Chaque bascule de filtre
+/// ouvre un graphe ; sans plafond, chacun resterait `LEASE`.
+// ponytail: compté à l'ouverture seulement ; un flux qui grandit ensuite reste borné par `STORE_MAX`.
+// Un onglet vivant renouvelle son bail toutes les minutes : un plafond de nombre trop bas ferait se
+// chasser les onglets ouverts, d'où un nombre large et les octets pour vraie borne.
+const GRAPHS_MAX: usize = 8;
+const GRAPHS_BYTES: usize = 2 * STORE_MAX;
 /// Lot de travail du flux ; les infos sont republiées à la fin du premier, puis tous les `REPUBLISH`.
 const BATCH: u32 = 2000;
 const REPUBLISH: u32 = 10_000;
@@ -476,6 +484,7 @@ impl Registry {
             inner.keys.insert(key, graph.id.clone());
             inner.graphs.insert(graph.id.clone(), graph.clone());
         }
+        self.evict(&graph.id, GRAPHS_MAX, GRAPHS_BYTES);
         let driven = drive(
             graph.clone(),
             projects.clone(),
@@ -553,6 +562,23 @@ impl Registry {
             _ => (m.rows, m.truncated) = search::search_text(&live.store, &req.query, MATCHES_MAX),
         }
         Ok(m)
+    }
+
+    /// Au-delà de `max` graphes ou `bytes` tenus : les moins récemment lus libérés, sauf `keep`.
+    fn evict(&self, keep: &str, max: usize, bytes: usize) {
+        // Registre lâché avant de lire chaque graphe, puis avant chaque `release` (qui le reprend).
+        let graphs: Vec<Arc<Graph>> = lock(&self.inner).graphs.values().cloned().collect();
+        let sized = (graphs.iter())
+            .map(|g| {
+                let held = lock(&g.current().live).heap_bytes();
+                (*lock(&g.access), held, g.id.clone())
+            })
+            .collect();
+        for id in over_cap(sized, keep, max, bytes) {
+            if let Some(g) = graphs.iter().find(|g| g.id == id) {
+                release(&self.inner, g);
+            }
+        }
     }
 
     fn by_key(&self, key: &Key) -> Option<Arc<Graph>> {
@@ -675,6 +701,30 @@ async fn lease(g: Arc<Graph>, inner: Arc<Mutex<Inner>>) {
         }
     }
     release(&inner, &g);
+}
+
+/// Identifiants à libérer, du moins récemment lu au plus récent, pour revenir à `max` graphes et `bytes`
+/// octets au plus ; `keep` jamais. `graphs` : `(dernier accès, octets, id)`.
+fn over_cap(
+    mut graphs: Vec<(Instant, usize, String)>,
+    keep: &str,
+    max: usize,
+    bytes: usize,
+) -> Vec<String> {
+    let (mut count, mut held) = (graphs.len(), graphs.iter().map(|g| g.1).sum::<usize>());
+    graphs.sort_by_key(|g| g.0);
+    let mut out = Vec::new();
+    for (_, b, id) in graphs {
+        if count <= max && held <= bytes {
+            break;
+        }
+        if id != keep {
+            count -= 1;
+            held -= b;
+            out.push(id);
+        }
+    }
+    out
 }
 
 /// `g` retiré du registre, ses tâches arrêtées (le flux lâché tue git). Sa clé n'est libérée que si elle
@@ -1293,6 +1343,44 @@ mod tests {
         let unknown = reg.open(&b.ctx, open_req("nul", Default::default())).await;
         assert_eq!(unknown.unwrap_err().code, "unknown_workspace");
         assert_eq!(reg.rows("nul", 0, 1).unwrap_err().code, "not_found");
+    }
+
+    /// Chaque bascule de filtre ouvre un graphe : le registre reste sous `GRAPHS_MAX`, le moins récemment
+    /// lu libéré (son onglet le rouvrira sur `not_found`), le dernier ouvert gardé.
+    #[tokio::test]
+    async fn toggling_filters_stays_bounded() {
+        let b = bench();
+        let reg = &b.ctx.projects.scm.graphs;
+        let mut ids = Vec::new();
+        for bits in 0..=GRAPHS_MAX as u8 {
+            let filter = v1::GraphFilter {
+                remotes: bits & 1 != 0,
+                tags: bits & 2 != 0,
+                first_parent: bits & 4 != 0,
+                date_order: bits & 8 != 0,
+                ..Default::default()
+            };
+            let id = reg.open(&b.ctx, open_req("w1", filter)).await.unwrap().graph_id;
+            ids.push(id);
+            assert!(lock(&reg.inner).graphs.len() <= GRAPHS_MAX);
+        }
+        assert_eq!(reg.rows(&ids[0], 0, 1).unwrap_err().code, "not_found");
+        assert!(reg.rows(ids.last().unwrap(), 0, 1).is_ok());
+        let inner = lock(&reg.inner);
+        assert_eq!(inner.keys.len(), inner.graphs.len(), "clés libérées avec leur graphe");
+    }
+
+    /// Plafond d'octets : les moins récemment lus partent d'abord, jamais celui qu'on ouvre.
+    #[test]
+    fn over_cap_frees_least_recent() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let g = |s: u64, mib: usize, id: &str| (at(s), mib << 20, id.to_owned());
+        let three = vec![g(3, 100, "c"), g(1, 100, "a"), g(2, 100, "b")];
+        assert_eq!(over_cap(three.clone(), "x", 8, 256 << 20), ["a"]);
+        assert_eq!(over_cap(three.clone(), "a", 8, 256 << 20), ["b"], "jamais `keep`");
+        assert_eq!(over_cap(three.clone(), "x", 2, usize::MAX), ["a"]);
+        assert!(over_cap(three, "x", 8, 300 << 20).is_empty());
     }
 
     /// Commit `n` (sha `n` répété), ses parents et ses décorations, tel que `git log` l'écrit.
