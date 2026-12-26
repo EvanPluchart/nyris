@@ -392,10 +392,19 @@ impl TabArea {
         self.views.get(id).cloned()
     }
 
-    /// `SendNotesToTerminal` : les notes ouvertes de l'espace de cette zone, au terminal (`diff::send`).
+    /// `SendNotesToTerminal` : les notes ouvertes de l'espace de cette zone, au terminal (`diff::send`) ;
+    /// hors d'un espace (terminal flottant), refusé avec sa raison.
     pub(crate) fn send_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(space) = layout::layout_workspace_id(&self.layout) {
-            crate::diff::send::send_notes(space.to_owned(), window, cx);
+        match layout::layout_workspace_id(&self.layout) {
+            Some(space) => crate::diff::send::send_notes(space.to_owned(), window, cx),
+            None => {
+                let text = crate::diff::send::FLOATING;
+                crate::source_control::toast(
+                    gpui_kit::component::notification::Notification::warning(text),
+                    text,
+                    cx,
+                );
+            }
         }
     }
 

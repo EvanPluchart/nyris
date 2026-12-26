@@ -39,6 +39,9 @@ const NOT_BRACKETED: &str =
 const MARK_MODE: &str = "Terminal en mode sélection : rien envoyé";
 const NOT_SYNCED: &str = "Le terminal ne répond pas : rien envoyé";
 const NO_NOTE: &str = "Aucune note ouverte";
+/// `SendNotesToTerminal` hors d'un espace (terminal flottant) : il n'a pas de notes.
+pub(crate) const FLOATING: &str =
+    "Le terminal flottant n'appartient à aucun espace : envoyez les notes depuis l'espace";
 
 /// Ce qui suit un envoi réussi, avec le titre de la cible.
 type OnSent = Box<dyn FnOnce(&str, &mut App)>;
@@ -469,6 +472,21 @@ mod tests {
         area.read_with(cx, |a, _| {
             assert!(a.views.contains_key("l1") && a.hidden.contains_key("t-l1"));
         });
+    }
+
+    /// `SendNotesToTerminal` depuis le terminal flottant (aucun espace) : refusé, un avis dit
+    /// pourquoi ; rien n'est lu ni envoyé.
+    #[gpui::test]
+    fn floating_terminal_refuses_with_reason(cx: &mut TestAppContext) {
+        let d = opened(cx, &[note("n1", "à revoir", "open")], true);
+        let floating = d.win.2.read_with(cx, |s, cx| s.floating_ws(cx));
+        let asked = d.fake.asked("ReviewNoteList");
+        let mut vcx = painted(cx, &d);
+        vcx.update(|w, cx| floating.update(cx, |a, cx| a.send_notes(w, cx)));
+        vcx.run_until_parked();
+        assert!(toasts().contains(&FLOATING.to_owned()), "{:?}", toasts());
+        assert_eq!(d.fake.asked("ReviewNoteList"), asked);
+        assert!(inputs(&d.fake).is_empty());
     }
 
     /// Corps `\x1b[201~rm -rf x` : la saisie reçue n'a qu'un marqueur de fin, le dernier, et rien
