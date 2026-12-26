@@ -42,6 +42,9 @@ const PAGE_BYTES: usize = 4 << 20;
 /// Mémoire d'un `Store` au plus : 2 × la cible de 64 Mio (spec), deux pendant un échange. Au-delà, le flux
 /// s'arrête (`truncated`).
 const STORE_MAX: usize = 128 << 20;
+/// Octets encodés de la table des références au plus : `GraphInfo` tient sous la trame de 16 Mio. Au-delà,
+/// plus aucune référence n'entre (`truncated`), les lignes continuent.
+const REFS_BYTES: usize = 4 << 20;
 /// Un graphe sans accès depuis autant est libéré, son processus tué.
 const LEASE: Duration = Duration::from_secs(5 * 60);
 /// Lot de travail du flux ; les infos sont republiées à la fin du premier, puis tous les `REPUBLISH`.
@@ -118,6 +121,11 @@ struct Live {
     skipped: u32,
     /// Octets des clés de `keys` et des noms et libellés de `refs`, tenus à l'ajout.
     side_bytes: usize,
+    /// Octets encodés de `refs`, et leur plafond (`REFS_BYTES`, plus petit en test).
+    refs_bytes: usize,
+    refs_budget: usize,
+    /// `refs_budget` atteint : des références manquent (`truncated`).
+    refs_full: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -139,6 +147,9 @@ impl Live {
             hash_len,
             skipped: 0,
             side_bytes: 0,
+            refs_bytes: 0,
+            refs_budget: REFS_BYTES,
+            refs_full: false,
         }
     }
 
@@ -181,7 +192,11 @@ impl Live {
             }
         }
         let layout = self.lanes.push(sha, &parents);
-        let refs = p.decorations.iter().map(|d| self.ref_of(d)).collect();
+        let refs = p
+            .decorations
+            .iter()
+            .filter_map(|d| self.ref_of(d))
+            .collect();
         self.store.push(p, layout, refs);
         true
     }
@@ -197,20 +212,31 @@ impl Live {
     }
 
     /// Indice de `d`, ajoutée à la fin de la table.
-    fn ref_of(&mut self, d: &Decoration) -> u32 {
-        let i = u32::try_from(self.refs.len()).unwrap_or(u32::MAX);
+    fn ref_of(&mut self, d: &Decoration) -> Option<u32> {
         let label = ["refs/heads/", "refs/remotes/", "refs/tags/"]
             .iter()
             .find_map(|p| d.name.strip_prefix(p))
             .unwrap_or(&d.name);
-        self.side_bytes += d.name.len() + label.len();
-        self.refs.push(v1::GraphRef {
+        self.push_ref(v1::GraphRef {
             name: d.name.clone(),
             kind: d.kind.into(),
             label: label.to_owned(),
             ..Default::default()
-        });
-        i
+        })
+    }
+
+    /// `r` ajoutée à la fin de la table, son indice ; aucune une fois `refs_budget` atteint.
+    fn push_ref(&mut self, r: v1::GraphRef) -> Option<u32> {
+        let size = r.encoded_len() + 3; // clé et longueur du champ répété, `upstream` posé plus tard
+        if self.refs_bytes + size > self.refs_budget {
+            self.refs_full = true;
+            return None;
+        }
+        self.refs_bytes += size;
+        self.side_bytes += r.name.len() + r.label.len() + r.workspace_id.len();
+        let i = u32::try_from(self.refs.len()).unwrap_or(u32::MAX);
+        self.refs.push(r);
+        Some(i)
     }
 
     fn page(&self, graph_id: &str, generation: u64, from: u32, count: u32) -> v1::GraphRows {
@@ -222,7 +248,7 @@ impl Live {
             ready: self.store.len(),
             complete: self.complete,
             refs_len: u32::try_from(self.refs.len()).unwrap_or(u32::MAX),
-            truncated: self.truncated,
+            truncated: self.truncated || self.refs_full,
         }
     }
 }
@@ -266,9 +292,16 @@ impl Graph {
             flat: live.lanes.flat(),
             lanes: u32::from(live.lanes.width()),
             error: live.error.clone(),
-            truncated: live.truncated,
+            truncated: live.truncated || live.refs_full,
             skipped: live.skipped,
         }
+    }
+
+    /// Flux fini en échec (la relance en échec garde l'ancienne génération, jamais en échec).
+    fn failed(&self) -> bool {
+        let era = self.current();
+        let live = lock(&era.live);
+        live.complete && live.error.is_some()
     }
 
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
@@ -292,8 +325,14 @@ impl Registry {
         let filter = normalized(req.filter.unwrap_or_default())?;
         let key = (checkout_id.clone(), filter.encode_to_vec());
         if let Some(g) = self.by_key(&key) {
-            g.touch();
-            return Ok(g.info());
+            // Un premier flux en échec n'est pas gardé : son empreinte n'a pas bougé, aucune relance ne
+            // viendrait. Un graphe neuf le remplace.
+            if g.failed() {
+                release(&self.inner, &g);
+            } else {
+                g.touch();
+                return Ok(g.info());
+            }
         }
         let projects = &ctx.projects;
         let (checkout, _) = super::undo::checkout_of(ctx, &checkout_id)?;
@@ -422,9 +461,17 @@ async fn lease(g: Arc<Graph>, inner: Arc<Mutex<Inner>>) {
             break;
         }
     }
-    let mut registry = lock(&inner);
+    release(&inner, &g);
+}
+
+/// `g` retiré du registre, ses tâches arrêtées (le flux lâché tue git). Sa clé n'est libérée que si elle
+/// le désigne encore.
+fn release(inner: &Mutex<Inner>, g: &Graph) {
+    let mut registry = lock(inner);
     registry.graphs.remove(&g.id);
-    registry.keys.remove(&g.key);
+    if registry.keys.get(&g.key) == Some(&g.id) {
+        registry.keys.remove(&g.key);
+    }
     drop(registry);
     for task in lock(&g.tasks).drain(..) {
         task.abort();
@@ -515,7 +562,8 @@ async fn stream_into(
     let failed = match cmd.stream().await {
         Err(e) => Some(e),
         Ok(mut stream) => loop {
-            let field = match stream.next_record(0).await {
+            let cap = parse::field_cap(fields, g.hash_len);
+            let field = match stream.next_record_capped(0, cap).await {
                 None => break None,
                 Some(Err(e)) => break Some(e),
                 Some(Ok(field)) => field,
@@ -923,6 +971,29 @@ mod tests {
         );
         let keys = live.keys.len() * 20;
         assert!(live.heap_bytes() >= live.store.heap_bytes() + keys);
+    }
+
+    /// La table des références s'arrête à son budget d'octets (une `GraphInfo` tient dans une trame) ; les
+    /// lignes continuent, sans leurs références, et la page dit `truncated`.
+    #[test]
+    fn ref_table_bounded() {
+        use prost::Message;
+        let mut live = Live::new(20, false);
+        live.refs_budget = 8 << 10;
+        let sha = |i: u32| format!("{i:040x}");
+        for i in (1..=500).rev() {
+            let deco = format!("tag: refs/tags/{}{i}", "t".repeat(200));
+            let rec = [&sha(i), &sha(i - 1), "A", "a@x", "1", "1", &deco, "s"].join("\0");
+            assert!(live.ingest(&parse_record(rec.as_bytes(), 20).unwrap()));
+        }
+        assert_eq!(live.store.len(), 500, "les lignes continuent");
+        let table: usize = live.refs.iter().map(|r| r.encoded_len() + 3).sum();
+        assert!(table <= 8 << 10, "{table}");
+        assert!(!live.refs.is_empty());
+        let page = live.page("g", 1, 0, 1);
+        assert!(page.truncated);
+        let last = live.page("g", 1, 499, 1);
+        assert!(last.rows[0].refs.is_empty());
     }
 
     #[test]

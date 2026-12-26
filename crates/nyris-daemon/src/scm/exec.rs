@@ -139,7 +139,10 @@ impl GitCmd {
         mut on_line: impl FnMut(&str),
     ) -> Result<Output, v1::Error> {
         let (kind, no_local, stdin) = (self.kind, self.no_local_push, self.stdin.take());
-        let (cmd, permit) = self.prepare().await?;
+        let (cmd, slot) = self.prepare(false).await?;
+        let Slot::Queue(permit) = slot else {
+            unreachable!("prepare(false) admet par les files")
+        };
         let masked = |line: &str| on_line(&redact(line, None));
         let out = match kind {
             // `lock` et le créneau tenus jusqu'à la fin.
@@ -176,7 +179,8 @@ impl GitCmd {
         self.env
             .push(("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned()));
         let input = self.stdin.take();
-        let (mut cmd, permit) = self.prepare().await?;
+        let background = self.queue == Queue::Background;
+        let (mut cmd, permit) = self.prepare(background).await?;
         let mut child = cmd
             .stdin(match input {
                 Some(_) => Stdio::piped(),
@@ -197,9 +201,11 @@ impl GitCmd {
         }
         let stdout = BufReader::new(child.stdout.take().expect("stdout en tube"));
         let mut stderr = child.stderr.take().expect("stderr en tube");
+        // Gardé jusqu'à `STDERR_MAX`, le reste lu et jeté (un avertissement par référence cassée).
         let stderr = tokio::spawn(async move {
             let mut errs = Vec::new();
-            let _ = stderr.read_to_end(&mut errs).await;
+            let _ = (&mut stderr).take(STDERR_MAX).read_to_end(&mut errs).await;
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
             errs
         });
         Ok(GitStream {
@@ -213,7 +219,7 @@ impl GitCmd {
 
     /// Prélude commun de `run_keeping` et `stream` : refus précoces, environnement, admission ; git prêt à
     /// lancer et le créneau obtenu.
-    async fn prepare(self) -> Result<(Command, Permit), v1::Error> {
+    async fn prepare(self, own_pool: bool) -> Result<(Command, Slot), v1::Error> {
         // Un `current_dir` absent ferait `NotFound` au lancement, pris à tort pour git absent.
         if !self.cwd.is_dir() {
             return Err(err(
@@ -265,9 +271,16 @@ impl GitCmd {
             .split(':')
             .filter(|t| !self.no_net && (!no_local || *t != "file"));
         cmd.env("GIT_ALLOW_PROTOCOL", allowed.collect::<Vec<_>>().join(":"));
-        let permit = super::admission()
-            .admit(self.queue, self.kind == Kind::Net)
-            .await?;
+        let permit = match own_pool {
+            true => Slot::Stream {
+                _permit: stream_slot().await?,
+            },
+            false => Slot::Queue(
+                super::admission()
+                    .admit(self.queue, self.kind == Kind::Net)
+                    .await?,
+            ),
+        };
         // Annulé pendant l'attente d'un créneau : rien n'est lancé.
         if self.abort.as_ref().is_some_and(|a| *a.borrow()) {
             return Err(err("cancelled", "cancelled"));
@@ -276,37 +289,85 @@ impl GitCmd {
     }
 }
 
+/// Octets de stderr gardés d'un flux.
+const STDERR_MAX: u64 = 64 << 10;
+
+/// Créneau d'un git : une file d'admission, ou celui d'un flux d'arrière-plan (`STREAMS`).
+pub(crate) enum Slot {
+    Queue(Permit),
+    Stream {
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    },
+}
+
+/// Flux d'arrière-plan (le graphe) en même temps : ils ont leurs créneaux, hors de la file `Background`,
+/// pour qu'une lecture longue ne fasse jamais attendre les autres git d'arrière-plan.
+const STREAMS: usize = 2;
+
+/// Un créneau de flux, au plus `ADMISSION_WAIT` d'attente.
+async fn stream_slot() -> Result<tokio::sync::OwnedSemaphorePermit, v1::Error> {
+    use std::sync::{Arc, LazyLock};
+    use tokio::sync::Semaphore;
+    static POOL: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(STREAMS)));
+    let wait = POOL.clone().acquire_owned();
+    match tokio::time::timeout(super::admission::ADMISSION_WAIT, wait).await {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => Err(err("git_timeout", "no free slot for a graph stream")),
+    }
+}
+
 /// Sortie d'un git lue à mesure (`GitCmd::stream`). Lâché : git tué et ramassé, créneau rendu.
 pub(crate) struct GitStream {
     child: Option<Child>,
     stdout: BufReader<ChildStdout>,
     stderr: Option<JoinHandle<Vec<u8>>>,
-    _permit: Permit,
+    _permit: Slot,
     done: bool,
 }
 
 impl GitStream {
     /// Enregistrement suivant de stdout, jusqu'à `sep` (retiré) ou la fin. Fin : `None` si git a réussi,
     /// sinon une seule fois son échec (stderr masqué par `redact`), puis `None`.
+    #[cfg(test)]
     pub(crate) async fn next_record(&mut self, sep: u8) -> Option<Result<Vec<u8>, v1::Error>> {
+        self.next_record_capped(sep, usize::MAX).await
+    }
+
+    /// `next_record`, mais au plus `keep` octets gardés : le reste de l'enregistrement est lu et jeté.
+    pub(crate) async fn next_record_capped(
+        &mut self,
+        sep: u8,
+        keep: usize,
+    ) -> Option<Result<Vec<u8>, v1::Error>> {
         if self.done {
             return None;
         }
-        let mut record = Vec::new();
-        match self.stdout.read_until(sep, &mut record).await {
-            Ok(0) => {
-                self.done = true;
-                self.finish().await.err().map(Err)
-            }
-            Ok(_) => {
-                if record.last() == Some(&sep) {
-                    record.pop();
+        let (mut record, mut read) = (Vec::new(), false);
+        loop {
+            let buf = match self.stdout.fill_buf().await {
+                Ok(buf) => buf,
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(err("git_failed", format!("git output: {e}"))));
                 }
-                Some(Ok(record))
-            }
-            Err(e) => {
+            };
+            if buf.is_empty() {
+                if read {
+                    return Some(Ok(record));
+                }
                 self.done = true;
-                Some(Err(err("git_failed", format!("git output: {e}"))))
+                return self.finish().await.err().map(Err);
+            }
+            read = true;
+            let (field, used, end) = match buf.iter().position(|&b| b == sep) {
+                Some(at) => (&buf[..at], at + 1, true),
+                None => (buf, buf.len(), false),
+            };
+            let room = keep.saturating_sub(record.len());
+            record.extend_from_slice(&field[..field.len().min(room)]);
+            self.stdout.consume(used);
+            if end {
+                return Some(Ok(record));
             }
         }
     }
@@ -743,6 +804,56 @@ mod tests {
         let e = s.next_record(0).await.unwrap().unwrap_err();
         assert_eq!(e.code, "git_failed", "{}", e.message);
         assert!(s.next_record(0).await.is_none());
+    }
+
+    /// `next_record_capped` : un champ de 1 Mio n'en garde que `keep` octets, le reste est lu et jeté ;
+    /// l'enregistrement suivant reste à sa place.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capped_record_discards_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let message = dir.path().join("message");
+        std::fs::write(&message, "s".repeat(1 << 20)).unwrap();
+        let file = message.to_str().unwrap();
+        sh_git(&repo, &["commit", "-q", "--allow-empty", "-F", file]);
+        let args = ["log", "-1", "-z", "--format=%s%x00%H"];
+        let cmd = GitCmd::new(&repo, Queue::Background, Kind::Read(GIT_TIMEOUT), &args);
+        let mut s = cmd.stream().await.unwrap();
+        let subject = s.next_record_capped(0, 10).await.unwrap().unwrap();
+        assert_eq!(subject, b"ssssssssss");
+        let sha = s.next_record_capped(0, 100).await.unwrap().unwrap();
+        assert_eq!(sha.len(), 40, "{:?}", String::from_utf8_lossy(&sha));
+        assert!(s.next_record_capped(0, 100).await.is_none());
+    }
+
+    /// Deux flux du graphe vivants (file `Background`) : une autre lecture d'arrière-plan passe tout de
+    /// suite, les flux ont leurs propres créneaux.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streams_leave_background_slots() {
+        use crate::projects::test_git::{fast_import, linear_commits};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        fast_import(&repo, &linear_commits("long", 3000, None, 0));
+        let log = || {
+            let args = ["log", "-z", "--format=%H", "refs/heads/long"];
+            GitCmd::new(&repo, Queue::Background, Kind::Read(GIT_TIMEOUT), &args)
+        };
+        let mut a = log().stream().await.unwrap();
+        let mut b = log().stream().await.unwrap();
+        assert!(a.next_record(0).await.is_some() && b.next_record(0).await.is_some());
+        let admitted = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::super::admission().admit(Queue::Background, false),
+        )
+        .await;
+        assert!(
+            admitted.is_ok(),
+            "lecture d'arrière-plan bloquée par les flux"
+        );
     }
 
     /// L'identité de `set_env`, jamais celle de la machine.

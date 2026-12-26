@@ -33,6 +33,22 @@ pub(crate) const FIELDS: usize = 8;
 /// Parents lus d'un commit au plus ; les suivants sont ignorés (au-delà, le graphe est plat de toute
 /// façon, `LANES_MAX`). Les vraies fusions « pieuvre » en ont quelques dizaines.
 pub(crate) const PARENTS_MAX: usize = 512;
+/// Références gardées d'un commit, et octets lus de son `%D`.
+pub(crate) const DECORATIONS_MAX: usize = 32;
+const DECORATIONS_BYTES: usize = 32 << 10;
+
+/// Octets lus du champ `i` d'un enregistrement (`GitStream::next_record_capped`) : assez pour un champ
+/// valide, un de plus pour reconnaître un champ trop long ; le reste n'est jamais tenu en mémoire.
+pub(crate) fn field_cap(i: usize, hash_len: usize) -> usize {
+    1 + match i {
+        0 => 2 * hash_len,
+        1 => PARENTS_MAX * (2 * hash_len + 1),
+        4 | 5 => 31,
+        6 => DECORATIONS_BYTES,
+        _ => TEXT_MAX,
+    }
+}
+
 /// Octets gardés d'un nom ou d'un sujet : une ligne doit tenir dans une page.
 const TEXT_MAX: usize = 1024;
 
@@ -81,19 +97,31 @@ pub(crate) fn parse_record(rec: &[u8], hash_len: usize) -> Result<Parsed, String
         sha: hash(sha)?,
         parents,
         author: short(author),
-        email: text(email),
+        email: short(email),
         at: time(at),
         ct: time(ct),
-        decorations: parse_decorations(&text(decorations)),
+        decorations: parse_decorations(&text(whole(decorations))),
         subject: short(subject),
     })
 }
 
+/// `%D` coupé à la lecture (plus de `DECORATIONS_BYTES`) : jusqu'à la dernière référence entière.
+fn whole(d: &[u8]) -> &[u8] {
+    if d.len() <= DECORATIONS_BYTES {
+        return d;
+    }
+    let d = &d[..DECORATIONS_BYTES];
+    let end = d.windows(2).rposition(|w| w == b", ").unwrap_or(0);
+    &d[..end]
+}
+
 /// `%D` de `--decorate=full`, séparé par `, ` : `HEAD -> refs/heads/x` (`head`), `HEAD` seul (détachée),
-/// `tag: refs/tags/v`, `refs/heads/x`, `refs/remotes/o/x`, `refs/stash`. Toute autre référence est sautée.
+/// `tag: refs/tags/v`, `refs/heads/x`, `refs/remotes/o/x`, `refs/stash`. Toute autre référence est sautée ;
+/// les `DECORATIONS_MAX` premières seulement sont lues.
 pub(crate) fn parse_decorations(d: &str) -> Vec<Decoration> {
     use v1::GraphRefKind as K;
     d.split(", ")
+        .take(DECORATIONS_MAX)
         .filter_map(|part| {
             let (name, head) = match part.strip_prefix("HEAD -> ") {
                 Some(name) => (name, true),
@@ -227,5 +255,30 @@ mod tests {
         );
         assert_eq!(d[1].kind, K::Local);
         assert!(parse_decorations("").is_empty());
+        // Au plus `DECORATIONS_MAX` par commit.
+        let many: Vec<String> = (0..40).map(|i| format!("refs/tags/t{i}")).collect();
+        assert_eq!(parse_decorations(&many.join(", ")).len(), DECORATIONS_MAX);
+    }
+
+    /// Champs lus coupés à `field_cap` : un `%D` coupé perd sa dernière référence, entamée, jamais un nom
+    /// tronqué pris pour une autre référence.
+    #[test]
+    fn capped_fields_stay_whole() {
+        let tag = format!("refs/tags/{}", "t".repeat(100));
+        let deco = vec![tag.as_str(); 1000].join(", ");
+        let cut = &deco[..field_cap(6, 20)];
+        let p = parse_record(&record([A, "", "x", "y", "1", "1", cut, "s"]), 20).unwrap();
+        assert!(!p.decorations.is_empty());
+        assert!(
+            p.decorations.iter().all(|d| d.name == tag),
+            "nom tronqué gardé"
+        );
+        // Le reste des champs : de quoi juger la longueur, sans plus.
+        assert_eq!(field_cap(0, 20), 41);
+        assert_eq!(field_cap(1, 32), PARENTS_MAX * 65 + 1);
+        assert_eq!(field_cap(7, 20), TEXT_MAX + 1);
+        let long = "e".repeat(5000);
+        let p = parse_record(&record([A, "", "x", &long, "1", "1", "", "s"]), 20).unwrap();
+        assert_eq!(p.email.len(), TEXT_MAX);
     }
 }

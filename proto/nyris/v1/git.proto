@@ -45,6 +45,9 @@ message GitStage {
   bool unstage = 4;
   ConflictSide take = 5;
 }
+// Réponse `Ok` : une ligne a été écrite au journal d'annulation (le toast « Annuler » la vise), sauf avec
+// `allow_permanent` (suppression définitive possible, peut-être rien au journal). Rien à abandonner :
+// `nothing_to_discard`. Garder un côté d'un conflit (`GitStage.take`) écrit toujours une ligne.
 message GitDiscard {
   string workspace_id = 1;
   repeated string paths = 2;
@@ -276,7 +279,8 @@ message GraphRef {
 // `ready` : lignes prêtes ; `complete` : flux fini (`error` posé s'il a échoué) ; `slow` : plus de 2 000
 // pointes distantes et tags cochés ; `lanes` : largeur du graphe ; `flat` : lignes sans couloirs (plus de
 // 512 couloirs ouverts, ou filtre d'auteurs) ; `truncated` : flux arrêté au budget mémoire du démon, les
-// lignes suivantes ne sont pas lues (`complete` posé) ; `skipped` : commits illisibles (sha ou parents)
+// lignes suivantes ne sont pas lues (`complete` posé), ou table des références pleine (4 Mio encodés), les
+// références suivantes manquent ; `skipped` : commits illisibles (sha ou parents)
 // sautés par le flux, historique incomplet.
 message GraphInfo {
   string graph_id = 1;

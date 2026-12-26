@@ -3905,3 +3905,24 @@ async fn bench_status_10k_clean() {
     );
     assert!(p50 <= Duration::from_millis(150));
 }
+
+/// Abandonner un chemin propre : `nothing_to_discard`, aucune ligne au journal (un `Ok` d'abandon veut dire
+/// une ligne écrite, sauf `allow_permanent`).
+#[tokio::test]
+async fn discard_of_clean_path_refused() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "f", "un\n");
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let r = conn.git_discard(discard_req(&a.ws, &["f"])).await;
+    assert_eq!(code(r), "nothing_to_discard");
+    let plan = conn
+        .git_undo(v1::GitUndo {
+            workspace_id: a.ws.clone(),
+            dry_run: true,
+        })
+        .await;
+    assert_eq!(code(plan), "nothing_to_undo", "ligne écrite au journal");
+}

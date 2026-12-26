@@ -648,3 +648,116 @@ async fn shutdown_during_graph_stream() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// `git` en tête du `PATH` du démon : `body` (shell) tourne à chaque appel, puis le vrai git. Le dossier
+/// `bin` à mettre devant le `PATH`.
+fn fake_git(root: &Path, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    let wrapper = format!("#!/bin/sh\n{body}\nexec '{}' \"$@\"\n", real.trim());
+    std::fs::write(bin.join("git"), wrapper).unwrap();
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    PathBuf::from(path)
+}
+
+/// 50 000 tags aux noms de 200 caractères, un par commit : la table des références plafonnée, le graphe
+/// s'ouvre (jamais `too_large`) et dit `truncated`.
+#[tokio::test]
+async fn many_long_tags_open() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let head = out(&repo, &["rev-parse", "HEAD"]);
+    let mut stream = linear_commits("main", 50_000, Some(&head), 0);
+    let long = "t".repeat(200);
+    for mark in 1..=50_000 {
+        stream.push_str(&format!("reset refs/tags/{long}{mark}\nfrom :{mark}\n\n"));
+    }
+    fast_import(&repo, &stream);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let info = conn
+        .git_graph_open(open_req(&a.ws, Default::default()))
+        .await
+        .unwrap();
+    complete(&conn, &info.graph_id).await;
+    let info = conn
+        .git_graph_open(open_req(&a.ws, Default::default()))
+        .await
+        .expect("GraphInfo sous la trame");
+    assert!(info.truncated, "table pleine non signalée");
+    assert!(!info.refs.is_empty());
+    assert_eq!(info.ready, 50_001);
+}
+
+/// Pendant une relance (bloquée 3 s par un faux git), une page sert encore l'ancienne génération ; la
+/// nouvelle la remplace à la fin.
+#[tokio::test]
+async fn old_generation_served_during_restream() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let old = commit(&repo, "deux");
+    let (calls, started) = (root.join("appels"), root.join("relance"));
+    let body = format!(
+        "case \" $* \" in *\" log -z \"*) echo x >> '{c}'\n  if [ $(wc -l < '{c}') -ge 2 ]; then touch '{s}'; sleep 3; fi;; esac",
+        c = calls.display(),
+        s = started.display()
+    );
+    let path = fake_git(&root, &body);
+    let conn = home.desktop_git_with(&[("PATH", path.as_os_str())]).await;
+    let mut events = conn.events();
+    let a = added(&conn, &repo).await;
+    let info = conn
+        .git_graph_open(open_req(&a.ws, Default::default()))
+        .await
+        .unwrap();
+    complete(&conn, &info.graph_id).await;
+    let new = commit(&repo, "nouveau");
+    let deadline = Instant::now() + WAIT;
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "relance jamais lancée");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let during = conn.git_graph_rows(&info.graph_id, 0, 300).await.unwrap();
+    assert_eq!(during.generation, 1);
+    assert_eq!(
+        (hex(&during.rows[0].sha), during.rows.len()),
+        (old, 2),
+        "ancienne génération pendant la relance"
+    );
+    let after = generation(&conn, &mut events, &a.checkout, &info.graph_id, 2).await;
+    assert_eq!((hex(&after.rows[0].sha), after.rows.len()), (new, 3));
+}
+
+/// Un premier flux en échec (passager) n'est pas gardé : rouvrir relance un graphe neuf.
+#[tokio::test]
+async fn failed_first_stream_reopens() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let flag = root.join("échoué");
+    let body = format!(
+        "case \" $* \" in *\" log -z \"*) if [ ! -e '{f}' ]; then touch '{f}'; echo 'fatal: passager' >&2; exit 128; fi;; esac",
+        f = flag.display()
+    );
+    let path = fake_git(&root, &body);
+    let conn = home.desktop_git_with(&[("PATH", path.as_os_str())]).await;
+    let a = added(&conn, &repo).await;
+    let first = conn
+        .git_graph_open(open_req(&a.ws, Default::default()))
+        .await
+        .unwrap();
+    complete(&conn, &first.graph_id).await;
+    assert!(flag.exists(), "le premier flux n'a pas échoué");
+    let (info, shas) = read_all(&conn, &a.ws, Default::default()).await;
+    assert!(info.error.is_none(), "échec gardé : {:?}", info.error);
+    assert_eq!(shas.len(), 1);
+}

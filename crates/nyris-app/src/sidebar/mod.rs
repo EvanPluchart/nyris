@@ -200,6 +200,7 @@ fn refusal_text(e: &ClientError) -> String {
         }
         // J5a : annuler.
         "nothing_to_undo" => "Rien à annuler".into(),
+        "nothing_to_discard" => "Rien à abandonner : ces fichiers sont déjà propres".into(),
         "undo_stale" if message.contains("pruned") => {
             "Instantané effacé par git gc : cette annulation n'est plus possible".into()
         }

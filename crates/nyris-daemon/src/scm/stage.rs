@@ -343,7 +343,7 @@ fn remove_untracked(ws: &Path, files: &[String]) -> Result<(), v1::Error> {
 /// `GitDiscard` : fichiers suivis remis à l'index (`restore --worktree`), non suivis supprimés. Instantané
 /// d'abord (`snapshot::take`), puis l'écriture, `seal` et une ligne `discard` au journal : annulable. Plus
 /// de `UNTRACKED_MAX` octets de non suivis : `too_large`, sauf `allow_permanent` (suppression définitive,
-/// rien au journal ; de même si l'instantané est trop gros).
+/// rien au journal ; de même si l'instantané est trop gros). Rien à abandonner : `nothing_to_discard`.
 pub(crate) async fn discard(ctx: &OpCtx, req: v1::GitDiscard) -> Result<(), v1::Error> {
     if req.hunk.is_some() {
         return Err(unsupported_hunk());
@@ -369,8 +369,13 @@ pub(crate) async fn discard(ctx: &OpCtx, req: v1::GitDiscard) -> Result<(), v1::
         let message = format!("{nested} is a nested repository: delete it by hand");
         return Err(err("invalid_argument", message));
     }
+    // Rien à abandonner : un refus, pour qu'un `Ok` veuille toujours dire une ligne au journal (sauf
+    // `allow_permanent`) et que le toast « Annuler » ne vise jamais l'opération d'avant.
     if changed.is_empty() && untracked.is_empty() {
-        return Ok(());
+        return Err(err(
+            "nothing_to_discard",
+            "nothing to discard in these paths",
+        ));
     }
     // `restore` écrit l'arbre avec les filtres : modèle du tirer (`remote::tree_moving`, `refs::tree_gate`).
     let n = super::remote::tree_moving(&g);
