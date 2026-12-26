@@ -38,9 +38,6 @@ fn shown(r: &v1::GraphRef) -> String {
     })
 }
 
-/// Étiquettes des références `refs` (indices dans `table`) d'une ligne, vue de l'espace `here`, et le
-/// nombre de cachées au-delà de `max`. La branche courante de `here` et son espace sont en gras ; une
-/// locale dont l'amont est sur la même ligne se fond en « main ⇄ origin/main ».
 /// Libellé lu par le lecteur d'écran de la ligne `r` vue à `now` : « Sujet, auteur, il y a 2 h, branches
 /// main et origin/main, fusion de 2 parents ».
 pub(crate) fn row_label(r: &Row, table: &[v1::GraphRef], now: i64) -> String {
@@ -82,6 +79,9 @@ pub(crate) fn row_label(r: &Row, table: &[v1::GraphRef], now: i64) -> String {
     out.join(", ")
 }
 
+/// Étiquettes des références `refs` (indices dans `table`) d'une ligne, vue de l'espace `here`, et le
+/// nombre de cachées au-delà de `max`. La branche courante de `here` et son espace sont en gras ; une
+/// locale dont l'amont est sur la même ligne se fond en « main ⇄ origin/main ».
 pub(crate) fn labels(
     refs: &[u32],
     table: &[v1::GraphRef],

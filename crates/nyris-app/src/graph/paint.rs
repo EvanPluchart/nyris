@@ -218,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn here_node_is_amber() {
+    fn here_node_detected() {
         let table = [
             v1::GraphRef {
                 kind: K::Local.into(),

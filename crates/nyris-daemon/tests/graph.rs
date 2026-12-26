@@ -1803,6 +1803,7 @@ fn synthetic_repo_shape() {
     assert!(again.join(".git/objects/info/commit-graph").is_file());
     add_remote_refs(&again, 30);
     add_remote_refs(&again, 30);
+    // `count` lit le premier dépôt : les distantes ne vont qu'au dépôt nommé.
     assert_eq!(count(&["for-each-ref", "refs/remotes/"]), 0);
     assert_eq!(
         out(&again, &["for-each-ref", "refs/remotes/"])

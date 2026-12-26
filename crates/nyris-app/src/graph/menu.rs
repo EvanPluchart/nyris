@@ -425,7 +425,6 @@ fn ask(
                     .child(
                         Button::new("graph-name-ok")
                             .label(ok)
-                            .primary()
                             .on_click(move |_, window, cx| click(window, cx)),
                     ),
             )

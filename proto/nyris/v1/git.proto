@@ -4,8 +4,8 @@ package nyris.v1;
 import "nyris/v1/worktree.proto";
 
 // Contrôle de source d'un espace (capacité `git.v1`) : statut, indexation, validation, opérations
-// distantes et de références, annulation. Fichier feuille, sans import : `daemon.proto` et
-// `project.proto` l'importent tous deux. Chaînes vides : absent.
+// distantes et de références, annulation. N'importe que `worktree.proto`, qui n'importe rien :
+// `daemon.proto` et `project.proto` l'importent tous deux sans cycle. Chaînes vides : absent.
 // Codes d'erreur : `transport_not_allowed` (URL refusée par Nyris avant git) et `protocol_blocked`
 // (transport refusé par git, `GIT_ALLOW_PROTOCOL`) sont deux couches distinctes ; un espace de genre
 // dossier rend `not_a_git_repository` ; `unsupported` : pas encore servi par ce démon.
