@@ -50,6 +50,23 @@ fn operand<'a>(field: &str, value: &'a str) -> Result<&'a str, v1::Error> {
     optional(field, value)?.ok_or_else(|| bad(&format!("missing {field}")))
 }
 
+const STASH_REF: &str = "refs/stash";
+
+/// `stash@{n}` du stash `sha` (sha complet), lu dans la liste ; absent : `stash_not_found`, rien touché.
+async fn stash_of(ws: &Path, sha: &str, n: &Neutral) -> Result<String, v1::Error> {
+    if !super::catfile::is_sha(sha) {
+        return Err(bad("stash target must be a full sha"));
+    }
+    let list = read(ws, &["stash", "list", "--format=%H"], n).await?;
+    match list.lines().position(|h| h == sha) {
+        Some(rank) => Ok(format!("stash@{{{rank}}}")),
+        None => Err(err(
+            "stash_not_found",
+            format!("stash {sha} is not in the stash list"),
+        )),
+    }
+}
+
 /// Stash `name` (`stash@{n}`, vide : `stash@{0}`) et son rang ; rien d'autre (pas une révision libre).
 fn stash_entry(name: &str) -> Result<(&str, u32), v1::Error> {
     if name.is_empty() {
@@ -129,7 +146,8 @@ pub(crate) fn ref_args(
                 K::StashPop => "pop",
                 _ => "drop",
             };
-            if rank != 0 && verb != "apply" {
+            // Restauration par sha (`target`) : le rang vient du démon (`stash_of`), n'importe lequel.
+            if rank != 0 && verb != "apply" && req.target.is_empty() {
                 return Err(bad(
                     "only the latest stash (stash@{0}) can be popped or dropped",
                 ));
@@ -247,7 +265,7 @@ fn refs_of(req: &v1::GitRefOp, branch: Option<&str>) -> Vec<String> {
         K::BranchCreate | K::BranchDelete => vec![heads(&req.name)],
         K::BranchRename => vec![heads(&req.name), heads(&req.new_name)],
         K::TagCreate | K::TagDelete => vec![format!("refs/tags/{}", req.name)],
-        K::StashPush | K::StashPop | K::StashDrop => vec!["refs/stash".into()],
+        K::StashPush | K::StashPop | K::StashDrop => vec![STASH_REF.into()],
         K::StashApply => Vec::new(),
         _ => std::iter::once(head())
             .chain(branch.map(str::to_owned))
@@ -690,9 +708,10 @@ pub(crate) async fn ref_op(
         if let Err(e) = &outcome {
             tracing::warn!(op = %op.op_id, code = %e.code, "git-ref : {}", e.message);
         }
-        op.done(outcome.map(|()| v1::OperationResult {
+        op.done(outcome.map(|stash| v1::OperationResult {
             project_id,
             workspace_id: ws_id,
+            stash,
             ..Default::default()
         }));
     });
@@ -709,7 +728,7 @@ async fn ran(
     req: &v1::GitRefOp,
     first: Gesture,
     label: String,
-) -> Result<(), v1::Error> {
+) -> Result<Option<String>, v1::Error> {
     let (g, lock) = super::lock_gesture(ctx, &req.workspace_id, &first, Some(op)).await?;
     let out = locked(op, ctx, req, &g, label).await;
     // Valeurs d'après sous le verrou (`Pending::close`).
@@ -721,11 +740,19 @@ async fn ran(
     super::remote::reclassify(ctx, &g).await;
     drop(lock);
     let (row, outcome) = out?;
+    // Remiser : le sha du stash créé, vide si rien n'a bougé (rien à remiser).
+    let stash = (req.kind() == v1::GitRefKind::StashPush).then(|| {
+        let made = row
+            .iter()
+            .flat_map(|r| &r.refs)
+            .find(|m| m.name == STASH_REF);
+        made.and_then(|m| m.after.clone()).unwrap_or_default()
+    });
     if row.is_some() {
         let _gate = ctx.writes.enter().await?;
         journal::push(ctx, row).await?;
     }
-    outcome
+    outcome.map(|()| stash)
 }
 
 /// Sous le verrou : verrou du dossier commun (branches, tags, `refs/stash` partagés), opération en cours
@@ -754,6 +781,18 @@ async fn locked(
             "an operation is in progress: continue or abort it first",
         ));
     }
+    // Restaurer un stash par son sha : son rang lu sous le verrou commun, qui garde `refs/stash`.
+    let resolved;
+    let req = match kind {
+        K::StashPop if !req.target.is_empty() => {
+            resolved = v1::GitRefOp {
+                name: stash_of(ws, &req.target, &n).await?,
+                ..req.clone()
+            };
+            &resolved
+        }
+        _ => req,
+    };
     let args = ref_args(req, state.as_deref())?;
     if kind == K::Checkout && !req.name.is_empty() {
         remote_only(ws, &req.name, &n).await?;
@@ -771,6 +810,10 @@ async fn locked(
         let refs = refs_of(req, branch.as_deref().filter(|b| !b.is_empty()));
         let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
         let mut p = journal::begin(ws, &req.workspace_id, j, label.clone(), &refs, &n).await?;
+        if kind == K::StashPop && !req.target.is_empty() {
+            // Pas forcément en tête : l'annulation remet celui-là (`StashStore`).
+            p = p.with_before(STASH_REF, &req.target);
+        }
         let paths = snapshot_paths(req, ws, &n).await?;
         if !paths.is_empty() {
             p = p.with_snapshot(super::snapshot::take(ws, &paths, &n).await?);

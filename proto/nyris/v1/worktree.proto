@@ -36,6 +36,9 @@ message OperationResult {
   string setup_skipped = 6;
   // Empreinte du script d'archive du dépôt qui a tourné, même en échec ignoré ; vide s'il n'a pas tourné.
   string archive_hash = 7;
+  // Remiser (`GIT_REF_KIND_STASH_PUSH`) : sha du stash créé, vide si rien n'était à remiser ; absent
+  // pour toute autre opération.
+  optional string stash = 8;
 }
 message OperationDone {
   string op_id = 1;

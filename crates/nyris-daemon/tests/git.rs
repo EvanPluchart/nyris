@@ -2567,6 +2567,53 @@ type RefCase<'a> = (
     Box<dyn Fn() -> bool + 'a>,
 );
 
+/// « Remiser et tirer » (erratum J5a final) : le remisage rend le sha de son stash (présent et vide : rien à
+/// remiser) ; la restauration par ce sha retire le sien même si un autre stash a été poussé entre-temps
+/// (`refs/stash` est partagé par les worktrees), et s'annule ; un sha absent de la liste refuse sans rien
+/// toucher.
+#[tokio::test]
+async fn stash_pop_by_sha_takes_its_own() {
+    use v1::GitRefKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "f", "un\n");
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let pushed = ref_op(&conn, &mut events, ref_req(&a.ws, K::StashPush))
+        .await
+        .unwrap();
+    assert_eq!(pushed.stash.as_deref(), Some(""), "rien à remiser");
+    std::fs::write(repo.join("f"), "à moi\n").unwrap();
+    let pushed = ref_op(&conn, &mut events, ref_req(&a.ws, K::StashPush))
+        .await
+        .unwrap();
+    let ours = pushed.stash.expect("sha du stash");
+    assert_eq!(ours, out(&repo, &["rev-parse", "refs/stash"]));
+    // Un agent d'un autre worktree remise entre-temps.
+    std::fs::write(repo.join("f"), "autre\n").unwrap();
+    common::git(&repo, &["stash", "push", "-q", "-m", "autre"]);
+    let theirs = out(&repo, &["rev-parse", "refs/stash"]);
+    let list = |repo: &Path| out(repo, &["stash", "list", "--format=%H"]);
+    let pop = |sha: &str| v1::GitRefOp {
+        target: sha.into(),
+        ..ref_req(&a.ws, K::StashPop)
+    };
+    let e = ref_op(&conn, &mut events, pop(&"0".repeat(40)))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "stash_not_found", "{}", e.message);
+    assert_eq!(list(&repo), format!("{theirs}\n{ours}"), "rien touché");
+    ref_op(&conn, &mut events, pop(&ours)).await.unwrap();
+    assert_eq!(read(&repo, "f"), "à moi\n");
+    assert_eq!(list(&repo), theirs, "le sien retiré, l'autre gardé");
+    conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert_eq!(read(&repo, "f"), "un\n");
+    let back = list(&repo);
+    assert!(back.contains(&ours) && back.contains(&theirs), "{back}");
+}
+
 /// Chaque opération de références journalisée, puis `GitUndo` : l'état d'avant revient.
 #[tokio::test]
 async fn ref_ops_then_undo() {

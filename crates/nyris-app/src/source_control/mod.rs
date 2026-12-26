@@ -492,6 +492,15 @@ fn claim(
     cx: &mut App,
     then: impl FnOnce(Result<(), ClientError>, &mut App) + 'static,
 ) {
+    claim_result(op_id, cx, move |outcome, cx| then(outcome.map(drop), cx))
+}
+
+/// `claim`, avec le résultat de l'opération réussie.
+fn claim_result(
+    op_id: &str,
+    cx: &mut App,
+    then: impl FnOnce(Result<v1::OperationResult, ClientError>, &mut App) + 'static,
+) {
     let Some(link) = Link::global(cx) else {
         return;
     };
@@ -499,7 +508,8 @@ fn claim(
     let then = Box::new(move |done: v1::OperationDone, cx: &mut App| {
         let outcome = match done.outcome {
             Some(v1::operation_done::Outcome::Error(e)) => Err(ClientError::Daemon(e)),
-            _ => Ok(()),
+            Some(v1::operation_done::Outcome::Result(r)) => Ok(r),
+            None => Ok(v1::OperationResult::default()),
         };
         then(outcome, cx)
     });
@@ -583,12 +593,16 @@ fn remote_failed(
 }
 
 /// « Remiser et tirer » de `space` : remiser, tirer, puis restaurer le stash, chaque pas un geste du
-/// démon (jamais `--autostash`, spec §5.6, erratum J5a final), puis `next`. Tirer refusé : arrêt, les
-/// changements restent dans le stash. Restauration en conflit : le démon garde le stash, c'est dit.
+/// démon (jamais `--autostash`, spec §5.6, erratum J5a final), puis `next`. Le stash restauré est le
+/// sien, par son sha (`refs/stash` est partagé par les worktrees) ; rien remisé : aucune restauration.
+/// Tirer refusé : arrêt, les changements restent dans le stash. Restauration en conflit : le démon
+/// garde le stash, c'est dit.
 fn stash_and_pull(space: &str, next: Option<v1::GitRemoteKind>, cx: &mut App) {
     let ws = space.to_owned();
-    let pulled = Rc::new(move |cx: &mut App| {
+    let pulled = Rc::new(move |result: v1::OperationResult, cx: &mut App| {
         let ws = ws.clone();
+        // Absent (démon qui ne le dit pas) : le stash n'est pas restauré à l'aveugle.
+        let stash = result.stash;
         let kept = |ws: &str, e: &ClientError, cx: &mut App| {
             let text = format!("{} : vos changements restent dans le stash", error_text(e));
             toast(Notification::warning(text.clone()), &text, cx);
@@ -606,13 +620,28 @@ fn stash_and_pull(space: &str, next: Option<v1::GitRemoteKind>, cx: &mut App) {
                 conn.git_remote_op(req).await
             },
             move |got, cx| match got {
-                Ok(op_id) => claim(&op_id, cx, move |outcome, cx| match outcome {
-                    Ok(()) => {
+                Ok(op_id) => claim(&op_id, cx, move |outcome, cx| match (outcome, stash) {
+                    (Err(e), _) => kept(&ws, &e, cx),
+                    (Ok(()), Some(sha)) if !sha.is_empty() => {
                         let s = ws.clone();
-                        let popped = Rc::new(move |cx: &mut App| popped(&s, next, cx));
-                        ref_then(&ws, ref_kind(v1::GitRefKind::StashPop), popped, cx)
+                        let popped = Rc::new(move |_, cx: &mut App| popped(&s, next, cx));
+                        let pop = v1::GitRefOp {
+                            target: sha,
+                            ..ref_kind(v1::GitRefKind::StashPop)
+                        };
+                        ref_then(&ws, pop, popped, cx)
                     }
-                    Err(e) => kept(&ws, &e, cx),
+                    (Ok(()), Some(_)) => {
+                        reread(&ws, cx);
+                        if let Some(next) = next {
+                            remote(&ws, next, false, None, cx);
+                        }
+                    }
+                    (Ok(()), None) => {
+                        let text = "Tiré ; vos changements sont dans le dernier stash";
+                        toast(Notification::warning(text), text, cx);
+                        reread(&ws, cx);
+                    }
                 }),
                 Err(e) => kept(&ws, &e, cx),
             },
@@ -645,11 +674,14 @@ fn popped(space: &str, next: Option<v1::GitRemoteKind>, cx: &mut App) {
 /// Opération de références de `space` (remiser, créer une branche, continuer, abandonner…) :
 /// `req` sans espace, qui est posé ici.
 pub(crate) fn ref_op(space: &str, req: v1::GitRefOp, cx: &mut App) {
-    ref_then(space, req, Rc::new(|_| {}), cx)
+    ref_then(space, req, Rc::new(|_, _| {}), cx)
 }
 
+/// Suite d'une opération de références faite, avec son résultat.
+type RefThen = Rc<dyn Fn(v1::OperationResult, &mut App)>;
+
 /// `ref_op`, puis `then` une fois faite.
-fn ref_then(space: &str, req: v1::GitRefOp, then: Rc<dyn Fn(&mut App)>, cx: &mut App) {
+fn ref_then(space: &str, req: v1::GitRefOp, then: RefThen, cx: &mut App) {
     let req = v1::GitRefOp {
         workspace_id: space.to_owned(),
         ..req
@@ -663,10 +695,10 @@ fn ref_then(space: &str, req: v1::GitRefOp, then: Rc<dyn Fn(&mut App)>, cx: &mut
         cx,
         move |conn, _| async move { conn.git_ref_op(req).await },
         move |got, cx| match got {
-            Ok(op_id) => claim(&op_id, cx, move |outcome, cx| match outcome {
-                Ok(()) => {
+            Ok(op_id) => claim_result(&op_id, cx, move |outcome, cx| match outcome {
+                Ok(result) => {
                     reread(&ws, cx);
-                    then(cx)
+                    then(result, cx)
                 }
                 Err(e) => refused(&ws, &e, Some(r2), cx),
             }),

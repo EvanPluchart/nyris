@@ -596,9 +596,13 @@ contenu ; les opérations longues rendent `OperationStarted` (réponse 16).
     **Erratum J5a final** : « Remiser et tirer » n'est pas `pull --autostash` (le démon tire toujours avec
     `--no-autostash` : le `stash apply` de git relirait la configuration apportée par le tirer). Le bouton
     enchaîne trois gestes du démon, chacun passé par sa barrière : remiser (`StashPush`), tirer, puis
-    restaurer le stash (`StashPop`). Un tirer refusé arrête là, les changements restent dans le stash, et le
-    toast le dit ; une restauration en conflit garde le stash (le démon la journalise comme une application)
-    et le toast le dit aussi. `GitRemoteOp.autostash` est ignoré.
+    restaurer le stash (`StashPop`). Le remisage rend le sha du stash créé (`OperationResult.stash`, vide si
+    rien n'était à remiser : alors aucune restauration) ; la restauration porte ce sha (`GitRefOp.target`) et
+    le démon retire cette entrée-là sous le verrou du dossier commun, quel que soit son rang (`refs/stash` est
+    partagé par les worktrees : `stash@{0}` peut être celui d'un agent), ou refuse sans rien toucher
+    (`stash_not_found`). Un tirer refusé arrête là, les changements restent dans le stash, et le toast le
+    dit ; une restauration en conflit garde le stash (le démon la journalise comme une application) et le
+    toast le dit aussi. `GitRemoteOp.autostash` est ignoré.
 - **Badges et base** :
   - **HEAD détachée** (Orca : `DetachedHeadBadge.tsx`) : badge « Détachée à a1b2c3d », avec l'action « Créer une
     branche ici ».

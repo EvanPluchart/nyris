@@ -194,6 +194,15 @@ impl Pending {
         Pending { snapshot, ..self }
     }
 
+    /// Valeur d'avant de la référence `name` posée à `value` : une restauration par sha retire un stash
+    /// qui n'est pas forcément en tête de `refs/stash`, et son annulation remet celui-là.
+    pub(crate) fn with_before(mut self, name: &str, value: &str) -> Pending {
+        for r in self.refs.iter_mut().filter(|r| r.name == name) {
+            r.before = Some(value.to_owned());
+        }
+        self
+    }
+
     /// Journalisée comme `op` (libellé `label`) plutôt que la sorte d'avant : un `stash pop` en conflit
     /// garde son stash, c'est une application.
     pub(crate) fn journaled_as(self, op: &str, label: String) -> Pending {

@@ -234,6 +234,7 @@ fn refusal_text(e: &ClientError) -> String {
             "La branche suivie porte un autre nom ; publiez sous le même nom".into()
         }
         "signing_failed" => format!("Signature du commit impossible : {message}"),
+        "stash_not_found" => "Ce stash n'est plus dans la liste : rien n'a été touché".into(),
         "snapshot_too_large" => {
             "Fichiers trop gros ou trop nombreux pour être gardés en vue d'une annulation".into()
         }

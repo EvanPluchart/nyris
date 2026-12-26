@@ -105,6 +105,10 @@ enum GitRefKind {
   GIT_REF_KIND_ABORT = 20;
   GIT_REF_KIND_SKIP = 21;
 }
+// `target` d'une restauration (`GIT_REF_KIND_STASH_POP`) : sha du stash attendu (celui que rend le
+// remisage, `OperationResult.stash`) ; le démon retire cette entrée-là, à n'importe quel rang, ou refuse
+// (`stash_not_found`) sans rien toucher. `refs/stash` est partagé par les worktrees : `stash@{0}` peut
+// être celui d'un autre.
 message GitRefOp {
   string workspace_id = 1;
   GitRefKind kind = 2;

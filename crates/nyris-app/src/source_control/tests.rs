@@ -162,6 +162,16 @@ pub(crate) fn done(
         Some(e) => v1::operation_done::Outcome::Error(e),
         None => v1::operation_done::Outcome::Result(v1::OperationResult::default()),
     };
+    done_with(cx, link, op_id, outcome);
+}
+
+/// `done`, issue `outcome` telle quelle.
+pub(crate) fn done_with(
+    cx: &mut TestAppContext,
+    link: &Entity<Link>,
+    op_id: &str,
+    outcome: v1::operation_done::Outcome,
+) {
     let event = v1::Event {
         kind: Some(v1::event::Kind::OperationDone(v1::OperationDone {
             op_id: op_id.into(),
@@ -520,8 +530,38 @@ const PULL: (&str, i32) = ("remote", v1::GitRemoteKind::Pull as i32);
 const STASH: (&str, i32) = ("ref", v1::GitRefKind::StashPush as i32);
 const POP: (&str, i32) = ("ref", v1::GitRefKind::StashPop as i32);
 
-/// Tirer refusé (`dirty_worktree`), « Remiser et tirer » cliqué : le remisage fait, le tirer envoyé.
+/// Sha du stash que rend le faux remisage.
+const OURS: &str = "5555555555555555555555555555555555555555";
+
+/// Remisage fini, `stash` : sha du stash créé (vide : rien à remiser).
+fn stashed(cx: &mut TestAppContext, o: &Opened, op_id: &str, stash: &str) {
+    let result = v1::OperationResult {
+        stash: Some(stash.into()),
+        ..Default::default()
+    };
+    done_with(
+        cx,
+        &o.link,
+        op_id,
+        v1::operation_done::Outcome::Result(result),
+    );
+}
+
+/// `target` de chaque restauration envoyée.
+fn pops(fake: &Fake) -> Vec<String> {
+    fake.sent(|m| match m {
+        Method::GitRefOp(r) if r.kind == v1::GitRefKind::StashPop as i32 => Some(r.target.clone()),
+        _ => None,
+    })
+}
+
+/// Tirer refusé (`dirty_worktree`), « Remiser et tirer » cliqué : le remisage fait (stash `stash`), le
+/// tirer envoyé.
 fn stash_and_pull_clicked(cx: &mut TestAppContext, fake: &Fake) -> Opened {
+    stash_and_pull_with(cx, fake, OURS)
+}
+
+fn stash_and_pull_with(cx: &mut TestAppContext, fake: &Fake, stash: &str) -> Opened {
     set_status(fake, Vec::new());
     let o = opened(cx, fake);
     fake.reply("GitRemoteOp", refused("dirty_worktree", "local changes"));
@@ -532,7 +572,7 @@ fn stash_and_pull_clicked(cx: &mut TestAppContext, fake: &Fake) -> Opened {
     });
     click_toast(cx, &o, "stash-and-pull");
     until(cx, "remisé", |_| gestures(fake) == [PULL, STASH]);
-    done(cx, &o.link, "op-1", None);
+    stashed(cx, &o, "op-1", stash);
     until(cx, "tiré", |_| gestures(fake) == [PULL, STASH, PULL]);
     o
 }
@@ -547,6 +587,8 @@ fn stash_and_pull_restores_changes(cx: &mut TestAppContext) {
     until(cx, "restauré", |_| {
         gestures(&fake) == [PULL, STASH, PULL, POP]
     });
+    // Le sien, par son sha : `stash@{0}` peut être celui d'un autre worktree.
+    assert_eq!(pops(&fake), [OURS]);
     done(cx, &o.link, "op-3", None);
     crate::daemon_link::tests::barrier(cx, &fake.conn);
     assert!(remote_ops(&fake).iter().all(|(_, autostash)| !autostash));
@@ -556,6 +598,17 @@ fn stash_and_pull_restores_changes(cx: &mut TestAppContext) {
         toasts()
     );
     assert_eq!(gestures(&fake).len(), 4, "aucune boucle");
+}
+
+/// Rien à remiser (le refus venait d'ailleurs) : tiré, aucune restauration (elle prendrait un stash
+/// plus ancien).
+#[gpui::test]
+fn stash_and_pull_skips_pop_when_nothing_stashed(cx: &mut TestAppContext) {
+    let fake = git_fake(cx);
+    let o = stash_and_pull_with(cx, &fake, "");
+    done(cx, &o.link, "op-2", None);
+    crate::daemon_link::tests::barrier(cx, &fake.conn);
+    assert_eq!(gestures(&fake), [PULL, STASH, PULL]);
 }
 
 /// Le tirer échoue : arrêt, aucune restauration, le stash gardé et dit.
