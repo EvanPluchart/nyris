@@ -53,6 +53,61 @@ pub(crate) fn repo(dir: &Path) -> PathBuf {
 /// `git <args>` dans `dir` ; échec = panique. Configuration isolée : le `gitconfig` du plus proche
 /// ancêtre qui en a un (celui de `repo` ou d'`isolated_env`), jamais réécrit ici.
 pub(crate) fn sh_git(dir: &Path, args: &[&str]) {
+    let out = git_in(dir).args(args).output().expect("lancer git");
+    assert!(
+        out.status.success(),
+        "git {args:?} dans {dir:?} : {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `git fast-import --quiet` dans `dir`, `stream` sur son entrée ; échec = panique. Des milliers de
+/// commits en un seul processus.
+#[allow(dead_code)] // Les tests de l'app incluent ce fichier sans elle.
+pub(crate) fn fast_import(dir: &Path, stream: &str) {
+    use std::io::Write;
+    let mut child = git_in(dir)
+        .args(["fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("lancer git");
+    let mut stdin = child.stdin.take().expect("entrée");
+    stdin.write_all(stream.as_bytes()).expect("écrire le flux");
+    drop(stdin);
+    let out = child.wait_with_output().expect("attendre git");
+    assert!(
+        out.status.success(),
+        "fast-import dans {dir:?} : {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Flux de `fast_import` : `n` commits vides à la suite sur `refs/heads/<branch>`, le premier sur `from`
+/// (sha ou nom), sinon une racine. Marques `:<base + 1>`…, horodatage croissant d'une seconde.
+#[allow(dead_code)] // Idem.
+pub(crate) fn linear_commits(branch: &str, n: usize, from: Option<&str>, base: usize) -> String {
+    let mut out = String::new();
+    for i in 0..n {
+        let mark = base + i + 1;
+        let msg = format!("{branch} {i}");
+        out.push_str(&format!(
+            "commit refs/heads/{branch}\nmark :{mark}\ncommitter Nyris Test <nyris@example.invalid> {} +0000\ndata {}\n{msg}\n",
+            1_700_000_000 + mark,
+            msg.len()
+        ));
+        match (i, from) {
+            (0, Some(f)) => out.push_str(&format!("from {f}\n")),
+            (0, None) => {}
+            _ => out.push_str(&format!("from :{}\n", mark - 1)),
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// `git` dans `dir`, environnement isolé de `sh_git`.
+fn git_in(dir: &Path) -> Command {
     let config = dir
         .ancestors()
         .map(|a| a.join("gitconfig"))
@@ -64,20 +119,12 @@ pub(crate) fn sh_git(dir: &Path, args: &[&str]) {
     for var in IDENTITY_VARS {
         cmd.env_remove(var);
     }
-    let out = cmd
-        .envs(env_of(&config))
+    cmd.envs(env_of(&config))
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("HOME", config.parent().unwrap())
         .env_remove("XDG_CONFIG_HOME")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .expect("lancer git");
-    assert!(
-        out.status.success(),
-        "git {args:?} dans {dir:?} : {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+        .current_dir(dir);
+    cmd
 }
 
 /// Pose dans `bin` un `git` dont `worktree add` est `body` (`REAL` : le vrai git, `BIN` : `bin`, `$@` : ce

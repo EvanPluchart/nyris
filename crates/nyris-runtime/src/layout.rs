@@ -333,6 +333,30 @@ impl Node {
         }
     }
 
+    /// Clés libres de la vue `id` ; `None` pour un terminal ou une feuille absente.
+    pub fn view_extra(&self, id: &str) -> Option<&Map<String, Value>> {
+        match self {
+            Node::View { id: own, extra, .. } => (own == id).then_some(extra),
+            Node::Pane { .. } => None,
+            Node::Split { children, .. } => children.iter().find_map(|c| c.view_extra(id)),
+        }
+    }
+
+    /// Clés libres de la vue `id` remplacées par `extra` ; faux si rien ne change ou si la vue est
+    /// absente.
+    pub fn set_view_extra(&mut self, id: &str, extra: Map<String, Value>) -> bool {
+        if self.view_kind(id).is_none() {
+            return false;
+        }
+        match self.pane_extra(id) {
+            Some(own) if *own != extra => {
+                *own = extra;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Identifiant de la feuille `self` (terminal ou vue) ; `None` pour une scission.
     pub(crate) fn leaf_id(&self) -> Option<&str> {
         match self {
@@ -658,6 +682,31 @@ mod tests {
             background,
             ..Default::default()
         }
+    }
+
+    /// Vue imbriquée dans une scission : ses clés ; terminal ou identifiant absent : `None`.
+    #[test]
+    fn view_extra_finds_view_leaf() {
+        let mut node = tree(json!({ "split": "h", "children": [
+            { "terminal": "a", "x": 1 },
+            { "split": "v", "children": [
+                { "view": "diff", "id": "v-1", "path": "app.rs", "active": true },
+            ]},
+        ]}));
+        let extra = node.view_extra("v-1").unwrap();
+        assert_eq!(extra.get("path"), Some(&json!("app.rs")));
+        assert!(!extra.contains_key("active"));
+        assert_eq!(node.view_extra("a"), None);
+        assert_eq!(node.view_extra("v-2"), None);
+        let mut next = extra.clone();
+        next.insert("mode".into(), json!("split"));
+        assert!(node.set_view_extra("v-1", next.clone()));
+        assert!(!node.set_view_extra("v-1", next), "rien ne change");
+        assert!(!node.set_view_extra("a", Map::new()), "terminal");
+        assert_eq!(
+            node.view_extra("v-1").unwrap().get("mode"),
+            Some(&json!("split"))
+        );
     }
 
     #[test]

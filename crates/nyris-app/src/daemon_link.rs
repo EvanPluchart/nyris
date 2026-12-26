@@ -94,6 +94,10 @@ fn serves(conn: &Connection, name: &str) -> bool {
     }
 }
 
+/// Sortes de vue dont une feuille rend son espace « montré » pour la veille git (`GitWatch`, spec J5
+/// §5.3), dans toute fenêtre ouverte (`Link::git_watch_union`).
+pub(crate) const WATCHED_VIEWS: &[&str] = &["graph"];
+
 /// Texte du toast « Démon trop ancien » d'un démon sans `git.v1` (barre de droite absente).
 pub(crate) const NO_GIT: &str = "Démon trop ancien : git indisponible";
 
@@ -1740,6 +1744,40 @@ pub(crate) mod tests {
             wait(cx, load);
         }
         assert_eq!(tabs(cx), 2);
+    }
+
+    /// Panneau « Modifications » fermé partout : un onglet `graph` ouvert rend son espace suivi
+    /// (`GitWatch`) ; fermé, plus rien.
+    #[gpui::test]
+    fn graph_tab_marks_space_shown(cx: &mut TestAppContext) {
+        use crate::windows::tests::{first, launched, show};
+        let fake = crate::source_control::tests::git_fake(cx);
+        let link = launched(cx, &fake);
+        let win = first(cx, &link);
+        show(cx, &win, "lab");
+        let last = |fake: &Fake| {
+            fake.sent(|m| match m {
+                Method::GitWatch(w) => Some(w.workspace_ids.clone()),
+                _ => None,
+            })
+            .last()
+            .cloned()
+        };
+        until(cx, "aucun", |_| last(&fake) == Some(Vec::new()));
+        cx.update(|cx| crate::graph::open_graph_for("lab", cx));
+        until(cx, "lab suivi", |_| last(&fake) == Some(vec!["lab".into()]));
+        let doc = registered(&link, "ws:lab", cx);
+        let leaf = doc.read_with(cx, |d, _| {
+            let d = d.doc.as_ref().unwrap();
+            d.tabs
+                .iter()
+                .flat_map(|t| t.tree.leaf_ids())
+                .find(|l| l.starts_with("v-"))
+                .unwrap()
+                .to_owned()
+        });
+        doc.update(cx, |d, cx| d.close_view(&leaf, cx));
+        until(cx, "plus suivi", |_| last(&fake) == Some(Vec::new()));
     }
 }
 

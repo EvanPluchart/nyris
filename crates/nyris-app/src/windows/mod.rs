@@ -579,8 +579,9 @@ impl Link {
     }
 
     /// Espaces suivis par la veille git (`GitWatch`) : ceux des fenêtres complètes ouvertes dont la
-    /// barre de droite est ouverte sur « Modifications », triés ; jamais « Hors projet ».
-    pub(crate) fn git_watch_union(&self) -> Vec<String> {
+    /// barre de droite est ouverte sur « Modifications », et ceux montrés par une fenêtre ouverte (de
+    /// toute sorte) dont le document porte une feuille de `WATCHED_VIEWS` ; triés ; jamais « Hors projet ».
+    pub(crate) fn git_watch_union(&self, cx: &App) -> Vec<String> {
         let ws = &self.windows;
         let mut spaces: Vec<String> = ws
             .doc
@@ -594,6 +595,27 @@ impl Link {
             })
             .filter_map(|r| r.space.clone().filter(|s| !s.is_empty()))
             .collect();
+        // Lu dans les documents, jamais dans les coquilles ni les zones : l'appel peut venir de l'une
+        // d'elles, en pleine mise à jour.
+        for space in self.shown_spaces() {
+            let name = layout::workspace_layout(&space);
+            let watched = self
+                .docs()
+                .find(|(n, _)| n.as_ref() == name)
+                .and_then(|(_, d)| d.read(cx).doc.as_ref())
+                .is_some_and(|d| {
+                    d.tabs.iter().any(|t| {
+                        t.tree.leaf_ids().iter().any(|l| {
+                            t.tree
+                                .view_kind(l)
+                                .is_some_and(|k| crate::daemon_link::WATCHED_VIEWS.contains(&k))
+                        })
+                    })
+                });
+            if watched && !space.is_empty() {
+                spaces.push(space);
+            }
+        }
         spaces.sort();
         spaces.dedup();
         spaces
@@ -608,7 +630,7 @@ impl Link {
         else {
             return;
         };
-        let union = self.git_watch_union();
+        let union = self.git_watch_union(cx);
         if self.git_watched.as_ref() == Some(&union) {
             return;
         }

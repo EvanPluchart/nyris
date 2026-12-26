@@ -112,6 +112,12 @@ message Request {
     GitRemoteOp git_remote_op = 52;
     GitRefOp git_ref_op = 53;
     GitUndo git_undo = 54;
+    // J5c : graphe des commits (`git.v1`).
+    GitGraphOpen git_graph_open = 65;
+    GitGraphRows git_graph_rows = 66;
+    GitGraphSearch git_graph_search = 67;
+    GitCommitGet git_commit_get = 68;
+    GitMergePreview git_merge_preview = 69;
   }
   reserved 55, 56, 57;
 }
@@ -163,6 +169,12 @@ message Response {
     FolderScan folder_scan = 22;
     GitStatus git_status = 23;
     UndoPlan undo_plan = 24;
+    // J5c : graphe des commits (`git.v1`).
+    GraphInfo graph_info = 30;
+    GraphRows graph_rows = 31;
+    GraphMatches graph_matches = 32;
+    CommitDetail commit_detail = 33;
+    MergePreview merge_preview = 34;
   }
 }
 message Empty {}

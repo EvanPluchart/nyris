@@ -596,6 +596,11 @@ pub(crate) fn no_hooks_dir() -> PathBuf {
     net_dir().with_file_name("nyris-no-hooks")
 }
 
+/// Dossier des quarantaines d'objets de l'aperçu de fusion (`<données>/git/quarantine`).
+pub(crate) fn quarantine_dir() -> PathBuf {
+    net_dir().with_file_name("quarantine")
+}
+
 fn net_dir() -> PathBuf {
     let dir = NET_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone();
     // Hors du démon (tests) : le dossier temporaire.

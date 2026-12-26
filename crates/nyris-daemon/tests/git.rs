@@ -851,8 +851,11 @@ async fn commit_and_amend() {
     std::fs::write(repo.join("f"), "un\n").unwrap();
     conn.git_stage(stage_req(&a.ws, &["f"])).await.unwrap();
     let message = "Titre secret\n\nCorps ; $(touch '/tmp/x') `id`\n- ligne \"3\"\n";
-    let done = commit(&conn, &mut events, commit_req(&a.ws, message, false)).await;
-    assert_eq!(done.unwrap().workspace_id, a.ws);
+    let done = commit(&conn, &mut events, commit_req(&a.ws, message, false))
+        .await
+        .unwrap();
+    assert_eq!(done.workspace_id, a.ws);
+    assert_eq!(done.journaled, Some(true));
     assert_eq!(
         out(&repo, &["log", "-1", "--format=%B"]),
         message.trim_end()
@@ -1784,11 +1787,15 @@ async fn pulled_hook_runs_once_approved() {
     assert_eq!(e.code, "git_trust_required", "{}", e.message);
     assert!(!old.exists() && !new.exists(), "crochet lancé non approuvé");
     approve(&conn, &a).await;
-    remote(&conn, &mut events, pull()).await.unwrap();
+    let pulled = remote(&conn, &mut events, pull()).await.unwrap();
+    assert_eq!(pulled.journaled, Some(true));
     assert_eq!(
         read(&repo, ".githooks/post-merge"),
         read(&second, ".githooks/post-merge")
     );
+    // Déjà à jour : aucune ligne, aucun toast « Annuler » (Ruling B2).
+    let again = remote(&conn, &mut events, pull()).await.unwrap();
+    assert_eq!(again.journaled, Some(false));
     assert!(new.exists(), "crochet apporté par le tirer non lancé");
     let s = snapshot(&conn).await;
     let p = s.projects.iter().find(|p| p.id == a.project).unwrap();
@@ -2585,10 +2592,16 @@ async fn stash_pop_by_sha_takes_its_own() {
         .await
         .unwrap();
     assert_eq!(pushed.stash.as_deref(), Some(""), "rien à remiser");
+    assert_eq!(
+        pushed.journaled,
+        Some(false),
+        "rien à remiser : aucune ligne"
+    );
     std::fs::write(repo.join("f"), "à moi\n").unwrap();
     let pushed = ref_op(&conn, &mut events, ref_req(&a.ws, K::StashPush))
         .await
         .unwrap();
+    assert_eq!(pushed.journaled, Some(true));
     let ours = pushed.stash.expect("sha du stash");
     assert_eq!(ours, out(&repo, &["rev-parse", "refs/stash"]));
     // Un agent d'un autre worktree remise entre-temps.
@@ -3891,4 +3904,25 @@ async fn bench_status_10k_clean() {
         times[times.len() - 1]
     );
     assert!(p50 <= Duration::from_millis(150));
+}
+
+/// Abandonner un chemin propre : `nothing_to_discard`, aucune ligne au journal (un `Ok` d'abandon veut dire
+/// une ligne écrite, sauf `allow_permanent`).
+#[tokio::test]
+async fn discard_of_clean_path_refused() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "f", "un\n");
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let r = conn.git_discard(discard_req(&a.ws, &["f"])).await;
+    assert_eq!(code(r), "nothing_to_discard");
+    let plan = conn
+        .git_undo(v1::GitUndo {
+            workspace_id: a.ws.clone(),
+            dry_run: true,
+        })
+        .await;
+    assert_eq!(code(plan), "nothing_to_undo", "ligne écrite au journal");
 }

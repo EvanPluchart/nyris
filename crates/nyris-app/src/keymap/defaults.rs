@@ -8,12 +8,13 @@ use crate::commands::{
     GoToTab1, GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7, GoToTab8, GoToTab9,
     GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6,
     GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, MinimizeWindow, MoveTabLeft, MoveTabRight,
-    NewTerminal, NewWindow, NewWorkspace, NextTab, NextTabSameKind, NextWorkspace, OpenJumpPalette,
-    OpenKeybindings, OpenPalette, OpenSettings, PrevTab, PrevTabSameKind, PrevWorkspace, Quit,
-    RecentTab, RenameTab, RenameWorkspace, ShowSourceControl, SplitDown, SplitRight, TerminalCopy,
-    TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll,
-    TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal, ToggleFullScreen,
-    ToggleRightSidebar, ToggleSidebar, ToggleZoomPane, ZoomIn, ZoomOut, ZoomReset,
+    NewTerminal, NewWindow, NewWorkspace, NextTab, NextTabSameKind, NextWorkspace, OpenGitGraph,
+    OpenJumpPalette, OpenKeybindings, OpenPalette, OpenSettings, PrevTab, PrevTabSameKind,
+    PrevWorkspace, Quit, RecentTab, RenameTab, RenameWorkspace, ShowSourceControl, SplitDown,
+    SplitRight, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
+    TerminalSelectAll, TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal,
+    ToggleFullScreen, ToggleRightSidebar, ToggleSidebar, ToggleZoomPane, ZoomIn, ZoomOut,
+    ZoomReset,
 };
 use crate::jump::{NextFilter, PrevFilter, SelectNext as JumpNext, SelectPrev as JumpPrev};
 use crate::sidebar::nav::{
@@ -428,6 +429,33 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
     ));
     // Liste du panneau « Modifications » (J5a) : touches nues, jamais atteintes depuis le message.
     bindings.extend(crate::source_control::list::bindings(mac));
+    // Graphe (J5c, spec J5 §5.19) : ⌘⇧H sous macOS, la palette ailleurs ; sa liste reprend les
+    // déplacements de celle de J5a.
+    if mac {
+        bindings.push(("cmd-shift-h", Box::new(OpenGitGraph), None));
+    }
+    {
+        use crate::source_control::list::{
+            SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev,
+        };
+        let graph = Some("Graph");
+        bindings.push(("down", Box::new(SelectNext), graph));
+        bindings.push(("up", Box::new(SelectPrev), graph));
+        bindings.push(("pagedown", Box::new(SelectPageDown), graph));
+        bindings.push(("pageup", Box::new(SelectPageUp), graph));
+        bindings.push(("home", Box::new(SelectFirst), graph));
+        bindings.push(("end", Box::new(SelectLast), graph));
+        // Rechercher (spec §5.19, exception Ctrl+lettre : aucun terminal dans `Graph`).
+        bindings.push((
+            pick("cmd-f", "ctrl-f"),
+            Box::new(crate::graph::toolbar::GraphFind),
+            graph,
+        ));
+        // Annuler la dernière action du graphe (même exception) ; menu de la ligne choisie.
+        bindings.push((pick("cmd-z", "ctrl-z"), Box::new(GitUndo), graph));
+        bindings.push(("shift-f10", Box::new(crate::graph::GraphRowMenu), graph));
+        bindings.push(("menu", Box::new(crate::graph::GraphRowMenu), graph));
+    }
     // Champ du message, frère de la liste : ses touches n'y vont pas (comme `SidebarEdit`).
     for keys in [
         "space",
@@ -1399,6 +1427,68 @@ mod tests {
             "source_control::OpenEntryMenu",
             Some("SourceControlList"),
         ),
+        // Graphe (J5c) : ⌘⇧H sous macOS seulement ; déplacements de J5a dans sa liste.
+        ("cmd-shift-h", "", "", "nyris::OpenGitGraph", None),
+        (
+            "down",
+            "down",
+            "down",
+            "source_control::SelectNext",
+            Some("Graph"),
+        ),
+        (
+            "up",
+            "up",
+            "up",
+            "source_control::SelectPrev",
+            Some("Graph"),
+        ),
+        (
+            "pagedown",
+            "pagedown",
+            "pagedown",
+            "source_control::SelectPageDown",
+            Some("Graph"),
+        ),
+        (
+            "pageup",
+            "pageup",
+            "pageup",
+            "source_control::SelectPageUp",
+            Some("Graph"),
+        ),
+        (
+            "home",
+            "home",
+            "home",
+            "source_control::SelectFirst",
+            Some("Graph"),
+        ),
+        (
+            "end",
+            "end",
+            "end",
+            "source_control::SelectLast",
+            Some("Graph"),
+        ),
+        // Rechercher dans le graphe (exception Ctrl+lettre de la spec §5.19 : aucun terminal dans `Graph`).
+        (
+            "cmd-f",
+            "ctrl-f",
+            "ctrl-f",
+            "graph::GraphFind",
+            Some("Graph"),
+        ),
+        // Annuler la dernière action du graphe (même exception) ; menu de la ligne choisie (J5c T8).
+        ("cmd-z", "ctrl-z", "ctrl-z", "nyris::GitUndo", Some("Graph")),
+        (
+            "shift-f10",
+            "shift-f10",
+            "shift-f10",
+            "graph::GraphRowMenu",
+            Some("Graph"),
+        ),
+        ("menu", "menu", "menu", "graph::GraphRowMenu", Some("Graph")),
         // Champ du message (contexte `CommitMessage`, frère de la liste) : ses touches n'y vont pas.
         (
             "space",
@@ -1487,8 +1577,8 @@ mod tests {
     }
 
     /// Liaisons de J5 (commandes « Git », actions `source_control::`) : hors macOS, jamais de
-    /// Ctrl+lettre nu en global ni dans `Terminal` ; `ctrl-z` seulement dans `SourceControl` (spec
-    /// J5 §5.19, exception Ctrl+lettre).
+    /// Ctrl+lettre nu en global ni dans `Terminal` ; `ctrl-z` seulement dans `SourceControl` et `Graph`
+    /// (spec J5 §5.19, exception Ctrl+lettre : aucun terminal n'y vit).
     #[test]
     fn no_j5_ctrl_letter_global_or_terminal() {
         let git: Vec<&str> = crate::commands::commands()
@@ -1499,7 +1589,10 @@ mod tests {
         for os in [Os::Linux, Os::Windows] {
             for (keys, action, context) in default_bindings(os) {
                 let name = action.name();
-                if !(git.contains(&name) || name.starts_with("source_control::")) {
+                if !(git.contains(&name)
+                    || name.starts_with("source_control::")
+                    || name.starts_with("graph::"))
+                {
                     continue;
                 }
                 let stroke = Keystroke::parse(keys).unwrap();
@@ -1515,7 +1608,10 @@ mod tests {
                     );
                 }
                 if keys == "ctrl-z" {
-                    assert_eq!(context, Some("SourceControl"), "{os:?} : {name}");
+                    assert!(
+                        matches!(context, Some("SourceControl" | "Graph")),
+                        "{os:?} : {name} en {context:?}"
+                    );
                 }
             }
         }

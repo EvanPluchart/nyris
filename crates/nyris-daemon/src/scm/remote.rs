@@ -120,40 +120,48 @@ pub(crate) async fn remote_op(
         if let Err(e) = &outcome {
             tracing::warn!(op = %op.op_id, code = %e.code, "{kind} : {}", e.message);
         }
-        op.done(outcome.map(|()| v1::OperationResult {
+        op.done(outcome.map(|journaled| v1::OperationResult {
             project_id,
             workspace_id: ws_id,
+            journaled: Some(journaled),
             ..Default::default()
         }));
     });
     Ok(v1::response::Result::OperationStarted(started))
 }
 
-/// Corps de `req` dans l'opération `op` (aussi après un commit, `GitThen`) ; `first` : geste d'avant.
+/// Corps de `req` dans l'opération `op` (aussi après un commit, `GitThen`) ; `first` : geste d'avant. Vrai si
+/// un tirer a écrit une ligne au journal (`OperationResult.journaled`).
 pub(crate) async fn ran(
     ctx: &OpCtx,
     op: &OpHandle,
     req: &v1::GitRemoteOp,
     first: Gesture,
-) -> Result<(), v1::Error> {
+) -> Result<bool, v1::Error> {
     use v1::GitRemoteKind as K;
     let ws_id = req.workspace_id.as_str();
     let done = match req.kind() {
-        K::Fetch => fetch(op, &first, &req.remote).await,
-        K::Pull => pull(ctx, op, ws_id, &first, req, false).await.map(drop),
-        K::FastForward => pull(ctx, op, ws_id, &first, req, true).await.map(drop),
-        K::Push | K::Publish => push(ctx, op, ws_id, &first, req).await,
+        K::Fetch => fetch(op, &first, &req.remote).await.map(|()| false),
+        K::Pull => pull(ctx, op, ws_id, &first, req, false)
+            .await
+            .map(|(_, j)| j),
+        K::FastForward => pull(ctx, op, ws_id, &first, req, true)
+            .await
+            .map(|(_, j)| j),
+        K::Push | K::Publish => push(ctx, op, ws_id, &first, req).await.map(|()| false),
         K::Sync => {
             // Avant de tirer : un amont d'un autre nom refuserait l'envoi après un tirer fait.
             let t = target(&first.path, &first.writes(), &req.remote).await?;
             same_name(&t, branch_of(&t)?)?;
-            let g = pull(ctx, op, ws_id, &first, req, false).await?;
+            let (g, journaled) = pull(ctx, op, ws_id, &first, req, false).await?;
             let push_req = v1::GitRemoteOp {
                 kind: K::Push.into(),
                 force: false,
                 ..req.clone()
             };
-            push(ctx, op, ws_id, &g, &push_req).await
+            push(ctx, op, ws_id, &g, &push_req)
+                .await
+                .map(|()| journaled)
         }
         K::Unspecified => Err(err("invalid_argument", "unknown remote operation")),
     };
@@ -422,7 +430,8 @@ async fn fetch(op: &OpHandle, g: &Gesture, wanted: &str) -> Result<(), v1::Error
 }
 
 /// `pull` (`ff_only` : `--ff-only --no-rebase`) sous le `write_lock`, journalisé (`OP_PULL`) s'il a bougé
-/// HEAD. Refusé avant tout réseau si une inclusion de configuration est dans un arbre (`includes_in_tree`).
+/// HEAD (rendu avec le geste relu). Refusé avant tout réseau si une inclusion de configuration est dans un
+/// arbre (`includes_in_tree`).
 /// `--rebase` ou `--no-rebase` toujours explicite (`rebase_flag`) : divergent sans réglage, une fusion.
 /// Un tirer apporte des fichiers suivis (crochets, inclusions de configuration) jamais approuvés, donc :
 /// - toujours `--no-autostash`, `rebase.autoStash` et `merge.autoStash` à `false` (`req.autostash` ignoré) :
@@ -442,7 +451,7 @@ async fn pull(
     first: &Gesture,
     req: &v1::GitRemoteOp,
     ff_only: bool,
-) -> Result<Gesture, v1::Error> {
+) -> Result<(Gesture, bool), v1::Error> {
     // Seul le `write_lock` de l'espace, même pour un worktree lié qui écrit dans le dossier commun
     // (`refs/remotes/*`, la branche tirée) : limite admise, le verrou commun tenu pendant le réseau
     // bloquerait toute annulation des autres worktrees. Les verrous de référence de git gardent chaque
@@ -492,12 +501,15 @@ async fn pull(
     drop(lock);
     pulled.map_err(mapped)?;
     let row = row?;
-    if row.is_some() {
-        // Verrou rendu : la barrière d'abord (comme `commit`).
-        let _gate = ctx.writes.enter().await?;
-        journal::push(ctx, row).await?;
-    }
-    Ok(g)
+    let journaled = match row {
+        Some(_) => {
+            // Verrou rendu : la barrière d'abord (comme `commit`).
+            let _gate = ctx.writes.enter().await?;
+            journal::push(ctx, row).await?
+        }
+        None => false,
+    };
+    Ok((g, journaled))
 }
 
 /// Neutralisation d'un git qui met HEAD ou l'arbre sur un contenu qui peut venir d'un distant (tirer,

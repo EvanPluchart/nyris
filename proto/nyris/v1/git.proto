@@ -1,9 +1,11 @@
 syntax = "proto3";
 package nyris.v1;
 
+import "nyris/v1/worktree.proto";
+
 // Contrôle de source d'un espace (capacité `git.v1`) : statut, indexation, validation, opérations
-// distantes et de références, annulation. Fichier feuille, sans import : `daemon.proto` et
-// `project.proto` l'importent tous deux. Chaînes vides : absent.
+// distantes et de références, annulation. N'importe que `worktree.proto`, qui n'importe rien :
+// `daemon.proto` et `project.proto` l'importent tous deux sans cycle. Chaînes vides : absent.
 // Codes d'erreur : `transport_not_allowed` (URL refusée par Nyris avant git) et `protocol_blocked`
 // (transport refusé par git, `GIT_ALLOW_PROTOCOL`) sont deux couches distinctes ; un espace de genre
 // dossier rend `not_a_git_repository` ; `unsupported` : pas encore servi par ce démon.
@@ -43,6 +45,9 @@ message GitStage {
   bool unstage = 4;
   ConflictSide take = 5;
 }
+// Réponse `Ok` : une ligne a été écrite au journal d'annulation (le toast « Annuler » la vise), sauf avec
+// `allow_permanent` (suppression définitive possible, peut-être rien au journal). Rien à abandonner :
+// `nothing_to_discard`. Garder un côté d'un conflit (`GitStage.take`) écrit toujours une ligne.
 message GitDiscard {
   string workspace_id = 1;
   repeated string paths = 2;
@@ -104,11 +109,16 @@ enum GitRefKind {
   GIT_REF_KIND_CONTINUE = 19;
   GIT_REF_KIND_ABORT = 20;
   GIT_REF_KIND_SKIP = 21;
+  // J5c : `git commit-graph write --reachable --changed-paths` (« Accélérer le graphe »), lancé par
+  // l'utilisateur seulement : opération `git-commit-graph`, sans approbation (aucun crochet ni filtre ne
+  // tourne), non journalisée ; `GitChanged{graph}` à la fin. Les autres champs sont ignorés.
+  GIT_REF_KIND_COMMIT_GRAPH_WRITE = 22;
 }
 // `target` d'une restauration (`GIT_REF_KIND_STASH_POP`) : sha du stash attendu (celui que rend le
 // remisage, `OperationResult.stash`) ; le démon retire cette entrée-là, à n'importe quel rang, ou refuse
 // (`stash_not_found`) sans rien toucher. `refs/stash` est partagé par les worktrees : `stash@{0}` peut
-// être celui d'un autre.
+// être celui d'un autre. Appliquer (`STASH_APPLY`) lit aussi `target` ; supprimer (`STASH_DROP`) aussi,
+// refusé (`invalid_argument`) si ce stash n'est plus en tête.
 message GitRefOp {
   string workspace_id = 1;
   GitRefKind kind = 2;
@@ -200,4 +210,161 @@ message GitChanged {
   string workspace_id = 1;
   string checkout_id = 2;
   repeated string kinds = 3;
+}
+
+// J5c : graphe des commits (capacité `git.v1`, chaînes vides = absent). `GraphInfo.error` importe
+// `worktree.proto` (`Error`, fichier feuille). `GitChanged.kinds` gagne `graph` : graphes de l'emplacement
+// `checkout_id` republiés, `workspace_id` vide. Un flux `git log` par
+// emplacement et par filtre, partagé par les onglets de tous ses espaces, servi par pages, libéré 5 min
+// après le dernier accès (`not_found` « graph expired » : rouvrir). Les requêtes portent `workspace_id`,
+// jamais `checkout_id`.
+
+// Portée du graphe. Défaut : branches locales, amont de chaque branche extraite, `base_ref` et HEAD de
+// chaque espace. `branches` (noms complets `refs/…`) non vide : ces seules références à la place du défaut.
+message GraphFilter {
+  bool remotes = 1;
+  bool tags = 2;
+  bool first_parent = 3;
+  bool date_order = 4;
+  repeated string branches = 5;
+  repeated string authors = 6;
+}
+message GitGraphOpen {
+  string workspace_id = 1;
+  GraphFilter filter = 2;
+}
+// `count` borné à 1 000.
+message GitGraphRows {
+  string graph_id = 1;
+  uint32 from = 2;
+  uint32 count = 3;
+}
+enum GraphSearchKind {
+  GRAPH_SEARCH_KIND_TEXT = 0;
+  GRAPH_SEARCH_KIND_SHA = 1;
+  GRAPH_SEARCH_KIND_AUTHORS = 2;
+  GRAPH_SEARCH_KIND_CODE = 3;
+}
+message GitGraphSearch {
+  string graph_id = 1;
+  string query = 2;
+  GraphSearchKind kind = 3;
+}
+message GitCommitGet {
+  string workspace_id = 1;
+  string sha = 2;
+}
+// `ours`, `theirs` : sha hexadécimal ou nom complet `refs/…`. Objets écrits en quarantaine, jamais dans le
+// dépôt. Non approuvé avec un pilote de fusion ou un filtre local : `merge_preview_unavailable`.
+message GitMergePreview {
+  string workspace_id = 1;
+  string ours = 2;
+  string theirs = 3;
+}
+enum GraphRefKind {
+  GRAPH_REF_KIND_LOCAL = 0;
+  GRAPH_REF_KIND_REMOTE = 1;
+  GRAPH_REF_KIND_TAG = 2;
+  // HEAD détachée.
+  GRAPH_REF_KIND_HEAD = 3;
+  GRAPH_REF_KIND_STASH = 4;
+  GRAPH_REF_KIND_WORKSPACE = 5;
+}
+// Une référence de la table d'un graphe : ajout seulement au sein d'une génération, aucun indice ne change.
+message GraphRef {
+  string name = 1;
+  GraphRefKind kind = 2;
+  string label = 3;
+  // `WORKSPACE`, et `LOCAL` extraite dans cet espace.
+  string workspace_id = 4;
+  // Indice + 1 dans la table, 0 = aucun.
+  uint32 upstream = 5;
+}
+// `ready` : lignes prêtes ; `complete` : flux fini (`error` posé s'il a échoué) ; `slow` : plus de 2 000
+// pointes distantes et tags cochés ; `lanes` : largeur du graphe ; `flat` : lignes sans couloirs (plus de
+// 512 couloirs ouverts, ou filtre d'auteurs) ; `truncated` : flux arrêté au budget mémoire du démon, les
+// lignes suivantes ne sont pas lues (`complete` posé), ou table des références pleine (4 Mio encodés), les
+// références suivantes manquent ; `skipped` : commits illisibles (sha ou parents)
+// sautés par le flux, historique incomplet.
+message GraphInfo {
+  string graph_id = 1;
+  uint64 generation = 2;
+  string object_format = 3;
+  repeated GraphRef refs = 4;
+  uint32 ready = 5;
+  bool complete = 6;
+  uint32 remote_refs = 7;
+  uint32 tags = 8;
+  bool commit_graph = 9;
+  bool slow = 10;
+  bool flat = 11;
+  uint32 lanes = 12;
+  Error error = 13;
+  bool truncated = 14;
+  uint32 skipped = 15;
+}
+message GraphRow {
+  bytes sha = 1;
+  // Indice de ligne ; `u32::MAX` : hors du graphe ou pas encore lu.
+  repeated uint32 parents = 2;
+  string subject = 3;
+  string author = 4;
+  int64 time = 5;
+  // Indices dans la table des références.
+  repeated uint32 refs = 6;
+  uint32 lane = 7;
+  uint32 color = 8;
+  // `nyris_protocol::graph::encode_segments`.
+  bytes segments = 9;
+}
+message GraphRows {
+  string graph_id = 1;
+  uint64 generation = 2;
+  uint32 from = 3;
+  repeated GraphRow rows = 4;
+  uint32 ready = 5;
+  bool complete = 6;
+  // Taille de la table quand la page a été servie : au-delà de la table connue, rouvrir (`GitGraphOpen`).
+  uint32 refs_len = 7;
+  // Voir `GraphInfo.truncated`. Une page s'arrête aussi avant 4 Mio encodés (une ligne au moins).
+  bool truncated = 8;
+}
+message GraphMatches {
+  string graph_id = 1;
+  uint64 generation = 2;
+  repeated uint32 rows = 3;
+  repeated string authors = 4;
+  bool truncated = 5;
+}
+message CommitDetailFile {
+  string path = 1;
+  string old_path = 2;
+  string status = 3;
+  uint32 added = 4;
+  uint32 deleted = 5;
+  bool binary = 6;
+}
+message CommitDetail {
+  string sha = 1;
+  repeated string parents = 2;
+  string author_name = 3;
+  string author_email = 4;
+  int64 author_time = 5;
+  string committer_name = 6;
+  string committer_email = 7;
+  int64 committer_time = 8;
+  string message = 9;
+  // Lettre de `%G?` ; vide : non vérifiée (emplacement non approuvé, la vérification suivrait sa
+  // configuration).
+  string signature = 10;
+  repeated CommitDetailFile files = 11;
+  bool files_truncated = 12;
+  // Plus de 512 parents : les 512 premiers seulement.
+  bool parents_truncated = 13;
+}
+message MergePreview {
+  bool clean = 1;
+  repeated string conflicted = 2;
+  // Plus de 5000 chemins en conflit : les 5000 premiers seulement.
+  bool truncated = 3;
 }

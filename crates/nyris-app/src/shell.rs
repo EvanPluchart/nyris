@@ -19,6 +19,11 @@ use nyris_runtime::layout::{self, Axis};
 use nyris_ui::zoom::scaled;
 
 use crate::commands::{
+    AccelerateGitGraph, GitAbort, GitAmend, GitCommit, GitCommitAndPush, GitContinue, GitFetch,
+    GitForcePush, GitPublish, GitPull, GitPush, GitSkip, GitStash, GitStashPop, GitSync, GitUndo,
+    OpenGitGraph, ShowSourceControl, ToggleRightSidebar,
+};
+use crate::commands::{
     AddProject, ChooseTabColor, ClearPaneTitle, ClearTabTitle, CloneRepository, CloseOtherTabs,
     ClosePane, CloseTab, CloseTabsToRight, CopyTerminalContext, CopyWorkspaceBranch,
     CopyWorkspacePath, CreateRepository, DeleteWorkspace, EqualizePanes, FocusNextPane,
@@ -36,11 +41,6 @@ use crate::commands::{
     TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
     ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
     ToggleZoomPane,
-};
-use crate::commands::{
-    GitAbort, GitAmend, GitCommit, GitCommitAndPush, GitContinue, GitFetch, GitForcePush,
-    GitPublish, GitPull, GitPush, GitSkip, GitStash, GitStashPop, GitSync, GitUndo,
-    ShowSourceControl, ToggleRightSidebar,
 };
 use crate::daemon_link::{Link, LinkEvent};
 use crate::daemon_state::DaemonState;
@@ -1737,6 +1737,10 @@ impl Render for Shell {
                 if let Some(bar) = s.right_shown(cx).cloned() {
                     bar.update(cx, |b, cx| b.show(right_bar::Panel::Changes, w, cx));
                 }
+            }))
+            .on_action(cx.listener(|s, _: &OpenGitGraph, w, cx| crate::graph::open_graph(s, w, cx)))
+            .on_action(cx.listener(|s, _: &AccelerateGitGraph, _, cx| {
+                crate::graph::toolbar::accelerate(&s.current_space(cx), cx)
             }))
             .map(|root| git_actions(root, cx))
             .on_action(cx.listener(|shell, _: &FocusPrevRegion, window, cx| {

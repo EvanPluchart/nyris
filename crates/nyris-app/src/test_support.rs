@@ -33,7 +33,7 @@ mod test_git;
 #[cfg(unix)]
 pub(crate) use crate::tab_area::harness::{Harness, block, frame, init, open_shell, wait};
 #[cfg(unix)]
-pub(crate) use test_git::sh_git;
+pub(crate) use test_git::{fast_import, sh_git};
 
 #[cfg(unix)]
 const WAIT: Duration = Duration::from_secs(10);

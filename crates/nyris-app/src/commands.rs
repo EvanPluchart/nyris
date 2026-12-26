@@ -148,7 +148,9 @@ actions!(
         GitUndo,
         GitContinue,
         GitAbort,
-        GitSkip
+        GitSkip,
+        OpenGitGraph,
+        AccelerateGitGraph
     ]
 );
 
@@ -852,6 +854,16 @@ fn git_commands() -> Vec<CommandInfo> {
             &["git", "changements", "index", "panneau", "scm"],
         ),
         command(
+            Box::new(OpenGitGraph),
+            "Ouvrir le graphe",
+            &["git", "graphe", "historique", "commits", "log"],
+        ),
+        command(
+            Box::new(AccelerateGitGraph),
+            "Accélérer le graphe",
+            &["git", "graphe", "commit-graph", "lent", "historique"],
+        ),
+        command(
             Box::new(GitFetch),
             "Récupérer",
             &["git", "fetch", "distant"],
@@ -1055,7 +1067,8 @@ pub fn sidebar_commands() -> Vec<CommandInfo> {
     ]
 }
 
-/// Clavier de la liste des modifications (`source_control::`, contexte `SourceControlList`) :
+/// Clavier de la liste des modifications (`source_control::`, contexte `SourceControlList`) et du
+/// graphe (`graph::GraphFind`, contexte `Graph`) :
 /// rangé dans l'éditeur des raccourcis, jamais dans la palette.
 pub fn source_control_commands() -> Vec<CommandInfo> {
     use crate::source_control::list::{
@@ -1086,6 +1099,10 @@ pub fn source_control_commands() -> Vec<CommandInfo> {
         command(Box::new(SelectLast), "Dernière ligne"),
         command(Box::new(SelectPageUp), "Page précédente"),
         command(Box::new(SelectPageDown), "Page suivante"),
+        command(
+            Box::new(crate::graph::toolbar::GraphFind),
+            "Rechercher dans le graphe",
+        ),
     ]
 }
 
@@ -1186,9 +1203,9 @@ mod tests {
         assert!(list.iter().all(|c| c.category != "Fenêtre"));
         // J5a : barre de droite, Modifications, récupérer, tirer, pousser, forcer, synchroniser,
         // publier, valider, valider et pousser, modifier, remiser, restaurer, annuler, continuer,
-        // abandonner, passer.
+        // abandonner, passer ; J5c : ouvrir le graphe, accélérer le graphe.
         let git = list.iter().filter(|c| c.category == "Git").count();
-        assert_eq!(git, 17);
+        assert_eq!(git, 19);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

@@ -130,7 +130,11 @@ fn refusal_text(e: &ClientError) -> String {
     let ClientError::Daemon(e) = e else {
         return e.to_string();
     };
-    let message = &e.message;
+    // Sortie de git, noms et chemins du dépôt : chaque ligne sans caractère caché, sauts de ligne gardés.
+    let message = &(e.message.split('\n'))
+        .map(crate::terminal::hyperlink::display)
+        .collect::<Vec<_>>()
+        .join("\n");
     match e.code.as_str() {
         "not_found" => "Dossier introuvable".into(),
         "not_a_git_repository" => "Ce dossier n'est pas un dépôt git".into(),
@@ -200,6 +204,7 @@ fn refusal_text(e: &ClientError) -> String {
         }
         // J5a : annuler.
         "nothing_to_undo" => "Rien à annuler".into(),
+        "nothing_to_discard" => "Rien à abandonner : ces fichiers sont déjà propres".into(),
         "undo_stale" if message.contains("pruned") => {
             "Instantané effacé par git gc : cette annulation n'est plus possible".into()
         }
@@ -230,6 +235,13 @@ fn refusal_text(e: &ClientError) -> String {
         }
         "use_terminal" => "Opération commencée hors de Nyris avec des commandes à exécuter : continuez depuis un terminal".into(),
         "remote_only_branch" => "Cette branche n'existe que sur le distant".into(),
+        // J5c : « Preview unavailable: timed out » ou « …: local configuration not approved ».
+        "merge_preview_unavailable" if message.ends_with("timed out") => {
+            "Aperçu indisponible".into()
+        }
+        "merge_preview_unavailable" => {
+            "Aperçu indisponible : configuration locale non approuvée".into()
+        }
         "upstream_name_differs" => {
             "La branche suivie porte un autre nom ; publiez sous le même nom".into()
         }
@@ -450,6 +462,16 @@ mod tests {
         }
         let git = refused("git_failed", "bad https://u:pw@h");
         assert_eq!(error_text(&git), "git a échoué : bad https://***@h");
+        // Sortie de git (noms de références, chemins du dépôt) : caractères cachés échappés ligne à ligne.
+        let hostile = refused("git_failed", "fatal: 'a\u{202e}b'\nhint: x\u{200b}");
+        assert_eq!(
+            error_text(&hostile),
+            "git a échoué : fatal: 'a\\u{202e}b'\nhint: x\\u{200b}"
+        );
+        for code in ["dubious_ownership", "archive_hook_failed", "mystery"] {
+            let text = error_text(&refused(code, "x\u{202e}y"));
+            assert!(text.contains("x\\u{202e}y"), "{code} : {text:?}");
+        }
         assert_eq!(warning_text("bad https://u:pw@h"), "bad https://***@h");
     }
 

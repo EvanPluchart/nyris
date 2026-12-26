@@ -16,6 +16,9 @@ use nyris_runtime::{Paths, token};
 #[path = "../../src/projects/test_git.rs"]
 pub mod test_git;
 
+/// Dépôts synthétiques des bancs du graphe (150 000 commits).
+pub mod synthetic;
+
 /// Dépôt `<dir>/repo` (branche `main`, un commit vide), configuration git isolée dans
 /// `<dir>/gitconfig`.
 pub fn git_repo(dir: &Path) -> PathBuf {

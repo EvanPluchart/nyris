@@ -39,6 +39,9 @@ message OperationResult {
   // Remiser (`GIT_REF_KIND_STASH_PUSH`) : sha du stash créé, vide si rien n'était à remiser ; absent
   // pour toute autre opération.
   optional string stash = 8;
+  // Opération git (`git-*`, J5c) : vrai si elle a écrit une ligne au journal d'annulation (le toast
+  // « Annuler » ne vise qu'elle) ; absent pour toute autre opération et d'un démon plus ancien.
+  optional bool journaled = 9;
 }
 message OperationDone {
   string op_id = 1;

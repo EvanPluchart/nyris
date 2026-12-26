@@ -29,6 +29,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, ThemeStyled as _
 use nyris_protocol::v1;
 use nyris_runtime::layout::{self, Axis};
 use nyris_runtime::tabs::Side;
+use nyris_ui::TAB_TONES;
 
 use crate::commands::{NewTerminal, OpenQuickCommands};
 use crate::space_doc::Scope;
@@ -50,23 +51,9 @@ const MAX_WIDTH: f32 = 220.;
 /// Autour du titre : marges intérieures, pastille ✕, écart.
 const CHROME: f32 = 24. + 20. + 4.;
 
-/// Couleurs d'onglet : nom écrit, nom montré, ton sur la barre sombre, ton sur la barre claire
-/// (3:1 au moins contre son fond, `tab_colors_contrast`).
-pub(crate) const COLORS: [(&str, &str, &str, &str); 9] = [
-    ("blue", "Bleu", "#5b9cf5", "#2563eb"),
-    ("purple", "Violet", "#a78bfa", "#7c3aed"),
-    ("pink", "Rose", "#f472b6", "#be185d"),
-    ("red", "Rouge", "#f87171", "#dc2626"),
-    ("orange", "Orange", "#fb923c", "#c2410c"),
-    ("yellow", "Jaune", "#facc15", "#a16207"),
-    ("green", "Vert", "#4ade80", "#15803d"),
-    ("teal", "Sarcelle", "#2dd4bf", "#0f766e"),
-    ("gray", "Gris", "#9ca3af", "#6b7280"),
-];
-
 /// Ton de la couleur `name` pour le thème courant.
 fn tone(name: &str, cx: &App) -> Option<Hsla> {
-    let (.., dark, light) = COLORS.iter().find(|c| c.0 == name)?;
+    let (.., dark, light) = TAB_TONES.iter().find(|c| c.0 == name)?;
     let hex = if cx.theme().mode.is_dark() {
         dark
     } else {
@@ -178,7 +165,10 @@ impl Item {
             Item::Pin(false) => "Épingler",
             Item::Pin(true) => "Désépingler",
             Item::Color(None) => "Aucune",
-            Item::Color(Some(name)) => COLORS.iter().find(|c| c.0 == *name).map_or(name, |c| c.1),
+            Item::Color(Some(name)) => TAB_TONES
+                .iter()
+                .find(|c| c.0 == *name)
+                .map_or(name, |c| c.1),
             Item::Close => "Fermer",
             Item::CloseOthers => "Fermer les autres",
             Item::CloseRight => "Fermer à droite",
@@ -333,7 +323,7 @@ impl TabArea {
             MenuLevel::Root => {
                 let this = tabs[at];
                 let mut items = vec![Item::Rename, Item::Pin(this.pinned), Item::Color(None)];
-                items.extend(COLORS.iter().map(|c| Item::Color(Some(c.0))));
+                items.extend(TAB_TONES.iter().map(|c| Item::Color(Some(c.0))));
                 items.push(Item::Close);
                 if tabs.iter().any(|t| t.id != tab && !t.pinned) {
                     items.push(Item::CloseOthers);
@@ -1349,7 +1339,7 @@ fn menu_el(area: &TabArea, cx: &mut Context<TabArea>) -> Option<AnyElement> {
         };
         swatches.push(button(i, item, focus, cx).child(swatch));
         // Dernière pastille : la rangée « Couleur » entière.
-        if name == Some(COLORS[COLORS.len() - 1].0) {
+        if name == Some(TAB_TONES[TAB_TONES.len() - 1].0) {
             body = body
                 .child(
                     div()
@@ -1443,14 +1433,21 @@ mod tests {
             let dark = theme["mode"] == "dark";
             let bar = theme["colors"]["tab_bar.background"].as_str().unwrap();
             let bar = parse_hex(bar).unwrap();
-            for (name, _, on_dark, on_light) in COLORS {
+            for (name, _, on_dark, on_light) in TAB_TONES {
                 let tone = parse_hex(if dark { on_dark } else { on_light }).unwrap();
                 let r = ratio(tone, bar);
                 assert!(r >= 3.0, "{name} sur {} : {r:.2}", theme["name"]);
             }
+            // Couloirs du graphe (les 8 premiers tons), sur le fond du graphe.
+            let bg = parse_hex(theme["colors"]["background"].as_str().unwrap()).unwrap();
+            for (name, _, on_dark, on_light) in &TAB_TONES[..8] {
+                let tone = parse_hex(if dark { on_dark } else { on_light }).unwrap();
+                let r = ratio(tone, bg);
+                assert!(r >= 3.0, "couloir {name} sur {} : {r:.2}", theme["name"]);
+            }
         }
         assert_eq!(
-            COLORS.map(|c| c.0),
+            TAB_TONES.map(|c| c.0),
             nyris_runtime::tabs::TAB_COLORS,
             "mêmes noms, même ordre"
         );
@@ -1468,7 +1465,7 @@ mod tests {
             let base = parse_hex(color("background")).unwrap();
             for state in ["tab.active.background", "list.hover.background"] {
                 let bg = blend(parse_hex_alpha(color(state)).unwrap(), base);
-                for (name, _, on_dark, on_light) in COLORS {
+                for (name, _, on_dark, on_light) in TAB_TONES {
                     let tone = parse_hex(if dark { on_dark } else { on_light }).unwrap();
                     let r = ratio(tone, bg);
                     assert!(r >= 3.0, "{name} sur {state} de {} : {r:.2}", theme["name"]);

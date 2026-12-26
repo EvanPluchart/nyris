@@ -71,7 +71,9 @@ pub(crate) async fn commit(
     // Hors de la requête, qui tient la barrière d'écriture.
     tokio::spawn(async move {
         let mut op = op;
-        let mut outcome = committed(&ctx, &op, &req, first).await;
+        let committed = committed(&ctx, &op, &req, first).await;
+        let mut journaled = matches!(committed, Ok(true));
+        let mut outcome = committed.map(drop);
         if outcome.is_ok() {
             op.committed();
         }
@@ -87,7 +89,9 @@ pub(crate) async fn commit(
                 ..Default::default()
             };
             outcome = match super::gesture_guard(&ctx, &ws_id).await {
-                Ok(g) => super::remote::ran(&ctx, &op, &remote, g).await,
+                Ok(g) => super::remote::ran(&ctx, &op, &remote, g)
+                    .await
+                    .map(|j| journaled |= j),
                 Err(e) => Err(e),
             };
         }
@@ -97,6 +101,7 @@ pub(crate) async fn commit(
         op.done(outcome.map(|()| v1::OperationResult {
             project_id,
             workspace_id: ws_id,
+            journaled: Some(journaled),
             ..Default::default()
         }));
     });
@@ -154,12 +159,13 @@ fn subject(message: &str) -> &str {
         .unwrap_or("")
 }
 
+/// Commit sous le verrou de l'espace ; vrai s'il a écrit une ligne au journal.
 async fn committed(
     ctx: &OpCtx,
     op: &OpHandle,
     req: &v1::GitCommit,
     first: super::Gesture,
-) -> Result<(), v1::Error> {
+) -> Result<bool, v1::Error> {
     let ws_id = req.workspace_id.as_str();
     let (g, lock) = super::lock_gesture(ctx, ws_id, &first, Some(op)).await?;
     let (ws, n) = (g.path.clone(), g.writes());
@@ -214,9 +220,9 @@ async fn committed(
     let row = pending.close().await?;
     drop(lock);
     let _gate = ctx.writes.enter().await?;
-    journal::push(ctx, row).await?;
+    let journaled = journal::push(ctx, row).await?;
     ctx.projects.scm.gesture_done(ws_id);
-    Ok(())
+    Ok(journaled)
 }
 
 /// Sujet de `MERGE_MSG` (fin de fusion sans message).

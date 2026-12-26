@@ -257,12 +257,12 @@ impl Pending {
 
     /// `close` puis `push`, verrou et barrière tenus (annuler).
     pub(crate) async fn finish(self, ctx: &OpCtx) -> Result<(), v1::Error> {
-        push(ctx, self.close().await?).await
+        push(ctx, self.close().await?).await.map(drop)
     }
 }
 
-/// Ligne `row` (`Pending::close`) ajoutée au journal, sous la barrière d'écriture.
-pub(crate) async fn push(ctx: &OpCtx, row: Option<UndoRow>) -> Result<(), v1::Error> {
+/// Ligne `row` (`Pending::close`) ajoutée au journal, sous la barrière d'écriture ; vrai si elle l'a été.
+pub(crate) async fn push(ctx: &OpCtx, row: Option<UndoRow>) -> Result<bool, v1::Error> {
     #[cfg(test)]
     {
         let pause = ctx
@@ -277,10 +277,11 @@ pub(crate) async fn push(ctx: &OpCtx, row: Option<UndoRow>) -> Result<(), v1::Er
             resume.notified().await;
         }
     }
-    if let Some(row) = row {
-        ctx.projects.db().undo_push(&row).map_err(db_err)?;
-    }
-    Ok(())
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    ctx.projects.db().undo_push(&row).map_err(db_err)?;
+    Ok(true)
 }
 
 #[cfg(test)]

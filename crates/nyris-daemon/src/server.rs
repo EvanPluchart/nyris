@@ -133,6 +133,8 @@ pub(crate) async fn run_with(
     let host_id = db.host_id();
     // Sorties des git réseau d'un démon précédent.
     crate::projects::git::init_net_dir(&paths.data_dir);
+    // Quarantaines d'aperçus de fusion d'un démon précédent (sous le dossier posé juste avant).
+    crate::scm::graph::preview::clear_orphans();
     if let Err(e) = db.setups_settle_exited() {
         tracing::error!(error = %e, "base : setups finis avant l'arrêt");
     }
@@ -962,6 +964,39 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             Ok(()) => crate::scm::refs::ref_op(&state.op_ctx(), r).await,
             Err(e) => Err(e),
         }),
+        // J5c : lectures, hors de la barrière d'écriture.
+        Some(Method::GitGraphOpen(r)) => {
+            let ctx = state.op_ctx();
+            let opened = match git_ready(&state) {
+                Ok(()) => ctx.projects.scm.graphs.open(&ctx, r).await,
+                Err(e) => Err(e),
+            };
+            opened.map_or_else(Error, response::Result::GraphInfo)
+        }
+        Some(Method::GitGraphRows(r)) => git_ready(&state)
+            .and_then(|()| (state.projects.scm.graphs).rows(&r.graph_id, r.from, r.count))
+            .map_or_else(Error, response::Result::GraphRows),
+        Some(Method::GitGraphSearch(r)) => {
+            let searched = match git_ready(&state) {
+                Ok(()) => (state.projects.scm.graphs).search(&state.projects, r).await,
+                Err(e) => Err(e),
+            };
+            searched.map_or_else(Error, response::Result::GraphMatches)
+        }
+        Some(Method::GitCommitGet(r)) => {
+            let got = match git_ready(&state) {
+                Ok(()) => crate::scm::graph::detail::commit_get(&state.op_ctx(), r).await,
+                Err(e) => Err(e),
+            };
+            got.map_or_else(Error, response::Result::CommitDetail)
+        }
+        Some(Method::GitMergePreview(r)) => {
+            let previewed = match git_ready(&state) {
+                Ok(()) => crate::scm::graph::preview::merge_preview(&state.op_ctx(), r).await,
+                Err(e) => Err(e),
+            };
+            previewed.map_or_else(Error, response::Result::MergePreview)
+        }
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1576,6 +1611,35 @@ mod tests {
                 (response::Result::Error(e), Some(code)) => assert_eq!(e.code, code),
                 (other, _) => panic!("{code:?} attendu : {other:?}"),
             }
+        }
+    }
+
+    /// Méthodes 65 à 69 (J5c) : hors de la barrière d'écriture ; ouvrir pour un espace inconnu est refusé
+    /// (`unknown_workspace`), un graphe inconnu a expiré (`not_found`, chercher aussi), un détail sans sha
+    /// hexadécimal est refusé avant toute lecture (`invalid_argument`), un aperçu sans `ours` ni `theirs`
+    /// aussi.
+    #[tokio::test]
+    async fn graph_requests_routed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let methods = [
+            (
+                Method::GitGraphOpen(Default::default()),
+                "unknown_workspace",
+            ),
+            (Method::GitGraphRows(Default::default()), "not_found"),
+            (Method::GitGraphSearch(Default::default()), "not_found"),
+            (Method::GitCommitGet(Default::default()), "invalid_argument"),
+            (
+                Method::GitMergePreview(Default::default()),
+                "invalid_argument",
+            ),
+        ];
+        for (method, code) in methods {
+            assert!(!mutates(Some(&method)), "{method:?}");
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            assert_eq!(error_code(reply(rx.recv().await.unwrap())), code);
         }
     }
 

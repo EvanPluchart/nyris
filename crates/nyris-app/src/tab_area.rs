@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    AnimationExt as _, AnyElement, App, ClipboardItem, Context, Div, Entity, EventEmitter,
+    AnimationExt as _, AnyElement, AnyView, App, ClipboardItem, Context, Div, Entity, EventEmitter,
     FocusHandle, Focusable as _, IntoElement, MouseButton, MouseUpEvent, ParentElement, Pixels,
     Render, Role, SharedString, Size, SpringAnimation, SpringConfig, Styled, Subscription,
     WeakEntity, Window, div, prelude::*, px,
@@ -28,6 +28,7 @@ use nyris_runtime::client::Connection;
 use nyris_runtime::layout::{self, Axis, Node};
 use nyris_runtime::tabs::{Side, Tab};
 use nyris_ui::split_handle::{MIN_PANE, SplitHandle};
+use serde_json::{Map, Value};
 
 use crate::commands::ToggleZoomPane;
 use crate::gpui_tokio::Tokio;
@@ -45,7 +46,7 @@ use crate::terminal::header::HEADER_HEIGHT;
 use crate::terminal::link::{Link, Started, spawn_link, started};
 use crate::terminal::model::sanitize_title;
 use crate::terminal::view::{TerminalEvent, TerminalView, offline_hint};
-use crate::view_slot::{render_view_slot, view_header};
+use crate::view_slot::{make_view, render_view_slot, view_header};
 
 /// Panneau qui n'a pas le focus (habitude Orca).
 const INACTIVE_OPACITY: f32 = 0.9;
@@ -84,6 +85,10 @@ pub struct TabArea {
     /// Place de chaque vue non terminal montrée : son focus (contexte `ViewSlot`, où ⌘W ferme la
     /// vue), qui rend la feuille active en entrant.
     slots: HashMap<String, (FocusHandle, Subscription)>,
+    /// Vue de chaque feuille non terminal montrée que ce client sait montrer (`make_view`), gardée
+    /// tant que sa feuille est dans un onglet de la portée, même caché : une vue garde son état d'un
+    /// onglet à l'autre.
+    pub(crate) leaf_views: HashMap<String, AnyView>,
     /// Barre d'onglets : menu, renommage, défilement.
     pub(crate) bar: BarState,
     /// Région F6 « Onglets », posée par la coquille ; la barre la suit.
@@ -274,6 +279,7 @@ impl TabArea {
             away: false,
             splits: Splits::default(),
             slots: HashMap::new(),
+            leaf_views: HashMap::new(),
             bar: BarState::new(),
             region: None,
             revealed: None,
@@ -308,6 +314,7 @@ impl TabArea {
         self.subscriptions.clear();
         self.splits.clear();
         self.slots.clear();
+        self.leaf_views.clear();
         self.waiting.clear();
         self.shown.clear();
         cx.notify();
@@ -1488,6 +1495,47 @@ impl TabArea {
             refocus |= !kept && handle.contains_focused(window, cx);
             kept
         });
+        // Vues des feuilles : retirées quand leur feuille n'est plus dans aucun onglet de la portée
+        // (fermée, déplacée vers une autre fenêtre), créées pour celles montrées.
+        let (kept, shown_views): (HashSet<String>, Vec<NewView>) = {
+            let doc = self.doc.read(cx);
+            let kept = doc
+                .tabs_in(&self.scope)
+                .iter()
+                .flat_map(|t| t.tree.leaf_ids())
+                .map(str::to_owned)
+                .collect();
+            let tree = self.tree(cx);
+            let shown = leaves
+                .iter()
+                .filter(|l| !self.leaf_views.contains_key(*l))
+                .filter_map(|l| {
+                    let tree = tree?;
+                    let kind = tree.view_kind(l)?.to_owned();
+                    Some((l.clone(), kind, tree.view_extra(l)?.clone()))
+                })
+                .collect();
+            (kept, shown)
+        };
+        let before = self.leaf_views.len();
+        self.leaf_views.retain(|id, _| kept.contains(id));
+        let mut views_changed = before != self.leaf_views.len();
+        let doc = self.doc.clone();
+        for (id, kind, extra) in shown_views {
+            if let Some(view) = make_view(&kind, &id, &extra, &doc, window, cx) {
+                self.leaf_views.insert(id, view);
+                views_changed = true;
+            }
+        }
+        if views_changed {
+            // L'union `GitWatch` suit les onglets de diff ; `sync` peut tourner dans une mise à jour
+            // de la liaison : différé.
+            cx.defer(|cx| {
+                if let Some(link) = crate::daemon_link::Link::global(cx) {
+                    link.update(cx, |l, cx| l.sync_git_watch(cx));
+                }
+            });
+        }
         for id in leaves.iter().filter(|l| !ids.contains(l)) {
             if !self.slots.contains_key(id) {
                 let handle = cx.focus_handle();
@@ -1870,6 +1918,7 @@ impl Render for TabArea {
                         (
                             &self.views,
                             &self.slots,
+                            &self.leaf_views,
                             offline,
                             hint.as_ref(),
                             Some(&self.drag.pressed),
@@ -1892,6 +1941,7 @@ impl Render for TabArea {
                 (
                     &self.views,
                     &self.slots,
+                    &self.leaf_views,
                     offline,
                     hint.as_ref(),
                     (tree.leaf_ids().len() >= 2).then_some(&self.drag.pressed),
@@ -1927,12 +1977,16 @@ impl Render for TabArea {
     }
 }
 
+/// Feuille de vue montrée sans vue : identifiant, sorte, clés.
+type NewView = (String, String, Map<String, Value>);
+
 /// Vues des terminaux, places des vues non terminal, hors ligne, aperçu de dépôt (feuille, côté,
 /// taille), appui de la zone (deux feuilles au moins : une vue a sa ligne de titre, poignée de son
 /// glisser).
 type Leaves<'a> = (
     &'a HashMap<String, Entity<TerminalView>>,
     &'a HashMap<String, (FocusHandle, Subscription)>,
+    &'a HashMap<String, AnyView>,
     bool,
     Option<&'a (String, Side, Size<Pixels>)>,
     Option<&'a Pressed>,
@@ -1963,7 +2017,7 @@ fn render_node(
     weak: &WeakEntity<TabArea>,
     cx: &mut Context<TabArea>,
 ) -> AnyElement {
-    let (panes, slots, offline, hint, pressed) = views;
+    let (panes, slots, views, offline, hint, pressed) = views;
     let hint_on = |leaf: &str| {
         hint.filter(|h| h.0 == leaf)
             .map(|&(_, side, size)| (side, size))
@@ -1999,7 +2053,14 @@ fn render_node(
             let leaf = v_flex()
                 .size_full()
                 .children(pressed.map(|p| view_header(view, id, p, cx)))
-                .child(render_view_slot(view, id, focus, close, cx));
+                .child(render_view_slot(
+                    view,
+                    id,
+                    views.get(id).cloned(),
+                    focus,
+                    close,
+                    cx,
+                ));
             let leaf = drop_target(leaf, id, hint_on(id), weak, cx);
             fade(leaf, id, *active)
         }
@@ -2045,7 +2106,7 @@ fn render_node(
                         child,
                         child_path,
                         tab,
-                        (panes, slots, offline, hint, pressed),
+                        (panes, slots, views, offline, hint, pressed),
                         splits,
                         weak,
                         cx,

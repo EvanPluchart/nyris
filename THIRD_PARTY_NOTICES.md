@@ -501,6 +501,14 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
     `fish-history-session.ts` (dossier de données de fish, préfixe de session, ménage des orphelins) :
     un historique du shell par espace (fichier de zsh et bash, session de fish), dans
     `crates/nyris-daemon/src/terminals/history.rs` et `crates/nyris-daemon/shell-integration/zsh/.zshrc`.
+- Graphe des commits (J5c), même commit ; idées et règles seulement, code écrit pour Nyris :
+  - `src/shared/git/history/git-history-graph.ts` : disposition en couloirs, une ligne par commit dans l'ordre
+    du flux (enfants avant parents), un couloir par parent attendu, tons tournants, dans
+    `crates/nyris-daemon/src/scm/graph/lanes.rs` (compaction d'un couloir par ligne et passage en liste plate
+    au-delà de 512 couloirs ajoutés par Nyris) ;
+  - `src/shared/git/objects/git-object-quarantine.ts` : `git merge-tree --write-tree` de l'aperçu de fusion
+    écrit ses objets dans un dossier jetable (`GIT_OBJECT_DIRECTORY`), le vrai magasin lu en alternatif
+    (`GIT_ALTERNATE_OBJECT_DIRECTORIES`), dans `crates/nyris-daemon/src/scm/graph/preview.rs`.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)
