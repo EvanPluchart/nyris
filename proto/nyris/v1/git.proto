@@ -276,7 +276,8 @@ message GraphRef {
 // `ready` : lignes prêtes ; `complete` : flux fini (`error` posé s'il a échoué) ; `slow` : plus de 2 000
 // pointes distantes et tags cochés ; `lanes` : largeur du graphe ; `flat` : lignes sans couloirs (plus de
 // 512 couloirs ouverts, ou filtre d'auteurs) ; `truncated` : flux arrêté au budget mémoire du démon, les
-// lignes suivantes ne sont pas lues (`complete` posé).
+// lignes suivantes ne sont pas lues (`complete` posé) ; `skipped` : commits illisibles (sha ou parents)
+// sautés par le flux, historique incomplet.
 message GraphInfo {
   string graph_id = 1;
   uint64 generation = 2;
@@ -292,6 +293,7 @@ message GraphInfo {
   uint32 lanes = 12;
   Error error = 13;
   bool truncated = 14;
+  uint32 skipped = 15;
 }
 message GraphRow {
   bytes sha = 1;

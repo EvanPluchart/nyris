@@ -41,8 +41,8 @@ impl Lanes {
 
     /// La ligne du commit `sha`, dont les `parents` sont déjà réduits par l'appelant (sans doublon).
     pub(crate) fn push(&mut self, sha: u32, parents: &[u32]) -> RowLayout {
-        if self.flat {
-            return flat_row();
+        if self.flat || parents.len() > LANES_MAX {
+            return self.go_flat();
         }
         let waiting: Vec<usize> = (0..self.slots.len())
             .filter(|&i| self.awaits(i, sha))
@@ -94,6 +94,10 @@ impl Lanes {
                         .find(|&i| self.slots[i].is_none())
                         .unwrap_or(self.slots.len());
                     self.set(j, (p, c));
+                    // Plafond vérifié à chaque couloir ouvert : chaque parent parcourt les couloirs.
+                    if self.slots.len() > LANES_MAX {
+                        return self.go_flat();
+                    }
                     (j, c)
                 }
             };
@@ -118,15 +122,20 @@ impl Lanes {
             self.slots.pop();
         }
         if self.slots.len() > LANES_MAX {
-            self.flat = true;
-            self.slots = Vec::new();
-            return flat_row();
+            return self.go_flat();
         }
         RowLayout {
             lane: lane(node),
             color,
             segments,
         }
+    }
+
+    /// Mode plat jusqu'à la fin du flux.
+    fn go_flat(&mut self) -> RowLayout {
+        self.flat = true;
+        self.slots = Vec::new();
+        flat_row()
     }
 
     /// Passé en mode plat (`LANES_MAX`).
@@ -201,6 +210,26 @@ mod tests {
         }
         assert!(l.flat());
         assert!(l.push(5, &[]) == flat_row(), "plat jusqu'au bout");
+    }
+
+    /// Une seule ligne à des dizaines de milliers de parents : plate tout de suite, sans parcourir chaque
+    /// couloir pour chaque parent (quadratique sinon).
+    #[test]
+    fn many_parents_on_one_row_capped() {
+        let mut l = Lanes::new();
+        let parents: Vec<u32> = (1..50_000).collect();
+        let at = std::time::Instant::now();
+        assert!(l.push(0, &parents) == flat_row());
+        assert!(
+            at.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            at.elapsed()
+        );
+        assert!(l.flat());
+        // Juste au-dessus du plafond, déjà ouverts ou non : plate aussi.
+        let mut l = Lanes::new();
+        let parents: Vec<u32> = (1..=LANES_MAX as u32 + 2).collect();
+        assert!(l.push(0, &parents) == flat_row());
     }
 
     use super::*;

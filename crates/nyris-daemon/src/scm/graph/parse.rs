@@ -30,11 +30,15 @@ pub(crate) struct Parsed {
 
 /// Champs d'un commit.
 pub(crate) const FIELDS: usize = 8;
+/// Parents lus d'un commit au plus ; les suivants sont ignorés (au-delà, le graphe est plat de toute
+/// façon, `LANES_MAX`). Les vraies fusions « pieuvre » en ont quelques dizaines.
+pub(crate) const PARENTS_MAX: usize = 512;
 /// Octets gardés d'un nom ou d'un sujet : une ligne doit tenir dans une page.
 const TEXT_MAX: usize = 1024;
 
-/// `FIELDS` champs séparés par NUL ; sha de `2 × hash_len` chiffres hexadécimaux. Un UTF-8 invalide est
-/// remplacé par `\u{FFFD}` ; nom et sujet coupés à `TEXT_MAX` octets.
+/// `FIELDS` champs séparés par NUL ; sha de `2 × hash_len` chiffres hexadécimaux. Erreur seulement si le
+/// sha ou un parent est illisible (ou le nombre de champs faux) : un UTF-8 invalide est remplacé par
+/// `\u{FFFD}`, une date illisible vaut 0 ; nom et sujet coupés à `TEXT_MAX` octets, parents à `PARENTS_MAX`.
 pub(crate) fn parse_record(rec: &[u8], hash_len: usize) -> Result<Parsed, String> {
     let fields: Vec<&[u8]> = rec.split(|&b| b == 0).collect();
     let [sha, parents, author, email, at, ct, decorations, subject] = fields[..] else {
@@ -58,16 +62,18 @@ pub(crate) fn parse_record(rec: &[u8], hash_len: usize) -> Result<Parsed, String
             .map(|i| u8::from_str_radix(&h[i..i + 2], 16).map_err(|e| e.to_string()))
             .collect()
     };
-    let time = |t: &[u8]| -> Result<i64, String> {
+    // Une date illisible ne cache pas le commit : 0.
+    let time = |t: &[u8]| -> i64 {
         std::str::from_utf8(t)
             .ok()
             .and_then(|t| t.parse().ok())
-            .ok_or_else(|| format!("bad time {:?}", text(t)))
+            .unwrap_or(0)
     };
     let parents = match parents {
         [] => Vec::new(),
         p => p
             .split(|&b| b == b' ')
+            .take(PARENTS_MAX)
             .map(hash)
             .collect::<Result<_, _>>()?,
     };
@@ -76,8 +82,8 @@ pub(crate) fn parse_record(rec: &[u8], hash_len: usize) -> Result<Parsed, String
         parents,
         author: short(author),
         email: text(email),
-        at: time(at)?,
-        ct: time(ct)?,
+        at: time(at),
+        ct: time(ct),
         decorations: parse_decorations(&text(decorations)),
         subject: short(subject),
     })
@@ -181,7 +187,18 @@ mod tests {
         .concat();
         assert!(parse_record(&nine, 20).is_err());
         assert!(parse_record(&record(["zz", "", "x", "y", "1", "1", "", "s"]), 20).is_err());
-        assert!(parse_record(&record([A, "", "x", "y", "t", "1", "", "s"]), 20).is_err());
+        assert!(parse_record(&record([A, "zz", "x", "y", "1", "1", "", "s"]), 20).is_err());
+        // Champ secondaire illisible : le commit reste, sa date à 0.
+        let p = parse_record(&record([A, B, "x", "y", "t", "", "", "s"]), 20).unwrap();
+        assert_eq!((p.at, p.ct, p.parents.len()), (0, 0, 1));
+    }
+
+    /// Un commit à 100 000 parents (dépôt forgé) : seuls les `PARENTS_MAX` premiers sont lus.
+    #[test]
+    fn parents_bounded() {
+        let parents = vec![B; 100_000].join(" ");
+        let p = parse_record(&record([A, &parents, "x", "y", "1", "1", "", "s"]), 20).unwrap();
+        assert_eq!(p.parents.len(), PARENTS_MAX);
     }
 
     #[test]

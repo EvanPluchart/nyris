@@ -6,7 +6,7 @@ mod parse;
 mod scope;
 mod store;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -113,6 +113,11 @@ struct Live {
     /// `STORE_MAX`, plus petit en test.
     budget: usize,
     truncated: bool,
+    hash_len: usize,
+    /// Enregistrements illisibles (sha ou parents), sautés : `GraphInfo.skipped`.
+    skipped: u32,
+    /// Octets des clés de `keys` et des noms et libellés de `refs`, tenus à l'ajout.
+    side_bytes: usize,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -131,22 +136,47 @@ impl Live {
             error: None,
             budget: STORE_MAX,
             truncated: false,
+            hash_len,
+            skipped: 0,
+            side_bytes: 0,
+        }
+    }
+
+    /// Mémoire tenue par la génération : lignes, clés des couloirs, table des références.
+    // ponytail: tables de hachage comptées à l'entrée près, sans leur surcoût interne (comme `Store`).
+    fn heap_bytes(&self) -> usize {
+        self.store.heap_bytes()
+            + self.keys.capacity() * size_of::<(Vec<u8>, u32)>()
+            + self.refs.capacity() * size_of::<v1::GraphRef>()
+            + self.side_bytes
+    }
+
+    /// Enregistrement `rec` du flux : lu et ajouté, ou sauté et compté. Faux une fois le budget dépassé.
+    fn take(&mut self, rec: &[u8]) -> bool {
+        match parse_record(rec, self.hash_len) {
+            Ok(p) => self.ingest(&p),
+            Err(why) => {
+                self.skipped += 1;
+                tracing::debug!("unreadable git log record: {why}");
+                true
+            }
         }
     }
 
     /// Commit suivant du flux : couloirs (parents sans doublon, le premier seul sous `--first-parent`, où
     /// `%P` les donne tous), références, ligne. Faux, et rien d'ajouté, une fois le budget dépassé.
     fn ingest(&mut self, p: &Parsed) -> bool {
-        if self.truncated || self.store.heap_bytes() > self.budget {
+        if self.truncated || self.heap_bytes() > self.budget {
             self.truncated = true;
             return false;
         }
         let sha = self.key(&p.sha);
         let take = if self.first_parent { 1 } else { usize::MAX };
         let mut parents: Vec<u32> = Vec::new();
+        let mut seen = HashSet::new();
         for parent in p.parents.iter().take(take) {
             let k = self.key(parent);
-            if !parents.contains(&k) {
+            if seen.insert(k) {
                 parents.push(k);
             }
         }
@@ -157,8 +187,13 @@ impl Live {
     }
 
     fn key(&mut self, sha: &[u8]) -> u32 {
+        if let Some(&k) = self.keys.get(sha) {
+            return k;
+        }
         let next = u32::try_from(self.keys.len()).unwrap_or(u32::MAX);
-        *self.keys.entry(sha.to_vec()).or_insert(next)
+        self.side_bytes += sha.len();
+        self.keys.insert(sha.to_vec(), next);
+        next
     }
 
     /// Indice de `d`, ajoutée à la fin de la table.
@@ -168,6 +203,7 @@ impl Live {
             .iter()
             .find_map(|p| d.name.strip_prefix(p))
             .unwrap_or(&d.name);
+        self.side_bytes += d.name.len() + label.len();
         self.refs.push(v1::GraphRef {
             name: d.name.clone(),
             kind: d.kind.into(),
@@ -231,6 +267,7 @@ impl Graph {
             lanes: u32::from(live.lanes.width()),
             error: live.error.clone(),
             truncated: live.truncated,
+            skipped: live.skipped,
         }
     }
 
@@ -473,8 +510,8 @@ async fn stream_into(
             super::publish_changed(projects, "", &g.checkout_id, "graph");
         }
     };
-    // Champs du commit en cours, séparés par NUL ; un commit illisible est sauté et compté.
-    let (mut record, mut fields, mut skipped) = (Vec::new(), 0, 0u32);
+    // Champs du commit en cours, séparés par NUL ; un commit illisible est sauté et compté (`Live::take`).
+    let (mut record, mut fields) = (Vec::new(), 0);
     let failed = match cmd.stream().await {
         Err(e) => Some(e),
         Ok(mut stream) => loop {
@@ -491,22 +528,13 @@ async fn stream_into(
             if fields < parse::FIELDS {
                 continue;
             }
-            let parsed = parse_record(&record, g.hash_len);
-            record.clear();
-            fields = 0;
-            let parsed = match parsed {
-                Ok(p) => p,
-                Err(why) => {
-                    skipped += 1;
-                    tracing::debug!(graph = %g.id, "unreadable git log record: {why}");
-                    continue;
-                }
-            };
             let (ready, more) = {
                 let mut live = lock(&era.live);
-                let more = live.ingest(&parsed);
+                let more = live.take(&record);
                 (live.store.len(), more)
             };
+            record.clear();
+            fields = 0;
             if !more {
                 tracing::warn!(graph = %g.id, ready, "graph stream stopped at its memory budget");
                 break None;
@@ -520,14 +548,14 @@ async fn stream_into(
             }
         },
     };
-    if fields > 0 {
-        skipped += 1; // commit coupé par la fin du flux
-    }
-    if skipped > 0 {
-        tracing::warn!(graph = %g.id, skipped, "unreadable git log records skipped");
-    }
     let ready = {
         let mut live = lock(&era.live);
+        if fields > 0 {
+            live.skipped += 1; // commit coupé par la fin du flux
+        }
+        if live.skipped > 0 {
+            tracing::warn!(graph = %g.id, skipped = live.skipped, "unreadable git log records skipped");
+        }
         live.complete = true;
         live.error = failed;
         live.store.len()
@@ -853,6 +881,48 @@ mod tests {
         assert_eq!(live.store.len(), len, "plus rien après l'arrêt");
         let page = live.page("g", 1, 0, 1);
         assert!(page.truncated);
+    }
+
+    /// Un enregistrement n'est sauté (et compté) que si son sha ou ses parents sont illisibles : une date
+    /// illisible garde le commit, à 0.
+    #[test]
+    fn take_skips_only_unreadable_shas() {
+        let a = "a".repeat(40);
+        let mut live = Live::new(20, false);
+        let rec = |fields: [&str; 8]| fields.join("\0").into_bytes();
+        assert!(live.take(&rec(["zz", "", "A", "a@x", "1", "1", "", "s"])));
+        assert!(live.take(&rec([&a, "zz", "A", "a@x", "1", "1", "", "s"])));
+        assert!(live.take(b"pas un commit"));
+        assert_eq!((live.skipped, live.store.len()), (3, 0));
+        assert!(live.take(&rec([&a, "", "A", "a@x", "t", "u", "", "s"])));
+        assert_eq!((live.skipped, live.store.len()), (3, 1));
+        assert_eq!(live.page("g", 1, 0, 1).rows[0].time, 0);
+    }
+
+    /// Le budget compte tout `Live` : une table de références aux longs noms l'épuise, même quand les
+    /// lignes elles-mêmes tiennent peu ; les clés des parents pas encore lus comptent aussi.
+    #[test]
+    fn budget_counts_refs_and_keys() {
+        let mut live = Live::new(20, false);
+        live.budget = 64 << 10;
+        let sha = |i: u32| format!("{i:040x}");
+        let long = "r".repeat(4000);
+        let mut kept = 0;
+        for i in 1..=200 {
+            let deco = format!("refs/heads/{long}{i}");
+            let rec = [&sha(i), "", "A", "a@x", "1", "1", &deco, "s"].join("\0");
+            if !live.ingest(&parse_record(rec.as_bytes(), 20).unwrap()) {
+                break;
+            }
+            kept += 1;
+        }
+        assert!(
+            live.truncated,
+            "{kept} lignes, {} octets",
+            live.heap_bytes()
+        );
+        let keys = live.keys.len() * 20;
+        assert!(live.heap_bytes() >= live.store.heap_bytes() + keys);
     }
 
     #[test]

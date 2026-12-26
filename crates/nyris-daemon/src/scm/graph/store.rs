@@ -82,7 +82,8 @@ impl Store {
         let id = *self.author_ids.entry(p.author.clone()).or_insert(next);
         if id == next {
             let author = p.author.clone();
-            self.author_bytes += author.capacity();
+            // Deux copies : la table et la clé de l'index.
+            self.author_bytes += 2 * author.capacity();
             self.authors.push(author);
         }
         self.author.push(id);
@@ -262,6 +263,26 @@ mod tests {
         assert_eq!(store.rows(0, 10, three).len(), 3);
         assert_eq!(store.rows(0, 10, three - 1).len(), 2);
         assert_eq!(store.rows(0, 10, 1).len(), 1, "une ligne au moins");
+    }
+
+    /// Chaque auteur distinct est tenu deux fois (table et index) : les deux comptent au budget.
+    #[test]
+    fn authors_counted_twice() {
+        let mut store = Store::new(20);
+        let mut lanes = Lanes::new();
+        let mut text = 0;
+        for n in 1..=50u8 {
+            let mut p = parsed(n, &[]);
+            p.author = format!("{n}{}", "a".repeat(10_000));
+            text += p.author.len();
+            store.push(&p, lanes.push(u32::from(n), &[]), Vec::new());
+        }
+        assert!(
+            store.heap_bytes() >= 2 * text,
+            "{} < {}",
+            store.heap_bytes(),
+            2 * text
+        );
     }
 
     #[test]
