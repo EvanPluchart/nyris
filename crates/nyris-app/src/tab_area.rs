@@ -408,6 +408,29 @@ impl TabArea {
         }
     }
 
+    /// Commande du diff (palette, menu) : la vue active de la zone, si c'est un diff (ou, pour F7, un
+    /// conflit) ; sinon un avis, jamais un geste muet.
+    pub(crate) fn diff_command(
+        &mut self,
+        command: crate::diff::DiffCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self
+            .tree(cx)
+            .and_then(Node::active_leaf)
+            .and_then(|id| self.leaf_views.get(id))
+            .cloned();
+        if !crate::diff::run_command(view.as_ref(), command, window, cx) {
+            let text = crate::diff::NO_DIFF;
+            crate::source_control::toast(
+                gpui_kit::component::notification::Notification::warning(text),
+                text,
+                cx,
+            );
+        }
+    }
+
     pub fn connection(&self, cx: &App) -> Option<Arc<Connection>> {
         self.doc.read(cx).conn.clone()
     }

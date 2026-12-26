@@ -23,9 +23,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, ClipboardItem, Context, Entity, Focusable as _, IntoElement,
+    Action, App, AppContext as _, ClipboardItem, Context, Entity, Focusable as _, IntoElement,
     ParentElement, Render, SharedString, Styled, Subscription, Task, Window, div, prelude::*,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{
     Diff, DiffChangeIndicator, DiffEvent, DiffFile, DiffGutterMarker, DiffInlineUnit,
@@ -33,6 +34,7 @@ use gpui_kit::component::diff::{
 };
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::live_region::LiveRegion;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use nyris_protocol::v1;
@@ -50,7 +52,8 @@ use crate::space_doc::SpaceDoc;
 use crate::terminal::hyperlink::display;
 use load::{Load, Loader};
 use model::{DiffSpec, merge_spec, spec_from_extra};
-use notes::{DiffAddNote, Notes};
+pub(crate) use notes::DiffAddNote;
+use notes::Notes;
 
 gpui::actions!(
     diff,
@@ -58,6 +61,9 @@ gpui::actions!(
         DiffNextHunk,
         DiffPrevHunk,
         DiffFind,
+        DiffToggleWrap,
+        DiffToggleSplit,
+        DiffIgnoreWhitespace,
         OpenWorkspaceChanges,
         OpenBranchChanges,
         OpenStagedChanges,
@@ -157,6 +163,8 @@ pub(crate) struct DiffTab {
     pub(crate) images: Option<Entity<image::ImageDiff>>,
     /// Texte montré à la place du diff (chargement, refus, cas sans diff) ; jamais un écran vide.
     note: Option<String>,
+    /// Le refus est « fichier en conflit » : la note s'accompagne de « Ouvrir la vue de conflit ».
+    conflicted: bool,
     /// Bloc choisi (marqueur « ± », clic sur une ligne) ; `None` : celui de la première ligne visible.
     current: Option<usize>,
     /// Caractères cachés du patch montré (Trojan Source), échappés dans le texte rendu.
@@ -330,6 +338,7 @@ impl DiffTab {
             note: spec
                 .is_none()
                 .then(|| "Diff illisible : feuille incomplète".into()),
+            conflicted: false,
             spec: spec.unwrap_or_else(|| DiffSpec::file("", K::DiffSourceUnstaged, "")),
             whole_file: false,
             patch: None,
@@ -421,6 +430,8 @@ impl DiffTab {
 
     fn loaded(&mut self, got: Result<v1::DiffPatch, ClientError>, cx: &mut Context<Self>) {
         self.reading = false;
+        self.conflicted = matches!(&got, Err(ClientError::Daemon(d))
+            if d.code == "conflicts" && d.message == CONFLICT_REFUSAL);
         self.current = None;
         self.images = None;
         self.hidden = 0;
@@ -547,6 +558,19 @@ impl DiffTab {
         if let Some(images) = &self.images {
             images.update(cx, |i, cx| i.set_split(split, cx));
         }
+    }
+
+    fn toggle_wrap(&mut self, cx: &mut Context<Self>) {
+        self.set(false, cx, |s| s.wrap = !s.wrap);
+    }
+
+    fn toggle_split(&mut self, cx: &mut Context<Self>) {
+        self.set_split(!self.spec.split, cx);
+    }
+
+    /// « Ignorer les espaces » : relu en `-w` (`set` avec relecture).
+    fn toggle_ignore_ws(&mut self, cx: &mut Context<Self>) {
+        self.set(true, cx, |s| s.ignore_ws = !s.ignore_ws);
     }
 
     fn toggle_collapse(&mut self, cx: &mut Context<Self>) {
@@ -794,12 +818,11 @@ impl DiffTab {
             )
             .child(
                 toggle(self, "wrap", "Retour à la ligne", s.wrap)
-                    .on_click(cx.listener(|t, _, _, cx| t.set(false, cx, |s| s.wrap = !s.wrap))),
+                    .on_click(cx.listener(|t, _, _, cx| t.toggle_wrap(cx))),
             )
             .child(
-                toggle(self, "ws", "Ignorer les espaces", s.ignore_ws).on_click(
-                    cx.listener(|t, _, _, cx| t.set(true, cx, |s| s.ignore_ws = !s.ignore_ws)),
-                ),
+                toggle(self, "ws", "Ignorer les espaces", s.ignore_ws)
+                    .on_click(cx.listener(|t, _, _, cx| t.toggle_ignore_ws(cx))),
             )
             .child(
                 toggle(self, "whole", "Afficher tout le fichier", self.whole_file)
@@ -825,7 +848,90 @@ impl DiffTab {
                         }
                     }))
             }))
+            .child(div().flex_1())
+            .child(self.more_menu(cx))
             .into_any_element()
+    }
+
+    /// Le bouton ⋯ : ses entrées sont relues à l'ouverture (`more_entries`), le raccourci vient du
+    /// keymap par l'action, donc suit un raccourci réassigné et manque s'il n'y en a pas.
+    fn more_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (this, focus) = (cx.entity().downgrade(), self.focus.clone());
+        let selector = self.selector("more");
+        Button::new(SharedString::from(selector.clone()))
+            .icon(IconName::Ellipsis)
+            .accessibility_label("Plus d'actions du diff")
+            .xsmall()
+            .ghost()
+            .debug_selector(move || selector.clone())
+            .dropdown_menu(move |menu, _, cx| {
+                let Some(tab) = this.upgrade() else {
+                    return menu;
+                };
+                let entries = tab.read(cx).more_entries();
+                entries
+                    .into_iter()
+                    .fold(menu.action_context(focus.clone()), |menu, e| {
+                        let item = PopupMenuItem::new(e.label)
+                            .checked(e.checked)
+                            .disabled(e.disabled);
+                        let tab = this.clone();
+                        menu.item(match e.what.action() {
+                            Some(action) => item.action(action),
+                            None => item.on_click(move |_, _, cx| {
+                                let what = e.what.clone();
+                                tab.update(cx, |t, cx| t.run_more(&what, cx)).ok();
+                            }),
+                        })
+                    })
+            })
+    }
+
+    /// Les entrées du menu ⋯ : retour à la ligne, côte à côte, ignorer les espaces (leur action porte
+    /// le raccourci), afficher tout le fichier, copier la commande git diff. Cette dernière n'existe que
+    /// si le démon en a donné une (patch trop volumineux) : sinon grisée.
+    pub(crate) fn more_entries(&self) -> Vec<MoreEntry> {
+        let command = match self.patch.as_ref().and_then(|p| p.body.as_ref()) {
+            Some(v1::diff_patch::Body::TooLarge(t)) => t.command.clone(),
+            _ => String::new(),
+        };
+        let entry = |label, what, checked, disabled| MoreEntry {
+            label,
+            what,
+            checked,
+            disabled,
+        };
+        vec![
+            entry("Retour à la ligne", More::Wrap, self.spec.wrap, false),
+            entry("Côte à côte", More::Split, self.spec.split, false),
+            entry(
+                "Ignorer les espaces",
+                More::Whitespace,
+                self.spec.ignore_ws,
+                false,
+            ),
+            entry(
+                "Afficher tout le fichier",
+                More::WholeFile,
+                self.whole_file,
+                false,
+            ),
+            entry(
+                "Copier la commande git diff",
+                More::Copy(command.clone()),
+                false,
+                command.is_empty(),
+            ),
+        ]
+    }
+
+    /// Une entrée du menu ⋯ qui n'est pas une action.
+    fn run_more(&mut self, what: &More, cx: &mut Context<Self>) {
+        match what {
+            More::WholeFile => self.toggle_whole_file(cx),
+            More::Copy(command) => copy_command(command, cx),
+            _ => {}
+        }
     }
 
     /// « Bloc 3 sur 12 » et ses actions.
@@ -1061,6 +1167,8 @@ impl DiffTab {
         };
         let open = self.selector("open-system");
         let copy = self.selector("copy-command");
+        let conflict = self.conflicted.then(|| self.selector("open-conflict"));
+        let (workspace, path) = (self.spec.workspace.clone(), self.spec.path.clone());
         v_flex()
             .debug_selector({
                 let s = self.selector("note");
@@ -1073,6 +1181,13 @@ impl DiffTab {
             .text_sm()
             .text_color(cx.theme().muted_foreground)
             .child(div().child(text))
+            .children(conflict.zip(path).map(|(selector, path)| {
+                Button::new(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .label("Ouvrir la vue de conflit")
+                    .small()
+                    .on_click(move |_, _, cx| crate::conflict::open_conflict(&workspace, &path, cx))
+            }))
             .children(too_large.map(|command| {
                 h_flex()
                     .gap_2()
@@ -1106,6 +1221,87 @@ pub(crate) enum Suffix {
 }
 
 const STALE: &str = "Diff périmé : le dépôt a changé";
+/// Message du démon quand `GitDiffFile` vise un fichier en conflit (`source_control::error_text` le
+/// traduit).
+const CONFLICT_REFUSAL: &str = "open the conflict view";
+/// Une commande du diff (palette, menu) sans diff, dans l'onglet actif.
+pub(crate) const NO_DIFF: &str = "Aucun diff ouvert dans cet onglet";
+
+/// Commande du diff venue de la palette ou d'un menu, focus hors de la vue.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum DiffCommand {
+    Next,
+    Prev,
+    AddNote,
+    Wrap,
+    Split,
+    IgnoreWhitespace,
+}
+
+/// `command` sur `view`, si c'est un diff ; un conflit ne prend que F7 / Maj-F7. Faux : rien fait.
+pub(crate) fn run_command(
+    view: Option<&gpui::AnyView>,
+    command: DiffCommand,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let Some(view) = view else {
+        return false;
+    };
+    if let Ok(tab) = view.clone().downcast::<DiffTab>() {
+        tab.update(cx, |t, cx| match command {
+            DiffCommand::Next => t.step_hunk(true, cx),
+            DiffCommand::Prev => t.step_hunk(false, cx),
+            DiffCommand::AddNote => t.add_note(window, cx),
+            DiffCommand::Wrap => t.toggle_wrap(cx),
+            DiffCommand::Split => t.toggle_split(cx),
+            DiffCommand::IgnoreWhitespace => t.toggle_ignore_ws(cx),
+        });
+        return true;
+    }
+    let Ok(tab) = view.clone().downcast::<crate::conflict::ConflictTab>() else {
+        return false;
+    };
+    match command {
+        DiffCommand::Next | DiffCommand::Prev => {
+            let forward = command == DiffCommand::Next;
+            tab.update(cx, |t, cx| t.step(forward, window, cx));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Ce que fait une entrée du menu ⋯ du diff.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum More {
+    Wrap,
+    Split,
+    Whitespace,
+    WholeFile,
+    /// La commande à copier (vide : le démon n'en a pas donné).
+    Copy(String),
+}
+
+impl More {
+    /// Action de l'entrée, dont le raccourci s'affiche ; `None` : un geste sans commande.
+    pub(crate) fn action(&self) -> Option<Box<dyn Action>> {
+        match self {
+            More::Wrap => Some(Box::new(DiffToggleWrap)),
+            More::Split => Some(Box::new(DiffToggleSplit)),
+            More::Whitespace => Some(Box::new(DiffIgnoreWhitespace)),
+            More::WholeFile | More::Copy(_) => None,
+        }
+    }
+}
+
+/// Entrée du menu ⋯ du diff.
+pub(crate) struct MoreEntry {
+    pub(crate) label: &'static str,
+    pub(crate) what: More,
+    pub(crate) checked: bool,
+    pub(crate) disabled: bool,
+}
 
 /// Un diff de `space` peut se relire sans geste : confiance lue, et pas un clone partiel, approuvé
 /// ou non (une lecture y récupérerait des objets). Non lue : non (fail closed).
@@ -2261,6 +2457,9 @@ impl Render for DiffTab {
             .on_action(cx.listener(|t, _: &DiffPrevHunk, _, cx| t.step_hunk(false, cx)))
             .on_action(cx.listener(|t, _: &DiffFind, w, cx| t.open_find(w, cx)))
             .on_action(cx.listener(|t, _: &DiffAddNote, w, cx| t.add_note(w, cx)))
+            .on_action(cx.listener(|t, _: &DiffToggleWrap, _, cx| t.toggle_wrap(cx)))
+            .on_action(cx.listener(|t, _: &DiffToggleSplit, _, cx| t.toggle_split(cx)))
+            .on_action(cx.listener(|t, _: &DiffIgnoreWhitespace, _, cx| t.toggle_ignore_ws(cx)))
             .children(toolbar)
             .children(shelf)
             .children(stale)
@@ -2740,6 +2939,148 @@ pub(crate) mod tests {
         assert!(!shown(cx, &d, "diff-stage-v-1"));
     }
 
+    /// Focus dans la liste du diff (sous le contexte `Diff`).
+    fn focus_list(vcx: &mut VisualTestContext, t: &Entity<DiffTab>) {
+        vcx.update(|w, cx| {
+            let focus = t.read(cx).focus_target(cx);
+            focus.focus(w, cx);
+        });
+        vcx.run_until_parked();
+    }
+
+    /// Retour à la ligne, côte à côte, ignorer les espaces : les actions de la palette et `alt-z` font
+    /// ce que font les boutons (`ws` relit en `-w`).
+    #[gpui::test]
+    fn toggle_actions_flip_the_view(cx: &mut TestAppContext) {
+        let p = || response::Result::DiffPatch(text_patch());
+        let d = diff_fake(cx, LEAF, vec![p(), p()]);
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        let mut vcx = painted(cx, &d);
+        focus_list(&mut vcx, &t);
+        let spec = |vcx: &VisualTestContext| t.read_with(vcx, |t, _| (t.spec.wrap, t.spec.split));
+        vcx.dispatch_action(DiffToggleWrap);
+        assert_eq!(spec(&vcx), (true, false));
+        vcx.simulate_keystrokes("alt-z");
+        assert_eq!(spec(&vcx), (false, false), "alt-z, frappe réelle");
+        vcx.dispatch_action(DiffToggleSplit);
+        assert_eq!(spec(&vcx), (false, true));
+        let state = t.read_with(&vcx, |t, _| t.state.clone().unwrap());
+        assert_eq!(state.read_with(&vcx, |s, _| s.mode()), DiffMode::Split);
+        vcx.dispatch_action(DiffToggleSplit);
+        assert_eq!(spec(&vcx), (false, false));
+        vcx.dispatch_action(DiffIgnoreWhitespace);
+        loaded(cx, &t, 2);
+        assert!(reads(&d.fake)[1].ignore_whitespace);
+    }
+
+    /// ⌘F (Ctrl-F ailleurs) dans le diff : la barre de recherche s'ouvre.
+    #[gpui::test]
+    fn find_key_opens_search(cx: &mut TestAppContext) {
+        let d = diff_fake(cx, LEAF, vec![response::Result::DiffPatch(text_patch())]);
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        let mut vcx = painted(cx, &d);
+        focus_list(&mut vcx, &t);
+        assert!(t.read_with(&vcx, |t, _| t.find.is_none()));
+        vcx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        });
+        assert!(t.read_with(&vcx, |t, _| t.find.is_some()), "⌘F");
+    }
+
+    /// Palette et menus : le focus hors du diff, l'action atteint la vue active de l'onglet ; sans
+    /// diff ni conflit actif, un avis.
+    #[gpui::test]
+    fn palette_commands_reach_the_active_view(cx: &mut TestAppContext) {
+        let d = diff_fake(cx, LEAF, vec![response::Result::DiffPatch(text_patch())]);
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        let mut vcx = painted(cx, &d);
+        let shell = d.win.2.clone();
+        vcx.update(|w, cx| {
+            let root = shell.read(cx).focus_handle.clone();
+            w.focus(&root, cx);
+        });
+        vcx.dispatch_action(DiffNextHunk);
+        assert_eq!(t.read_with(&vcx, |t, _| t.current), Some(0));
+        vcx.dispatch_action(DiffToggleWrap);
+        assert!(t.read_with(&vcx, |t, _| t.spec.wrap));
+    }
+
+    /// Même commande, l'onglet actif est un terminal : rien ne bouge, l'avis dit pourquoi.
+    #[gpui::test]
+    fn diff_command_without_diff_says_so(cx: &mut TestAppContext) {
+        let lab = format!(
+            r#"{{"v":2,"tabs":[{{"id":"t-l1","tree":{{"terminal":"l1","active":true}}}},
+            {{"id":"t-v-1","tree":{LEAF}}}],"active":"t-l1"}}"#
+        );
+        let d = diff_fake_doc(cx, &lab, &["l1"], |_| {});
+        let mut vcx = painted(cx, &d);
+        vcx.dispatch_action(DiffNextHunk);
+        vcx.run_until_parked();
+        assert_eq!(toasts(), [NO_DIFF]);
+    }
+
+    /// Le menu ⋯ : retour à la ligne (avec son action, donc son raccourci), côte à côte, ignorer les
+    /// espaces, afficher tout le fichier, copier la commande git diff (grisée sans commande du démon).
+    #[gpui::test]
+    fn more_menu_entries(cx: &mut TestAppContext) {
+        let d = diff_fake(cx, LEAF, vec![response::Result::DiffPatch(text_patch())]);
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        assert!(shown(cx, &d, "diff-more-v-1"));
+        let entries = |t: &DiffTab| {
+            t.more_entries()
+                .into_iter()
+                .map(|e| {
+                    (
+                        e.label,
+                        e.what.action().map(|a| a.name()),
+                        e.checked,
+                        e.disabled,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            t.read_with(cx, |t, _| entries(t)),
+            [
+                (
+                    "Retour à la ligne",
+                    Some("diff::DiffToggleWrap"),
+                    false,
+                    false
+                ),
+                ("Côte à côte", Some("diff::DiffToggleSplit"), false, false),
+                (
+                    "Ignorer les espaces",
+                    Some("diff::DiffIgnoreWhitespace"),
+                    false,
+                    false
+                ),
+                ("Afficher tout le fichier", None, false, false),
+                ("Copier la commande git diff", None, false, true),
+            ]
+        );
+        t.update(cx, |t, cx| {
+            t.spec.wrap = true;
+            t.patch = Some(v1::DiffPatch {
+                body: Some(v1::diff_patch::Body::TooLarge(v1::DiffTooLarge {
+                    command: "git diff -- src/app.rs".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        let rows = t.read_with(cx, |t, _| entries(t));
+        assert!(rows[0].2, "retour à la ligne coché");
+        assert!(!rows[4].3, "commande disponible");
+    }
+
     fn stages(fake: &Fake) -> Vec<v1::GitStage> {
         fake.sent(|m| match m {
             Method::GitStage(s) => Some(s.clone()),
@@ -2896,6 +3237,32 @@ pub(crate) mod tests {
                     .is_some_and(|n| n.contains("Ouvrir la vue de conflit"))
             })
         });
+        // Le bouton fait ce que le texte dit : la vue de conflit du fichier s'ouvre.
+        d.fake.reply(
+            "GitConflictGet",
+            response::Result::Conflict(v1::Conflict::default()),
+        );
+        click(cx, &d, "diff-open-conflict-v-1");
+        let area = d.win.2.read_with(cx, |s, _| s.workspace.clone().unwrap());
+        until(cx, "vue de conflit", |cx| {
+            area.read_with(cx, |a, _| {
+                a.leaf_views
+                    .values()
+                    .any(|v| v.clone().downcast::<crate::conflict::ConflictTab>().is_ok())
+            })
+        });
+    }
+
+    /// Un refus autre que le conflit n'offre pas le bouton.
+    #[gpui::test]
+    fn other_refusals_have_no_conflict_button(cx: &mut TestAppContext) {
+        let d = diff_fake(cx, LEAF, vec![refused("not_found", "gone")]);
+        let t = tab(cx, &d);
+        until(cx, "refus", |cx| {
+            t.read_with(cx, |t, _| t.body_text().is_some())
+        });
+        assert!(shown(cx, &d, "diff-note-v-1"));
+        assert!(!shown(cx, &d, "diff-open-conflict-v-1"));
     }
 
     /// svg à `<use>` en éventail (5 niveaux de 10, 1,4 Ko) : un diff de texte, jamais d'image ni de

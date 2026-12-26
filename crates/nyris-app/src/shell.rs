@@ -2051,6 +2051,9 @@ pub(crate) fn pane_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) -
     let el = on::<EqualizePanes, _>(el, ws, |ws, w, cx| ws.equalize(w, cx));
     let el =
         on::<crate::diff::send::SendNotesToTerminal, _>(el, ws, |ws, w, cx| ws.send_notes(w, cx));
+    // Le diff ou le conflit de l'onglet actif, depuis la palette ou un menu (focus hors de la vue) ;
+    // focalisée, la vue prend l'action avant (`DiffTab`, `ConflictTab`).
+    let el = diff_actions_on_view(el, ws);
     let el = on::<TerminalCopy, _>(el, ws, |ws, w, cx| ws.on_focused(w, cx, |v, cx| v.copy(cx)));
     let el = on::<TerminalPaste, _>(el, ws, |ws, w, cx| {
         ws.on_focused(w, cx, |v, cx| v.paste(cx))
@@ -2082,6 +2085,22 @@ pub(crate) fn pane_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) -
     let el = on::<ClearPaneTitle, _>(el, ws, |ws, _, cx| ws.clear_active_title(cx));
     on::<OpenQuickCommands, _>(el, ws, |ws, w, cx| {
         ws.on_active(w, cx, |v, w, cx| v.open_quick_commands(w, cx))
+    })
+}
+
+/// Commandes du diff vers la vue active de la zone `ws` (`TabArea::diff_command`).
+fn diff_actions_on_view<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) -> E {
+    use crate::diff::{
+        DiffAddNote, DiffCommand as C, DiffIgnoreWhitespace, DiffNextHunk, DiffPrevHunk,
+        DiffToggleSplit, DiffToggleWrap,
+    };
+    let el = on::<DiffNextHunk, _>(el, ws, |ws, w, cx| ws.diff_command(C::Next, w, cx));
+    let el = on::<DiffPrevHunk, _>(el, ws, |ws, w, cx| ws.diff_command(C::Prev, w, cx));
+    let el = on::<DiffAddNote, _>(el, ws, |ws, w, cx| ws.diff_command(C::AddNote, w, cx));
+    let el = on::<DiffToggleWrap, _>(el, ws, |ws, w, cx| ws.diff_command(C::Wrap, w, cx));
+    let el = on::<DiffToggleSplit, _>(el, ws, |ws, w, cx| ws.diff_command(C::Split, w, cx));
+    on::<DiffIgnoreWhitespace, _>(el, ws, |ws, w, cx| {
+        ws.diff_command(C::IgnoreWhitespace, w, cx)
     })
 }
 
@@ -3178,6 +3197,76 @@ pub(crate) mod tests {
             frame(cx);
             assert_eq!(inputs(&mut ends), [b"\x03".to_vec()], "{os:?}");
         }
+    }
+
+    /// `ctrl-shift-a` (Linux, Windows) est « Tout sélectionner » dans un terminal : J5b le lie aussi à
+    /// « Noter la ligne », mais dans le contexte `Diff` seulement.
+    #[gpui::test]
+    fn ctrl_shift_a_still_selects_in_terminal(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let (view, mut ends) = offline_pane(&shell, &["$ ls", "", "a"], cx);
+        for os in [crate::keymap::Os::Linux, crate::keymap::Os::Windows] {
+            cx.update(|_, cx| crate::keymap::install_defaults_for(os, cx));
+            view.update(cx, |v, _| v.selection = None);
+            cx.simulate_keystrokes("ctrl-shift-a");
+            frame(cx);
+            assert!(view.read_with(cx, |v, _| v.selection.is_some()), "{os:?}");
+            assert!(inputs(&mut ends).is_empty(), "{os:?} : rien au shell");
+        }
+    }
+
+    /// F7 et Maj-F7 dans un diff, puis dans une vue de conflit ouverte dans la même fenêtre : chacun
+    /// va au bloc suivant de sa vue.
+    #[gpui::test]
+    fn f7_in_diff_and_conflict(cx: &mut TestAppContext) {
+        use crate::conflict::{ConflictTab, tests as conflict};
+        use crate::diff::tests as diff;
+        let d = diff::diff_fake(
+            cx,
+            diff::LEAF,
+            vec![response::Result::DiffPatch(diff::text_patch())],
+        );
+        d.fake
+            .reply("GitConflictGet", conflict::got(conflict::uu()));
+        let t = diff::tab(cx, &d);
+        diff::loaded(cx, &t, 1);
+        let mut vcx = diff::painted(cx, &d);
+        vcx.update(|w, cx| t.read(cx).focus_target(cx).focus(w, cx));
+        vcx.simulate_keystrokes("f7");
+        let block = |vcx: &VisualTestContext| t.read_with(vcx, |t, _| t.announce.clone());
+        assert_eq!(
+            block(&vcx).as_deref(),
+            Some("src/app.rs : bloc 1 sur 2, lignes 1 à 2")
+        );
+        vcx.simulate_keystrokes("f7");
+        assert_eq!(
+            block(&vcx).as_deref(),
+            Some("src/app.rs : bloc 2 sur 2, lignes 10 à 11")
+        );
+        vcx.simulate_keystrokes("shift-f7");
+        assert_eq!(
+            block(&vcx).as_deref(),
+            Some("src/app.rs : bloc 1 sur 2, lignes 1 à 2")
+        );
+        cx.update(|cx| crate::conflict::open_conflict("lab", "src/app.rs", cx));
+        let area = d.win.2.read_with(cx, |s, _| s.workspace.clone().unwrap());
+        let find = |cx: &mut TestAppContext| {
+            area.read_with(cx, |a, _| {
+                a.leaf_views
+                    .values()
+                    .find_map(|v| v.clone().downcast::<ConflictTab>().ok())
+            })
+        };
+        crate::daemon_link::tests::until(cx, "conflit lu", |cx| {
+            find(cx).is_some_and(|c| c.read_with(cx, |c, _| c.conflict.is_some()))
+        });
+        let c = find(cx).unwrap();
+        let mut vcx = diff::painted(cx, &d);
+        vcx.update(|w, cx| c.read(cx).focus_target(cx).focus(w, cx));
+        vcx.simulate_keystrokes("f7");
+        assert_eq!(c.read_with(&vcx, |c, _| c.ix), 1, "conflit : F7");
+        vcx.simulate_keystrokes("shift-f7");
+        assert_eq!(c.read_with(&vcx, |c, _| c.ix), 0, "conflit : Maj-F7");
     }
 
     /// Presse-papiers « ls\n » → `Input("ls\r")`, sélection effacée ; en mode collage, encadré.

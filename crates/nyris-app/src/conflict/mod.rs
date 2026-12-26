@@ -944,4 +944,4 @@ impl Render for ConflictTab {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

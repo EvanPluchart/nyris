@@ -13,7 +13,7 @@ const LEAF: &str =
 /// Deux blocs : le premier diff3 (base « 1 »), le second sans base.
 const RESULT: &str = "fn a() {\n<<<<<<< HEAD\n    3\n||||||| base\n    1\n=======\n    5\n>>>>>>> feature/x\n}\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> feature/x\n";
 
-fn uu() -> v1::Conflict {
+pub(crate) fn uu() -> v1::Conflict {
     v1::Conflict {
         path: "src/app.rs".into(),
         kind: "UU".into(),
@@ -33,7 +33,7 @@ fn uu() -> v1::Conflict {
     }
 }
 
-fn got(c: v1::Conflict) -> response::Result {
+pub(crate) fn got(c: v1::Conflict) -> response::Result {
     response::Result::Conflict(c)
 }
 
@@ -179,6 +179,30 @@ fn step_aligns_top_panes(cx: &mut TestAppContext) {
     assert!(vcx.update(|w, cx| t.read(cx).focus_target(cx).is_focused(w)));
     act(cx, &d, &t, DiffPrevHunk);
     assert_eq!(t.read_with(cx, |t, _| t.ix), 0);
+}
+
+/// ⌘S (Ctrl-S ailleurs) et Maj-F7 par leurs frappes dans la vue de conflit : le résultat est
+/// enregistré, le bloc précédent atteint.
+#[gpui::test]
+fn save_and_prev_hunk_keys(cx: &mut TestAppContext) {
+    let (d, t) = opened(cx, uu());
+    d.fake.reply("GitConflictResolve", hashed("h1"));
+    act(cx, &d, &t, DiffNextHunk);
+    assert_eq!(t.read_with(cx, |t, _| t.ix), 1);
+    let mut vcx = painted(cx, &d);
+    vcx.simulate_keystrokes("shift-f7");
+    assert_eq!(t.read_with(&vcx, |t, _| t.ix), 0, "Maj-F7");
+    edit(cx, &d, &t, "fn a() {}\n");
+    let mut vcx = painted(cx, &d);
+    vcx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-s"
+    } else {
+        "ctrl-s"
+    });
+    until(cx, "enregistré", |cx| {
+        t.read_with(cx, |t, _| t.read_hash == "h1" && !t.saving)
+    });
+    assert_eq!(resolves(&d.fake).len(), 1, "⌘S");
 }
 
 /// Deux ⌘S : le second porte l'empreinte rendue par le premier ; aucun geste git, aucun « Annuler ».

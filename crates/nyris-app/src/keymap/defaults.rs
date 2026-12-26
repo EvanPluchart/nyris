@@ -16,6 +16,9 @@ use crate::commands::{
     ToggleFullScreen, ToggleRightSidebar, ToggleSidebar, ToggleZoomPane, ZoomIn, ZoomOut,
     ZoomReset,
 };
+use crate::conflict::ConflictSave;
+use crate::diff::notes::DiffAddNote;
+use crate::diff::{DiffFind, DiffNextHunk, DiffPrevHunk, DiffToggleWrap};
 use crate::jump::{NextFilter, PrevFilter, SelectNext as JumpNext, SelectPrev as JumpPrev};
 use crate::sidebar::nav::{
     CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, MoveDown, MoveUp, OpenMenu,
@@ -426,6 +429,26 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         pick("cmd-z", "ctrl-z"),
         Box::new(GitUndo),
         Some("SourceControl"),
+    ));
+    // Diff et vue de conflit (J5b, spec J5 §5.19). F7 (Fn sur un MacBook) : bloc suivant, précédent. Le
+    // contexte `Diff` ne contient jamais de terminal : `ctrl-f` y est permis (exception Ctrl+lettre),
+    // `ctrl-shift-a` y note la ligne et reste « Tout sélectionner » dans `Terminal`, `cmd-f` y cherche
+    // dans le diff comme `TerminalFind` cherche dans le terminal. `ctrl-s` n'existe que dans `Conflict`.
+    for context in ["Diff", "Conflict"] {
+        bindings.push(("f7", Box::new(DiffNextHunk), Some(context)));
+        bindings.push(("shift-f7", Box::new(DiffPrevHunk), Some(context)));
+    }
+    bindings.push((
+        pick("cmd-shift-a", "ctrl-shift-a"),
+        Box::new(DiffAddNote),
+        Some("Diff"),
+    ));
+    bindings.push(("alt-z", Box::new(DiffToggleWrap), Some("Diff")));
+    bindings.push((pick("cmd-f", "ctrl-f"), Box::new(DiffFind), Some("Diff")));
+    bindings.push((
+        pick("cmd-s", "ctrl-s"),
+        Box::new(ConflictSave),
+        Some("Conflict"),
     ));
     // Liste du panneau « Modifications » (J5a) : touches nues, jamais atteintes depuis le message.
     bindings.extend(crate::source_control::list::bindings(mac));
@@ -1489,6 +1512,47 @@ mod tests {
             Some("Graph"),
         ),
         ("menu", "menu", "menu", "graph::GraphRowMenu", Some("Graph")),
+        // J5b (spec J5 §5.19) : le diff et la vue de conflit. `ctrl-shift-a` reste « Tout sélectionner »
+        // dans `Terminal`, `cmd-f` / `ctrl-shift-f` la recherche du terminal ; `alt-z` est liée à la
+        // touche, la frappe AZERTY (Option-Z, « Â ») la déclenche (`alt_z_azerty_recorded`).
+        ("f7", "f7", "f7", "diff::DiffNextHunk", Some("Diff")),
+        ("f7", "f7", "f7", "diff::DiffNextHunk", Some("Conflict")),
+        (
+            "shift-f7",
+            "shift-f7",
+            "shift-f7",
+            "diff::DiffPrevHunk",
+            Some("Diff"),
+        ),
+        (
+            "shift-f7",
+            "shift-f7",
+            "shift-f7",
+            "diff::DiffPrevHunk",
+            Some("Conflict"),
+        ),
+        (
+            "cmd-shift-a",
+            "ctrl-shift-a",
+            "ctrl-shift-a",
+            "diff::DiffAddNote",
+            Some("Diff"),
+        ),
+        (
+            "alt-z",
+            "alt-z",
+            "alt-z",
+            "diff::DiffToggleWrap",
+            Some("Diff"),
+        ),
+        ("cmd-f", "ctrl-f", "ctrl-f", "diff::DiffFind", Some("Diff")),
+        (
+            "cmd-s",
+            "ctrl-s",
+            "ctrl-s",
+            "conflict::ConflictSave",
+            Some("Conflict"),
+        ),
         // Champ du message (contexte `CommitMessage`, frère de la liste) : ses touches n'y vont pas.
         (
             "space",
@@ -1576,23 +1640,34 @@ mod tests {
         }
     }
 
-    /// Liaisons de J5 (commandes « Git », actions `source_control::`) : hors macOS, jamais de
-    /// Ctrl+lettre nu en global ni dans `Terminal` ; `ctrl-z` seulement dans `SourceControl` et `Graph`
-    /// (spec J5 §5.19, exception Ctrl+lettre : aucun terminal n'y vit).
+    /// Liaisons de J5 (commandes « Git », actions `source_control::`, `diff::`, `conflict::`, `graph::`) :
+    /// hors macOS, jamais de Ctrl+lettre nu en global ni dans `Terminal`. Liste blanche entière de la
+    /// spec J5 §5.19 (J5b l'écrit toute, J5c n'a rien à y changer) : `ctrl-f` dans `Diff` et `Graph`,
+    /// `ctrl-s` dans `Conflict`, `ctrl-z` dans `SourceControl` et `Graph`.
     #[test]
     fn no_j5_ctrl_letter_global_or_terminal() {
+        const ALLOWED: &[(&str, &[&str])] = &[
+            ("ctrl-f", &["Diff", "Graph"]),
+            ("ctrl-s", &["Conflict"]),
+            ("ctrl-z", &["SourceControl", "Graph"]),
+        ];
         let git: Vec<&str> = crate::commands::commands()
             .into_iter()
+            .chain(crate::commands::diff_commands())
             .filter(|c| c.category == "Git")
             .map(|c| c.action.name())
             .collect();
+        let j5 = |name: &str| {
+            git.contains(&name)
+                || ["source_control::", "diff::", "conflict::", "graph::"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+        };
         for os in [Os::Linux, Os::Windows] {
+            let mut seen = Vec::new();
             for (keys, action, context) in default_bindings(os) {
                 let name = action.name();
-                if !(git.contains(&name)
-                    || name.starts_with("source_control::")
-                    || name.starts_with("graph::"))
-                {
+                if !j5(name) {
                     continue;
                 }
                 let stroke = Keystroke::parse(keys).unwrap();
@@ -1601,18 +1676,30 @@ mod tests {
                     && !(m.shift || m.alt || m.platform)
                     && stroke.key.len() == 1
                     && stroke.key.chars().all(|c| c.is_ascii_alphabetic());
-                if ctrl_letter {
-                    assert!(
-                        !matches!(context, None | Some("Terminal")),
-                        "{os:?} : {keys} → {name} en {context:?}"
-                    );
+                if !ctrl_letter {
+                    continue;
                 }
-                if keys == "ctrl-z" {
-                    assert!(
-                        matches!(context, Some("SourceControl" | "Graph")),
-                        "{os:?} : {name} en {context:?}"
-                    );
-                }
+                let allowed = ALLOWED.iter().find(|(k, _)| *k == keys).map(|(_, c)| *c);
+                assert!(
+                    context.is_some_and(|c| allowed.is_some_and(|a| a.contains(&c))),
+                    "{os:?} : {keys} → {name} en {context:?}"
+                );
+                seen.push((keys, name, context));
+            }
+            // Les cinq de J5a, J5b et J5c sont bien vues : le filtre ne laisse passer ni `diff::`, ni
+            // `conflict::`, ni `graph::` sans les regarder.
+            seen.sort();
+            for expected in [
+                ("ctrl-f", "diff::DiffFind", Some("Diff")),
+                ("ctrl-f", "graph::GraphFind", Some("Graph")),
+                ("ctrl-s", "conflict::ConflictSave", Some("Conflict")),
+                ("ctrl-z", "nyris::GitUndo", Some("SourceControl")),
+                ("ctrl-z", "nyris::GitUndo", Some("Graph")),
+            ] {
+                assert!(
+                    seen.contains(&expected),
+                    "{os:?} : {expected:?} dans {seen:?}"
+                );
             }
         }
     }

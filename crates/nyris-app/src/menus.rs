@@ -237,6 +237,14 @@ fn build_menus(cx: &mut App) {
             MenuItem::action("Tirer", GitPull),
             MenuItem::action("Pousser", GitPush),
             MenuItem::action("Valider", GitCommit),
+            MenuItem::action(
+                "Ouvrir les modifications de l'espace",
+                crate::diff::OpenWorkspaceChanges,
+            ),
+            MenuItem::action(
+                "Ouvrir les modifications en onglets",
+                crate::diff::OpenChangesInTabs,
+            ),
             MenuItem::separator(),
             MenuItem::action(
                 "Annuler la dernière opération git",
@@ -520,6 +528,7 @@ mod tests {
 
     /// Spec J4 §5.10 : Nyris, Fichier, Affichage, Fenêtre ; « Afficher la barre d'état » cochée,
     /// décochée après `ToggleStatusBar` ; « Fenêtre » liste la fenêtre ouverte, cochée (décision 25).
+    /// « Git » (macOS seulement) : les deux entrées de J5b après « Valider ».
     #[gpui::test]
     fn menu_tree_matches_spec(cx: &mut TestAppContext) {
         let (_fake, _link, a) = one_window(cx);
@@ -568,6 +577,8 @@ mod tests {
                         "Tirer",
                         "Pousser",
                         "Valider",
+                        "Ouvrir les modifications de l'espace",
+                        "Ouvrir les modifications en onglets",
                         "—",
                         "Annuler la dernière opération git",
                     ]),
