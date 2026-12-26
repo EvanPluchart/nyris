@@ -355,6 +355,8 @@ message CommitDetail {
   string signature = 10;
   repeated CommitDetailFile files = 11;
   bool files_truncated = 12;
+  // Plus de 512 parents : les 512 premiers seulement.
+  bool parents_truncated = 13;
 }
 message MergePreview {
   bool clean = 1;

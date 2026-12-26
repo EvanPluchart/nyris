@@ -1251,3 +1251,79 @@ async fn unapproved_signature_unverified() {
     let d = conn.git_commit_get(req).await.unwrap();
     assert_eq!(d.signature, "G", "approuvé : comme le terminal");
 }
+
+/// `diff.renameLimit=0` du dépôt (illimité : détection inexacte en O(n²)) : le détail passe sa propre borne
+/// (`-l1000`) à chaque `diff-tree`.
+#[tokio::test]
+async fn commit_get_caps_rename_detection() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    common::git(&repo, &["config", "diff.renameLimit", "0"]);
+    let calls = root.join("appels");
+    let body = format!(
+        "case \" $* \" in *\" diff-tree \"*) echo \"$*\" >> '{}';; esac",
+        calls.display()
+    );
+    let path = fake_git(&root, &body);
+    let conn = home.desktop_git_with(&[("PATH", path.as_os_str())]).await;
+    let a = added(&conn, &repo).await;
+    let req = v1::GitCommitGet {
+        workspace_id: a.ws.clone(),
+        sha: out(&repo, &["rev-parse", "HEAD"]),
+    };
+    conn.git_commit_get(req).await.unwrap();
+    let calls = std::fs::read_to_string(&calls).unwrap();
+    assert_eq!(calls.lines().count(), 2, "{calls}");
+    for call in calls.lines() {
+        assert!(call.split(' ').any(|a| a == "-l1000"), "{call}");
+    }
+}
+
+/// Une recherche `CODE` bloquée (faux git qui dort sur `-S`) et que rien n'annule rend `git_timeout` au
+/// bout de `GIT_TIMEOUT` (15 s), comme les autres lectures `Interactive`, et son git est tué.
+#[tokio::test]
+async fn code_search_times_out() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let pid = root.join("pid");
+    let body = format!(
+        "case \" $* \" in *\" -Saiguille \"*) echo $$ > '{}'; exec sleep 60;; esac",
+        pid.display()
+    );
+    let path = fake_git(&root, &body);
+    let conn = home.desktop_git_with(&[("PATH", path.as_os_str())]).await;
+    let a = added(&conn, &repo).await;
+    let (info, _) = read_all(&conn, &a.ws, Default::default()).await;
+    let search = v1::GitGraphSearch {
+        graph_id: info.graph_id.clone(),
+        query: "aiguille".into(),
+        kind: v1::GraphSearchKind::Code as i32,
+    };
+    let at = Instant::now();
+    let r = timeout(Duration::from_secs(30), conn.git_graph_search(search))
+        .await
+        .expect("recherche jamais bornée");
+    assert!(
+        matches!(r, Err(nyris_runtime::client::ClientError::Daemon(ref e)) if e.code == "git_timeout"),
+        "{r:?}"
+    );
+    assert!(
+        at.elapsed() >= Duration::from_secs(14),
+        "{:?}",
+        at.elapsed()
+    );
+    let pid: i32 = std::fs::read_to_string(&pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: `kill(2)` sans signal ne fait que tester l'existence du processus.
+    let alive = || unsafe { libc::kill(pid, 0) } == 0;
+    let deadline = Instant::now() + WAIT;
+    while alive() {
+        assert!(Instant::now() < deadline, "git -S vit après le délai");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

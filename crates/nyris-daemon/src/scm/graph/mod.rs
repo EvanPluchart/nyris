@@ -650,6 +650,13 @@ async fn code_search(
         rows.sort_unstable();
         Ok((rows, truncated))
     };
+    // Borné comme toute lecture `Interactive` : rien d'autre ne lâche son créneau (un client parti non plus).
+    let run = async {
+        let timed_out = format!("git timed out after {GIT_TIMEOUT:?}");
+        tokio::time::timeout(GIT_TIMEOUT, run)
+            .await
+            .unwrap_or_else(|_| Err(err("git_timeout", timed_out)))
+    };
     tokio::select! {
         found = run => found,
         Ok(()) = cancelled => Err(err("cancelled", "cancelled by a newer code search")),

@@ -76,6 +76,8 @@ pub(crate) async fn commit_get(
             "-r",
             "-M",
             "--no-commit-id",
+            // Borne de la détection des renommages : `diff.renameLimit=0` du dépôt la rendrait illimitée.
+            "-l1000",
             what,
             "-z",
             "--no-textconv",
@@ -126,14 +128,14 @@ fn parse_header(out: &[u8]) -> Result<v1::CommitDetail, v1::Error> {
     };
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let hex = |b: &[u8]| Some(text(b)).filter(|s| is_sha(s));
-    let parents = match parents {
-        [] => Vec::new(),
-        p => p
-            .split(|&b| b == b' ')
-            .map(hex)
-            .collect::<Option<_>>()
-            .ok_or_else(bad)?,
-    };
+    // Au plus `PARENTS_MAX` : au-delà, la borne de lecture (`commit_get`) a pu couper un sha, jamais lu.
+    let mut tokens = parents.split(|&b| b == b' ').filter(|t| !t.is_empty());
+    let parents = (&mut tokens)
+        .take(PARENTS_MAX)
+        .map(hex)
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(bad)?;
+    let parents_truncated = tokens.next().is_some();
     let cut = message.len() > MESSAGE_MAX;
     let mut message = text(&message[..message.len().min(MESSAGE_MAX)]);
     if cut && message.ends_with('\u{FFFD}') {
@@ -152,6 +154,7 @@ fn parse_header(out: &[u8]) -> Result<v1::CommitDetail, v1::Error> {
         signature: text(sig),
         files: Vec::new(),
         files_truncated: false,
+        parents_truncated,
     })
 }
 
@@ -301,5 +304,43 @@ mod tests {
         let (files, truncated) = parse_files(&numstat, &status);
         assert_eq!((files.len(), truncated), (FILES_MAX, true));
         assert_eq!(files[FILES_MAX - 1].path, format!("f{}", FILES_MAX - 1));
+    }
+
+    /// Plus de `PARENTS_MAX` parents : les premiers gardés, `parents_truncated`, jamais un échec ; un
+    /// dernier sha coupé par la borne de lecture (`records`) est ignoré.
+    #[test]
+    fn many_parents_truncated() {
+        let header = |parents: &[u8]| {
+            let mut out = Vec::new();
+            for f in [
+                A.as_bytes(),
+                parents,
+                b"a",
+                b"a@x",
+                b"1",
+                b"c",
+                b"c@x",
+                b"2",
+                b"",
+                b"m",
+            ] {
+                out.extend_from_slice(f);
+                out.push(0);
+            }
+            out
+        };
+        let shas: Vec<String> = (0..900).map(|i| format!("{i:040x}")).collect();
+        let all = shas.join(" ").into_bytes();
+        // Lu comme `commit_get` le lit : coupé à `PARENTS_MAX × 65` octets, au milieu d'un sha.
+        let cut = &all[..PARENTS_MAX * 65];
+        for parents in [&all[..], cut] {
+            let d = parse_header(&header(parents)).unwrap();
+            assert_eq!(d.parents.len(), PARENTS_MAX);
+            assert_eq!(d.parents[PARENTS_MAX - 1], shas[PARENTS_MAX - 1]);
+            assert!(d.parents_truncated);
+        }
+        let few = shas[..PARENTS_MAX].join(" ").into_bytes();
+        let d = parse_header(&header(&few)).unwrap();
+        assert_eq!((d.parents.len(), d.parents_truncated), (PARENTS_MAX, false));
     }
 }
