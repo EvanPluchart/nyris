@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use nyris_protocol::v1::{self, Envelope, envelope::Kind, request::Method, response};
 use nyris_protocol::{FrameError, read_frame, write_frame};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -269,8 +269,8 @@ fn close(
     });
 }
 
-/// Une écriture refusée (trame trop grosse) ou en échec ferme la connexion : jamais un écrivain
-/// mort sur une lectrice vivante, que personne ne verrait.
+/// Une écriture refusée (trame trop grosse) ou en échec ferme la connexion, côté écriture du socket
+/// compris : jamais un écrivain mort sur une lectrice vivante, que personne ne verrait.
 async fn write_loop<W>(
     mut w: W,
     mut rx: mpsc::Receiver<Envelope>,
@@ -281,7 +281,11 @@ async fn write_loop<W>(
 {
     while let Some(envelope) = rx.recv().await {
         if let Err(e) = write_frame(&mut w, &envelope).await {
-            return close(&routes, &closed, ClosedReason::Error(e.to_string()));
+            close(&routes, &closed, ClosedReason::Error(e.to_string()));
+            // Le démon voit la fin du flux tout de suite, sans attendre le départ du dernier
+            // `Arc<Connection>` qui lâcherait le socket.
+            let _ = w.shutdown().await;
+            return;
         }
     }
 }
@@ -295,6 +299,34 @@ mod tests {
     /// Une trame au-delà de `MAX_FRAME_LEN` : la requête échoue, la connexion se ferme (`closed`
     /// rend une erreur, le lien se reconnecte) et les requêtes suivantes échouent tout de suite,
     /// jamais une écriture muette.
+    /// T9 tour 5 : l'écrivain qui ferme la connexion ferme aussi son côté du socket : le démon voit la
+    /// fin du flux (EOF) tout de suite, sans attendre que le dernier `Arc<Connection>` parte.
+    #[test]
+    fn closed_writer_gives_the_daemon_an_eof() {
+        use tokio::io::AsyncReadExt as _;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+                let mux = Mux::start(ours);
+                let big = Method::TerminalInput(v1::TerminalInput {
+                    terminal_id: "t".into(),
+                    data: vec![b'x'; nyris_protocol::MAX_FRAME_LEN + 1],
+                });
+                let wait = Duration::from_secs(5);
+                let _ = tokio::time::timeout(wait, mux.request(big)).await;
+                let reason = tokio::time::timeout(wait, mux.closed()).await;
+                assert!(matches!(reason, Ok(ClosedReason::Error(_))), "{reason:?}");
+                // Le `Mux` vit encore : seul l'écrivain a fermé.
+                let mut byte = [0u8; 1];
+                let read = tokio::time::timeout(wait, daemon.read(&mut byte)).await;
+                assert!(matches!(read, Ok(Ok(0))), "EOF attendu : {read:?}");
+                drop(mux);
+            });
+    }
+
     #[test]
     fn oversized_frame_closes_connection() {
         tokio::runtime::Builder::new_current_thread()

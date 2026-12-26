@@ -112,6 +112,11 @@ impl InputQueue {
         {
             self.lost = true;
         }
+        // Relance acceptée : un programme neuf, ce qui s'est perdu avant n'est plus l'affaire de l'envoi
+        // suivant (ses notes arrivent).
+        if r == SendResult::Ok && op == Some(QueuedOp::Relaunch) {
+            self.lost = false;
+        }
         match r {
             SendResult::Ok => self.backoff = None,
             SendResult::Busy => {
@@ -204,6 +209,29 @@ mod tests {
         assert_eq!(q.next_request(), Some(QueuedOp::Mark(2)));
         assert!(q.delivered());
         assert_eq!(q.next_request(), None);
+    }
+
+    /// T9 tour 5 : une frappe tombe sur « programme sorti », puis la relance est acceptée : l'envoi
+    /// d'après n'est pas dit perdu (ses notes sont arrivées) ; une relance refusée n'efface rien.
+    #[test]
+    fn relaunch_clears_lost() {
+        let relaunched = |result| {
+            let mut q = InputQueue::default();
+            q.push(input("a"));
+            assert_eq!(q.next_request(), Some(input("a")));
+            q.on_result(SendResult::Exited);
+            q.push(QueuedOp::Relaunch);
+            assert_eq!(q.next_request(), Some(QueuedOp::Relaunch));
+            q.on_result(result);
+            q.push(input("b"));
+            q.push(QueuedOp::Mark(1));
+            assert_eq!(q.next_request(), Some(input("b")));
+            q.on_result(SendResult::Ok);
+            assert_eq!(q.next_request(), Some(QueuedOp::Mark(1)));
+            q.delivered()
+        };
+        assert!(relaunched(SendResult::Ok), "relance acceptée : livré");
+        assert!(!relaunched(SendResult::Failed), "relance refusée : perdu");
     }
 
     #[test]
