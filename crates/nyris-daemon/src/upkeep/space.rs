@@ -854,8 +854,13 @@ mod tests {
         let held = ctx.projects.upkeep.space.turn.lock().await;
         let mut events = ctx.projects.events();
         let op = op_id(scan(&ctx, v1::SpaceScan::default()).unwrap());
-        operations::shutdown(&ctx).await;
-        done(&mut events, &op).await;
+        let budget = Duration::from_secs(5);
+        tokio::time::timeout(budget, async {
+            operations::shutdown(&ctx).await;
+            done(&mut events, &op).await;
+        })
+        .await
+        .expect("arrêt dans le délai");
         assert!(ctx.projects.operations.list().is_empty());
         drop(held);
     }
