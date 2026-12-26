@@ -341,7 +341,7 @@ impl Watch {
             }
             // Échec (dépôt absent…) : réessayé au prochain `ProjectsChanged`.
             if let Ok(common) = common_dir(Path::new(&path)).await
-                && let Ok(common) = std::fs::canonicalize(common)
+                && let Ok(common) = dunce::canonicalize(common)
             {
                 self.commons.insert(id, (path, common));
             }
@@ -485,6 +485,21 @@ mod tests {
         set_env(isolated_env(dir));
         sh_git(&repo, &["worktree", "add", "-q", "-b", "feat", "../wt"]);
         (repo, dir.join("wt"))
+    }
+
+    /// Sous Windows, le dossier commun gardé (et donc surveillé) n'a pas le préfixe `\\?\`.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn common_dir_is_not_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let projects = seeded(dir.path(), &repo);
+        let mut watch = Watch::default();
+        watch.commons(&projects).await;
+        let (_, common) = &watch.commons["c"];
+        assert!(!common.to_string_lossy().starts_with(r"\\?\"), "{common:?}");
+        assert_eq!(path_key(common), path_key(&repo.join(".git")));
     }
 
     #[tokio::test]

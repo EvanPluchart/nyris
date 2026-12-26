@@ -269,7 +269,7 @@ pub(crate) fn path_key(path: &Path) -> String {
     let mut tail = Vec::new();
     let mut base = path.as_path();
     let path = loop {
-        if let Ok(real) = std::fs::canonicalize(base) {
+        if let Ok(real) = dunce::canonicalize(base) {
             break tail.iter().rev().fold(real, |p, name| p.join(name));
         }
         match (base.parent(), base.file_name()) {
@@ -409,6 +409,34 @@ mod tests {
         assert_eq!(
             path_key(&dir.path().join("lien/absent/x")),
             path_key(&d.join("absent/x"))
+        );
+    }
+
+    /// Sous Windows, la clé d'un dossier existant, ou d'un chemin dont seul le parent existe, n'a pas le
+    /// préfixe `\\?\`, écrit `\\?\` ou `C:\`.
+    #[cfg(windows)]
+    #[test]
+    fn path_key_has_no_verbatim_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let verbatim = std::fs::canonicalize(dir.path()).unwrap();
+        assert!(
+            verbatim.to_string_lossy().starts_with(r"\\?\"),
+            "{verbatim:?}"
+        );
+        let plain = dunce::simplified(&verbatim).to_path_buf();
+        for p in [&verbatim, &plain] {
+            for path in [p.clone(), p.join("absent")] {
+                let key = path_key(&path);
+                assert!(
+                    !key.starts_with(r"\\?\") && !key.starts_with("//?/"),
+                    "{key}"
+                );
+            }
+        }
+        assert_eq!(path_key(&verbatim), path_key(&plain));
+        assert_eq!(
+            path_key(&verbatim.join("absent")),
+            path_key(&plain.join("absent"))
         );
     }
 

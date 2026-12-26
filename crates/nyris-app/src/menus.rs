@@ -7,6 +7,7 @@
 //! l'affichage).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui::{AnyWindowHandle, App, Global, Menu, MenuItem, Window};
 use gpui_kit::component::notification::Notification;
@@ -14,12 +15,14 @@ use gpui_kit::component::{Root, WindowExt as _};
 use nyris_ui::ThemeChoice;
 
 use crate::commands::{
-    BringAllToFront, CloseTab, CloseWindow, MinimizeWindow, NewTerminal, OpenJumpPalette,
-    OpenKeybindings, OpenKeybindingsFile, OpenSettings, Quit, ThemeDark, ThemeLight, ThemeSystem,
-    ToggleFullScreen, ToggleStatusBar, ZoomIn, ZoomOut, ZoomReset, ZoomWindow,
+    BringAllToFront, CloseTab, CloseWindow, MinimizeWindow, MoveSpaceToNewWindow,
+    MoveTabToNewWindow, NewTerminal, NewWindow, OpenJumpPalette, OpenKeybindings,
+    OpenKeybindingsFile, OpenSettings, Quit, ReturnTabToMainWindow, ThemeDark, ThemeLight,
+    ThemeSystem, ToggleFullScreen, ToggleStatusBar, ZoomIn, ZoomOut, ZoomReset, ZoomWindow,
 };
 use crate::settings::{self, Loaded, Settings};
 use crate::settings_window::{Section, open_keymap_file, open_settings};
+use crate::windows::FocusWindow;
 
 /// Réglages en mémoire. `path` vaut `None` quand le fichier était invalide : on ne l'écrase pas.
 pub struct AppSettings {
@@ -29,14 +32,11 @@ pub struct AppSettings {
 
 impl Global for AppSettings {}
 
-/// La fenêtre principale : la fermer quitte l'app ; les toasts s'y replient.
-pub struct MainWindow(pub AnyWindowHandle);
-
-impl Global for MainWindow {}
-
 /// Actions globales, puis menus (qui lisent les raccourcis déjà liés par `keymap::install_defaults`).
 pub fn init(cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    // `begin_quit` avant `quit` : les fenêtres gardent leur enregistrement, seule la dernière
+    // écriture part.
+    cx.on_action(|_: &Quit, cx| crate::windows::quit(cx));
     cx.on_action(|_: &CloseWindow, cx| on_active_window(cx, |w| w.remove_window()));
     // ⌘W sans onglet visé (aucun, barre masquée, fenêtre sans onglets : réglages) : la fenêtre,
     // comme en J3 (`shell::tab_actions` laisse remonter l'action).
@@ -53,6 +53,10 @@ pub fn init(cx: &mut App) {
                     .ok();
             }
         })
+    });
+    cx.on_action(|a: &FocusWindow, cx| {
+        let id = a.id.clone();
+        cx.defer(move |cx| crate::windows::focus_window(&id, cx))
     });
     cx.on_action(|_: &OpenSettings, cx| open_settings(Section::Appearance, cx));
     cx.on_action(|_: &OpenKeybindings, cx| open_settings(Section::Keybindings, cx));
@@ -83,12 +87,16 @@ fn on_active_window(cx: &mut App, f: impl FnOnce(&mut Window) + 'static) {
     })
 }
 
-/// Fenêtres à `Root` dans l'ordre où les ramener devant : l'active en dernier, pour qu'elle le
-/// reste.
+/// Fenêtres à `Root` dans l'ordre où les ramener devant : de l'arrière vers l'avant (`window_stack`,
+/// macOS et X11), sinon dans l'ordre de création ; l'active en dernier, pour qu'elle le reste.
 fn front_order(cx: &mut App) -> Vec<AnyWindowHandle> {
     let active = cx.active_window();
-    let mut windows: Vec<AnyWindowHandle> = cx
-        .windows()
+    let stack = cx.window_stack().map(|mut front| {
+        front.reverse();
+        front
+    });
+    let mut windows: Vec<AnyWindowHandle> = stack
+        .unwrap_or_else(|| cx.windows())
         .into_iter()
         .filter(|w| Some(*w) != active)
         .chain(active)
@@ -98,10 +106,97 @@ fn front_order(cx: &mut App) -> Vec<AnyWindowHandle> {
 }
 
 /// (Re)pose la barre de menus. macOS y fige le raccourci affiché, et actif, de chaque entrée au
-/// moment de la pose : à refaire après tout changement du keymap (rechargement de `keybindings.json`).
+/// moment de la pose : à refaire après tout changement du keymap (rechargement de `keybindings.json`),
+/// et de la liste des fenêtres (ouverture, fermeture, activation, titre). Différé : la liste lit la
+/// liaison et les coquilles, que l'appelant met peut-être à jour.
 pub(crate) fn set_menus(cx: &mut App) {
-    let choice = cx.global::<AppSettings>().settings.theme;
+    cx.defer(build_menus);
+}
+
+/// Délai de la repose des menus après un changement de titre d'une fenêtre.
+// ponytail: un titre animé (spinner OSC, invite qui titre chaque commande) ne reconstruit la barre
+// qu'une fois par délai ; un menu ouvert peut encore être remplacé une fois par délai.
+pub(crate) const TITLE_MENUS_DELAY: Duration = Duration::from_millis(400);
+
+/// Repose des menus déjà prévue après un changement de titre.
+#[derive(Default)]
+struct TitleRepost(bool);
+
+impl Global for TitleRepost {}
+
+/// Titre d'une fenêtre changé (`Shell::render`) : la liste des fenêtres suit, une fois par
+/// `TITLE_MENUS_DELAY` au plus, jamais pendant le rendu.
+pub(crate) fn title_changed(cx: &mut App) {
+    if cx.try_global::<TitleRepost>().is_some_and(|p| p.0) {
+        return;
+    }
+    cx.set_global(TitleRepost(true));
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(TITLE_MENUS_DELAY).await;
+        cx.update(|cx| {
+            cx.set_global(TitleRepost(false));
+            build_menus(cx);
+        });
+    })
+    .detach();
+}
+
+/// Les fenêtres du registre, dans l'ordre du document (stable, quel que soit l'empilement) : leur
+/// titre (`Shell::title`, « Nyris » avant le premier rendu), l'active cochée.
+fn window_items(cx: &App) -> Vec<MenuItem> {
+    let Some(link) = crate::daemon_link::Link::global(cx) else {
+        return Vec::new();
+    };
+    let active = cx.active_window();
+    link.read(cx)
+        .shells()
+        .into_iter()
+        .map(|(id, handle, shell)| {
+            let title = shell.read(cx).window_title.clone();
+            let title = if title.is_empty() {
+                "Nyris".to_owned()
+            } else {
+                title
+            };
+            MenuItem::action(title, FocusWindow { id }).checked(active == Some(handle))
+        })
+        .collect()
+}
+
+fn build_menus(cx: &mut App) {
+    // Sans réglages (tests sans menus), rien à poser.
+    let Some(state) = cx.try_global::<AppSettings>() else {
+        return;
+    };
+    let choice = state.settings.theme;
     let bar = crate::status_bar::prefs(cx).visible;
+    // « Fenêtre » garde son nom : gpui macOS ne branche sa liste native (`setWindowsMenu`) que sur un
+    // menu nommé exactement « Window » ; le renommer mettrait un libellé anglais et doublerait notre
+    // liste par la sienne. Nyris liste donc ses fenêtres lui-même.
+    let mut window_menu = vec![
+        MenuItem::action("Réduire", MinimizeWindow),
+        MenuItem::action("Zoom", ZoomWindow),
+        MenuItem::separator(),
+        MenuItem::action(
+            "Déplacer l'espace vers une nouvelle fenêtre",
+            MoveSpaceToNewWindow,
+        ),
+        MenuItem::action(
+            "Déplacer l'onglet vers une nouvelle fenêtre",
+            MoveTabToNewWindow,
+        ),
+        MenuItem::action("Revenir à la fenêtre principale", ReturnTabToMainWindow),
+        MenuItem::separator(),
+    ];
+    let windows = window_items(cx);
+    if !windows.is_empty() {
+        window_menu.extend(windows);
+        window_menu.push(MenuItem::separator());
+    }
+    window_menu.push(MenuItem::action(
+        "Tout ramener au premier plan",
+        BringAllToFront,
+    ));
     cx.set_menus([
         Menu::new("Nyris").items([
             MenuItem::action("Réglages…", OpenSettings),
@@ -109,9 +204,9 @@ pub(crate) fn set_menus(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Quitter", Quit),
         ]),
-        // J4c insère « Nouvelle fenêtre » après « Nouvel onglet ».
         Menu::new("Fichier").items([
             MenuItem::action("Nouvel onglet", NewTerminal),
+            MenuItem::action("Nouvelle fenêtre", NewWindow),
             MenuItem::action("Fermer l'onglet", CloseTab),
             MenuItem::action("Fermer la fenêtre", CloseWindow),
         ]),
@@ -130,14 +225,7 @@ pub(crate) fn set_menus(cx: &mut App) {
                 MenuItem::action("Sombre", ThemeDark).checked(choice == ThemeChoice::Dark),
             ])),
         ]),
-        // J4c insère ses entrées et la liste des fenêtres entre le séparateur et « Tout ramener au
-        // premier plan ».
-        Menu::new("Fenêtre").items([
-            MenuItem::action("Réduire", MinimizeWindow),
-            MenuItem::action("Zoom", ZoomWindow),
-            MenuItem::separator(),
-            MenuItem::action("Tout ramener au premier plan", BringAllToFront),
-        ]),
+        Menu::new("Fenêtre").items(window_menu),
     ]);
 }
 
@@ -148,13 +236,13 @@ pub(crate) fn has_root(window: AnyWindowHandle, cx: &mut App) -> bool {
         .unwrap_or(false)
 }
 
-/// Fenêtre d'un toast : l'active, sinon la principale, sinon la première, parmi celles qui ont
-/// une `Root`. `None` si aucune.
+/// Fenêtre d'un toast : l'active, sinon la première fenêtre complète du registre, sinon la
+/// première, parmi celles qui ont une `Root`. `None` si aucune.
 pub fn toast_window(cx: &mut App) -> Option<AnyWindowHandle> {
-    let main = cx.try_global::<MainWindow>().map(|main| main.0);
+    let full = crate::daemon_link::Link::global(cx).and_then(|link| link.read(cx).first_full());
     cx.active_window()
         .into_iter()
-        .chain(main)
+        .chain(full)
         .chain(cx.windows())
         .find(|window| has_root(*window, cx))
 }
@@ -291,13 +379,12 @@ mod tests {
         assert_eq!(saved["theme"], "dark");
     }
 
-    /// Sans `Root` un toast panique : ni l'active, ni la principale, ni la première ne comptent
-    /// si elles n'en ont pas ; aucune fenêtre ne convient, pas de toast.
+    /// Sans `Root` un toast panique : ni l'active, ni la première ne comptent si elles n'en ont
+    /// pas ; aucune fenêtre ne convient, pas de toast.
     #[gpui::test]
     fn toast_window_skips_windows_without_root(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let plain = cx.add_window(|_, _| EmptyView);
-        cx.update(|cx| cx.set_global(MainWindow(plain.into())));
         assert_eq!(cx.update(toast_window), None);
 
         let rooted = cx.add_window(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));
@@ -367,11 +454,58 @@ mod tests {
             .collect()
     }
 
+    /// Une fenêtre du registre (faux démon, `windows::launch`), à `Root`, au premier plan et
+    /// dessinée (son titre posé), les menus reposés.
+    fn one_window(
+        cx: &mut TestAppContext,
+    ) -> (
+        crate::daemon_link::tests::Fake,
+        gpui::Entity<crate::daemon_link::Link>,
+        crate::windows::tests::Win,
+    ) {
+        use crate::windows::tests::{first, launched, spaces_fake};
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        cx.update(crate::windows::install);
+        let a = first(cx, &link);
+        drawn(cx, &a);
+        (fake, link, a)
+    }
+
+    /// `win` au premier plan et dessinée, menus reposés (titre compris).
+    fn drawn(cx: &mut TestAppContext, win: &crate::windows::tests::Win) {
+        win.1
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        crate::windows::tests::frame(cx, win.1);
+        cx.executor().advance_clock(TITLE_MENUS_DELAY);
+        cx.run_until_parked();
+    }
+
+    /// Titre de la fenêtre (`Shell::title`) tel que posé.
+    fn title(cx: &mut TestAppContext, win: &crate::windows::tests::Win) -> String {
+        win.2.read_with(cx, |s, _| s.window_title.clone())
+    }
+
+    /// Entrées de fenêtre du menu « Fenêtre » : entre son second séparateur et le dernier.
+    fn window_entries(cx: &mut TestAppContext) -> Vec<String> {
+        let (_, items) = menu_tree(cx)
+            .into_iter()
+            .find(|(name, _)| name == "Fenêtre")
+            .expect("menu « Fenêtre »");
+        if items.len() <= 8 {
+            return Vec::new();
+        }
+        items[7..items.len() - 2].to_vec()
+    }
+
     /// Spec J4 §5.10 : Nyris, Fichier, Affichage, Fenêtre ; « Afficher la barre d'état » cochée,
-    /// décochée après `ToggleStatusBar`.
+    /// décochée après `ToggleStatusBar` ; « Fenêtre » liste la fenêtre ouverte, cochée (décision 25).
     #[gpui::test]
     fn menu_tree_matches_spec(cx: &mut TestAppContext) {
-        let _dir = init_menus(cx);
+        let (_fake, _link, a) = one_window(cx);
+        let window = format!("✓ {}", title(cx, &a));
+        assert_ne!(window, "✓ ");
         let expected = |bar: &str| {
             let owned = |items: &[&str]| items.iter().map(|i| i.to_string()).collect::<Vec<_>>();
             vec![
@@ -381,7 +515,12 @@ mod tests {
                 ),
                 (
                     "Fichier".to_owned(),
-                    owned(&["Nouvel onglet", "Fermer l'onglet", "Fermer la fenêtre"]),
+                    owned(&[
+                        "Nouvel onglet",
+                        "Nouvelle fenêtre",
+                        "Fermer l'onglet",
+                        "Fermer la fenêtre",
+                    ]),
                 ),
                 (
                     "Affichage".to_owned(),
@@ -399,7 +538,18 @@ mod tests {
                 ),
                 (
                     "Fenêtre".to_owned(),
-                    owned(&["Réduire", "Zoom", "—", "Tout ramener au premier plan"]),
+                    owned(&[
+                        "Réduire",
+                        "Zoom",
+                        "—",
+                        "Déplacer l'espace vers une nouvelle fenêtre",
+                        "Déplacer l'onglet vers une nouvelle fenêtre",
+                        "Revenir à la fenêtre principale",
+                        "—",
+                        &window,
+                        "—",
+                        "Tout ramener au premier plan",
+                    ]),
                 ),
             ]
         };
@@ -407,6 +557,93 @@ mod tests {
         cx.update(|cx| cx.dispatch_action(&ToggleStatusBar));
         cx.run_until_parked();
         assert_eq!(menu_tree(cx), expected("Afficher la barre d'état"));
+    }
+
+    /// Sans fenêtre au registre, ni liste ni séparateur en double.
+    #[gpui::test]
+    fn window_menu_without_windows(cx: &mut TestAppContext) {
+        let _dir = init_menus(cx);
+        let (_, items) = menu_tree(cx).pop().unwrap();
+        assert_eq!(
+            items,
+            [
+                "Réduire",
+                "Zoom",
+                "—",
+                "Déplacer l'espace vers une nouvelle fenêtre",
+                "Déplacer l'onglet vers une nouvelle fenêtre",
+                "Revenir à la fenêtre principale",
+                "—",
+                "Tout ramener au premier plan",
+            ]
+        );
+    }
+
+    /// Deux fenêtres : deux entrées, dans l'ordre du registre, avec leurs titres, l'active cochée ;
+    /// la seconde fermée : une entrée.
+    #[gpui::test]
+    fn window_list_follows_windows(cx: &mut TestAppContext) {
+        let (_fake, link, a) = one_window(cx);
+        let b = crate::windows::tests::new_win(cx, &link);
+        drawn(cx, &b);
+        let (ta, tb) = (title(cx, &a), title(cx, &b));
+        // B s'ouvre à l'état vide.
+        assert_eq!(tb, "Nyris");
+        assert_eq!(window_entries(cx), [ta.clone(), format!("✓ {tb}")]);
+        drawn(cx, &a);
+        assert_eq!(window_entries(cx), [format!("✓ {ta}"), tb]);
+        b.1.update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        let entries = window_entries(cx);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(entries[0].ends_with(&ta), "{entries:?}");
+    }
+
+    /// Titre changé (autre espace) : l'entrée garde l'ancien jusqu'à `TITLE_MENUS_DELAY`, puis le
+    /// nouveau ; jamais une pose par rendu.
+    #[gpui::test]
+    fn title_change_reposts_menus_after_delay(cx: &mut TestAppContext) {
+        let (_fake, _link, a) = one_window(cx);
+        let before = title(cx, &a);
+        let target = if before.contains("lab") { "api" } else { "lab" };
+        crate::windows::tests::show(cx, &a, target);
+        crate::windows::tests::frame(cx, a.1);
+        cx.run_until_parked();
+        let after = title(cx, &a);
+        assert_ne!(after, before);
+        assert_eq!(window_entries(cx), [format!("✓ {before}")]);
+        cx.executor().advance_clock(TITLE_MENUS_DELAY);
+        cx.run_until_parked();
+        assert_eq!(window_entries(cx), [format!("✓ {after}")]);
+    }
+
+    /// L'entrée de la fenêtre inactive (`FocusWindow { id }`) la ramène au premier plan.
+    #[gpui::test]
+    fn focus_window_activates(cx: &mut TestAppContext) {
+        let (_fake, link, a) = one_window(cx);
+        let b = crate::windows::tests::new_win(cx, &link);
+        drawn(cx, &b);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(b.1));
+        let before = crate::windows::ACTIVATED.with(|n| n.get());
+        cx.update(|cx| cx.dispatch_action(&FocusWindow { id: a.0.clone() }));
+        cx.run_until_parked();
+        assert_eq!(crate::windows::ACTIVATED.with(|n| n.get()), before + 1);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(a.1));
+    }
+
+    /// `FocusWindow` vit hors de `nyris::` : ni commande (« Fenêtres » reste à 16), ni raccourci ;
+    /// `every_command_has_label_and_category` (C1) le garde vert.
+    #[test]
+    fn focus_window_outside_nyris_namespace() {
+        use gpui::Action as _;
+        let action = FocusWindow { id: "w-1".into() };
+        assert_eq!(action.name(), "windows::FocusWindow");
+        assert!(
+            !crate::commands::commands()
+                .iter()
+                .any(|c| c.action.name() == action.name())
+        );
     }
 
     /// Fenêtre à `Root`, au premier plan.

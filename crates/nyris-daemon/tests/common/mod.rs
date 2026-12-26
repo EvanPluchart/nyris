@@ -98,10 +98,12 @@ pub async fn launch_host(paths: &Paths) -> Proc {
     }
 }
 
-/// Arrête tout démon qui répond sous `paths`, jusqu'à ce qu'aucun ne réponde pendant 500 ms
-/// (10 s au plus) : un perdant d'une course à `ensure`, lent à démarrer, peut se publier après
-/// l'arrêt du gagnant ; il ne survit pas au test, ni le pty-host qu'il lancerait. Sur un fil à
-/// part : appelable depuis un `Drop` sous un runtime.
+/// Arrête tout démon de `paths`, jusqu'à ce qu'aucun ne réponde ni ne tienne son verrou de vie
+/// pendant 500 ms (10 s au plus). Un démon vivant tient ce verrou avant même de répondre (base qui
+/// s'ouvre, machine lente, test déjà en échec) : il est attendu, pas laissé derrière le test. Un
+/// perdant d'une course à `ensure`, lent à démarrer, peut se publier après l'arrêt du gagnant ; il
+/// ne survit pas au test, ni le pty-host qu'il lancerait. Sur un fil à part : appelable depuis un
+/// `Drop` sous un runtime.
 pub fn stop_daemons(paths: &Paths) {
     let paths = paths.clone();
     let _ = std::thread::spawn(move || {
@@ -115,6 +117,14 @@ pub fn stop_daemons(paths: &Paths) {
                 while quiet.elapsed() < Duration::from_millis(500) && Instant::now() < deadline {
                     if let Ok(conn) = connect(&paths, ClientKind::Cli).await {
                         let _ = conn.shutdown().await;
+                        quiet = Instant::now();
+                    }
+                    // Pris un instant ici : un démon qui le demande à ce moment sort (« déjà lancé »).
+                    let held = matches!(
+                        nyris_runtime::endpoint::lock(&paths.lock_path()),
+                        Err(nyris_runtime::endpoint::PublishError::AlreadyRunning)
+                    );
+                    if held {
                         quiet = Instant::now();
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
