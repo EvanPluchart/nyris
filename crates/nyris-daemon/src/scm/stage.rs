@@ -1,6 +1,7 @@
 //! Indexer, désindexer, marquer résolu, garder un côté d'un conflit, abandonner (spec §5.6). Chaque geste
 //! passe par `gesture_guard`, puis le `write_lock` de l'espace ; chemins relatifs à l'espace, littéraux
-//! (`:(literal)`), toujours après `--`.
+//! (`:(literal)`), toujours après `--`. Chemins par `--pathspec-from-file` d'après Orca (MIT, commit `aa011193`,
+//! `src/main/git/source-control/mutations/staging.ts:130,189`), code écrit pour Nyris.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;

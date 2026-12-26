@@ -484,9 +484,9 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
     `src/main/git/source-control/mutations/git-conflict-operation.ts:34-53` (opération en cours lue dans le
     dossier git) et `src/main/git/source-control/status/status-index-lock-wait.ts` (attente du verrou de
     l'index), dans `crates/nyris-daemon/src/scm/status.rs` ;
-  - `src/shared/git/paths/git-stage-worktree-scope.ts` : chemins passés à `git add` par
-    `--pathspec-from-file`, dans `crates/nyris-daemon/src/scm/stage.rs` ;
-  - `src/shared/git/remotes/git-remote-error.ts:219-237` : classement des refus d'un push ou d'un tirer, dans
+  - `src/main/git/source-control/mutations/staging.ts:130,189` et `src/shared/git/paths/git-stage-worktree-scope.ts` :
+    chemins passés à `git add` et `git reset` par `--pathspec-from-file=- --pathspec-file-nul`, dans `crates/nyris-daemon/src/scm/stage.rs` ;
+  - `src/shared/git/remotes/git-remote-error.ts:10-17, 219-237` : classement des refus d'un push, divergence d'un tirer, dans
     `crates/nyris-daemon/src/scm/remote.rs` ;
   - `src/renderer/src/components/right-sidebar/source-control/sync/use-worktree-git-status-observation.ts:42-51`
     et `src/renderer/src/lib/source-control/refresh/coalesced-poll-runner.ts:26` : cadence des relectures du
@@ -497,7 +497,8 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
   - `src/renderer/src/components/source-control/DetachedHeadBadge.tsx` et `BaseRefPicker.tsx` : badge
     « Détachée à <sha> » avec « Créer une branche ici », « Base : <réf> ▾ », dans
     `crates/nyris-app/src/source_control/header.rs` ;
-  - `src/main/pty/history/terminal-history.ts`, `worktree-history-file-path.ts` et `terminal-history-id.ts` :
+  - `src/main/pty/history/terminal-history.ts`, `worktree-history-file-path.ts`, `terminal-history-id.ts` et
+    `fish-history-session.ts` (dossier de données de fish, préfixe de session, ménage des orphelins) :
     un historique du shell par espace (fichier de zsh et bash, session de fish), dans
     `crates/nyris-daemon/src/terminals/history.rs` et `crates/nyris-daemon/shell-integration/zsh/.zshrc`.
 - Mention en tête de chaque fichier repris.

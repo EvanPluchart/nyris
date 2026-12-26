@@ -201,7 +201,7 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 - [ ] Graph : actions au clic droit (checkout, branche, tag, cherry-pick, revert, reset, rebase) et glisser-déposer pour merge / rebase
 - [ ] Graph : stashes, worktrees et PR affichés sur le graphe
 - [ ] Résolution de conflits à 3 volets
-- [x] Annuler la dernière opération git (via le reflog) — J5a : opérations faites depuis Nyris (commit, modification, extraction, branches, tags, réinitialisation, fusion, rebase, cherry-pick, revert, stash, abandon, tirer), journal du démon recoupé par le reflog ; toast « Annuler » de 8 s, ⌘Z dans Modifications, menu « Git » et palette ; plan montré puis confirmé ; jamais un push ni une opération du terminal ; annulation depuis le graphe → J5c
+- [x] Annuler la dernière opération git (via le reflog) — J5a : opérations faites depuis Nyris, journal du démon recoupé par le reflog ; avec une interface en J5a : commit, modification, abandon, tirer, stash, « Créer une branche ici » ; journalisées et annulables côté démon, interface en J5c : extraction, tags, réinitialisation, fusion, rebase, cherry-pick, revert ; toast « Annuler » de 8 s après un commit, une modification ou un abandon, ⌘Z dans Modifications, menu « Git » et palette ; plan montré puis confirmé ; jamais un push ni une opération du terminal ; annulation depuis le graphe → J5c
 
 ### Orca : git, source control et revue
 
@@ -216,7 +216,7 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 - [ ] Inline git blame (editor + status bar) — orca:src/renderer/src/components/editor
 - [x] Detached HEAD badge, base ref picker — orca:src/renderer/src/components/source-control — J5a : badge « Détachée à <sha> » avec « Créer une branche ici », « Base : <réf> ▾ » dans l'en-tête de Modifications
 - [x] Commit signing (incl. SSH signing), git username per host — orca:src/main/git — J5a : commits signés selon la configuration git (GPG ou SSH), échec de signature dit en clair (`signing_failed`) ; identité absente dite (`git_identity_missing`) ; nom d'utilisateur git pour le préfixe des branches depuis J3c
-- [~] Git command runner with worktree mutation state, partial-clone/object quarantine — orca:src/main/git — J5a : exécuteur (git ≥ 2.38, files d'admission, réseau jamais tué, secrets masqués, configuration neutralisée tant que l'emplacement n'est pas approuvé), état de mutation (opération en cours lue dans le dossier git, verrou par espace), aucun téléchargement paresseux d'un clone partiel ; quarantaine des objets → J5c
+- [~] Git command runner with worktree mutation state, partial-clone/object quarantine — orca:src/main/git — J5a : exécuteur (git ≥ 2.38, files d'admission, réseau jamais tué, secrets masqués, configuration neutralisée tant que l'emplacement n'est pas approuvé), état de mutation (opération en cours lue dans le dossier git, verrou par espace), les lectures d'arrière-plan d'un clone partiel ne téléchargent rien (git 2.44 et plus, ou ses versions corrigées) ; un diff ouvert par l'utilisateur peut récupérer un objet ; quarantaine des objets → J5c
 - [ ] Stacked PRs and task-folder multi-repo reviews, PR templates, linked issues — orca:src/main/source-control
 - [ ] Hosted review (PR/MR) page in a tab: conversation, files, checks, comments, reviewers, edit, mentions, auto-merge — orca:src/renderer/src/components/pull-request-page
 - [ ] Checks panel: CI status, send failing check / review comment back to agent — orca:src/renderer/src/components/right-sidebar

@@ -1,5 +1,6 @@
 //! Historique du shell par espace (spec J5 §5.16). D'après Orca (`src/main/pty/history/terminal-history.ts`,
-//! `worktree-history-file-path.ts`, `terminal-history-id.ts`, commit aa011193), Copyright (c) 2026 Lovecast
+//! `worktree-history-file-path.ts`, `terminal-history-id.ts`,
+//! `fish-history-session.ts`, commit aa011193), Copyright (c) 2026 Lovecast
 //! Inc., MIT (voir `THIRD_PARTY_NOTICES.md`). L'identifiant d'espace (UUID) sert de clé tel quel, sans hachage.
 
 use std::path::{Path, PathBuf};

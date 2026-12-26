@@ -593,6 +593,8 @@ mod e2e {
             .current_dir(dir)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", &config)
+            .env("HOME", config.parent().unwrap())
+            .env_remove("XDG_CONFIG_HOME")
             .output()
             .unwrap();
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
@@ -1007,10 +1009,10 @@ mod e2e {
         let mut closed: Vec<Duration> = (0..21).map(|_| draw(&mut vcx)).collect();
         closed.sort();
         let base = closed[closed.len() / 2];
-        let panel = p50.saturating_sub(base);
+        let (panel, panel_worst) = (p50.saturating_sub(base), worst.saturating_sub(base));
         eprintln!(
             "BANC Modifications 1 000 entrées : {} images, fenêtre p50 {p50:?}, pire {worst:?} ; \
-             barre fermée p50 {base:?} ; panneau p50 ≈ {panel:?} (cible : aucune image au-delà de 8 ms)",
+             barre fermée p50 {base:?} ; panneau p50 ≈ {panel:?}, pire ≈ {panel_worst:?} (cible : aucune image au-delà de 8 ms)",
             times.len()
         );
     }
