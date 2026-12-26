@@ -85,6 +85,17 @@ pub(crate) struct ForgeCall {
     /// Geste de l'utilisateur : passe les planchers du budget.
     pub gesture: bool,
     pub bucket: Bucket,
+    /// Lecture ou écriture, dit par l'appelant : seule une lecture est réessayée (`retryable`).
+    pub intent: Intent,
+    /// `--include` ajouté par l'exécuteur : ligne d'état et en-têtes lus en tête de stdout. Sans lui, stdout
+    /// est un corps, même s'il commence par `HTTP/`.
+    pub include: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Intent {
+    Read,
+    Write,
 }
 
 /// Sortie d'un appel réussi : ligne d'état et en-têtes gardés d'une sortie `--include` (sinon 0 et rien),
@@ -140,9 +151,11 @@ impl Forge {
         f(budgets.entry(host.to_owned()).or_default())
     }
 
-    async fn run(&self, call: ForgeCall) -> Result<CliOutput, v1::Error> {
+    async fn run(&self, mut call: ForgeCall) -> Result<CliOutput, v1::Error> {
+        // Un seul budget par hôte, quelle que soit la casse de l'URL du distant.
+        call.host.make_ascii_lowercase();
         let args = argv(&call)?;
-        let read = is_read(&call.args);
+        let read = retryable(&call);
         let mut delays = RETRIES.iter();
         loop {
             let now = now_ms();
@@ -248,23 +261,27 @@ impl Forge {
                 )));
             }
         };
-        // La ligne d'état d'abord : `gh api` sort en 1 sur un 304, qui est un succès.
-        let (status, headers, body) = if out.stdout.starts_with(b"HTTP/") {
-            parse_include(&out.stdout)
+        // La ligne d'état d'abord : `gh api` sort en 1 sur un 304, qui est un succès. Seulement si
+        // l'exécuteur a demandé `--include` : sinon un corps choisirait son propre statut.
+        let (status, headers, body_at) = if call.include && out.stdout.starts_with(b"HTTP/") {
+            let (status, headers, body) = parse_include(&out.stdout);
+            (status, headers, out.stdout.len() - body.len())
         } else {
-            (0, Vec::new(), &out.stdout[..])
+            (0, Vec::new(), 0)
         };
         if out.status.success() || status == 304 {
+            let mut body = out.stdout;
+            body.drain(..body_at);
             return Ok(CliOutput {
                 status,
-                body: body.to_vec(),
+                body,
                 headers,
             });
         }
         let stderr = redact(&String::from_utf8_lossy(&out.stderr), None);
         let code = out.status.code().unwrap_or(-1);
-        let error =
-            classify(code, &stderr).unwrap_or_else(|| err("forge_failed", message_tail(&stderr)));
+        let error = classify(code, status, &stderr)
+            .unwrap_or_else(|| err("forge_failed", message_tail(&stderr)));
         let server = (500..600).contains(&status) || SERVER_ERROR.is_match(&stderr);
         let retry_after = headers
             .iter()
@@ -301,33 +318,27 @@ fn message_tail(text: &str) -> String {
     text[start..].to_owned()
 }
 
-/// Lecture : réessayable. `gh api` / `glab api` lisent par défaut, mais écrivent dès qu'un champ est donné
-/// (`-f`, `-F`, `--field`, `--raw-field`, `--input`) sans `--method=GET` ; ailleurs, seuls `list`, `view`,
-/// `status`, `checks` et `diff` lisent.
-fn is_read(args: &[OsString]) -> bool {
-    let args: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
-    if args.first() == Some(&"api") {
-        // `--method=M`, `--method M`, `-X M`, `-X=M`, `-XM`.
-        let method = args.iter().enumerate().find_map(|(i, a)| match *a {
-            "--method" | "-X" => args.get(i + 1).copied(),
-            _ => a
-                .strip_prefix("--method=")
-                .or_else(|| a.strip_prefix("-X").filter(|m| !m.is_empty()))
-                .map(|m| m.strip_prefix('=').unwrap_or(m)),
-        });
-        return match method {
-            Some(m) => m.eq_ignore_ascii_case("GET"),
-            None => !args.iter().any(|a| {
-                ["-f", "-F", "--field", "--raw-field", "--input"]
-                    .iter()
-                    .any(|f| *a == *f || a.starts_with(&format!("{f}=")))
-            }),
-        };
-    }
-    matches!(
-        args.get(1).copied(),
-        Some("list" | "view" | "status" | "checks" | "diff")
-    )
+/// Réessayable : une lecture dite (`Intent::Read`) dont l'argv n'a rien d'une écriture (défense en
+/// profondeur : en cas de doute, jamais de réessai).
+fn retryable(call: &ForgeCall) -> bool {
+    call.intent == Intent::Read && !looks_like_write(&call.args)
+}
+
+/// Un champ, un corps ou une méthode, sous toute forme : `--field`, `--raw-field`, `--input`, `--method`
+/// (seuls ou `=`), et tout drapeau court contenant `f`, `F` ou `X`, collé ou groupé (`-fa=b`, `-Fbody=@-`,
+/// `-iXPOST`). Un argument hors UTF-8 compte aussi.
+fn looks_like_write(args: &[OsString]) -> bool {
+    args.iter().any(|a| {
+        let Some(a) = a.to_str() else { return true };
+        if let Some(long) = a.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or_default();
+            matches!(name, "field" | "raw-field" | "input" | "method")
+        } else if let Some(short) = a.strip_prefix('-') {
+            short.contains(['f', 'F', 'X'])
+        } else {
+            false
+        }
+    })
 }
 
 /// Ligne de commande de `call` : hôte et dépôt validés, puis `--hostname=<hôte>` (`api`) ou `--repo=…` avant
@@ -351,6 +362,9 @@ fn argv(call: &ForgeCall) -> Result<Vec<OsString>, v1::Error> {
     let mut args = call.args.clone();
     let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
     args.insert(at, flag.into());
+    if call.include {
+        args.insert(at + 1, "--include".into());
+    }
     Ok(args)
 }
 
@@ -400,18 +414,24 @@ fn forge_env(
     host: &str,
     ceiling: &Path,
 ) -> Vec<(OsString, OsString)> {
-    let gitlab_com = host.eq_ignore_ascii_case("gitlab.com");
+    let host = host.to_ascii_lowercase();
+    let gitlab_com = host == "gitlab.com";
+    let github = host == "github.com" || host.ends_with(".ghe.com");
     let mut env: Vec<(OsString, OsString)> = inherited
         .filter(|(k, _)| {
             let Some(k) = k.to_str() else { return true };
             let k = k.to_ascii_uppercase();
-            if KEPT.contains(&k.as_str()) || (gitlab_com && GITLAB_TOKENS.contains(&k.as_str())) {
+            let k = k.as_str();
+            if KEPT.contains(&k)
+                || (gitlab_com && GITLAB_TOKENS.contains(&k))
+                || (github && GITHUB_TOKENS.contains(&k))
+            {
                 return true;
             }
             !(DROPPED_PREFIXES.iter().any(|p| k.starts_with(p))
-                || DROPPED.contains(&k.as_str())
-                || GITLAB_TOKENS.contains(&k.as_str())
-                || LOCATION_VARS.contains(&k.as_str())
+                || DROPPED.contains(&k)
+                || GITLAB_TOKENS.contains(&k)
+                || LOCATION_VARS.contains(&k)
                 || k.contains("_CLI_AUTO_"))
         })
         .collect();
@@ -422,10 +442,19 @@ fn forge_env(
 }
 
 /// Préfixes retirés de l'environnement hérité (redirection d'hôte ou de dépôt, traces HTTP en-têtes compris,
-/// TLS, pagination, navigateur, CLI téléchargés…), sauf `KEPT`.
-const DROPPED_PREFIXES: &[&str] = &["GH_", "GLAB_", "GITLAB_", "GITHUB_", "GL_"];
-/// Gardés : jetons que `gh` borne lui-même à github.com et `*.ghe.com`, et son dossier de configuration.
-const KEPT: &[&str] = &["GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"];
+/// TLS, pagination, navigateur, CLI téléchargés, traces et configuration en ligne de git…), sauf `KEPT`.
+const DROPPED_PREFIXES: &[&str] = &["GH_", "GLAB_", "GITLAB_", "GITHUB_", "GL_", "GIT_"];
+/// Gardés : dossiers de configuration de `gh`, de `glab` et de git (choisis par l'utilisateur).
+const KEPT: &[&str] = &[
+    "GH_CONFIG_DIR",
+    "GLAB_CONFIG_DIR",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+];
+/// Jetons de `gh` : passés vers github.com et `*.ghe.com` seulement (gh les enverrait aussi à
+/// `github.localhost`, et l'hôte vient du dépôt).
+const GITHUB_TOKENS: &[&str] = &["GH_TOKEN", "GITHUB_TOKEN"];
 /// Jetons que `glab` envoie à tout hôte : passés vers gitlab.com seulement (l'hôte vient du dépôt).
 const GITLAB_TOKENS: &[&str] = &["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"];
 /// Retirés aussi, sans préfixe.
@@ -444,6 +473,14 @@ const DROPPED: &[&str] = &[
     "CLIENT_KEY",
     "NO_PROMPT",
     "REMOTE_ALIAS",
+    // Alias sans préfixe de `glab` (`glab config --help`).
+    "API_PROTOCOL",
+    "REMOTE_NICKNAME",
+    "USE_KEYRING",
+    "BRANCH_PREFIX",
+    "GLAMOUR_STYLE",
+    "ARTIFACT_CENTRAL_DOMAINS",
+    "CONTAINER_REGISTRY_DOMAINS",
 ];
 /// Posés par Nyris, par-dessus.
 const SET: &[(&str, &str)] = &[
@@ -467,29 +504,35 @@ const SET: &[(&str, &str)] = &[
     ("GIT_TERMINAL_PROMPT", "0"),
 ];
 
-/// Erreur d'un échec de `gh` / `glab` d'après son code et son stderr (déjà passé par `redact`) ; `None` :
-/// rien de reconnu.
-pub(crate) fn classify(code: i32, stderr: &str) -> Option<v1::Error> {
-    static RULES: LazyLock<[Regex; 3]> = LazyLock::new(|| {
+/// Erreur d'un échec de `gh` / `glab` d'après son code, le statut `--include` (0 sans lui) et son stderr
+/// (déjà passé par `redact`) ; `None` : rien de reconnu. Seules les formes des CLI comptent (`HTTP 401`,
+/// `gh auth login`, `i/o timeout`…), jamais un nombre ou un mot isolé : une URL, un numéro ou un nom de
+/// branche, choisis par le dépôt, n'en contiennent pas d'espace. Hors ligne : seulement si aucun statut HTTP
+/// n'a été reçu.
+pub(crate) fn classify(code: i32, status: u16, stderr: &str) -> Option<v1::Error> {
+    static RULES: LazyLock<[Regex; 4]> = LazyLock::new(|| {
         let re = |p| Regex::new(p).expect("motif constant");
         [
-            re(r"(?is)(\b(403|429)\b.*rate limit|rate limit.*\b(403|429)\b)"),
-            re(r"(?i)(gh auth login|glab auth login|\b401\b|not logged)"),
+            re(r"(?i)(\bHTTP (403|429):? [^\n]*\brate limit\b|\b429 Too Many Requests\b)"),
             re(
-                r"(?i)(no such host|could not resolve|connection refused|could not connect|timed? ?out|timeout|network is unreachable)",
+                r"(?i)(\bHTTP 401\b|\b401 Unauthorized\b|\bgh auth login\b|\bglab auth login\b|\bnot logged in)",
             ),
+            re(
+                r"(?i)(no such host|could not resolve host|connection refused|could not connect|i/o timeout|Client\.Timeout|dial tcp|TLS handshake timeout|context deadline exceeded|network is unreachable)",
+            ),
+            re(r"(?i)\bHTTP [1-5][0-9]{2}\b"),
         ]
     });
-    let [rate_limited, unauthenticated, offline] = &*RULES;
+    let [rate_limited, unauthenticated, offline, http] = &*RULES;
     if code == 0 {
         return None;
     }
     // Un littéral par ligne : `every_daemon_code_is_french` (app) relève ces codes.
-    let code = if rate_limited.is_match(stderr) {
+    let code = if status == 429 || rate_limited.is_match(stderr) {
         "forge_rate_limited"
-    } else if unauthenticated.is_match(stderr) {
+    } else if status == 401 || unauthenticated.is_match(stderr) {
         "forge_unauthenticated"
-    } else if offline.is_match(stderr) {
+    } else if status == 0 && !http.is_match(stderr) && offline.is_match(stderr) {
         "forge_offline"
     } else {
         return None;
@@ -549,7 +592,7 @@ mod tests {
 
     #[test]
     fn classify_cases() {
-        let code = |c: i32, s: &str| classify(c, s).map(|e| e.code);
+        let code = |c: i32, s: &str| classify(c, 0, s).map(|e| e.code);
         assert_eq!(code(0, "HTTP 401"), None, "succès");
         for s in [
             "To get started with GitHub CLI, please run:  gh auth login",
@@ -582,6 +625,28 @@ mod tests {
             None,
             "401 dans un nombre"
         );
+        // Un code ou un mot dans une URL, un numéro ou un nom de branche (choisis par le dépôt) : rien.
+        for s in [
+            "HTTP 404: Not Found (https://api.github.com/repos/o/r/pulls/401)",
+            "GraphQL: Could not resolve to a PullRequest with the number of 401. (repository)",
+            "HTTP 422: Validation Failed (https://api.github.com/repos/o/r/pulls)\n\
+             PullRequest.head_ref 'fix-timeout' not found",
+            "HTTP 404: Not Found (https://api.github.com/repos/o/timeout-tools/pulls)",
+            "failed to read https://api.github.com/repos/o/timeout-tools/pulls: unexpected EOF",
+        ] {
+            assert_eq!(code(1, s), None, "{s}");
+        }
+        // Un statut HTTP reçu : jamais hors ligne.
+        let with = |status: u16, s: &str| classify(1, status, s).map(|e| e.code);
+        assert_eq!(with(502, "i/o timeout"), None);
+        assert_eq!(code(1, "HTTP 504: Gateway Timeout\ni/o timeout"), None);
+        // GitLab : « 429 Too Many Requests », ou le statut `--include`.
+        assert_eq!(
+            code(1, "glab: 429 Too Many Requests").as_deref(),
+            Some("forge_rate_limited")
+        );
+        assert_eq!(with(429, "x").as_deref(), Some("forge_rate_limited"));
+        assert_eq!(with(401, "x").as_deref(), Some("forge_unauthenticated"));
     }
 
     #[test]
@@ -643,6 +708,8 @@ mod tests {
             stdin: None,
             gesture: false,
             bucket: Bucket::Core,
+            intent: Intent::Read,
+            include: false,
         }
     }
 
@@ -765,6 +832,17 @@ mod tests {
             ("OAUTH_TOKEN", "o"),
             ("CI_JOB_TOKEN", "c"),
             ("GIT_DIR", "/autre/.git"),
+            ("API_PROTOCOL", "http"),
+            ("GIT_REMOTE_URL_VAR", "x"),
+            ("USE_KEYRING", "false"),
+            ("GIT_TRACE_CURL", "1"),
+            ("GIT_CURL_VERBOSE", "1"),
+            ("GIT_CONFIG_PARAMETERS", "'a.b'='c'"),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_SSH_COMMAND", "evil"),
+            ("GIT_ASKPASS", "evil"),
+            ("GIT_CONFIG_GLOBAL", "/g"),
+            ("GLAB_CONFIG_DIR", "/glab"),
         ]);
         let env = |host: &str| -> HashMap<String, String> {
             forge_env(inherited.clone().into_iter(), host, Path::new("/d/forge"))
@@ -797,6 +875,8 @@ mod tests {
             ("GLAB_MINDER_CLI_AUTO_RUN", "false"),
             ("GIT_CEILING_DIRECTORIES", "/d/forge"),
             ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_CONFIG_GLOBAL", "/g"),
+            ("GLAB_CONFIG_DIR", "/glab"),
         ] {
             assert_eq!(gh.get(k).map(String::as_str), Some(v), "{k}");
         }
@@ -827,8 +907,26 @@ mod tests {
             "OAUTH_TOKEN",
             "CI_JOB_TOKEN",
             "GIT_DIR",
+            "API_PROTOCOL",
+            "GIT_REMOTE_URL_VAR",
+            "USE_KEYRING",
+            "GIT_TRACE_CURL",
+            "GIT_CURL_VERBOSE",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_SSH_COMMAND",
+            "GIT_ASKPASS",
         ] {
             assert!(!gh.contains_key(k), "{k} gardé");
+        }
+        // Les jetons de `gh` : vers github.com et `*.ghe.com` seulement (`github.localhost` écoute en local).
+        assert!(env("acme.ghe.com").contains_key("GH_TOKEN"));
+        for host in ["github.localhost", "ghe.example.com", "gitlab.com"] {
+            let e = env(host);
+            assert!(
+                !e.contains_key("GH_TOKEN") && !e.contains_key("GITHUB_TOKEN"),
+                "{host}"
+            );
         }
         // Les jetons de `glab` valent pour tout hôte : seulement vers gitlab.com.
         let gl = env("gitlab.com");
@@ -967,19 +1065,44 @@ mod tests {
             "args": ["api"], "exit": 1, "status": 304, "reason": "Not Modified",
             "headers": [["Etag", "\"abc\""]], "stderr": "gh: HTTP 304"
         }]));
-        let mut etags = crate::forge::budget::Etags::default();
-        etags.put("github.com", "repos/o/r/pulls", "\"abc\"", b"[1]".to_vec());
-        let out = fake
-            .forge
-            .run(fake.call(Cli::Gh, &["api", "--include", "repos/o/r/pulls"]))
-            .await
-            .unwrap();
+        let mut call = fake.call(Cli::Gh, &["api", "repos/o/r/pulls"]);
+        call.include = true;
+        let out = fake.forge.run(call).await.unwrap();
         assert_eq!(out.status, 304);
         assert!(out.body.is_empty());
         assert_eq!(out.headers, [("etag".to_owned(), "\"abc\"".to_owned())]);
-        let cached = etags.get("github.com", "repos/o/r/pulls").unwrap();
-        assert_eq!(cached, ("\"abc\"", &b"[1]"[..]));
-        assert_eq!(fake.calls().len(), 1, "pas de réessai");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "pas de réessai");
+        assert_eq!(
+            calls[0]["args"],
+            json!([
+                "api",
+                "repos/o/r/pulls",
+                "--hostname=github.com",
+                "--include"
+            ])
+        );
+    }
+
+    /// Sans `--include` ajouté par l'exécuteur, un corps qui commence par `HTTP/` reste un corps : il ne
+    /// choisit ni son statut ni des en-têtes (un `ratelimit-remaining: 0` forgé bloquerait l'hôte).
+    #[tokio::test]
+    async fn body_never_parsed_as_headers() {
+        let body = "HTTP/1.1 304 x\nRatelimit-Limit: 2000\nRatelimit-Remaining: 0\n\
+                    Ratelimit-Reset: 9999999999\n\nrest of log";
+        let fake = Fake::new(json!([{ "args": ["api"], "stdout": body }]));
+        for cli in [Cli::Gh, Cli::Glab] {
+            let out = fake
+                .forge
+                .run(fake.call(cli, &["api", "jobs/1/trace"]))
+                .await
+                .unwrap();
+            assert_eq!((out.status, out.headers.len()), (0, 0));
+            assert_eq!(out.body, body.as_bytes());
+        }
+        assert!(!fake.calls()[0]["args"].to_string().contains("include"));
+        let level = fake.forge.budget("gitlab.example.com", |b| b.level());
+        assert_eq!(level, "ok", "en-têtes forgés lus");
     }
 
     /// Les variables vues par le faux : les valeurs de Nyris, rien de l'environnement hostile hérité.
@@ -1043,27 +1166,39 @@ mod tests {
         assert!(!args.contains("secret"), "{args}");
     }
 
-    /// Écritures reconnues, sous toutes les formes de `--method` / `-X` : jamais réessayées.
+    /// Seule une lecture dite (`Intent::Read`) est réessayée, et seulement si rien dans l'argv n'a l'air d'une
+    /// écriture : champ, corps, méthode, sous toutes leurs formes (collées, groupées).
     #[test]
     fn writes_detected() {
-        let read = |args: &[&str]| is_read(&args.iter().map(OsString::from).collect::<Vec<_>>());
-        assert!(read(&["api", "repos/o/r/pulls"]));
-        assert!(read(&["api", "--method=GET", "search/issues", "-f", "q=x"]));
-        assert!(read(&["api", "-X", "get", "user"]));
-        assert!(read(&["pr", "list"]) && read(&["run", "view", "1"]));
+        let retried = |intent: Intent, args: &[&str]| {
+            let mut c = call(Cli::Gh, "github.com", Some("o/r"), args);
+            c.intent = intent;
+            retryable(&c)
+        };
+        assert!(retried(Intent::Read, &["api", "repos/o/r/pulls"]));
+        assert!(
+            retried(Intent::Read, &["pr", "list"]) && retried(Intent::Read, &["run", "view", "1"])
+        );
+        assert!(
+            !retried(Intent::Write, &["api", "repos/o/r/pulls"]),
+            "écriture dite"
+        );
         for write in [
             &["api", "--method=POST", "x"][..],
             &["api", "--method", "PATCH", "x"],
+            &["api", "--method=GET", "x"],
             &["api", "-X", "DELETE", "x"],
             &["api", "-XPOST", "x"],
             &["api", "-X=PUT", "x"],
+            &["api", "-iXPOST", "x"],
             &["api", "x", "-f", "a=b"],
+            &["api", "x", "-fbody=x"],
+            &["api", "x", "-Fbody=@-"],
+            &["api", "x", "--field=a=b"],
             &["api", "x", "--raw-field=a=b"],
             &["api", "x", "--input", "-"],
-            &["pr", "merge", "1"],
-            &["pr", "comment", "1"],
         ] {
-            assert!(!read(write), "{write:?}");
+            assert!(!retried(Intent::Read, write), "{write:?}");
         }
     }
 
@@ -1085,10 +1220,13 @@ mod tests {
         let mut write = fake.call(Cli::Gh, &["api", "--method=POST", "repos/o/r/issues"]);
         write.gesture = true;
         fake.forge.run(write).await.unwrap_err();
-        let mut implied = fake.call(Cli::Gh, &["api", "repos/o/r/issues", "-f", "title=x"]);
+        let mut implied = fake.call(Cli::Gh, &["api", "repos/o/r/issues", "-Ftitle=x"]);
         implied.gesture = true;
         fake.forge.run(implied).await.unwrap_err();
-        assert_eq!(fake.calls().len(), 5, "écritures jamais réessayées");
+        let mut said = fake.call(Cli::Gh, &["api", "repos/o/r/issues"]);
+        said.intent = Intent::Write;
+        fake.forge.run(said).await.unwrap_err();
+        assert_eq!(fake.calls().len(), 6, "écritures jamais réessayées");
     }
 
     /// Un `gh` qui ne finit pas : erreur à 30 s sur l'horloge du test, son créneau reste pris ; quatre
@@ -1252,12 +1390,14 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.code, "forge_rate_limited");
-        let e = fake
-            .forge
-            .run(fake.call(Cli::Gh, &["api", "user"]))
-            .await
-            .unwrap_err();
+        let mut upper = fake.call(Cli::Gh, &["api", "user"]);
+        upper.host = "GitHub.COM".into();
+        let e = fake.forge.run(upper).await.unwrap_err();
         assert_eq!(e.code, "forge_rate_limited");
-        assert_eq!(fake.calls().len(), 1, "le second n'est pas parti");
+        assert_eq!(
+            fake.calls().len(),
+            1,
+            "le second n'est pas parti (même hôte, autre casse)"
+        );
     }
 }

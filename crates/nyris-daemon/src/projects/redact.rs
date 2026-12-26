@@ -122,7 +122,7 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Jetons des forges (`gh[pousr]_…`, `github_pat_…`, `glpat-…`, 20 caractères au moins) et secrets des
+/// Jetons des forges (`gh[pousr]_…`, `github_pat_…`, `glpat-…` et les autres préfixes de GitLab, 20 caractères au moins) et secrets des
 /// en-têtes `Bearer`, `Authorization:` et `PRIVATE-TOKEN:` (noms sans casse), ajoutés à `spans`.
 fn token_spans(text: &str, spans: &mut Vec<(usize, usize)>) {
     let bytes = text.as_bytes();
@@ -133,7 +133,7 @@ fn token_spans(text: &str, spans: &mut Vec<(usize, usize)>) {
     let alnum = |b: u8| b.is_ascii_alphanumeric();
     let word = |b: u8| alnum(b) || b == b'_';
     let dashed = |b: u8| word(b) || b == b'-';
-    let tokens: [(&str, &dyn Fn(u8) -> bool); 7] = [
+    let tokens: [(&str, &dyn Fn(u8) -> bool); 14] = [
         ("ghp_", &alnum),
         ("gho_", &alnum),
         ("ghu_", &alnum),
@@ -141,6 +141,13 @@ fn token_spans(text: &str, spans: &mut Vec<(usize, usize)>) {
         ("ghr_", &alnum),
         ("github_pat_", &word),
         ("glpat-", &dashed),
+        ("gloas-", &dashed),
+        ("gldt-", &dashed),
+        ("glrt-", &dashed),
+        ("glcbt-", &dashed),
+        ("glptt-", &dashed),
+        ("glft-", &dashed),
+        ("glsoat-", &dashed),
     ];
     for (prefix, ok) in tokens {
         for (at, _) in text.match_indices(prefix) {
@@ -326,5 +333,17 @@ mod tests {
              curl -H 'Bearer *** -H PRIVATE-TOKEN: ***\n\
              un mot ghp_court gardé, bearer"
         );
+    }
+
+    /// Les autres jetons de GitLab (déploiement, exécuteur, OAuth d'application…) aussi.
+    #[test]
+    fn redacts_gitlab_token_prefixes() {
+        for prefix in [
+            "gloas-", "gldt-", "glrt-", "glcbt-", "glptt-", "glft-", "glsoat-",
+        ] {
+            let token = format!("{prefix}abcDEF_123-456789xyzW");
+            let got = redact(&format!("jeton {token} ici"), None);
+            assert_eq!(got, "jeton *** ici", "{prefix}");
+        }
     }
 }
