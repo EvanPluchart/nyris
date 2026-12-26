@@ -135,7 +135,7 @@ fn file_mode(m: &std::fs::Metadata) -> u32 {
     MODE_FILE
 }
 
-fn link_target(path: &Path) -> std::io::Result<Vec<u8>> {
+pub(crate) fn link_target(path: &Path) -> std::io::Result<Vec<u8>> {
     let target = std::fs::read_link(path)?;
     #[cfg(unix)]
     {
@@ -389,7 +389,7 @@ pub(crate) async fn take(
 /// Empreinte du disque à `rel` : `""` absent (un parent fichier compris) ; `dir` un dossier ; SHA-256 du mode
 /// et des octets (d'un lien : son texte). Un fichier de plus de `FILE_MAX` : taille et date. `None` : hors de l'arbre, spécial ou illisible — jamais
 /// égal à une empreinte scellée.
-fn fingerprint(ws: &Path, rel: &str) -> Option<String> {
+pub(crate) fn fingerprint(ws: &Path, rel: &str) -> Option<String> {
     let path = checked(rel).ok()?;
     if !inside(ws, &path) {
         return under_file(ws, &path).then(String::new);
@@ -458,6 +458,23 @@ pub(crate) async fn fetch(
         });
     }
     Ok(out)
+}
+
+/// Écrit `content` dans le fichier `rel` (à côté puis renommé, comme `put`), droits du fichier en place
+/// gardés ; absent : 0644.
+pub(crate) fn write_file(ws: &Path, rel: &str, content: &[u8]) -> std::io::Result<()> {
+    let existing = checked(rel)
+        .ok()
+        .filter(|p| inside(ws, p))
+        .and_then(|p| std::fs::symlink_metadata(ws.join(p)).ok())
+        .filter(|m| m.is_file());
+    let snap = PathSnap {
+        path: rel.to_owned(),
+        mode: existing.as_ref().map_or(MODE_FILE, file_mode),
+        perm: Some(existing.as_ref().and_then(file_perm).unwrap_or(0o644)),
+        ..Default::default()
+    };
+    put(ws, &snap, Some(content))
 }
 
 /// Remet `rel` sur le disque : absent, lien, ou fichier (écrit à côté puis renommé : un lien posé là est

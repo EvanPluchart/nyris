@@ -157,6 +157,13 @@ fn refusal_text(e: &ClientError) -> String {
         "invalid_argument" if message.ends_with("is a submodule conflict: resolve it in a terminal") => {
             "Conflit de sous-module : résolvez-le dans un terminal".into()
         }
+        "invalid_argument" if message.ends_with("is a symbolic link: keep a side") => {
+            "Lien symbolique en conflit : gardez un côté".into()
+        }
+        "invalid_argument" if message == "not in conflict" => "Ce fichier n'est plus en conflit".into(),
+        "invalid_argument" if message == "too many notes" => {
+            "200 notes au plus par espace : résolvez-en ou supprimez-en".into()
+        }
         "invalid_argument" => "Action refusée par le démon".into(),
         "not_gone" => "Cet espace existe encore : seul un espace disparu s'oublie".into(),
         "orca_not_found" => "Aucun profil Orca sur cette machine".into(),
@@ -210,6 +217,9 @@ fn refusal_text(e: &ClientError) -> String {
         }
         "undo_stale" => "L'historique a bougé depuis : commit fait dans le terminal ?".into(),
         "undo_unsupported" => "Cette annulation ne peut pas être annulée".into(),
+        // J5b : diff.
+        "stale_diff" => "Le fichier a changé depuis l'affichage du diff".into(),
+        "conflict_stale" => "Le fichier en conflit a changé depuis sa lecture : rechargez-le".into(),
         // J5a : indexer, abandonner, valider.
         "conflicts" if message.starts_with("conflict markers left in ") => {
             let path = message.trim_start_matches("conflict markers left in ");
@@ -381,6 +391,17 @@ mod tests {
         })
     }
 
+    /// Chemin du dépôt dans « Marqueurs de conflit encore présents dans … » : échappé, jamais brut
+    /// (`refusal_text` échappe chaque ligne du message ; guide de rebase J5b, §4.3).
+    #[test]
+    fn conflict_path_escaped() {
+        let text = error_text(&refused("conflicts", "conflict markers left in a\u{202e}b"));
+        assert!(
+            text.contains("a\\u{202e}b") && !text.contains('\u{202e}'),
+            "{text}"
+        );
+    }
+
     /// `conflicts` et `too_large` des gestes git : texte selon le message, pas celui d'un autre refus.
     #[test]
     fn git_gesture_texts_follow_the_message() {
@@ -405,6 +426,10 @@ mod tests {
                 "s is a submodule conflict: resolve it in a terminal"
             )
             .contains("sous-module")
+        );
+        assert_eq!(
+            text("invalid_argument", "l is a symbolic link: keep a side"),
+            "Lien symbolique en conflit : gardez un côté"
         );
         assert!(
             text(
@@ -597,6 +622,10 @@ mod tests {
 
     #[test]
     fn error_texts_are_french() {
+        assert_eq!(
+            error_text(&refused("invalid_argument", "too many notes")),
+            "200 notes au plus par espace : résolvez-en ou supprimez-en"
+        );
         assert_eq!(
             error_text(&refused("not_a_git_repository", "not a git repository")),
             "Ce dossier n'est pas un dépôt git"

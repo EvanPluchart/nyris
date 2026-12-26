@@ -23,7 +23,6 @@ use super::new_workspace::file_error;
 use super::{call, error_text, menu, model, operations, project_conn};
 use crate::menus::show_toast;
 use crate::shell::Shell;
-use crate::terminal::hyperlink;
 use crate::terminal::quick_commands::Review;
 use nyris_ui::zoom::scaled;
 
@@ -310,21 +309,39 @@ fn skip_label(kind: &str) -> &'static str {
     }
 }
 
-/// `text` tel qu'on le lit avant de l'approuver, et le nombre de caractères cachés qu'il porte,
-/// échappés en `\u{…}` : contrôles, sens d'écriture, invisibles, espaces autres que l'espace.
-/// Tabulations en espaces, CRLF en fin de ligne simple.
+/// `text` tel qu'on le lit avant de l'approuver, et le nombre de caractères cachés qu'il porte
+/// (`escape_hidden`, sur le texte d'origine : un CR seul devant un CRLF reste compté). Tabulations
+/// en espaces, CRLF en fin de ligne simple.
 pub(crate) fn visible(text: &str) -> (String, usize) {
+    let (out, hidden) = escape_hidden(text);
+    (out.replace("\r\n", "\n").replace('\t', "    "), hidden)
+}
+
+/// `text` avec chaque caractère caché échappé en `\u{…}`, et leur nombre : contrôles, sens
+/// d'écriture, invisibles, blancs autres que l'espace. Gardés : `\n`, `\t`, `\r` suivi de `\n`.
+/// Règle unique de l'approbation et du diff.
+pub(crate) fn escape_hidden(text: &str) -> (String, usize) {
+    escape_hidden_but(text, |_| false)
+}
+
+/// `escape_hidden` qui garde les insécables d'un texte français (U+00A0, U+202F) : le résultat d'un
+/// conflit, qu'on édite, n'est pas en lecture seule pour une espace de typographie.
+pub(crate) fn escape_hidden_keeping_french_spaces(text: &str) -> (String, usize) {
+    escape_hidden_but(text, nyris_runtime::hidden::french_space)
+}
+
+fn escape_hidden_but(text: &str, keep: impl Fn(char) -> bool) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut hidden = 0;
-    for c in text.replace("\r\n", "\n").chars() {
-        match c {
-            '\n' | ' ' => out.push(c),
-            '\t' => out.push_str("    "),
-            c if hyperlink::hidden(c) || c.is_whitespace() || blank(c) => {
-                hidden += 1;
-                out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
-            }
-            c => out.push(c),
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let kept =
+            matches!(c, '\n' | '\t' | ' ') || keep(c) || (c == '\r' && chars.peek() == Some(&'\n'));
+        if !kept && nyris_runtime::hidden::hidden(c) {
+            hidden += 1;
+            out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            out.push(c);
         }
     }
     (out, hidden)
@@ -337,16 +354,6 @@ pub(crate) fn hidden_text(n: usize) -> Option<String> {
         1 => Some("1 caractère caché, montré en \\u{…}".to_owned()),
         n => Some(format!("{n} caractères cachés, montrés en \\u{{…}}")),
     }
-}
-
-/// Caractère sans dessin que `hyperlink::hidden` ne compte pas : remplissages hangul, trait
-/// d'union conditionnel, blanc braille, sélecteurs de variante, étiquettes, annotations.
-fn blank(c: char) -> bool {
-    matches!(c,
-        '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
-        | '\u{180b}'..='\u{180f}' | '\u{2065}' | '\u{206a}'..='\u{206f}' | '\u{2800}'
-        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffc}'
-        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// Texte du dépôt (script, sortie), en entier : passe à la ligne, défile au clavier.
@@ -837,6 +844,16 @@ pub(crate) mod tests {
         });
     }
 
+    /// Texte que l'on écrit (résultat d'un conflit) : U+00A0 et U+202F restent, le reste est échappé.
+    #[test]
+    fn french_spaces_are_kept_when_editing() {
+        assert_eq!(
+            escape_hidden_keeping_french_spaces("a\u{a0}b\u{202f}c\u{202e}\u{3000}"),
+            ("a\u{a0}b\u{202f}c\\u{202e}\\u{3000}".into(), 2)
+        );
+        assert_eq!(escape_hidden("a\u{a0}").1, 1);
+    }
+
     /// Contrôles, sens d'écriture, invisibles, espaces exotiques : échappés et comptés ; accents,
     /// tabulations et fins de ligne restent lisibles.
     #[test]
@@ -864,6 +881,13 @@ pub(crate) mod tests {
             assert_eq!((text.contains(c), n), (false, 1), "{c:?}");
         }
         assert_eq!(visible("é\r\n\tà"), ("é\n    à".into(), 0));
+    }
+
+    /// Un CR seul devant un CRLF reste caché : l'échappement passe avant la normalisation.
+    #[test]
+    fn lone_cr_before_crlf_is_hidden() {
+        assert_eq!(visible("a\r\r\nb"), ("a\\u{d}\nb".into(), 1));
+        assert_eq!(visible("a\r\nb\r\n"), ("a\nb\n".into(), 0));
     }
 
     /// Le titre et les boutons suivent la nature de ce qu'on approuve (C23).

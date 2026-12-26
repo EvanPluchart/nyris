@@ -658,9 +658,17 @@ contenu ; les opérations longues rendent `OperationStarted` (réponse 16).
 
 - **Binaires** : un NUL dans les 8 192 premiers octets (Orca), ou le `Binary files differ` de git. Le fichier montre
   ses tailles avant et après.
-- **Images** (png, jpeg, gif, webp, bmp, ico, svg ; ≤ 10 Mio de chaque côté, lues par `GitBlobGet`) : « Avant » et
+- **Images** (png, jpeg, gif, webp, bmp, ico ; ≤ 10 Mio de chaque côté, lues par `GitBlobGet`) : « Avant » et
   « Après » côte à côte, ou empilées en mode unifié, avec dimensions et taille (Orca : `ImageDiffViewer.tsx`, sans
   balayage ni pelure d'oignon). L'aperçu HTML va au navigateur intégré, J12.
+  **Erratum (J5b, tâche 5)** : une image de plus de 40 Mpx, ou dont l'en-tête est illisible, n'est jamais décodée
+  (« Image trop volumineuse », « Image illisible ») ; gif et webp : première image seule. **Erratum (revue T5)** :
+  un svg n'est jamais rendu (ses `use`, entités DTD, marqueurs et filtres n'ont pas de budget) ; c'est du texte,
+  montré en diff. Les tailles affichées
+  suivent les unités de l'app (`source_control::size_text`) : « (23 Mo) », « 12 Ko → 14 Ko », pas « Mio ».
+- **Caractères cachés (erratum J5b, tâche 5).** Un caractère caché du patch (bidi, contrôle, CR seul ; hors tabulation,
+  LF et CR suivi de LF) est montré échappé en `\u{…}` et compté dans un bandeau ; les blocs indexés gardent les en-têtes du patch. La
+  commande à copier qui en porte un est refusée (toast), jamais copiée.
 - **Encodages.** Git convertit déjà selon `working-tree-encoding`. Nyris décode l'UTF-8 et repère les BOM UTF-16 et
   UTF-32. Un fichier qui n'est pas de l'UTF-8 valide est décodé par le **démon** en windows-1252, avec la note
   « Encodage supposé : windows-1252 ». Décision : une table de 32 entrées (0x80–0x9F ; le reste est Latin-1, donc

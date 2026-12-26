@@ -292,7 +292,8 @@ mod tests {
         let mut c = RowCache::default();
         let mut p = page(1, 0, 1);
         p.rows[0].subject = "abc\u{202e}fed\nx".into();
-        p.rows[0].author = "Ève\u{200b}".into();
+        // U+FFFC : de la seule table de J5b (`nyris_runtime::hidden`), celle du graphe aussi.
+        p.rows[0].author = "Ève\u{200b}\u{fffc}".into();
         p.rows[0].segments = nyris_protocol::graph::encode_segments(&[Segment {
             kind: nyris_protocol::graph::SegKind::Through,
             from: 1,
@@ -302,7 +303,7 @@ mod tests {
         c.insert(p);
         let r = c.get(0).unwrap();
         assert_eq!(r.subject, "abc\\u{202e}fed\\u{a}x");
-        assert_eq!(r.author, "Ève\\u{200b}");
+        assert_eq!(r.author, "Ève\\u{200b}\\u{fffc}");
         assert_eq!(r.segments.len(), 1);
     }
 

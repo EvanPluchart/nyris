@@ -265,6 +265,8 @@ pub(crate) struct GraphView {
     pub(crate) last_space: Option<String>,
     /// Nœud de la ligne choisie : Maj-F10 y ouvre le menu, sous elle.
     row_focus: FocusHandle,
+    /// Liste des fichiers du détail : un arrêt de Tab, ↑/↓ et Entrée (`GraphFiles`).
+    pub(crate) files_focus: FocusHandle,
     /// Point de l'appui sur une étiquette de branche : l'origine de son glisser.
     pressed: crate::tab_drag::Pressed,
     /// Menu ouvert par un dépôt de branche, et le rang du dernier.
@@ -334,6 +336,7 @@ impl GraphView {
             reopen_error: None,
             last_space: None,
             row_focus: cx.focus_handle(),
+            files_focus: cx.focus_handle().tab_stop(true),
             pressed: Default::default(),
             drop: None,
             drop_seq: 0,

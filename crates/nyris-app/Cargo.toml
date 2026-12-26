@@ -13,8 +13,24 @@ async-channel = "2"
 base64 = "0.22.1"
 gpui.workspace = true
 # En-têtes des icônes d'image lus par les décodeurs que GPUI emploie ; version déjà dans l'arbre.
-image = { version = "0.25.10", default-features = false, features = ["png", "webp"] }
-gpui-kit.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png", "webp", "gif", "jpeg", "bmp", "ico"] }
+# Coloration du diff (spec J5 §5.8) : surligneur tree-sitter du kit, 12 grammaires (JSON vient de la
+# feature de base), crates `tree-sitter*` en MIT. Aucun surligneur Nyris.
+gpui-kit = { workspace = true, features = [
+    "tree-sitter",
+    "tree-sitter-rust",
+    "tree-sitter-typescript",
+    "tree-sitter-tsx",
+    "tree-sitter-javascript",
+    "tree-sitter-toml",
+    "tree-sitter-yaml",
+    "tree-sitter-markdown",
+    "tree-sitter-bash",
+    "tree-sitter-css",
+    "tree-sitter-html",
+    "tree-sitter-python",
+    "tree-sitter-go",
+] }
 gpui_platform.workspace = true
 gpui_util.workspace = true
 notify = "9"
@@ -42,6 +58,7 @@ uuid.workspace = true
 objc2 = "0.6.5"
 
 [dev-dependencies]
+prost.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 # `test-util` : horloge suspendue (`start_paused`) pour les échéances du lien.
 tokio = { workspace = true, features = ["test-util"] }

@@ -2,11 +2,15 @@
 //! version exigée (spec J5 §5.2).
 
 pub(crate) mod admission;
+pub(crate) mod blob;
 pub(crate) mod catfile;
 pub(crate) mod commit;
 pub(crate) mod config;
+pub(crate) mod conflict;
+pub(crate) mod diff;
 pub(crate) mod exec;
 pub(crate) mod graph;
+pub(crate) mod hunk;
 pub(crate) mod journal;
 pub(crate) mod refs;
 pub(crate) mod remote;
@@ -319,11 +323,17 @@ fn trust_view(c: &Classified, approved: bool) -> v1::GitTrust {
             .collect(),
         approved,
         hash: c.hash(),
+        partial: c.partial,
     }
 }
 
 /// `GitChanged { kinds: [kind] }` de l'espace `workspace_id` (vide : tout l'emplacement).
-fn publish_changed(projects: &Projects, workspace_id: &str, checkout_id: &str, kind: &str) {
+pub(crate) fn publish_changed(
+    projects: &Projects,
+    workspace_id: &str,
+    checkout_id: &str,
+    kind: &str,
+) {
     projects.publish(v1::event::Kind::GitChanged(v1::GitChanged {
         workspace_id: workspace_id.to_owned(),
         checkout_id: checkout_id.to_owned(),
@@ -362,6 +372,19 @@ pub(crate) struct Reader {
     pub classified: Classified,
     pub approved: bool,
     pub neutral: Neutral,
+}
+
+/// Lecteur de l'espace `workspace_id` (J5b), sur le modèle de `Scm::status` : `status_lock` pris avant le
+/// relevé et rendu avec lui, à tenir jusqu'à la fin du dernier git (aucune lecture ne tourne avec une
+/// configuration plus neuve que son relevé), à lâcher avant le décodage. File `Interactive`.
+pub(crate) async fn reader(
+    ctx: &OpCtx,
+    workspace_id: &str,
+) -> Result<(Reader, OwnedMutexGuard<()>), v1::Error> {
+    let (path, checkout_id) = workspace_location(ctx, workspace_id)?;
+    let held = status::status_lock(&path).await?;
+    let r = read_location(&ctx.projects, path, checkout_id, Queue::Interactive).await?;
+    Ok((r, held))
 }
 
 /// Dossier et checkout de l'espace `workspace_id`, git assez récent.
@@ -547,22 +570,32 @@ pub(crate) async fn lock_gesture(
     first: &Gesture,
     op: Option<&OpHandle>,
 ) -> Result<(Gesture, OwnedMutexGuard<()>), v1::Error> {
-    let wait = async {
-        tokio::select! {
-            biased;
-            () = ctx.writes.closing() => Err(err("db", "daemon shutting down")),
-            lock = git::write_lock(&first.path) => Ok(lock),
-        }
-    };
-    let lock = match op {
-        Some(op) => op.or_cancelled(wait).await??,
-        None => wait.await?,
-    };
+    let lock = wait_write_lock(ctx, &first.path, op).await?;
     let g = gesture_guard(ctx, workspace_id).await?;
     if path_key(&g.path) != path_key(&first.path) {
         return Err(err("conflict", format!("workspace {workspace_id} moved")));
     }
     Ok((g, lock))
+}
+
+/// `write_lock` de l'espace `path`, attente lâchée dès que l'arrêt commence (`WriteGate::closing`, `db`) ou
+/// que l'opération `op` est annulée (`cancelled`).
+pub(crate) async fn wait_write_lock(
+    ctx: &OpCtx,
+    path: &Path,
+    op: Option<&OpHandle>,
+) -> Result<OwnedMutexGuard<()>, v1::Error> {
+    let wait = async {
+        tokio::select! {
+            biased;
+            () = ctx.writes.closing() => Err(err("db", "daemon shutting down")),
+            lock = git::write_lock(path) => Ok(lock),
+        }
+    };
+    match op {
+        Some(op) => op.or_cancelled(wait).await?,
+        None => wait.await,
+    }
 }
 
 /// Emplacement créé par Nyris (clone, `git init`) : approuvé dès sa création, relevé `c` pris avant. Sous
@@ -1674,6 +1707,15 @@ mod tests {
             .trust_add("c", "c", GIT_CHECKOUT, &hash, 1)
             .unwrap();
         assert!(read().await.unwrap().approved);
+    }
+
+    /// `Checkout.git_trust.partial` dit le clone partiel : l'app n'y relit aucun diff sans geste.
+    #[test]
+    fn trust_view_says_partial() {
+        let mut c = config::Classified::default();
+        assert!(!trust_view(&c, true).partial);
+        c.partial = true;
+        assert!(trust_view(&c, true).partial);
     }
 
     /// Clone partiel à `uploadpack` local, sur un git qui ignore `GIT_NO_LAZY_FETCH` : refusé non approuvé.

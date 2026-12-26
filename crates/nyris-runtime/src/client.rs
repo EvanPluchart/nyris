@@ -715,6 +715,81 @@ impl Connection {
         }
     }
 
+    /// Liste des fichiers d'un diff (J5b).
+    pub async fn git_diff_list(
+        &self,
+        source: v1::DiffSource,
+    ) -> Result<v1::DiffSummary, ClientError> {
+        let list = v1::GitDiffList {
+            source: Some(source),
+        };
+        match self.git_request(Method::GitDiffList(list)).await? {
+            Reply::DiffSummary(summary) => Ok(summary),
+            other => Err(unexpected("DiffSummary", other)),
+        }
+    }
+
+    pub async fn git_diff_file(&self, req: v1::GitDiffFile) -> Result<v1::DiffPatch, ClientError> {
+        match self.git_request(Method::GitDiffFile(req)).await? {
+            Reply::DiffPatch(patch) => Ok(patch),
+            other => Err(unexpected("DiffPatch", other)),
+        }
+    }
+
+    pub async fn git_blob_get(&self, req: v1::GitBlobGet) -> Result<v1::Blob, ClientError> {
+        match self.git_request(Method::GitBlobGet(req)).await? {
+            Reply::Blob(blob) => Ok(blob),
+            other => Err(unexpected("Blob", other)),
+        }
+    }
+
+    async fn review_notes(&self, method: Method) -> Result<v1::ReviewNotes, ClientError> {
+        match self.git_request(method).await? {
+            Reply::ReviewNotes(notes) => Ok(notes),
+            other => Err(unexpected("ReviewNotes", other)),
+        }
+    }
+
+    pub async fn review_note_list(&self, ws: &str) -> Result<v1::ReviewNotes, ClientError> {
+        let list = v1::ReviewNoteList {
+            workspace_id: ws.into(),
+        };
+        self.review_notes(Method::ReviewNoteList(list)).await
+    }
+
+    pub async fn review_note_set(
+        &self,
+        req: v1::ReviewNoteSet,
+    ) -> Result<v1::ReviewNotes, ClientError> {
+        self.review_notes(Method::ReviewNoteSet(req)).await
+    }
+
+    async fn conflict(&self, method: Method) -> Result<v1::Conflict, ClientError> {
+        match self.git_request(method).await? {
+            Reply::Conflict(conflict) => Ok(conflict),
+            other => Err(unexpected("Conflict", other)),
+        }
+    }
+
+    pub async fn git_conflict_get(
+        &self,
+        ws: &str,
+        path: &str,
+    ) -> Result<v1::Conflict, ClientError> {
+        let get = v1::GitConflictGet {
+            workspace_id: ws.into(),
+            path: path.into(),
+        };
+        self.conflict(Method::GitConflictGet(get)).await
+    }
+
+    pub async fn git_conflict_resolve(
+        &self,
+        req: v1::GitConflictResolve,
+    ) -> Result<v1::Conflict, ClientError> {
+        self.conflict(Method::GitConflictResolve(req)).await
+    }
+
     /// Annule une opération en cours. Les méthodes de worktrees qui suivent échouent toutes en
     /// `unknown_method`, sans rien envoyer, face à un démon sans `CAP_WORKTREE`.
     pub async fn operation_cancel(&self, op_id: &str) -> Result<(), ClientError> {
@@ -1288,8 +1363,8 @@ mod tests {
         assert!(sent.is_empty(), "{} octets envoyés", sent.len());
     }
 
-    /// Démon sans `git.v1` : chaque méthode git échoue en `unknown_method` sans rien envoyer ; avec
-    /// elle, `GitStatusGet` (48) part et sa réponse revient.
+    /// Démon sans `git.v1` : chaque méthode git (J5a et J5b) échoue en `unknown_method` sans rien
+    /// envoyer ; avec elle, `GitStatusGet` (48) et `GitDiffFile` (59) partent et leur réponse revient.
     #[test]
     fn git_methods_need_git_cap() {
         tokio::runtime::Builder::new_current_thread()
@@ -1299,6 +1374,7 @@ mod tests {
             .block_on(async {
                 git_calls_unsent().await;
                 git_status_sent().await;
+                git_diff_file_sent().await;
             });
     }
 
@@ -1370,6 +1446,13 @@ mod tests {
             code(std::pin::pin!(conn.git_remote_op(Default::default())).poll(&mut cx)),
             code(std::pin::pin!(conn.git_ref_op(Default::default())).poll(&mut cx)),
             code(std::pin::pin!(conn.git_undo(Default::default())).poll(&mut cx)),
+            code(std::pin::pin!(conn.git_diff_list(Default::default())).poll(&mut cx)),
+            code(std::pin::pin!(conn.git_diff_file(Default::default())).poll(&mut cx)),
+            code(std::pin::pin!(conn.git_blob_get(Default::default())).poll(&mut cx)),
+            code(std::pin::pin!(conn.review_note_list("w")).poll(&mut cx)),
+            code(std::pin::pin!(conn.review_note_set(Default::default())).poll(&mut cx)),
+            code(std::pin::pin!(conn.git_conflict_get("w", "f")).poll(&mut cx)),
+            code(std::pin::pin!(conn.git_conflict_resolve(Default::default())).poll(&mut cx)),
         ];
         assert!(codes.iter().all(|c| c == "unknown_method"), "{codes:?}");
         drop(conn);
@@ -1409,6 +1492,40 @@ mod tests {
         });
         let status = conn.git_status_get("w").await.unwrap();
         assert_eq!(status.branch, "main");
+        drop(fake.await.unwrap());
+    }
+
+    async fn git_diff_file_sent() {
+        let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+        let conn = conn_with(&[nyris_protocol::CAP_GIT], ours);
+        let fake = tokio::spawn(async move {
+            let request = match read_frame::<_, Envelope>(&mut daemon).await.unwrap() {
+                Some(Envelope {
+                    kind: Some(Kind::Request(request)),
+                }) => request,
+                other => panic!("requête attendue : {other:?}"),
+            };
+            let Some(Method::GitDiffFile(file)) = request.method else {
+                panic!("GitDiffFile attendu : {request:?}");
+            };
+            let patch = v1::DiffPatch {
+                path: file.path,
+                ..Default::default()
+            };
+            let response = Envelope {
+                kind: Some(Kind::Response(v1::Response {
+                    id: request.id,
+                    result: Some(Reply::DiffPatch(patch)),
+                })),
+            };
+            write_frame(&mut daemon, &response).await.unwrap();
+            daemon
+        });
+        let req = v1::GitDiffFile {
+            path: "f".into(),
+            ..Default::default()
+        };
+        assert_eq!(conn.git_diff_file(req).await.unwrap().path, "f");
         drop(fake.await.unwrap());
     }
 

@@ -736,6 +736,8 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::GitRemoteOp(_)
                 | Method::GitRefOp(_)
                 | Method::GitUndo(_)
+                | Method::ReviewNoteSet(_)
+                | Method::GitConflictResolve(_)
         )
     )
 }
@@ -997,6 +999,37 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             };
             previewed.map_or_else(Error, response::Result::MergePreview)
         }
+        Some(Method::GitDiffList(r)) => match git_ready(&state) {
+            Ok(()) => crate::scm::diff::list(&state.op_ctx(), r.source.unwrap_or_default()).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, response::Result::DiffSummary),
+        Some(Method::GitDiffFile(r)) => match git_ready(&state) {
+            Ok(()) => crate::scm::diff::file(&state.op_ctx(), r).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, response::Result::DiffPatch),
+        Some(Method::GitBlobGet(r)) => match git_ready(&state) {
+            Ok(()) => crate::scm::blob::get(&state.op_ctx(), r).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, response::Result::Blob),
+        Some(Method::GitConflictGet(r)) => match git_ready(&state) {
+            Ok(()) => crate::scm::conflict::get(&state.op_ctx(), &r.workspace_id, &r.path).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, response::Result::Conflict),
+        Some(Method::GitConflictResolve(r)) => match git_ready(&state) {
+            Ok(()) => crate::scm::conflict::resolve(&state.op_ctx(), r).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, response::Result::Conflict),
+        // Notes de revue : la base seule, jamais git.
+        Some(Method::ReviewNoteList(r)) => notes_of(&state.projects, &r.workspace_id)
+            .map_or_else(Error, response::Result::ReviewNotes),
+        Some(Method::ReviewNoteSet(r)) => {
+            note_set(&state.projects, r).map_or_else(Error, response::Result::ReviewNotes)
+        }
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1005,6 +1038,141 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             })
         }
     }
+}
+
+/// Plus long corps de note de revue, rogné.
+const NOTE_BODY_MAX: usize = 64 * 1024;
+/// Plus long chemin de note de revue (octets).
+const NOTE_PATH_MAX: usize = 4096;
+
+/// Notes de l'espace `ws` (bras 61) ; espace inconnu refusé.
+fn notes_of(projects: &Projects, ws: &str) -> Result<v1::ReviewNotes, v1::Error> {
+    let db = projects.db();
+    db.workspace(ws)
+        .map_err(db_error)?
+        .ok_or_else(|| projects::err("unknown_workspace", format!("unknown workspace {ws}")))?;
+    let notes = db.notes_list(ws).map_err(db_error)?;
+    Ok(v1::ReviewNotes {
+        workspace_id: ws.to_owned(),
+        notes: notes
+            .into_iter()
+            .map(|n| v1::ReviewNote {
+                id: n.id,
+                path: n.path,
+                side: n.side,
+                line_start: n.line_start,
+                line_end: n.line_end,
+                body: n.body,
+                source: n.source,
+                state: n.state,
+                created_at: n.created_at,
+                updated_at: n.updated_at,
+                sent_at: n.sent_at.unwrap_or_default(),
+            })
+            .collect(),
+    })
+}
+
+/// Chemin relatif au dépôt, sur toutes les plates-formes : ni racine (`/`, `\`, `C:`), ni `..`, ni NUL.
+fn note_path_ok(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    !path.is_empty()
+        && path.len() <= NOTE_PATH_MAX
+        && !path.contains('\0')
+        && !matches!(bytes[0], b'/' | b'\\')
+        && !(bytes[0].is_ascii_alphabetic() && bytes.get(1) == Some(&b':'))
+        && !path.split(['/', '\\']).any(|c| c == "..")
+}
+
+fn note_state_ok(state: &str) -> bool {
+    matches!(state, "open" | "sent" | "resolved")
+}
+
+/// Bras 62 : supprimer (`delete`, `note.id`), changer l'état de `ids`, ou écrire `note` (neuve si son
+/// `id` est vide) ; rend la liste de l'espace, puis `GitChanged{notes}`.
+fn note_set(projects: &Projects, r: v1::ReviewNoteSet) -> Result<v1::ReviewNotes, v1::Error> {
+    let invalid = |m: &str| projects::err("invalid_argument", m);
+    let ws = r.workspace_id.as_str();
+    let checkout = {
+        let db = projects.db();
+        let w = db
+            .workspace(ws)
+            .map_err(db_error)?
+            .ok_or_else(|| projects::err("unknown_workspace", format!("unknown workspace {ws}")))?;
+        let now = db::now_ms();
+        match r.note {
+            Some(n) if r.delete => db.note_delete(ws, &n.id).map_err(db_error)?,
+            _ if !r.ids.is_empty() => {
+                if !note_state_ok(&r.state) {
+                    return Err(invalid("state: open | sent | resolved"));
+                }
+                if r.ids.len() > db::scm::NOTES_MAX as usize {
+                    return Err(invalid("too many ids"));
+                }
+                db.notes_set_state(ws, &r.ids, &r.state, now)
+                    .map_err(db_error)?
+            }
+            Some(n) => {
+                let body = n.body.trim();
+                let lines_ok = match (n.line_start, n.line_end) {
+                    (0, 0) => true,
+                    (a, b) => a >= 1 && a <= b,
+                };
+                let state = if n.state.is_empty() {
+                    "open"
+                } else {
+                    n.state.as_str()
+                };
+                let source = if n.source.is_empty() {
+                    "diff"
+                } else {
+                    n.source.as_str()
+                };
+                if !matches!(n.side.as_str(), "old" | "new") {
+                    return Err(invalid("side: old | new"));
+                }
+                if !lines_ok {
+                    return Err(invalid("lines: 0 and 0, or 1 <= start <= end"));
+                }
+                if body.is_empty() || body.len() > NOTE_BODY_MAX {
+                    return Err(invalid("body: 1 byte to 64 KiB"));
+                }
+                if !note_path_ok(&n.path) {
+                    return Err(invalid("path: relative, without .."));
+                }
+                if !note_state_ok(state) || source != "diff" {
+                    return Err(invalid("state or source"));
+                }
+                if n.id.is_empty() && !db.notes_room(ws).map_err(db_error)? {
+                    return Err(invalid("too many notes"));
+                }
+                let row = db::scm::NoteRow {
+                    id: n.id,
+                    workspace_id: ws.to_owned(),
+                    path: n.path,
+                    side: n.side,
+                    line_start: n.line_start,
+                    line_end: n.line_end,
+                    body: body.to_owned(),
+                    source: source.to_owned(),
+                    state: state.to_owned(),
+                    created_at: now,
+                    updated_at: now,
+                    sent_at: (state == "sent").then_some(now),
+                };
+                match db.note_upsert(&row) {
+                    Err(rusqlite::Error::QueryReturnedNoRows) => {
+                        return Err(invalid("unknown note"));
+                    }
+                    other => other.map_err(db_error)?,
+                };
+            }
+            None => return Err(invalid("note or ids required")),
+        }
+        w.checkout_id.unwrap_or_default()
+    };
+    crate::scm::publish_changed(projects, ws, &checkout, "notes");
+    notes_of(projects, ws)
 }
 
 /// Après le retrait d'espaces (`removed` : leurs identifiants), ferme leurs terminaux. Un terminal qui
@@ -1659,7 +1827,7 @@ mod tests {
     }
 
     /// `GitStage`, `GitDiscard` et `GitCommit` sont servis sous la barrière d'écriture : un espace inconnu
-    /// est refusé (`unknown_workspace`), un bloc pas encore (`unsupported`, J5b).
+    /// est refusé (`unknown_workspace`), un bloc compris (J5b, il passe par `gesture_guard`).
     #[tokio::test]
     async fn git_stage_discard_commit_served() {
         let dir = tempfile::tempdir().unwrap();
@@ -1690,11 +1858,19 @@ mod tests {
             ),
             (
                 Method::GitStage(v1::GitStage {
+                    paths: paths.clone(),
+                    hunk: hunk.clone(),
+                    ..Default::default()
+                }),
+                "unknown_workspace",
+            ),
+            (
+                Method::GitDiscard(v1::GitDiscard {
                     paths,
                     hunk,
                     ..Default::default()
                 }),
-                "unsupported",
+                "unknown_workspace",
             ),
         ];
         for (method, code) in methods {
@@ -1725,6 +1901,283 @@ mod tests {
             request.await;
             assert_eq!(error_code(reply(rx.recv().await.unwrap())), code);
         }
+    }
+
+    /// Méthodes 61 et 62 de J5b : servies (espace inconnu refusé) ; `ReviewNoteSet` et
+    /// `GitConflictResolve` passent par la barrière d'écriture, les lectures non. Les lectures du diff
+    /// (58 à 60) et `GitConflictGet` non plus.
+    #[tokio::test]
+    async fn j5b_requests_routed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        for read in [
+            Method::GitDiffList(Default::default()),
+            Method::GitDiffFile(Default::default()),
+            Method::GitBlobGet(Default::default()),
+        ] {
+            assert!(!mutates(Some(&read)), "{read:?}");
+        }
+        assert!(!mutates(Some(&Method::GitConflictGet(Default::default()))));
+        assert!(mutates(Some(&Method::GitConflictResolve(
+            Default::default()
+        ))));
+        let methods = [
+            (Method::ReviewNoteList(Default::default()), false),
+            (Method::ReviewNoteSet(Default::default()), true),
+        ];
+        for (method, writes) in methods {
+            assert_eq!(mutates(Some(&method)), writes, "{method:?}");
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            assert_eq!(
+                error_code(reply(rx.recv().await.unwrap())),
+                "unknown_workspace"
+            );
+        }
+    }
+
+    /// `ReviewNoteSet` de `note` dans `w`, sa réponse.
+    async fn note_set(state: &Arc<State>, set: v1::ReviewNoteSet) -> response::Result {
+        let (request, mut rx) = request_of(state, Method::ReviewNoteSet(set)).await;
+        request.await;
+        reply(rx.recv().await.unwrap())
+    }
+
+    fn valid_note() -> v1::ReviewNote {
+        v1::ReviewNote {
+            path: "src/a.rs".into(),
+            side: "new".into(),
+            line_start: 40,
+            line_end: 52,
+            body: "  à revoir\n".into(),
+            ..Default::default()
+        }
+    }
+
+    /// Seul un préfixe de lecteur (lettre ASCII puis `:`) est refusé ; `1:x` ou `_:x` sont des noms
+    /// Unix légaux.
+    #[test]
+    fn note_path_drive_only() {
+        assert!(note_path_ok("1:x"));
+        assert!(note_path_ok("_:b.txt"));
+        assert!(!note_path_ok("C:x"));
+        assert!(!note_path_ok("a:b.txt"));
+    }
+
+    /// Bras 62 : chaque règle refuse (`invalid_argument`), sans rien écrire ; une note valide est
+    /// gardée (corps rogné, `diff`, `open`) et rendue avec la liste ; `GitChanged{notes}` part.
+    #[tokio::test]
+    async fn note_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        add_workspace(&state, dir.path());
+        let set = |note: v1::ReviewNote| v1::ReviewNoteSet {
+            workspace_id: "w".into(),
+            note: Some(note),
+            ..Default::default()
+        };
+        let n = valid_note;
+        let bad = [
+            v1::ReviewNote {
+                side: "both".into(),
+                ..n()
+            },
+            v1::ReviewNote {
+                line_start: 53,
+                ..n()
+            },
+            v1::ReviewNote {
+                line_start: 0,
+                ..n()
+            },
+            v1::ReviewNote { line_end: 0, ..n() },
+            v1::ReviewNote {
+                body: " \n\t".into(),
+                ..n()
+            },
+            v1::ReviewNote {
+                body: "x".repeat(64 * 1024 + 1),
+                ..n()
+            },
+            v1::ReviewNote {
+                path: String::new(),
+                ..n()
+            },
+            v1::ReviewNote {
+                path: "/etc/passwd".into(),
+                ..n()
+            },
+            v1::ReviewNote {
+                path: "\\srv\\x".into(),
+                ..n()
+            },
+            v1::ReviewNote {
+                path: "C:/x".into(),
+                ..n()
+            },
+            v1::ReviewNote {
+                path: "a/../../x".into(),
+                ..n()
+            },
+            v1::ReviewNote {
+                path: "a\\..\\x".into(),
+                ..n()
+            },
+            v1::ReviewNote {
+                path: "a\0b".into(),
+                ..n()
+            },
+            v1::ReviewNote {
+                path: "a/".repeat(2049),
+                ..n()
+            },
+            v1::ReviewNote {
+                state: "done".into(),
+                ..n()
+            },
+            v1::ReviewNote {
+                source: "forge".into(),
+                ..n()
+            },
+        ];
+        for note in bad {
+            let r = note_set(&state, set(note.clone())).await;
+            assert_eq!(error_code(r), "invalid_argument", "{note:?}");
+        }
+        // Ni note ni `ids` ; état inconnu par `ids` ; note inconnue de l'espace.
+        let empty = v1::ReviewNoteSet {
+            workspace_id: "w".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            error_code(note_set(&state, empty).await),
+            "invalid_argument"
+        );
+        let ids = v1::ReviewNoteSet {
+            workspace_id: "w".into(),
+            ids: vec!["x".into()],
+            state: "done".into(),
+            ..Default::default()
+        };
+        assert_eq!(error_code(note_set(&state, ids).await), "invalid_argument");
+        let stranger = v1::ReviewNote {
+            id: "inconnue".into(),
+            ..n()
+        };
+        assert_eq!(
+            error_code(note_set(&state, set(stranger)).await),
+            "invalid_argument"
+        );
+        let unknown = v1::ReviewNoteSet {
+            workspace_id: "z".into(),
+            ..set(n())
+        };
+        assert_eq!(
+            error_code(note_set(&state, unknown).await),
+            "unknown_workspace"
+        );
+        assert!(state.projects.db().notes_list("w").unwrap().is_empty());
+        let mut events = state.projects.events();
+        // Tout le fichier : lignes 0 et 0.
+        let file = v1::ReviewNote {
+            line_start: 0,
+            line_end: 0,
+            ..n()
+        };
+        assert!(matches!(
+            note_set(&state, set(file)).await,
+            response::Result::ReviewNotes(_)
+        ));
+        let response::Result::ReviewNotes(list) = note_set(&state, set(n())).await else {
+            panic!("liste attendue");
+        };
+        assert_eq!(list.workspace_id, "w");
+        let got = &list.notes[1];
+        assert_eq!(
+            (got.body.as_str(), got.source.as_str(), got.state.as_str()),
+            ("à revoir", "diff", "open")
+        );
+        assert_eq!((got.line_start, got.line_end), (40, 52));
+        let changed = events.try_recv().unwrap();
+        assert_eq!(
+            changed.kind,
+            Some(v1::event::Kind::GitChanged(v1::GitChanged {
+                workspace_id: "w".into(),
+                checkout_id: "c".into(),
+                kinds: vec!["notes".into()],
+            }))
+        );
+        // `ids` + `resolved`, puis suppression.
+        let id = got.id.clone();
+        let resolve = v1::ReviewNoteSet {
+            workspace_id: "w".into(),
+            ids: vec![id.clone()],
+            state: "resolved".into(),
+            ..Default::default()
+        };
+        let response::Result::ReviewNotes(list) = note_set(&state, resolve).await else {
+            panic!("liste attendue");
+        };
+        assert_eq!(list.notes[1].state, "resolved");
+        let delete = v1::ReviewNoteSet {
+            workspace_id: "w".into(),
+            note: Some(v1::ReviewNote {
+                id,
+                ..Default::default()
+            }),
+            delete: true,
+            ..Default::default()
+        };
+        let response::Result::ReviewNotes(list) = note_set(&state, delete).await else {
+            panic!("liste attendue");
+        };
+        assert_eq!(list.notes.len(), 1);
+        let (request, mut rx) = request_of(
+            &state,
+            Method::ReviewNoteList(v1::ReviewNoteList {
+                workspace_id: "w".into(),
+            }),
+        )
+        .await;
+        request.await;
+        assert!(
+            matches!(reply(rx.recv().await.unwrap()), response::Result::ReviewNotes(l) if l.notes.len() == 1)
+        );
+    }
+
+    /// 200 notes ouvertes : la suivante est refusée (`invalid_argument`, « too many notes »).
+    #[tokio::test]
+    async fn notes_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        add_workspace(&state, dir.path());
+        let set = || v1::ReviewNoteSet {
+            workspace_id: "w".into(),
+            note: Some(valid_note()),
+            ..Default::default()
+        };
+        for _ in 0..db::scm::NOTES_MAX {
+            assert!(matches!(
+                note_set(&state, set()).await,
+                response::Result::ReviewNotes(_)
+            ));
+        }
+        match note_set(&state, set()).await {
+            response::Result::Error(e) => {
+                assert_eq!(
+                    (e.code.as_str(), e.message.as_str()),
+                    ("invalid_argument", "too many notes")
+                )
+            }
+            other => panic!("refus attendu : {other:?}"),
+        }
+        let ids = v1::ReviewNoteSet {
+            workspace_id: "w".into(),
+            ids: vec!["x".into(); db::scm::NOTES_MAX as usize + 1],
+            state: "resolved".into(),
+            ..Default::default()
+        };
+        assert_eq!(error_code(note_set(&state, ids).await), "invalid_argument");
     }
 
     /// `ScanFolder` de `root`, en groupe.
