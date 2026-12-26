@@ -5,6 +5,7 @@ use nyris_protocol::v1;
 use nyris_protocol::v1::DiffSourceKind as K;
 use serde_json::{Map, Value, json};
 
+use crate::source_control::model::{Row, Section};
 use crate::terminal::hyperlink::display;
 
 /// Ce que montre une vue `diff` et comment.
@@ -187,6 +188,118 @@ pub(crate) fn hunk_at_old(hunks: &[v1::HunkInfo], old_line: u32) -> Option<usize
         .position(|h| (h.old_start..h.old_start + h.old_lines.max(1)).contains(&old_line))
 }
 
+/// Lignes de la liste des fichiers du diff combiné : chemin, ancien chemin et lettre (`U` : section
+/// Conflits), rien d'autre ; l'arbre vient de `source_control::model::tree_rows`, inchangé.
+pub(crate) fn file_rows(entries: &[v1::DiffFileEntry]) -> Vec<Row> {
+    entries
+        .iter()
+        .map(|e| Row {
+            section: match e.status.as_str() {
+                "U" => Section::Conflicts,
+                _ => Section::Changed,
+            },
+            entry: v1::GitEntry {
+                path: e.path.clone(),
+                old_path: e.old_path.clone(),
+                y: e.status.clone(),
+                ..Default::default()
+            },
+        })
+        .collect()
+}
+
+/// « 12 400 » : milliers séparés par une espace.
+pub(crate) fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Patch d'en-tête seul d'un fichier pas encore chargé : le kit en fait un fichier vide, que la vue
+/// replie. Chemins cités à la manière de git (`"a/x\ty"`) : un chemin à espace ou à caractère spécial
+/// garde son nom.
+pub(crate) fn placeholder(e: &v1::DiffFileEntry) -> String {
+    let old = if e.old_path.is_empty() {
+        &e.path
+    } else {
+        &e.old_path
+    };
+    let (a, b) = (quoted("a/", old), quoted("b/", &e.path));
+    format!("diff --git {a} {b}\n--- {a}\n+++ {b}\n")
+}
+
+/// `prefix` + `path`, entre guillemets avec échappements C si git le citerait (espace compris : le
+/// kit coupe l'en-tête sur l'espace).
+fn quoted(prefix: &str, path: &str) -> String {
+    let plain = path
+        .chars()
+        .all(|c| c.is_ascii_graphic() && c != '"' && c != '\\');
+    if plain {
+        return format!("{prefix}{path}");
+    }
+    let mut out = String::from("\"");
+    out.push_str(prefix);
+    for c in path.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => {
+                let mut buf = [0u8; 4];
+                for b in c.encode_utf8(&mut buf).bytes() {
+                    out.push_str(&format!("\\{b:03o}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Plages (octets de `line`) où `query` apparaît, sans casse ; prises dans `line` même, jamais dans
+/// une copie en minuscules (dont les longueurs peuvent différer).
+pub(crate) fn find_spans(line: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let fold = |s: &str| s.chars().flat_map(char::to_lowercase).collect::<Vec<_>>();
+    let q = fold(query);
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut from = 0;
+    'start: for (start, _) in line.char_indices() {
+        if start < from {
+            continue;
+        }
+        let mut want = q.iter();
+        let mut next = want.next();
+        for (i, c) in line[start..].char_indices() {
+            for lc in c.to_lowercase() {
+                match next {
+                    Some(w) if *w == lc => next = want.next(),
+                    _ => continue 'start,
+                }
+            }
+            if next.is_none() {
+                let end = start + i + c.len_utf8();
+                out.push(start..end);
+                from = end;
+                continue 'start;
+            }
+        }
+        break;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,5 +411,67 @@ mod tests {
         assert_eq!(hunk_at(&hunks, 35), None);
         assert_eq!(hunk_at_old(&hunks, 11), Some(1));
         assert_eq!(hunk_at_old(&hunks, 12), None);
+    }
+
+    /// `R` avec son ancien chemin : la ligne de l'arbre dit « ancien → nouveau ».
+    #[test]
+    fn file_rows_keep_rename() {
+        use crate::source_control::model::{TreeRow, tree_rows};
+        let e = |path: &str, old: &str, status: &str| v1::DiffFileEntry {
+            path: path.into(),
+            old_path: old.into(),
+            status: status.into(),
+            ..Default::default()
+        };
+        let rows = file_rows(&[e("src/new.rs", "src/old.rs", "R"), e("a.rs", "", "U")]);
+        assert_eq!(rows[0].entry.old_path, "src/old.rs");
+        assert_eq!(rows[1].section, Section::Conflicts);
+        let tree = tree_rows(&rows, &Default::default());
+        let labels: Vec<&str> = tree
+            .iter()
+            .map(|r| match r {
+                TreeRow::Folder { label, .. } | TreeRow::File { label, .. } => label.as_str(),
+            })
+            .collect();
+        assert_eq!(labels, ["src", "src/old.rs → new.rs", "a.rs"]);
+    }
+
+    /// Recherche sans casse, plages prises dans la ligne d'origine (ß, İ changent de longueur).
+    #[test]
+    fn find_spans_ignore_case() {
+        assert_eq!(find_spans("Foo foo FOO", "foo"), [0..3, 4..7, 8..11]);
+        assert_eq!(find_spans("aaaa", "aa"), [0..2, 2..4]);
+        assert_eq!(find_spans("x İx", "i̇x"), vec![2..5]);
+        assert_eq!(
+            find_spans("Straße", "SSE"),
+            Vec::<std::ops::Range<usize>>::new()
+        );
+        assert_eq!(find_spans("abc", ""), Vec::<std::ops::Range<usize>>::new());
+        assert_eq!(grouped(12_400), "12 400");
+        assert_eq!(grouped(6_210), "6 210");
+        assert_eq!(grouped(999), "999");
+    }
+
+    /// Un fichier non chargé : un `DiffFile` vide au bon chemin, espaces et guillemets compris.
+    #[test]
+    fn placeholder_keeps_path() {
+        use gpui_kit::component::diff::DiffFile;
+        for path in [
+            "src/app.rs",
+            "dir with space/a b.rs",
+            "q\"uote.rs",
+            "tab\there.rs",
+            "é.rs",
+        ] {
+            let e = v1::DiffFileEntry {
+                path: path.into(),
+                status: "M".into(),
+                ..Default::default()
+            };
+            let files = DiffFile::parse(&placeholder(&e)).expect(path);
+            assert_eq!(files.len(), 1, "{path}");
+            assert_eq!(files[0].path().as_str(), path);
+            assert_eq!(files[0].source_lines().count(), 0);
+        }
     }
 }

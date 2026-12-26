@@ -497,28 +497,38 @@ fn watch_follows_open_panels(cx: &mut TestAppContext) {
     until(cx, "aucun", |_| last(&fake) == Some(Vec::new()));
 }
 
-/// Panneau fermé : un onglet de diff ouvert sur `lab` met `lab` dans `GitWatch` ; fermé, il en sort.
+/// Deux fenêtres complètes, panneau fermé partout : un onglet de diff dans l'une met son espace dans
+/// `GitWatch`, un dans l'autre ajoute le sien ; fermés, `GitWatch` revient vide.
 #[gpui::test]
 fn watch_includes_diff_tabs(cx: &mut TestAppContext) {
     let fake = git_fake(cx);
     let link = launched(cx, &fake);
     let a = first(cx, &link);
     show(cx, &a, "lab");
+    let b = new_win(cx, &link);
+    show(cx, &b, "api");
     let last = |fake: &Fake| watches(fake).last().cloned();
     until(cx, "premier envoi", |_| last(&fake) == Some(Vec::new()));
-    cx.update(|cx| {
+    let open = |cx: &mut TestAppContext, space: &str| {
         let spec = crate::diff::model::DiffSpec::file(
-            "lab",
+            space,
             v1::DiffSourceKind::DiffSourceUnstaged,
             "a.rs",
         );
-        crate::diff::open_diff(spec, cx)
-    });
+        cx.update(|cx| crate::diff::open_diff(spec, cx));
+    };
+    open(cx, "lab");
     until(cx, "lab suivi", |_| last(&fake) == Some(vec!["lab".into()]));
-    let area = a.2.read_with(cx, |s, _| s.workspace.clone().unwrap());
-    let leaf = area.read_with(cx, |a, _| a.leaf_views.keys().next().cloned().unwrap());
-    let doc = area.read_with(cx, |a, _| a.doc.clone());
-    doc.update(cx, |d, cx| d.close_view(&leaf, cx));
+    open(cx, "api");
+    until(cx, "les deux", |_| {
+        last(&fake) == Some(vec!["api".into(), "lab".into()])
+    });
+    for win in [&a, &b] {
+        let area = win.2.read_with(cx, |s, _| s.workspace.clone().unwrap());
+        let leaf = area.read_with(cx, |a, _| a.leaf_views.keys().next().cloned().unwrap());
+        let doc = area.read_with(cx, |a, _| a.doc.clone());
+        doc.update(cx, |d, cx| d.close_view(&leaf, cx));
+    }
     until(cx, "plus suivi", |_| last(&fake) == Some(Vec::new()));
 }
 

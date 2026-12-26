@@ -1184,7 +1184,7 @@ pub(crate) fn confirm(
 }
 
 /// L'espace `space` du dernier instantané, et sa configuration exécutable.
-fn location(space: &str, cx: &App) -> Option<(v1::Workspace, Option<v1::GitTrust>)> {
+pub(crate) fn location(space: &str, cx: &App) -> Option<(v1::Workspace, Option<v1::GitTrust>)> {
     let link = Link::global(cx)?;
     let projects = link.read(cx).projects.read(cx);
     let snap = projects.snapshot()?;

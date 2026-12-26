@@ -2105,9 +2105,31 @@ fn git_actions(root: Div, cx: &mut Context<Shell>) -> Div {
     let root = on::<GitStashPop>(root, C::StashPop, cx);
     let root = on::<GitUndo>(root, C::Undo, cx);
     let root = on::<crate::source_control::UndoFromMenu>(root, C::Undo, cx);
+    let root = diff_actions(root, cx);
     let root = on::<GitContinue>(root, C::Continue, cx);
     let root = on::<GitAbort>(root, C::Abort, cx);
     on::<GitSkip>(root, C::Skip, cx)
+}
+
+/// Diffs de l'espace de la fenêtre (spec J5 §5.8) : combinés, ou un onglet par fichier.
+fn diff_actions(root: Div, cx: &mut Context<Shell>) -> Div {
+    use crate::diff::{
+        OpenBranchChanges, OpenChangesInTabs, OpenStagedChanges, OpenWorkspaceChanges, open_changes,
+    };
+    use nyris_protocol::v1::DiffSourceKind as K;
+    fn on<A: gpui::Action>(root: Div, kind: K, cx: &mut Context<Shell>) -> Div {
+        root.on_action(cx.listener(move |s, _: &A, _, cx| {
+            let space = s.current_space(cx);
+            open_changes(&space, kind, cx)
+        }))
+    }
+    let root = on::<OpenWorkspaceChanges>(root, K::DiffSourceHead, cx);
+    let root = on::<OpenBranchChanges>(root, K::DiffSourceBranch, cx);
+    let root = on::<OpenStagedChanges>(root, K::DiffSourceStaged, cx);
+    root.on_action(cx.listener(|s, _: &OpenChangesInTabs, w, cx| {
+        let space = s.current_space(cx);
+        crate::diff::open_changes_in_tabs(&space, w, cx)
+    }))
 }
 
 /// Conteneur d'une région F6 : focusable, nommé, anneau de focus ambre (`ring`) au clavier et

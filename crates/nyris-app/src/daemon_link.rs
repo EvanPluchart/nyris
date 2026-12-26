@@ -94,9 +94,10 @@ fn serves(conn: &Connection, name: &str) -> bool {
     }
 }
 
-/// Sortes de vue dont une feuille rend son espace « montré » pour la veille git (`GitWatch`, spec J5
-/// §5.3), dans toute fenêtre ouverte (`Link::git_watch_union`).
-pub(crate) const WATCHED_VIEWS: &[&str] = &["diff", "graph"];
+/// Sortes de vue dont une feuille, onglet caché compris, rend son espace « montré » pour la veille git
+/// (`GitWatch`, spec J5 §5.3), dans toute fenêtre ouverte (`Link::git_watch_union`), en plus du panneau
+/// « Modifications » ouvert.
+pub(crate) const WATCHED_VIEWS: &[&str] = &["diff", "conflict", "graph"];
 
 /// Texte du toast « Démon trop ancien » d'un démon sans `git.v1` (barre de droite absente).
 pub(crate) const NO_GIT: &str = "Démon trop ancien : git indisponible";
@@ -141,7 +142,8 @@ pub(crate) struct LinkHandle(Entity<Link>);
 impl Global for LinkHandle {}
 
 /// Ce que la liaison annonce aux vues.
-// Comme `Pumped` : émis un à la fois, jamais gardé.
+// `Event` porte un `v1::Event` entier (le plus gros) : émis une fois par événement du démon, jamais
+// gardé ; une boîte n'y gagnerait rien.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum LinkEvent {
     /// Connexion faite, projets relus (ou leur délai passé) : la coquille branche l'espace à montrer
@@ -1193,6 +1195,10 @@ pub(crate) mod tests {
         /// Réponses à donner, par méthode (`GitCommit`…), dans l'ordre, avant celles par défaut.
         pub(crate) replies:
             Arc<Mutex<HashMap<String, std::collections::VecDeque<response::Result>>>>,
+        /// Réponse calculée sur la requête (un `GitDiffFile` par chemin…), après `replies`.
+        #[allow(clippy::type_complexity)]
+        pub(crate) answer:
+            Arc<Mutex<Option<Box<dyn Fn(&Method) -> Option<response::Result> + Send>>>>,
         /// Méthodes retenues : leur réponse attend qu'on les retire.
         pub(crate) held: Arc<Mutex<std::collections::HashSet<String>>>,
         /// Statut git rendu par `GitStatusGet`, par espace (défaut : vide, à son nom).
@@ -1244,6 +1250,11 @@ pub(crate) mod tests {
                 snapshot.clone(),
             );
             let started = std::sync::atomic::AtomicU32::new(0);
+            #[allow(clippy::type_complexity)]
+            let answer: Arc<
+                Mutex<Option<Box<dyn Fn(&Method) -> Option<response::Result> + Send>>>,
+            > = Arc::new(Mutex::new(None));
+            let computed = answer.clone();
             let (conn, dir) = fake(cx, caps, move |method| {
                 let Some(method) = method else {
                     return response::Result::Ok(v1::Empty {});
@@ -1268,6 +1279,9 @@ pub(crate) mod tests {
                     .get_mut(&noted)
                     .and_then(|q: &mut std::collections::VecDeque<_>| q.pop_front());
                 if let Some(reply) = reply {
+                    return reply;
+                }
+                if let Some(reply) = computed.lock().unwrap().as_ref().and_then(|f| f(method)) {
                     return reply;
                 }
                 match method {
@@ -1356,6 +1370,7 @@ pub(crate) mod tests {
                 windows_get,
                 methods,
                 replies,
+                answer,
                 held,
                 statuses,
                 snapshot,

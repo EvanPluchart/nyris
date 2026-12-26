@@ -323,6 +323,7 @@ fn trust_view(c: &Classified, approved: bool) -> v1::GitTrust {
             .collect(),
         approved,
         hash: c.hash(),
+        partial: c.partial,
     }
 }
 
@@ -1701,6 +1702,15 @@ mod tests {
             .trust_add("c", "c", GIT_CHECKOUT, &hash, 1)
             .unwrap();
         assert!(read().await.unwrap().approved);
+    }
+
+    /// `Checkout.git_trust.partial` dit le clone partiel : l'app n'y relit aucun diff sans geste.
+    #[test]
+    fn trust_view_says_partial() {
+        let mut c = config::Classified::default();
+        assert!(!trust_view(&c, true).partial);
+        c.partial = true;
+        assert!(trust_view(&c, true).partial);
     }
 
     /// Clone partiel à `uploadpack` local, sur un git qui ignore `GIT_NO_LAZY_FETCH` : refusé non approuvé.

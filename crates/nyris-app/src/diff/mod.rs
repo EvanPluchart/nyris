@@ -1,15 +1,23 @@
-//! Vue `diff` d'un fichier (spec J5 §5.8) : une entité par feuille, tenue par `TabArea`. Le patch vient
-//! de `GitDiffFile` ; réglages (côte à côte, retour à la ligne, espaces, fichier entier, replis) réécrits
-//! dans la feuille ; budgets (trop volumineux, binaire, image) ; actions de bloc (indexer, retirer,
-//! abandonner) sur le bloc courant, avec le `HunkRef` du patch lu.
+//! Vue `diff` (spec J5 §5.8) : une entité par feuille, tenue par `TabArea`. Un fichier (`GitDiffFile`)
+//! ou, feuille sans `path`, le diff combiné : `GitDiffList`, puis chaque fichier chargé à la demande
+//! (`load`). Réglages (côte à côte, retour à la ligne, espaces, fichier entier, replis) réécrits dans la
+//! feuille ; budgets (trop volumineux, binaire, image) ; actions de bloc (indexer, retirer, abandonner)
+//! sur le bloc courant, avec le `HunkRef` du patch lu ; F7 / Maj-F7 ; recherche.
 //!
-//! Rien n'est relu sans geste : ouverture, réglage qui change la lecture, action de bloc, `stale_diff`.
-//! Un clone partiel approuvé irait sinon chercher des objets sans que l'utilisateur l'ait demandé.
+//! Fraîcheur : une source vivante (`unstaged`, `staged`, `head`, `branch`) se relit sur
+//! `GitChanged{status}` de son espace, position gardée. Jamais dans un clone partiel, approuvé ou non (ni
+//! quand la confiance n'est pas encore lue) : une lecture y récupère des objets sans geste ; la vue s'y dit
+//! « périmée », avec « Actualiser ».
 
 pub(crate) mod image;
+pub(crate) mod load;
 pub(crate) mod model;
 
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render,
@@ -17,9 +25,11 @@ use gpui::{
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{
-    Diff, DiffChangeIndicator, DiffFile, DiffGutterMarker, DiffInlineUnit, DiffLinePosition,
-    DiffMode, DiffParseOptions, DiffSide, DiffState,
+    Diff, DiffChangeIndicator, DiffEvent, DiffFile, DiffGutterMarker, DiffInlineUnit,
+    DiffLinePosition, DiffMode, DiffParseOptions, DiffSide, DiffSpanHighlight, DiffState,
 };
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use nyris_protocol::v1;
@@ -30,11 +40,35 @@ use nyris_runtime::tabs::{Tab, tab_id_for};
 use nyris_ui::zoom::scaled;
 use serde_json::{Map, Value};
 
-use crate::daemon_link::Link;
+use crate::daemon_link::{Link, LinkEvent};
+use crate::source_control::model::{TreeRow, tree_rows};
 use crate::source_control::{confirm, error_text, size_text, toast, undo_toast};
 use crate::space_doc::SpaceDoc;
 use crate::terminal::hyperlink::display;
+use load::{Load, Loader};
 use model::{DiffSpec, merge_spec, spec_from_extra};
+
+gpui::actions!(
+    diff,
+    [
+        DiffNextHunk,
+        DiffPrevHunk,
+        DiffFind,
+        OpenWorkspaceChanges,
+        OpenBranchChanges,
+        OpenStagedChanges,
+        OpenChangesInTabs
+    ]
+);
+
+/// Attente après un `GitChanged` avant de relire : une rafale d'écritures, une seule relecture.
+const DEBOUNCE: Duration = Duration::from_millis(250);
+/// Hauteur d'une ligne de la liste des fichiers du diff combiné.
+const FILE_ROW_HEIGHT: f32 = 26.;
+/// Largeur de la liste des fichiers.
+const FILE_LIST_WIDTH: f32 = 240.;
+/// Au-delà, « Ouvrir les modifications en onglets » demande confirmation.
+const TABS_CONFIRM: usize = 20;
 
 /// Longueur de ligne (caractères) au-delà de laquelle le diff n'est ni coloré ni découpé en mots.
 const LINE_BUDGET: usize = 1000;
@@ -49,6 +83,28 @@ enum Actions {
     Worktree,
     /// `staged` : retirer de l'index.
     Index,
+}
+
+/// Diff combiné : la liste, et chaque fichier chargé à la demande.
+pub(crate) struct Combined {
+    pub(crate) summary: v1::DiffSummary,
+    pub(crate) loader: Loader,
+    pub(crate) patches: Vec<Option<v1::DiffPatch>>,
+    /// Caractères cachés de chaque fichier chargé.
+    hidden: Vec<usize>,
+    /// Lecture de la liste : une réponse d'une lecture plus ancienne est ignorée.
+    generation: u64,
+    /// Liste des fichiers ouverte ; dossiers repliés (chemin complet).
+    list_open: bool,
+    folders: HashSet<String>,
+}
+
+/// Recherche dans le diff (⌘F) : correspondances des fichiers chargés.
+struct Find {
+    input: Entity<InputState>,
+    matches: Vec<(DiffLinePosition, Range<usize>)>,
+    active: Option<usize>,
+    _input: Subscription,
 }
 
 pub(crate) struct DiffTab {
@@ -73,15 +129,71 @@ pub(crate) struct DiffTab {
     read_whole: bool,
     /// Lectures lancées (tests : aucune relecture sans geste).
     pub(crate) reads: usize,
+    pub(crate) combined: Option<Combined>,
+    /// Fichiers à montrer, dans l'ordre (combiné : un vide replié par fichier non chargé).
+    files: Vec<DiffFile>,
+    /// Fichiers chargés depuis le dernier lot, à déplier.
+    fresh: Vec<SharedString>,
+    /// Lot à poser (`set_files`), et son tour déjà demandé.
+    dirty: bool,
+    flush_due: bool,
+    /// Fichier du bloc courant (combiné ; 0 sinon) et fichier en haut de la vue.
+    pub(crate) current_file: usize,
+    pub(crate) top_file: usize,
+    /// F7 vers un fichier pas encore chargé : refait à son arrivée.
+    pending_step: Option<bool>,
+    /// Région vivante : le bloc atteint par F7.
+    pub(crate) announce: Option<String>,
+    find: Option<Find>,
+    /// Geste de sélection en cours ; saisie d'une note ouverte (tâche 8) : lots et relectures
+    /// attendent leur fin (décision 12).
+    selecting: bool,
+    note_open: bool,
+    /// Lecture (fichier ou liste) en vol ; une relecture vivante de plus est due ; une attend la fin
+    /// d'un geste.
+    reading: bool,
+    live_again: bool,
+    held_reload: bool,
+    /// Dépôt changé sans relecture permise (clone partiel) : « Diff périmé ».
+    pub(crate) stale: bool,
+    /// Ligne à rendre en haut de la vue après un lot, et la ligne demandée pour elle ; `shift` :
+    /// lignes que `scroll_to_line` laisse sous l'en-tête épinglé (apprises au premier lot).
+    restore: Option<(DiffLinePosition, usize)>,
+    shift: usize,
+    /// Plus petit fichier dont l'en-tête a été peint à cette image (la copie épinglée comprise : le
+    /// fichier du haut de la vue). `top_visible_line` ne voit pas un fichier vide.
+    painted: Rc<std::cell::Cell<Option<usize>>>,
+    _debounce: Task<()>,
+    _state: Vec<Subscription>,
+    _link: Option<Subscription>,
     _load: Task<()>,
     _doc: Subscription,
+}
+
+/// Issue de `open_tab`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Opened {
+    New,
+    Reused,
+    /// Plus de place dans la barre d'onglets.
+    Full,
+    /// Aucun document pour l'espace.
+    Missing,
 }
 
 /// Un onglet de diff pour `spec` dans le document de son espace, activé ; un onglet de même espace,
 /// source et fichier existe déjà : il est activé à la place.
 pub(crate) fn open_diff(spec: DiffSpec, cx: &mut App) {
+    if open_tab(spec, cx) == Opened::Full {
+        let text = "200 onglets au plus";
+        toast(Notification::warning(text), text, cx);
+    }
+}
+
+/// `open_diff` sans toast : son issue.
+pub(crate) fn open_tab(spec: DiffSpec, cx: &mut App) -> Opened {
     let Some(link) = Link::global(cx) else {
-        return;
+        return Opened::Missing;
     };
     let name = layout::workspace_layout(&spec.workspace);
     let Some(doc) = link
@@ -90,11 +202,11 @@ pub(crate) fn open_diff(spec: DiffSpec, cx: &mut App) {
         .find(|(n, _)| n.as_ref() == name)
         .map(|(_, d)| d.clone())
     else {
-        return;
+        return Opened::Missing;
     };
     doc.update(cx, |sd, cx| {
         let Some(d) = &sd.doc else {
-            return;
+            return Opened::Missing;
         };
         let same = d.tabs.iter().find_map(|t| {
             t.tree.leaf_ids().into_iter().find(|l| {
@@ -106,11 +218,11 @@ pub(crate) fn open_diff(spec: DiffSpec, cx: &mut App) {
             })
         });
         if let Some(leaf) = same.map(str::to_owned) {
-            return sd.activate_pane(&leaf, cx);
+            sd.activate_pane(&leaf, cx);
+            return Opened::Reused;
         }
         if !d.can_add_tab() {
-            let text = "200 onglets au plus";
-            return toast(Notification::warning(text), text, cx);
+            return Opened::Full;
         }
         // Fin aléatoire d'un UUIDv7 : ses 12 premiers chiffres sont l'horodatage.
         let uuid = uuid::Uuid::now_v7().simple().to_string();
@@ -125,7 +237,8 @@ pub(crate) fn open_diff(spec: DiffSpec, cx: &mut App) {
             d.insert_tab(Tab::new(tab_id_for(&leaf), node), true);
             true
         });
-    });
+        Opened::New
+    })
 }
 
 impl DiffTab {
@@ -142,6 +255,7 @@ impl DiffTab {
             }
         });
         let spec = spec_from_extra(extra);
+        let link = Link::global(cx).map(|link| cx.subscribe(&link, Self::link_event));
         let mut tab = Self {
             leaf,
             doc,
@@ -158,6 +272,28 @@ impl DiffTab {
             read_ws: false,
             read_whole: false,
             reads: 0,
+            combined: None,
+            files: Vec::new(),
+            fresh: Vec::new(),
+            dirty: false,
+            flush_due: false,
+            current_file: 0,
+            top_file: 0,
+            pending_step: None,
+            announce: None,
+            find: None,
+            selecting: false,
+            note_open: false,
+            reading: false,
+            live_again: false,
+            held_reload: false,
+            stale: false,
+            restore: None,
+            shift: 0,
+            painted: Rc::default(),
+            _debounce: Task::ready(()),
+            _state: Vec::new(),
+            _link: link,
             _load: Task::ready(()),
             _doc: observe,
         };
@@ -173,17 +309,15 @@ impl DiffTab {
 
     /// Relit le patch (geste, ouverture) ; le diff montré reste jusqu'à la réponse.
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.spec.path.clone() else {
-            self.note = Some(
-                "Diff de plusieurs fichiers — disponible dans une version plus récente de Nyris"
-                    .into(),
-            );
-            return cx.notify();
-        };
         let Some(conn) = self.doc.read(cx).conn.clone() else {
             self.note = Some(OFFLINE.into());
             self.reads += 1;
             return cx.notify();
+        };
+        self.stale = false;
+        self.reading = true;
+        let Some(path) = self.spec.path.clone() else {
+            return self.reload_list(conn, cx);
         };
         self.reads += 1;
         if self.patch.is_none() {
@@ -211,10 +345,21 @@ impl DiffTab {
     }
 
     fn loaded(&mut self, got: Result<v1::DiffPatch, ClientError>, cx: &mut Context<Self>) {
+        self.reading = false;
         self.current = None;
-        self.state = None;
         self.images = None;
         self.hidden = 0;
+        let text = matches!(
+            &got,
+            Ok(v1::DiffPatch {
+                body: Some(v1::diff_patch::Body::Text(_)),
+                ..
+            })
+        );
+        if !text {
+            self.state = None;
+            self._state.clear();
+        }
         let patch = match got {
             Ok(patch) => patch,
             Err(e) => {
@@ -233,8 +378,11 @@ impl DiffTab {
                 let (text, hidden) = crate::sidebar::trust::escape_hidden(text);
                 self.hidden = hidden;
                 match DiffFile::parse_with(&text, DiffParseOptions::new()) {
-                    Ok(files) => self.state = Some(self.build_state(files, cx)),
-                    Err(_) => self.note = Some("Diff illisible".into()),
+                    Ok(files) => self.set_shown(files, cx),
+                    Err(_) => {
+                        self.state = None;
+                        self.note = Some("Diff illisible".into());
+                    }
                 }
             }
             Some(v1::diff_patch::Body::Binary(b)) if shows_image(b, &patch.path) => {
@@ -250,6 +398,7 @@ impl DiffTab {
             None => self.note = Some("Aucune modification".into()),
         }
         self.patch = Some(patch);
+        self.again(cx);
         cx.notify();
     }
 
@@ -339,7 +488,7 @@ impl DiffTab {
         if self.spec.ignore_ws || self.whole_file || read_wide || self.state.is_none() {
             return None;
         }
-        let patch = self.patch.as_ref()?;
+        let patch = self.patch_shown()?;
         match self.spec.source.kind() {
             K::DiffSourceUnstaged if !patch.old_blob.is_empty() => Some(Actions::Worktree),
             K::DiffSourceStaged => Some(Actions::Index),
@@ -350,7 +499,7 @@ impl DiffTab {
     /// Bloc courant : le choisi, sinon celui de la première ligne visible, sinon le suivant, sinon le
     /// premier.
     fn current(&self, cx: &App) -> usize {
-        let Some(patch) = &self.patch else {
+        let Some(patch) = self.patch_shown() else {
             return 0;
         };
         let last = patch.hunks.len().saturating_sub(1);
@@ -361,6 +510,7 @@ impl DiffTab {
             .state
             .as_ref()
             .and_then(|s| s.read(cx).top_visible_line(DiffSide::Modified))
+            .filter(|p| self.file_ix(p.path()) == Some(self.current_file))
             .map(|p| p.line() as u32);
         top.and_then(|line| {
             model::hunk_at(&patch.hunks, line)
@@ -370,7 +520,12 @@ impl DiffTab {
     }
 
     fn choose_line(&mut self, position: &DiffLinePosition, cx: &mut Context<Self>) {
-        let Some(patch) = &self.patch else {
+        let Some(file) = self.file_ix(position.path()) else {
+            return;
+        };
+        let current_file = std::mem::replace(&mut self.current_file, file);
+        let Some(patch) = self.patch_shown() else {
+            self.current_file = current_file;
             return;
         };
         let line = position.line() as u32;
@@ -381,12 +536,14 @@ impl DiffTab {
         if hit.is_some() {
             self.current = hit;
             cx.notify();
+        } else {
+            self.current_file = current_file;
         }
     }
 
     /// `HunkRef` du bloc courant, tiré du patch lu (`GitDiffFile`).
     fn hunk_ref(&self, cx: &App) -> Option<(String, v1::HunkRef)> {
-        let patch = self.patch.as_ref()?;
+        let patch = self.patch_shown()?;
         let h = patch.hunks.get(self.current(cx))?;
         let hunk = v1::HunkRef {
             old_blob: patch.old_blob.clone(),
@@ -559,12 +716,28 @@ impl DiffTab {
                 toggle(self, "expand", "Déplier tout", !s.collapse)
                     .on_click(cx.listener(|t, _, _, cx| t.toggle_collapse(cx))),
             )
+            .children(self.combined.as_ref().map(|c| {
+                let label = format!("Fichiers ({})", c.summary.files.len());
+                let selector = self.selector("files");
+                Button::new(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .label(label)
+                    .ghost()
+                    .xsmall()
+                    .selected(c.list_open)
+                    .on_click(cx.listener(|t, _, _, cx| {
+                        if let Some(c) = &mut t.combined {
+                            c.list_open = !c.list_open;
+                            cx.notify();
+                        }
+                    }))
+            }))
             .into_any_element()
     }
 
     /// « Bloc 3 sur 12 » et ses actions.
     fn hunk_bar(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let patch = self.patch.as_ref()?;
+        let patch = self.patch_shown()?;
         if self.state.is_none() || patch.hunks.is_empty() {
             return None;
         }
@@ -616,13 +789,26 @@ impl DiffTab {
 
     /// Bandeaux : caractères cachés échappés, encodage supposé.
     pub(crate) fn banners(&self) -> Vec<String> {
-        let Some(patch) = &self.patch else {
-            return Vec::new();
-        };
-        let encoding =
-            (patch.encoding == "windows-1252").then(|| "Encodage supposé : windows-1252".into());
+        let truncated = self
+            .combined
+            .as_ref()
+            .filter(|c| c.summary.truncated)
+            .map(|c| {
+                let total = u64::from(c.summary.total).max(c.summary.files.len() as u64);
+                format!(
+                    "{} premiers fichiers sur {}",
+                    model::grouped(c.summary.files.len() as u64),
+                    model::grouped(total)
+                )
+            });
+        let encoding = self
+            .patch
+            .as_ref()
+            .filter(|p| p.encoding == "windows-1252")
+            .map(|_| "Encodage supposé : windows-1252".to_owned());
         crate::sidebar::trust::hidden_text(self.hidden)
             .into_iter()
+            .chain(truncated)
             .chain(encoding)
             .collect()
     }
@@ -651,47 +837,68 @@ impl DiffTab {
     }
 
     fn diff_element(&self, state: &Entity<DiffState>, cx: &mut Context<Self>) -> impl IntoElement {
-        let patch = self.patch.as_ref();
-        // Chemin du fichier parsé (texte échappé) : celui sous lequel le kit range les lignes.
-        let path: SharedString = state
-            .read(cx)
-            .files()
-            .first()
-            .map(|f| f.path().clone())
-            .unwrap_or_default();
-        let markers: Vec<DiffGutterMarker> = patch
-            .map(|p| p.hunks.as_slice())
-            .unwrap_or_default()
-            .iter()
-            .enumerate()
-            .map(|(ix, h)| {
+        let combined = self.combined.is_some();
+        // Chemins des fichiers parsés (texte échappé) : ceux sous lesquels le kit range les lignes.
+        let mut markers: Vec<DiffGutterMarker> = Vec::new();
+        for (file, f) in self.files.iter().enumerate() {
+            let Some(patch) = self.patch_of(file) else {
+                continue;
+            };
+            for (ix, h) in patch.hunks.iter().enumerate() {
                 let (side, line) = match h.new_lines {
                     0 => (DiffSide::Original, h.old_start),
                     _ => (DiffSide::Modified, h.new_start),
                 };
-                let position = DiffLinePosition::new(path.clone(), side, line as usize);
-                DiffGutterMarker::new(SharedString::from(format!("hunk-{ix}")), position)
-                    .with_label(format!("Bloc {}", ix + 1))
-            })
-            .collect();
+                let position = DiffLinePosition::new(f.path().clone(), side, line as usize);
+                let id = SharedString::from(format!("hunk-{file}-{ix}"));
+                markers.push(
+                    DiffGutterMarker::new(id, position).with_label(format!("Bloc {}", ix + 1)),
+                );
+            }
+        }
         let (pick, click) = (cx.entity().downgrade(), cx.entity().downgrade());
         let leaf = self.leaf.clone();
-        Diff::new(state)
+        let selection = cx.theme().selection;
+        let highlights: Vec<DiffSpanHighlight> = self
+            .find
+            .iter()
+            .flat_map(|f| {
+                f.matches.iter().enumerate().map(move |(i, (pos, span))| {
+                    let h = DiffSpanHighlight::new(pos.clone(), span.clone())
+                        .with_background(selection);
+                    match f.active == Some(i) {
+                        true => h.with_underline(),
+                        false => h,
+                    }
+                })
+            })
+            .collect();
+        let suffixes: Rc<HashMap<SharedString, (usize, Option<Suffix>)>> = Rc::new(
+            self.files
+                .iter()
+                .enumerate()
+                .map(|(ix, f)| (f.path().clone(), (ix, self.suffix(ix))))
+                .collect(),
+        );
+        let (load, suffix_leaf) = (cx.entity().downgrade(), self.leaf.clone());
+        let painted = self.painted.clone();
+        let diff = Diff::new(state)
             .syntax_highlight(true)
             .sticky_header(true)
             .change_indicator(DiffChangeIndicator::Signs)
             .soft_wrap(self.spec.wrap)
+            .span_highlights(highlights)
             .gutter_markers(markers)
             .render_gutter_marker(move |marker, _, _| {
-                let ix: usize = marker
-                    .id()
-                    .to_string()
-                    .rsplit('-')
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or(0);
+                let id = marker.id().to_string();
+                let mut parts = id.rsplit('-').filter_map(|n| n.parse::<usize>().ok());
+                let ix = parts.next().unwrap_or(0);
+                let file = parts.next().unwrap_or(0);
                 let pick = pick.clone();
-                let selector = format!("diff-hunk-{ix}-{leaf}");
+                let selector = match combined {
+                    true => format!("diff-hunk-{file}-{ix}-{leaf}"),
+                    false => format!("diff-hunk-{ix}-{leaf}"),
+                };
                 Button::new(marker.id().clone())
                     .debug_selector(move || selector.clone())
                     .label("±")
@@ -700,6 +907,7 @@ impl DiffTab {
                     .xsmall()
                     .on_click(move |_, _, cx| {
                         pick.update(cx, |t, cx| {
+                            t.current_file = file;
                             t.current = Some(ix);
                             cx.notify();
                         })
@@ -708,7 +916,42 @@ impl DiffTab {
             })
             .on_line_click(move |position, _, _, cx| {
                 click.update(cx, |t, cx| t.choose_line(position, cx)).ok();
-            })
+            });
+        if !combined {
+            return diff;
+        }
+        diff.render_header_suffix(move |file, _, cx| {
+            let Some((ix, suffix)) = suffixes.get(file.path()).cloned() else {
+                return div().into_any_element();
+            };
+            painted.set(Some(painted.get().map_or(ix, |m| m.min(ix))));
+            let Some(suffix) = suffix else {
+                return div().into_any_element();
+            };
+            let muted = cx.theme().muted_foreground;
+            let button = |what: &str, label: String| {
+                let selector = format!("diff-{what}-{ix}-{suffix_leaf}");
+                let load = load.clone();
+                Button::new(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .label(label)
+                    .ghost()
+                    .xsmall()
+                    .on_click(move |_, _, cx| {
+                        load.update(cx, |t, cx| t.request_file(ix, cx)).ok();
+                    })
+                    .into_any_element()
+            };
+            match suffix {
+                Suffix::Manual(text) => button("load", text),
+                Suffix::Failed(text) => button("retry", text),
+                Suffix::Text(text) => div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(text)
+                    .into_any_element(),
+            }
+        })
     }
 
     /// Trop volumineux : son texte, « Ouvrir dans l'éditeur du système », « Copier la commande git diff ».
@@ -754,6 +997,967 @@ impl DiffTab {
     }
 }
 
+/// Texte de l'en-tête d'un fichier du diff combiné, après ses statistiques.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Suffix {
+    /// « Charger (12 400 lignes) » : bouton.
+    Manual(String),
+    /// « Chargement impossible — Réessayer » : bouton.
+    Failed(String),
+    /// « Chargement… », ou ce qu'un fichier sans texte montre (binaire, trop volumineux).
+    Text(String),
+}
+
+const STALE: &str = "Diff périmé : le dépôt a changé";
+
+/// Un diff de `space` peut se relire sans geste : confiance lue, et pas un clone partiel, approuvé
+/// ou non (une lecture y récupérerait des objets). Non lue : non (fail closed).
+fn live_allowed(space: &str, cx: &App) -> bool {
+    crate::source_control::location(space, cx)
+        .and_then(|(_, trust)| trust)
+        .is_some_and(|t| !t.partial)
+}
+
+/// Texte d'un patch sans diff à montrer dans le diff combiné.
+fn patch_note(patch: &v1::DiffPatch) -> Option<String> {
+    match patch.body.as_ref()? {
+        v1::diff_patch::Body::TooLarge(t) => Some(format!(
+            "Trop volumineux pour l'affichage ({})",
+            size_text(t.bytes)
+        )),
+        v1::diff_patch::Body::Binary(b) => Some(match wide(&b.encoding) {
+            Some(enc) => format!("Fichier {enc} : affichage du texte en J9"),
+            None => format!(
+                "Fichier binaire — {} → {}",
+                size_text(b.old_size),
+                size_text(b.new_size)
+            ),
+        }),
+        v1::diff_patch::Body::Text(_) => None,
+    }
+}
+
+impl DiffTab {
+    /// Patch du fichier du bloc courant.
+    fn patch_shown(&self) -> Option<&v1::DiffPatch> {
+        self.patch_of(self.current_file)
+    }
+
+    /// Patch montré en texte du fichier `file` (le seul, hors combiné).
+    fn patch_of(&self, file: usize) -> Option<&v1::DiffPatch> {
+        match &self.combined {
+            Some(c) => c
+                .patches
+                .get(file)?
+                .as_ref()
+                .filter(|_| self.files.get(file).is_some_and(has_lines)),
+            None => self.patch.as_ref().filter(|_| file == 0),
+        }
+    }
+
+    fn file_ix(&self, path: &str) -> Option<usize> {
+        self.files.iter().position(|f| f.path().as_str() == path)
+    }
+
+    /// Texte d'en-tête du fichier `ix` du diff combiné.
+    pub(crate) fn suffix(&self, ix: usize) -> Option<Suffix> {
+        let c = self.combined.as_ref()?;
+        match c.loader.state(ix)? {
+            Load::Manual => {
+                let lines = load::changed_lines(&c.summary.files[ix]);
+                Some(Suffix::Manual(format!(
+                    "Charger ({} lignes)",
+                    model::grouped(lines)
+                )))
+            }
+            Load::Loading(_) => Some(Suffix::Text("Chargement…".into())),
+            Load::Failed => Some(Suffix::Failed("Chargement impossible — Réessayer".into())),
+            Load::Loaded => c.patches[ix]
+                .as_ref()
+                .and_then(patch_note)
+                .map(Suffix::Text),
+            Load::Pending => None,
+        }
+    }
+
+    fn holding(&self) -> bool {
+        self.selecting || self.note_open
+    }
+
+    /// Fichiers à montrer : posés tout de suite s'il n'y a pas encore de diff, sinon en un seul
+    /// `set_files` à la fin du tour ; jamais pendant un geste de sélection ni une note ouverte.
+    fn set_shown(&mut self, files: Vec<DiffFile>, cx: &mut Context<Self>) {
+        self.files = files;
+        self.dirty = true;
+        if self.state.is_none() {
+            return self.flush(cx);
+        }
+        if !self.flush_due {
+            self.flush_due = true;
+            let this = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                this.update(cx, |t, cx| t.flush(cx)).ok();
+            });
+        }
+    }
+
+    /// Le lot posé : `set_files` remet la vue à zéro ; la ligne du haut et la sélection sont relevées
+    /// avant, rendues après.
+    fn flush(&mut self, cx: &mut Context<Self>) {
+        self.flush_due = false;
+        if !self.dirty || self.holding() {
+            return;
+        }
+        self.dirty = false;
+        let files = self.files.clone();
+        let empty: Vec<SharedString> = match self.combined {
+            Some(_) => files
+                .iter()
+                .filter(|f| !has_lines(f))
+                .map(|f| f.path().clone())
+                .collect(),
+            None => Vec::new(),
+        };
+        let fresh = std::mem::take(&mut self.fresh);
+        let expand = !self.spec.collapse || self.whole_file;
+        let top_path = files.get(self.top_file).map(|f| f.path().clone());
+        let top_file_ix = self.combined.as_ref().map(|_| self.top_file);
+        let paths: HashMap<SharedString, usize> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.path().clone(), i))
+            .collect();
+        let file_of = |path: &str| paths.get(path).copied();
+        let shift = self.shift;
+        let mut restore = None;
+        match self.state.clone() {
+            None => {
+                let state = self.build_state(files, cx);
+                state.update(cx, |s, cx| s.set_files_collapsed(empty, true, cx));
+                // La barre de défilement et le clavier ne font que notifier : une image, qui relève le
+                // fichier du haut (`track_top`).
+                self._state = vec![
+                    cx.subscribe(&state, Self::state_event),
+                    cx.observe(&state, |_, _, cx| cx.notify()),
+                ];
+                self.state = Some(state);
+            }
+            Some(state) => state.update(cx, |s, cx| {
+                let top = s
+                    .top_visible_line(DiffSide::Modified)
+                    .or_else(|| s.top_visible_line(DiffSide::Original));
+                let selected = s.selected_lines();
+                // Fichier du haut encore vide à l'image d'avant : `top_visible_line` ne l'a pas vu.
+                let top_was_empty = top_file_ix
+                    .and_then(|ix| s.files().get(ix))
+                    .is_some_and(|f| !has_lines(f));
+                s.set_files(files, cx);
+                if expand {
+                    s.expand_unchanged(cx);
+                }
+                s.set_files_collapsed(empty, true, cx);
+                s.set_files_collapsed(fresh, false, cx);
+                // Fichier du haut vide, ou ligne relevée dans un fichier au-dessus de lui (la vue
+                // montrait des fichiers vides) : c'est ce fichier qui revient en haut.
+                let top = top.filter(|t| {
+                    !top_was_empty
+                        && top_file_ix.is_none_or(|ix| file_of(t.path()).is_none_or(|f| f >= ix))
+                });
+                match top {
+                    Some(top) if s.has_line(&top) => {
+                        // `scroll_to_line` laisse la ligne sous l'en-tête épinglé : demandée plus bas
+                        // d'autant, puis corrigée à l'image suivante (`correct`).
+                        let below = DiffLinePosition::new(
+                            top.path().clone(),
+                            top.side(),
+                            top.line() + shift,
+                        );
+                        let asked = match s.has_line(&below) {
+                            true => below,
+                            false => top.clone(),
+                        };
+                        restore = Some((top, asked.line()));
+                        s.scroll_to_line(asked, cx);
+                    }
+                    _ => {
+                        if let Some(path) = top_path {
+                            s.scroll_to_file(&path, cx);
+                        }
+                    }
+                }
+                s.set_selected_lines(selected, cx);
+            }),
+        }
+        self.restore = restore;
+        self.refind(cx);
+        cx.notify();
+    }
+
+    /// Après la peinture d'un lot : la ligne du haut relevée revient exactement en haut (l'écart laissé
+    /// par l'en-tête épinglé, appris ici, est demandé d'avance aux lots suivants).
+    fn correct(&mut self, want: DiffLinePosition, asked: usize, cx: &mut Context<Self>) {
+        let Some(state) = self.state.clone() else {
+            return;
+        };
+        let got = state.read(cx).top_visible_line(want.side());
+        let Some(got) = got.filter(|g| g.path() == want.path()) else {
+            return;
+        };
+        if got.line() == want.line() {
+            return;
+        }
+        let target = (asked + want.line()).saturating_sub(got.line());
+        let next = DiffLinePosition::new(want.path().clone(), want.side(), target);
+        state.update(cx, |s, cx| {
+            if s.has_line(&next) {
+                s.scroll_to_line(next, cx);
+            }
+        });
+        self.shift = target.saturating_sub(want.line());
+    }
+
+    fn state_event(&mut self, _: Entity<DiffState>, e: &DiffEvent, cx: &mut Context<Self>) {
+        match e {
+            DiffEvent::SelectionStarted(_) => self.selecting = true,
+            DiffEvent::SelectionEnded(_) => {
+                self.selecting = false;
+                self.release(cx);
+            }
+            DiffEvent::Scrolled => self.scrolled(cx),
+            _ => {}
+        }
+    }
+
+    /// Vue défilée (molette) : une image, dont les en-têtes peints disent le fichier du haut.
+    fn scrolled(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+    }
+
+    /// Après une image du diff combiné : le fichier du haut (le plus petit en-tête peint, copie
+    /// épinglée comprise) guide le chargement.
+    fn track_top(&mut self, cx: &mut Context<Self>) {
+        if let Some(ix) = self.painted.get()
+            && ix != self.top_file
+            && self.combined.is_some()
+        {
+            self.top_file = ix;
+            self.pump(cx);
+            cx.notify();
+        }
+    }
+
+    /// Saisie d'une note ouverte ou fermée (tâche 8) ; fermée (« Annuler », envoi) : le lot et la
+    /// relecture qui attendaient passent.
+    // La saisie d'une note arrive en tâche 8 ; d'ici là, seuls les tests l'ouvrent.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_note_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.note_open = open;
+        self.release(cx);
+    }
+
+    fn release(&mut self, cx: &mut Context<Self>) {
+        if self.holding() {
+            return;
+        }
+        self.flush(cx);
+        if std::mem::take(&mut self.held_reload) {
+            self.live_reload(cx);
+        }
+    }
+
+    /// Lecture finie : la relecture vivante arrivée pendant part.
+    fn again(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.live_again) {
+            self.live_reload(cx);
+        }
+    }
+
+    fn link_event(&mut self, _: Entity<Link>, e: &LinkEvent, cx: &mut Context<Self>) {
+        let LinkEvent::Event(v1::Event {
+            kind: Some(v1::event::Kind::GitChanged(c)),
+        }) = e
+        else {
+            return;
+        };
+        let live = matches!(
+            self.spec.source.kind(),
+            K::DiffSourceUnstaged | K::DiffSourceStaged | K::DiffSourceHead | K::DiffSourceBranch
+        );
+        if !live || c.workspace_id != self.spec.workspace || !c.kinds.iter().any(|k| k == "status")
+        {
+            return;
+        }
+        if !live_allowed(&self.spec.workspace, cx) {
+            self.stale = true;
+            return cx.notify();
+        }
+        let timer = cx.background_executor().timer(DEBOUNCE);
+        self._debounce = cx.spawn(async move |this, cx| {
+            timer.await;
+            this.update(cx, |t, cx| t.live_reload(cx)).ok();
+        });
+    }
+
+    /// Relecture vivante : une en vol au plus, une de plus si un changement arrive pendant ; attend la
+    /// fin d'un geste de sélection ou d'une note.
+    fn live_reload(&mut self, cx: &mut Context<Self>) {
+        // Revu ici : la confiance a pu changer pendant l'attente (ou le geste tenu).
+        if !live_allowed(&self.spec.workspace, cx) {
+            self.stale = true;
+            self.held_reload = false;
+            self.live_again = false;
+            return cx.notify();
+        }
+        if self.holding() {
+            self.held_reload = true;
+        } else if self.reading {
+            self.live_again = true;
+        } else {
+            self.reload(cx);
+        }
+    }
+
+    fn reload_list(&mut self, conn: Arc<Connection>, cx: &mut Context<Self>) {
+        self.reads += 1;
+        if self.combined.is_none() {
+            self.note = Some("Chargement du diff…".into());
+        }
+        let source = self.spec.source.clone();
+        let task = crate::sidebar::call(cx, async move { conn.git_diff_list(source).await });
+        self._load = cx.spawn(async move |this, cx| {
+            let got = task.await;
+            this.update(cx, |t, cx| t.list_loaded(got, cx)).ok();
+        });
+        cx.notify();
+    }
+
+    /// Liste lue : un fichier vide replié par entrée ; ceux chargés de la lecture précédente gardent
+    /// leur diff et sont relus.
+    fn list_loaded(&mut self, got: Result<v1::DiffSummary, ClientError>, cx: &mut Context<Self>) {
+        self.reading = false;
+        let summary = match got {
+            Ok(summary) => summary,
+            Err(e) => {
+                let text = error_text(&e);
+                if matches!(code(&e), "unknown_method" | "unsupported") {
+                    crate::daemon_link::old_daemon_toast(&text, cx);
+                }
+                if self.combined.is_none() {
+                    self.note = Some(text);
+                } else {
+                    toast(Notification::error(text.clone()), &text, cx);
+                }
+                self.again(cx);
+                return cx.notify();
+            }
+        };
+        let old = self.combined.take();
+        // Fichiers courant et du haut gardés par chemin, pas par rang.
+        let path_at = |ix: usize| Some(old.as_ref()?.summary.files.get(ix)?.path.clone());
+        let (current_path, top_path) = (path_at(self.current_file), path_at(self.top_file));
+        let n = summary.files.len();
+        let mut loader = Loader::new(&summary.files);
+        let mut patches = vec![None; n];
+        let mut hidden = vec![0; n];
+        let mut files: Vec<DiffFile> = summary.files.iter().map(empty_file).collect();
+        if let Some(old) = &old {
+            for (i, e) in summary.files.iter().enumerate() {
+                let Some(j) = old.summary.files.iter().position(|o| o.path == e.path) else {
+                    continue;
+                };
+                if old.loader.state(j) == Some(Load::Loaded) && j < self.files.len() {
+                    patches[i] = old.patches[j].clone();
+                    hidden[i] = old.hidden[j];
+                    files[i] = self.files[j].clone();
+                    loader.request(i);
+                }
+            }
+        }
+        self.note = (n == 0).then(|| "Aucune modification".into());
+        let new_ix = |path: Option<String>| {
+            let path = path?;
+            summary.files.iter().position(|e| e.path == path)
+        };
+        if let Some(ix) = new_ix(top_path) {
+            self.top_file = ix;
+        }
+        self.top_file = self.top_file.min(n.saturating_sub(1));
+        match new_ix(current_path) {
+            Some(ix) => self.current_file = ix,
+            None if old.is_some() => {
+                // Fichier courant disparu : aucun bloc courant plutôt qu'un bloc d'un autre fichier.
+                self.current = None;
+                self.current_file = self.current_file.min(n.saturating_sub(1));
+            }
+            None => self.current_file = self.current_file.min(n.saturating_sub(1)),
+        }
+        self.combined = Some(Combined {
+            summary,
+            loader,
+            patches,
+            hidden,
+            generation: old.as_ref().map_or(1, |c| c.generation + 1),
+            list_open: old.as_ref().is_some_and(|c| c.list_open),
+            folders: old.map(|c| c.folders).unwrap_or_default(),
+        });
+        self.sum_hidden();
+        let total = self
+            .combined
+            .as_ref()
+            .map(|c| (c.summary.total as usize).max(c.summary.files.len()));
+        if self.spec.files != total {
+            self.set(false, cx, |s| s.files = total);
+        }
+        self.set_shown(files, cx);
+        self.pump(cx);
+        self.again(cx);
+        cx.notify();
+    }
+
+    fn sum_hidden(&mut self) {
+        if let Some(c) = &self.combined {
+            self.hidden = c.hidden.iter().sum();
+        }
+    }
+
+    /// Requêtes des fichiers voulus (`Loader::wanted`), chacune bornée à 30 s.
+    fn pump(&mut self, cx: &mut Context<Self>) {
+        let Some(conn) = self.doc.read(cx).conn.clone() else {
+            return;
+        };
+        let now = cx.background_executor().now();
+        let (source, whole_file, ws) = (
+            self.spec.source.clone(),
+            self.whole_file,
+            self.spec.ignore_ws,
+        );
+        let Some(c) = &mut self.combined else {
+            return;
+        };
+        for ix in c.loader.wanted(self.top_file) {
+            c.loader.start(ix, now);
+            let e = &c.summary.files[ix];
+            let req = v1::GitDiffFile {
+                source: Some(source.clone()),
+                path: e.path.clone(),
+                old_path: e.old_path.clone(),
+                context: 0,
+                whole_file,
+                ignore_whitespace: ws,
+            };
+            let (conn, generation) = (conn.clone(), c.generation);
+            let task = crate::sidebar::call(cx, async move { conn.git_diff_file(req).await });
+            cx.spawn(async move |this, cx| {
+                let got = task.await;
+                this.update(cx, |t, cx| t.file_loaded(generation, ix, got, cx))
+                    .ok();
+            })
+            .detach();
+            let timer = cx.background_executor().timer(load::TIMEOUT);
+            cx.spawn(async move |this, cx| {
+                timer.await;
+                this.update(cx, |t, cx| t.check_timeouts(generation, cx))
+                    .ok();
+            })
+            .detach();
+        }
+    }
+
+    fn file_loaded(
+        &mut self,
+        generation: u64,
+        ix: usize,
+        got: Result<v1::DiffPatch, ClientError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(c) = &mut self.combined else {
+            return;
+        };
+        if c.generation != generation || !c.loader.done(ix, got.is_ok()) {
+            return;
+        }
+        if let Ok(patch) = got {
+            let mut file = empty_file(&c.summary.files[ix]);
+            let mut hidden = 0;
+            if let Some(v1::diff_patch::Body::Text(text)) = &patch.body {
+                let (text, n) = crate::sidebar::trust::escape_hidden(text);
+                if let Some(parsed) = DiffFile::parse_with(&text, DiffParseOptions::new())
+                    .ok()
+                    .and_then(|f| f.into_iter().next())
+                {
+                    file = parsed;
+                    hidden = n;
+                }
+            }
+            c.hidden[ix] = hidden;
+            c.patches[ix] = Some(patch);
+            if has_lines(&file) {
+                self.fresh.push(file.path().clone());
+            }
+            let mut files = std::mem::take(&mut self.files);
+            if let Some(slot) = files.get_mut(ix) {
+                *slot = file;
+            }
+            self.sum_hidden();
+            self.set_shown(files, cx);
+        }
+        if let Some(forward) = self.pending_step.take() {
+            self.step_hunk(forward, cx);
+        }
+        self.pump(cx);
+        cx.notify();
+    }
+
+    fn check_timeouts(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let Some(c) = &mut self.combined else {
+            return;
+        };
+        if c.generation == generation && !c.loader.timed_out(now).is_empty() {
+            if let Some(forward) = self.pending_step.take() {
+                self.step_hunk(forward, cx);
+            }
+            self.pump(cx);
+            cx.notify();
+        }
+    }
+
+    /// « Charger » ou « Réessayer » : le fichier `ix` demandé.
+    pub(crate) fn request_file(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(c) = &mut self.combined {
+            c.loader.request(ix);
+            self.pump(cx);
+            cx.notify();
+        }
+    }
+
+    /// Le fichier `ix` en haut de la vue (liste des fichiers).
+    pub(crate) fn scroll_to_file(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let (Some(state), Some(f)) = (&self.state, self.files.get(ix)) else {
+            return;
+        };
+        let path = f.path().clone();
+        state.update(cx, |s, cx| s.scroll_to_file(&path, cx));
+        self.top_file = ix;
+        self.pump(cx);
+        cx.notify();
+    }
+
+    /// Liste des fichiers (diff combiné), repliable : l'arbre de J5a ; un clic va au fichier.
+    fn file_list(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let c = self.combined.as_ref().filter(|c| c.list_open)?;
+        let rows = tree_rows(&model::file_rows(&c.summary.files), &c.folders);
+        let index: HashMap<&str, usize> = c
+            .summary
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.path.as_str(), i))
+            .collect();
+        let row_h = scaled(FILE_ROW_HEIGHT, cx);
+        let indent = |depth: usize| scaled(12. * depth as f32 + 8., cx);
+        let items: Vec<gpui::AnyElement> = rows
+            .into_iter()
+            .map(|row| match row {
+                TreeRow::Folder {
+                    path,
+                    label,
+                    depth,
+                    collapsed,
+                } => {
+                    let selector = format!("diff-folder-{path}-{}", self.leaf);
+                    let mark = if collapsed { "▸" } else { "▾" };
+                    div()
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone())
+                        .h(row_h)
+                        .flex()
+                        .items_center()
+                        .pl(indent(depth))
+                        .text_xs()
+                        .cursor_pointer()
+                        .child(format!("{mark} {label}"))
+                        .on_click(cx.listener(move |t, _, _, cx| {
+                            if let Some(c) = &mut t.combined
+                                && !c.folders.remove(&path)
+                            {
+                                c.folders.insert(path.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                }
+                TreeRow::File { row, label, depth } => {
+                    let ix = index.get(row.entry.path.as_str()).copied().unwrap_or(0);
+                    let selector = format!("diff-file-{ix}-{}", self.leaf);
+                    div()
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone())
+                        .h(row_h)
+                        .flex()
+                        .items_center()
+                        .pl(indent(depth))
+                        .text_xs()
+                        .cursor_pointer()
+                        .child(label)
+                        .on_click(cx.listener(move |t, _, _, cx| t.scroll_to_file(ix, cx)))
+                        .into_any_element()
+                }
+            })
+            .collect();
+        Some(
+            div()
+                .id(SharedString::from(self.selector("file-list")))
+                .w(scaled(FILE_LIST_WIDTH, cx))
+                .flex_shrink_0()
+                .h_full()
+                .overflow_y_scroll()
+                .border_r_1()
+                .border_color(cx.theme().border)
+                .children(items)
+                .into_any_element(),
+        )
+    }
+
+    /// Blocs des fichiers montrés en texte, dans l'ordre : `(fichier, bloc)`.
+    fn hunk_table(&self) -> Vec<(usize, usize)> {
+        (0..self.files.len())
+            .flat_map(|f| {
+                let n = self.patch_of(f).map_or(0, |p| p.hunks.len());
+                (0..n).map(move |h| (f, h))
+            })
+            .collect()
+    }
+
+    /// F7 / Maj-F7 : bloc suivant ou précédent, en passant au fichier suivant (chargé d'abord s'il ne
+    /// l'est pas ; un fichier de plus de 10 000 lignes reste sauté jusqu'à son clic).
+    pub(crate) fn step_hunk(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let table = self.hunk_table();
+        let at = self.current.map(|h| (self.current_file, h));
+        let here = self.current_file;
+        let target = match at.and_then(|a| table.iter().position(|t| *t == a)) {
+            Some(i) if forward => table.get(i + 1).copied(),
+            Some(i) => i.checked_sub(1).and_then(|i| table.get(i).copied()),
+            None if forward => table.iter().copied().find(|(f, _)| *f >= here),
+            None => table.iter().rev().copied().find(|(f, _)| *f <= here),
+        };
+        // Fichiers entre ici et la cible (ou la fin) : un pas encore chargé passe d'abord.
+        if let Some(c) = &mut self.combined {
+            let from = match at {
+                Some(_) if forward => here + 1,
+                Some(_) => here,
+                None if forward => here,
+                None => here + 1,
+            };
+            let gap: Vec<usize> = match (forward, target) {
+                (true, Some((f, _))) => (from..f).collect(),
+                (true, None) => (from..self.files.len()).collect(),
+                (false, Some((f, _))) => (f + 1..from).rev().collect(),
+                (false, None) => (0..from).rev().collect(),
+            };
+            let waiting = gap.into_iter().find(|&ix| {
+                // Un fichier en échec reste sauté : « Réessayer » est un clic, jamais une boucle.
+                matches!(c.loader.state(ix), Some(Load::Pending | Load::Loading(_)))
+            });
+            if let Some(ix) = waiting {
+                self.pending_step = Some(forward);
+                return self.request_file(ix, cx);
+            }
+        }
+        let Some((file, hunk)) = target else {
+            return;
+        };
+        self.go_to_hunk(file, hunk, cx);
+    }
+
+    fn go_to_hunk(&mut self, file: usize, hunk: usize, cx: &mut Context<Self>) {
+        let Some(patch) = self.patch_of(file) else {
+            return;
+        };
+        let Some(h) = patch.hunks.get(hunk) else {
+            return;
+        };
+        let (side, start, lines) = match h.new_lines {
+            0 => (DiffSide::Original, h.old_start, h.old_lines),
+            n => (DiffSide::Modified, h.new_start, n),
+        };
+        let end = start + lines.max(1) - 1;
+        self.announce = Some(format!(
+            "{} : bloc {} sur {}, lignes {start} à {end}",
+            display(&patch.path),
+            hunk + 1,
+            patch.hunks.len()
+        ));
+        self.current_file = file;
+        self.current = Some(hunk);
+        self.top_file = file;
+        if let (Some(state), Some(f)) = (&self.state, self.files.get(file)) {
+            let position = DiffLinePosition::new(f.path().clone(), side, start as usize);
+            state.update(cx, |s, cx| s.scroll_to_line(position, cx));
+        }
+        self.pump(cx);
+        cx.notify();
+    }
+
+    /// ⌘F : la barre de recherche, champ focalisé.
+    pub(crate) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.is_none() {
+            let input =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher dans le diff"));
+            let sub = cx.subscribe_in(&input, window, |t, _, e: &InputEvent, _, cx| match e {
+                InputEvent::Change => {
+                    t.refind(cx);
+                    t.find_show(cx);
+                }
+                InputEvent::PressEnter { shift, .. } => t.find_step(!shift, cx),
+                _ => {}
+            });
+            self.find = Some(Find {
+                input,
+                matches: Vec::new(),
+                active: None,
+                _input: sub,
+            });
+        }
+        if let Some(f) = &self.find {
+            f.input.update(cx, |i, cx| i.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn close_find(&mut self, cx: &mut Context<Self>) {
+        self.find = None;
+        cx.notify();
+    }
+
+    /// Correspondances, sans casse, dans les lignes des fichiers chargés.
+    fn refind(&mut self, cx: &mut Context<Self>) {
+        let (Some(f), Some(state)) = (&self.find, &self.state) else {
+            return;
+        };
+        let query = f.input.read(cx).value().to_string();
+        let matches: Vec<(DiffLinePosition, Range<usize>)> = state
+            .read(cx)
+            .files()
+            .iter()
+            .flat_map(|file| {
+                file.source_lines()
+                    .flat_map(|(pos, line)| {
+                        model::find_spans(line, &query)
+                            .into_iter()
+                            .map(move |span| (pos.clone(), span))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let Some(f) = &mut self.find else {
+            return;
+        };
+        f.active = match matches.len() {
+            0 => None,
+            n => Some(f.active.unwrap_or(0).min(n - 1)),
+        };
+        f.matches = matches;
+        cx.notify();
+    }
+
+    /// Entrée / Maj-Entrée : correspondance suivante ou précédente.
+    pub(crate) fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(f) = &mut self.find else {
+            return;
+        };
+        let n = f.matches.len();
+        if n == 0 {
+            return;
+        }
+        f.active = Some(match (f.active, forward) {
+            (None, _) => 0,
+            (Some(a), true) => (a + 1) % n,
+            (Some(a), false) => (a + n - 1) % n,
+        });
+        self.find_show(cx);
+    }
+
+    fn find_show(&mut self, cx: &mut Context<Self>) {
+        let Some(position) = self
+            .find
+            .as_ref()
+            .and_then(|f| f.matches.get(f.active?))
+            .map(|(p, _)| p.clone())
+        else {
+            return;
+        };
+        if let Some(state) = &self.state {
+            state.update(cx, |s, cx| s.scroll_to_line(position, cx));
+        }
+        cx.notify();
+    }
+
+    /// « 3 sur 17 » / « Aucun résultat », et les fichiers non chargés, exclus.
+    pub(crate) fn find_status(&self, cx: &App) -> Vec<String> {
+        let Some(f) = &self.find else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        match f.active {
+            Some(a) => out.push(format!("{} sur {}", a + 1, f.matches.len())),
+            None if !f.input.read(cx).value().is_empty() => out.push("Aucun résultat".into()),
+            None => {}
+        }
+        let unloaded = self.combined.as_ref().map_or(0, |c| {
+            c.loader
+                .states
+                .iter()
+                .filter(|s| **s != Load::Loaded)
+                .count()
+        });
+        match unloaded {
+            0 => {}
+            1 => out.push("1 fichier non chargé exclu".into()),
+            n => out.push(format!("{n} fichiers non chargés exclus")),
+        }
+        out
+    }
+
+    fn find_bar(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let f = self.find.as_ref()?;
+        let muted = cx.theme().muted_foreground;
+        let status = self.find_status(cx);
+        Some(
+            h_flex()
+                .debug_selector({
+                    let s = self.selector("find");
+                    move || s
+                })
+                .key_context("DiffFind")
+                .h(scaled(BAR_HEIGHT + 8., cx))
+                .flex_shrink_0()
+                .px_2()
+                .gap_2()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .on_action(cx.listener(|t, _: &Escape, _, cx| t.close_find(cx)))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&f.input)
+                            .small()
+                            .aria_label("Rechercher dans le diff"),
+                    ),
+                )
+                .children(
+                    status
+                        .into_iter()
+                        .map(|t| div().text_xs().text_color(muted).child(t)),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+/// Fichier qui porte des lignes (chargé, en texte).
+fn has_lines(f: &DiffFile) -> bool {
+    f.source_lines().next().is_some()
+}
+
+/// Fichier vide d'une entrée pas encore chargée (en-tête seul).
+fn empty_file(e: &v1::DiffFileEntry) -> DiffFile {
+    let text = crate::sidebar::trust::escape_hidden(&model::placeholder(e)).0;
+    DiffFile::parse(&text)
+        .ok()
+        .and_then(|f| f.into_iter().next())
+        .unwrap_or_else(|| {
+            DiffFile::parse("diff --git a/? b/?\n--- a/?\n+++ b/?\n")
+                .expect("en-tête fixe")
+                .remove(0)
+        })
+}
+
+/// L'espace a un dépôt git (pas un dossier simple).
+fn git_space(space: &str, cx: &App) -> bool {
+    !space.is_empty()
+        && crate::source_control::location(space, cx).is_some_and(|(ws, _)| ws.kind != "folder")
+}
+
+const NO_GIT: &str = "Aucun dépôt git dans cet espace";
+
+/// « Modifications de l'espace » (`head`), « de la branche » (`branch`), « indexées » (`staged`) :
+/// le diff combiné de `space`, en onglet.
+pub(crate) fn open_changes(space: &str, kind: K, cx: &mut App) {
+    if !git_space(space, cx) {
+        return toast(Notification::info(NO_GIT), NO_GIT, cx);
+    }
+    let spec = DiffSpec {
+        path: None,
+        ..DiffSpec::file(space, kind, "")
+    };
+    open_diff(spec, cx);
+}
+
+/// Un onglet `diff` par fichier de `head` ; au-delà de 20, confirmé ; à la limite d'onglets, arrêt.
+pub(crate) fn open_changes_in_tabs(space: &str, window: &mut Window, cx: &mut App) {
+    if !git_space(space, cx) {
+        return toast(Notification::info(NO_GIT), NO_GIT, cx);
+    }
+    let Some(conn) = Link::global(cx).and_then(|l| l.read(cx).connection()) else {
+        return crate::terminal::view::offline_hint(cx);
+    };
+    let source = v1::DiffSource {
+        workspace_id: space.to_owned(),
+        kind: K::DiffSourceHead as i32,
+        ..Default::default()
+    };
+    let task = crate::sidebar::call(cx, async move { conn.git_diff_list(source).await });
+    let space = space.to_owned();
+    window
+        .spawn(cx, async move |cx| {
+            let got = task.await;
+            cx.update(|window, cx| {
+                let summary = match got {
+                    Ok(summary) => summary,
+                    Err(e) => {
+                        let text = error_text(&e);
+                        return toast(Notification::error(text.clone()), &text, cx);
+                    }
+                };
+                let files: Vec<(String, String)> = summary
+                    .files
+                    .into_iter()
+                    .map(|e| (e.path, e.old_path))
+                    .collect();
+                if files.len() <= TABS_CONFIRM {
+                    return open_tabs(&space, &files, cx);
+                }
+                let title = format!("Ouvrir {} onglets de diff ?", files.len());
+                confirm(
+                    window,
+                    cx,
+                    title,
+                    "Un onglet par fichier modifié.".into(),
+                    "Ouvrir",
+                    move |_, cx| open_tabs(&space, &files, cx),
+                );
+            })
+            .ok();
+        })
+        .detach();
+}
+
+fn open_tabs(space: &str, files: &[(String, String)], cx: &mut App) {
+    let mut opened = 0;
+    for (path, old) in files {
+        let mut spec = DiffSpec::file(space, K::DiffSourceHead, path);
+        spec.old_path = Some(old.clone()).filter(|o| !o.is_empty());
+        match open_tab(spec, cx) {
+            Opened::New => opened += 1,
+            Opened::Full => {
+                let text = format!("Limite d'onglets atteinte : {opened} ouverts");
+                return toast(Notification::warning(text.clone()), &text, cx);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Commande copiée telle quelle si elle ne porte aucun caractère caché (contrôle, bidi, blanc
 /// exotique : règle de `trust::escape_hidden`) ; sinon refusée : le presse-papiers ne reçoit
 /// jamais d'octet de contrôle.
@@ -792,16 +1996,37 @@ fn code(e: &ClientError) -> &str {
 }
 
 impl Render for DiffTab {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.combined.is_some() {
+            self.painted.set(None);
+            let this = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                this.update(cx, |t, cx| t.track_top(cx)).ok();
+            });
+        }
+        if let Some((want, asked)) = self.restore.take() {
+            let this = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                this.update(cx, |t, cx| t.correct(want, asked, cx)).ok();
+            });
+        }
         let bar = scaled(BAR_HEIGHT, cx);
         let shows_diff = self.note.is_none() && self.state.is_some();
         let body = match (&self.state, self.body_text(), &self.images) {
             (Some(state), None, _) if self.note.is_none() => {
                 let state = state.clone();
-                div()
+                h_flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.diff_element(&state, cx))
+                    .items_start()
+                    .children(self.file_list(cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.diff_element(&state, cx)),
+                    )
                     .into_any_element()
             }
             (_, None, Some(images)) if self.note.is_none() => div()
@@ -825,18 +2050,52 @@ impl Render for DiffTab {
                 .border_color(border)
                 .child(text)
         });
+        let stale = self.stale.then(|| {
+            let selector = self.selector("refresh");
+            h_flex()
+                .h(bar)
+                .flex_shrink_0()
+                .px_2()
+                .gap_2()
+                .text_xs()
+                .text_color(muted)
+                .border_b_1()
+                .border_color(border)
+                .child(STALE)
+                .child(
+                    Button::new(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone())
+                        .label("Actualiser")
+                        .ghost()
+                        .xsmall()
+                        .on_click(cx.listener(|t, _, _, cx| t.reload(cx))),
+                )
+        });
         let toolbar = match shows_diff || self.images.is_some() {
             true => Some(self.toolbar(cx)),
             false => None,
         };
         let hunk_bar = self.hunk_bar(cx);
+        let find = self.find_bar(cx);
+        let announce = self.announce.clone().map(|text| {
+            LiveRegion::new(SharedString::from(self.selector("announce")), text)
+                .px_2()
+                .text_xs()
+                .text_color(muted)
+        });
         v_flex()
             .key_context("Diff")
             .size_full()
             .bg(cx.theme().background)
+            .on_action(cx.listener(|t, _: &DiffNextHunk, _, cx| t.step_hunk(true, cx)))
+            .on_action(cx.listener(|t, _: &DiffPrevHunk, _, cx| t.step_hunk(false, cx)))
+            .on_action(cx.listener(|t, _: &DiffFind, w, cx| t.open_find(w, cx)))
             .children(toolbar)
+            .children(stale)
             .children(banners)
+            .children(find)
             .children(hunk_bar)
+            .children(announce)
             .child(body)
     }
 }
@@ -878,6 +2137,37 @@ pub(crate) mod tests {
         leaf: &str,
         replies: Vec<(&str, response::Result)>,
     ) -> D {
+        diff_fake_setup(cx, leaf, |fake| {
+            for (method, r) in replies {
+                fake.reply(method, r);
+            }
+        })
+    }
+
+    /// `lab` approuvé ; `partial` : clone partiel.
+    pub(crate) fn trusted_lab(fake: &Fake, partial: bool) {
+        crate::source_control::tests::set_snapshot(fake, |snap| {
+            let checkout = snap
+                .projects
+                .iter_mut()
+                .flat_map(|p| p.checkouts.iter_mut())
+                .find(|c| c.id == "c-lab")
+                .unwrap();
+            checkout.git_trust = Some(v1::GitTrust {
+                approved: true,
+                partial,
+                hash: "h1".into(),
+                ..Default::default()
+            });
+        });
+    }
+
+    /// `diff_fake`, `setup` sur le faux démon avant le lancement ; `lab` approuvé, pas partiel.
+    pub(crate) fn diff_fake_setup(
+        cx: &mut TestAppContext,
+        leaf: &str,
+        setup: impl FnOnce(&Fake),
+    ) -> D {
         crate::source_control::TOASTS.with(|t| t.borrow_mut().clear());
         crate::source_control::CONFIRMS.with(|c| c.borrow_mut().clear());
         crate::daemon_link::OLD_DAEMON_TOASTS.with(|t| t.borrow_mut().clear());
@@ -895,9 +2185,8 @@ pub(crate) mod tests {
             &[("ws:lab", lab), ("ws:api", api)],
             vec![in_space("l1", "lab"), in_space("a1", "api")],
         );
-        for (method, r) in replies {
-            fake.reply(method, r);
-        }
+        trusted_lab(&fake, false);
+        setup(&fake);
         let link = launched(cx, &fake);
         let win = first(cx, &link);
         show(cx, &win, "lab");
@@ -1536,6 +2825,652 @@ pub(crate) mod tests {
         assert!(t.read_with(cx, |t, _| t.patch.is_some()));
         assert!(!shown(cx, &d, "diff-stage-v-1"));
         assert!(!shown(cx, &d, "diff-discard-v-1"));
+    }
+
+    /// Feuille du diff combiné de `lab`, source `head`.
+    const COMBINED: &str =
+        r#"{"view":"diff","id":"v-1","active":true,"workspace":"lab","source":{"kind":"head"}}"#;
+
+    fn name(i: usize) -> String {
+        format!("f{i:03}.rs")
+    }
+
+    /// Patch de `path` : deux blocs, `@@ -1,2 +1,2 @@` et `@@ -10,1 +10,2 @@`.
+    fn file_patch(path: &str) -> v1::DiffPatch {
+        let text = text_patch();
+        let Some(v1::diff_patch::Body::Text(t)) = &text.body else {
+            unreachable!()
+        };
+        v1::DiffPatch {
+            path: path.into(),
+            body: Some(v1::diff_patch::Body::Text(t.replace("src/app.rs", path))),
+            ..text
+        }
+    }
+
+    /// Diff combiné de `n` fichiers (`f000.rs`…) ; `file(chemin, fois)` : la réponse à un
+    /// `GitDiffFile` (`None` : le patch par défaut) ; `edit` sur la liste.
+    fn combined_fake(
+        cx: &mut TestAppContext,
+        n: usize,
+        edit: impl FnOnce(&mut v1::DiffSummary),
+        file: impl Fn(&str, usize) -> Option<response::Result> + Send + 'static,
+    ) -> D {
+        let mut summary = v1::DiffSummary {
+            files: (0..n)
+                .map(|i| v1::DiffFileEntry {
+                    path: name(i),
+                    status: "M".into(),
+                    additions: 1,
+                    deletions: 1,
+                    ..Default::default()
+                })
+                .collect(),
+            total: n as u32,
+            ..Default::default()
+        };
+        edit(&mut summary);
+        diff_fake_setup(cx, COMBINED, move |fake| {
+            let asked = std::sync::Mutex::new(HashMap::<String, usize>::new());
+            *fake.answer.lock().unwrap() = Some(Box::new(move |m| match m {
+                Method::GitDiffList(_) => Some(response::Result::DiffSummary(summary.clone())),
+                Method::GitDiffFile(f) => {
+                    let mut asked = asked.lock().unwrap();
+                    let times = asked.entry(f.path.clone()).or_default();
+                    *times += 1;
+                    file(&f.path, *times)
+                        .or_else(|| Some(response::Result::DiffPatch(file_patch(&f.path))))
+                }
+                _ => None,
+            }));
+        })
+    }
+
+    fn asked_paths(fake: &Fake) -> Vec<String> {
+        reads(fake).into_iter().map(|r| r.path).collect()
+    }
+
+    fn no_reply() -> response::Result {
+        refused(crate::test_support::NO_REPLY, "")
+    }
+
+    fn settled(cx: &mut TestAppContext, t: &Entity<DiffTab>, n: usize) {
+        until(cx, "chargés", |cx| {
+            t.read_with(cx, |t, _| {
+                t.combined.as_ref().is_some_and(|c| {
+                    c.loader.in_flight() == 0
+                        && c.loader
+                            .states
+                            .iter()
+                            .filter(|s| **s == Load::Loaded)
+                            .count()
+                            == n
+                })
+            })
+        });
+    }
+
+    /// 30 fichiers : 6 lus à l'ouverture ; la liste mène au fichier 10, ceux jusqu'au 15 sont lus.
+    #[gpui::test]
+    fn combined_loads_on_demand(cx: &mut TestAppContext) {
+        let d = combined_fake(cx, 30, |_| {}, |_, _| None);
+        let t = tab(cx, &d);
+        settled(cx, &t, 6);
+        let mut asked = asked_paths(&d.fake);
+        asked.sort();
+        assert_eq!(asked, (0..6).map(name).collect::<Vec<_>>());
+        assert!(d.fake.asked("GitDiffList") == 1);
+        click(cx, &d, "diff-files-v-1");
+        click(cx, &d, "diff-file-10-v-1");
+        settled(cx, &t, 12);
+        let mut asked = asked_paths(&d.fake);
+        asked.sort();
+        let want: Vec<String> = (0..6).chain(10..16).map(name).collect();
+        assert_eq!(asked, want);
+        assert_eq!(t.read_with(cx, |t, _| t.top_file), 10);
+        // Le lot arrivé n'a pas ramené la vue au dernier fichier chargé au-dessus.
+        until(cx, "posé", |cx| t.read_with(cx, |t, _| !t.dirty));
+        painted(cx, &d);
+        let state = t.read_with(cx, |t, _| t.state.clone().unwrap());
+        let top = state.read_with(cx, |s, _| s.top_visible_line(DiffSide::Modified));
+        assert_eq!(top.map(|p| p.path().to_string()), Some(name(10)));
+    }
+
+    /// 300 fichiers dont aucun ne répond : jamais plus de 3 `GitDiffFile` en vol.
+    #[gpui::test]
+    fn combined_never_more_than_three_in_flight(cx: &mut TestAppContext) {
+        let d = combined_fake(cx, 300, |_| {}, |_, _| Some(no_reply()));
+        let t = tab(cx, &d);
+        until(cx, "trois partis", |_| reads(&d.fake).len() == 3);
+        click(cx, &d, "diff-files-v-1");
+        click(cx, &d, "diff-file-10-v-1");
+        assert_eq!(reads(&d.fake).len(), 3);
+        assert_eq!(
+            t.read_with(cx, |t, _| t.combined.as_ref().unwrap().loader.in_flight()),
+            3
+        );
+    }
+
+    /// Plus de 10 000 lignes changées : « Charger (12 400 lignes) », aucune requête avant le clic.
+    #[gpui::test]
+    fn huge_file_waits_for_click(cx: &mut TestAppContext) {
+        let d = combined_fake(
+            cx,
+            3,
+            |s| {
+                s.files[0].additions = 9_000;
+                s.files[0].deletions = 3_400;
+            },
+            |_, _| None,
+        );
+        let t = tab(cx, &d);
+        settled(cx, &t, 2);
+        assert_eq!(
+            t.read_with(cx, |t, _| t.suffix(0)),
+            Some(Suffix::Manual("Charger (12 400 lignes)".into()))
+        );
+        assert!(!asked_paths(&d.fake).contains(&name(0)));
+        click(cx, &d, "diff-load-0-v-1");
+        settled(cx, &t, 3);
+        assert!(asked_paths(&d.fake).contains(&name(0)));
+        assert_eq!(t.read_with(cx, |t, _| t.suffix(0)), None);
+    }
+
+    /// Aucune réponse en 30 s : « Chargement impossible — Réessayer » ; le clic relance la requête.
+    #[gpui::test]
+    fn file_timeout_retry(cx: &mut TestAppContext) {
+        let d = combined_fake(
+            cx,
+            2,
+            |_| {},
+            |path, times| (path == "f000.rs" && times == 1).then(no_reply),
+        );
+        let t = tab(cx, &d);
+        settled_but_first(cx, &t);
+        assert_eq!(
+            t.read_with(cx, |t, _| t.suffix(0)),
+            Some(Suffix::Text("Chargement…".into()))
+        );
+        cx.executor().advance_clock(load::TIMEOUT);
+        until(cx, "échec", |cx| {
+            t.read_with(cx, |t, _| t.suffix(0))
+                == Some(Suffix::Failed("Chargement impossible — Réessayer".into()))
+        });
+        click(cx, &d, "diff-retry-0-v-1");
+        settled(cx, &t, 2);
+        let first = asked_paths(&d.fake)
+            .iter()
+            .filter(|p| **p == name(0))
+            .count();
+        assert_eq!(first, 2);
+    }
+
+    fn settled_but_first(cx: &mut TestAppContext, t: &Entity<DiffTab>) {
+        until(cx, "f001 lu", |cx| {
+            t.read_with(cx, |t, _| {
+                t.combined
+                    .as_ref()
+                    .is_some_and(|c| c.loader.state(1) == Some(Load::Loaded))
+            })
+        });
+    }
+
+    /// F7 / Maj-F7 : bloc à bloc, d'un fichier au suivant ; un fichier pas chargé l'est d'abord ;
+    /// la région vivante dit le bloc.
+    #[gpui::test]
+    fn f7_walks_hunks_across_files(cx: &mut TestAppContext) {
+        let d = combined_fake(cx, 8, |_| {}, |_, _| None);
+        let t = tab(cx, &d);
+        settled(cx, &t, 6);
+        let step = |cx: &mut TestAppContext, forward: bool| {
+            t.update(cx, |t, cx| t.step_hunk(forward, cx));
+            cx.run_until_parked();
+            t.read_with(cx, |t, _| {
+                (
+                    t.current_file,
+                    t.current,
+                    t.announce.clone().unwrap_or_default(),
+                )
+            })
+        };
+        assert_eq!(
+            step(cx, true),
+            (0, Some(0), "f000.rs : bloc 1 sur 2, lignes 1 à 2".into())
+        );
+        assert_eq!(
+            step(cx, true),
+            (0, Some(1), "f000.rs : bloc 2 sur 2, lignes 10 à 11".into())
+        );
+        assert_eq!(step(cx, true).0, 1);
+        assert_eq!(
+            step(cx, false),
+            (0, Some(1), "f000.rs : bloc 2 sur 2, lignes 10 à 11".into())
+        );
+        for _ in 0..10 {
+            step(cx, true);
+        }
+        // (5, 1) atteint, puis le fichier 6, chargé d'abord.
+        until(cx, "f006 atteint", |cx| {
+            if t.read_with(cx, |t, _| t.current_file) < 6 {
+                t.update(cx, |t, cx| t.step_hunk(true, cx));
+            }
+            t.read_with(cx, |t, _| (t.current_file, t.current)) == (6, Some(0))
+        });
+        assert!(asked_paths(&d.fake).contains(&name(6)));
+        assert_eq!(
+            t.read_with(cx, |t, _| t.announce.clone()).as_deref(),
+            Some("f006.rs : bloc 1 sur 2, lignes 1 à 2")
+        );
+    }
+
+    /// F7 vers un fichier dont la lecture échoue : demandé une fois, jamais en boucle ; « Réessayer »
+    /// reste un clic.
+    #[gpui::test]
+    fn f7_never_loops_on_failing_file(cx: &mut TestAppContext) {
+        let d = combined_fake(
+            cx,
+            8,
+            |_| {},
+            |path, _| (path == "f007.rs").then(|| refused("conflicts", "open the conflict view")),
+        );
+        let t = tab(cx, &d);
+        settled(cx, &t, 6);
+        until(cx, "f006 atteint", |cx| {
+            if t.read_with(cx, |t, _| t.current_file) < 6
+                || t.read_with(cx, |t, _| t.current) == Some(0)
+            {
+                t.update(cx, |t, cx| t.step_hunk(true, cx));
+            }
+            t.read_with(cx, |t, _| (t.current_file, t.current)) == (6, Some(1))
+        });
+        t.update(cx, |t, cx| t.step_hunk(true, cx));
+        until(cx, "f007 en échec", |cx| {
+            t.read_with(cx, |t, _| t.suffix(7))
+                == Some(Suffix::Failed("Chargement impossible — Réessayer".into()))
+        });
+        for _ in 0..20 {
+            cx.run_until_parked();
+        }
+        let f7 = asked_paths(&d.fake)
+            .iter()
+            .filter(|p| **p == name(7))
+            .count();
+        assert_eq!(f7, 1);
+        assert_eq!(
+            t.read_with(cx, |t, _| (t.current_file, t.current)),
+            (6, Some(1))
+        );
+    }
+
+    /// ⌘F : correspondances sans casse des fichiers chargés, compteur, Entrée / Maj-Entrée,
+    /// fichiers non chargés dits ; Échap ferme.
+    #[gpui::test]
+    fn find_highlights_and_steps(cx: &mut TestAppContext) {
+        let d = combined_fake(cx, 8, |_| {}, |_, _| None);
+        let t = tab(cx, &d);
+        settled(cx, &t, 6);
+        let mut vcx = painted(cx, &d);
+        vcx.update(|w, cx| t.update(cx, |t, cx| t.open_find(w, cx)));
+        vcx.run_until_parked();
+        vcx.simulate_input("C");
+        vcx.run_until_parked();
+        let status = |vcx: &mut VisualTestContext| t.read_with(vcx, |t, cx| t.find_status(cx));
+        assert_eq!(
+            status(&mut vcx),
+            ["1 sur 6", "2 fichiers non chargés exclus"]
+        );
+        let n = t.read_with(&vcx, |t, _| t.find.as_ref().unwrap().matches.len());
+        assert_eq!(n, 6);
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(status(&mut vcx)[0], "2 sur 6");
+        vcx.simulate_keystrokes("shift-enter");
+        vcx.simulate_keystrokes("shift-enter");
+        assert_eq!(status(&mut vcx)[0], "6 sur 6");
+        vcx.simulate_input("zzz");
+        assert_eq!(status(&mut vcx)[0], "Aucun résultat");
+        vcx.simulate_keystrokes("escape");
+        assert!(t.read_with(&vcx, |t, _| t.find.is_none()));
+    }
+
+    fn diff_tabs(cx: &mut TestAppContext, d: &D) -> Vec<DiffSpec> {
+        let doc = d.link.read_with(cx, |l, _| {
+            l.docs()
+                .find(|(n, _)| n.as_ref() == "ws:lab")
+                .map(|(_, d)| d.clone())
+                .unwrap()
+        });
+        doc.read_with(cx, |sd, _| {
+            sd.doc
+                .as_ref()
+                .unwrap()
+                .tabs
+                .iter()
+                .flat_map(|t| {
+                    t.tree
+                        .leaf_ids()
+                        .into_iter()
+                        .filter_map(|l| t.tree.view_extra(l).and_then(spec_from_extra))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        })
+    }
+
+    /// « Ouvrir les modifications en onglets », 34 fichiers : confirmé, puis 34 onglets `head`. Sans
+    /// dépôt : le toast.
+    #[gpui::test]
+    fn open_in_tabs_confirms_over_20(cx: &mut TestAppContext) {
+        let d = combined_fake(cx, 34, |_| {}, |_, _| None);
+        let t = tab(cx, &d);
+        settled(cx, &t, 6);
+        let mut vcx = painted(cx, &d);
+        vcx.dispatch_action(OpenChangesInTabs);
+        until(cx, "confirmation", |_| !confirms().is_empty());
+        assert_eq!(confirms()[0].0, "Ouvrir 34 onglets de diff ?");
+        click(cx, &d, "scm-confirm-ok");
+        until(cx, "34 onglets", |cx| diff_tabs(cx, &d).len() == 35);
+        let opened: Vec<DiffSpec> = diff_tabs(cx, &d).into_iter().skip(1).collect();
+        assert!(opened.iter().all(|s| s.source.kind() == K::DiffSourceHead));
+        assert_eq!(opened[33].path.as_deref(), Some("f033.rs"));
+        cx.update(|cx| open_changes("", K::DiffSourceHead, cx));
+        assert!(toasts().contains(&"Aucun dépôt git dans cet espace".to_owned()));
+    }
+
+    /// Patch d'un bloc de 100 lignes de contexte dont la ligne 50 dit `mark`.
+    fn long_patch(mark: &str) -> response::Result {
+        let mut text = String::from(
+            "diff --git a/src/app.rs b/src/app.rs\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -1,100 +1,100 @@\n",
+        );
+        for i in 1..=100 {
+            match i {
+                50 => text.push_str(&format!("-old\n+{mark}\n")),
+                i => text.push_str(&format!(" line {i}\n")),
+            }
+        }
+        response::Result::DiffPatch(v1::DiffPatch {
+            path: "src/app.rs".into(),
+            body: Some(v1::diff_patch::Body::Text(text)),
+            hunks: vec![v1::HunkInfo {
+                old_start: 1,
+                old_lines: 100,
+                new_start: 1,
+                new_lines: 100,
+                line: 3,
+            }],
+            old_blob: "1".repeat(40),
+            new_blob: "2".repeat(40),
+            ..Default::default()
+        })
+    }
+
+    fn git_changed(cx: &mut TestAppContext, d: &D, space: &str) {
+        let event = v1::Event {
+            kind: Some(v1::event::Kind::GitChanged(v1::GitChanged {
+                workspace_id: space.into(),
+                kinds: vec!["status".into()],
+                ..Default::default()
+            })),
+        };
+        d.link.update(cx, |_, cx| cx.emit(LinkEvent::Event(event)));
+        cx.executor().advance_clock(DEBOUNCE);
+        cx.run_until_parked();
+    }
+
+    fn top(cx: &mut TestAppContext, d: &D, t: &Entity<DiffTab>) -> Option<DiffLinePosition> {
+        painted(cx, d);
+        let state = t.read_with(cx, |t, _| t.state.clone().unwrap());
+        state.read_with(cx, |s, _| s.top_visible_line(DiffSide::Modified))
+    }
+
+    /// `GitChanged{status}` : relu, la même ligne en haut de la vue.
+    #[gpui::test]
+    fn live_reload_keeps_line(cx: &mut TestAppContext) {
+        let d = diff_fake(cx, LEAF, ["a", "b", "c"].map(long_patch).into());
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        let state = t.read_with(cx, |t, _| t.state.clone().unwrap());
+        painted(cx, &d);
+        state.update(cx, |s, cx| {
+            s.scroll_to_line(
+                DiffLinePosition::new("src/app.rs", DiffSide::Modified, 40),
+                cx,
+            )
+        });
+        let before = top(cx, &d, &t);
+        assert!(
+            before.as_ref().is_some_and(|p| p.line() > 1),
+            "défilé : {before:?}"
+        );
+        git_changed(cx, &d, "api");
+        assert_eq!(reads(&d.fake).len(), 1, "autre espace");
+        git_changed(cx, &d, "lab");
+        loaded(cx, &t, 2);
+        until(cx, "posé", |cx| t.read_with(cx, |t, _| !t.dirty));
+        let lines: Vec<String> = state.read_with(cx, |s, _| {
+            s.files()[0]
+                .source_lines()
+                .map(|(_, l)| l.to_string())
+                .collect()
+        });
+        assert!(lines.contains(&"b".to_owned()), "relu");
+        assert_eq!(top(cx, &d, &t), before);
+        // Seconde relecture : l'écart de l'en-tête, appris, ne fait pas dériver la vue.
+        git_changed(cx, &d, "lab");
+        loaded(cx, &t, 3);
+        until(cx, "posé", |cx| t.read_with(cx, |t, _| !t.dirty));
+        assert_eq!(top(cx, &d, &t), before);
+    }
+
+    /// Sélection des lignes 40 à 52 gardée par la relecture ; saisie de note ouverte : la relecture
+    /// attend sa fermeture (« Annuler »).
+    #[gpui::test]
+    fn reload_keeps_selection(cx: &mut TestAppContext) {
+        use gpui_kit::component::diff::DiffLineRange;
+        let d = diff_fake(cx, LEAF, ["a", "b", "c"].map(long_patch).into());
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        let state = t.read_with(cx, |t, _| t.state.clone().unwrap());
+        let range = DiffLineRange::new("src/app.rs", DiffSide::Modified, 40, 52);
+        state.update(cx, |s, cx| s.set_selected_lines(Some(range.clone()), cx));
+        git_changed(cx, &d, "lab");
+        loaded(cx, &t, 2);
+        until(cx, "posé", |cx| t.read_with(cx, |t, _| !t.dirty));
+        assert_eq!(
+            state.read_with(cx, |s, _| s.selected_lines()),
+            Some(range.clone())
+        );
+        t.update(cx, |t, cx| t.set_note_open(true, cx));
+        git_changed(cx, &d, "lab");
+        assert_eq!(reads(&d.fake).len(), 2, "attend la note");
+        t.update(cx, |t, cx| t.set_note_open(false, cx));
+        loaded(cx, &t, 3);
+        until(cx, "posé", |cx| t.read_with(cx, |t, _| !t.dirty));
+        assert_eq!(state.read_with(cx, |s, _| s.selected_lines()), Some(range));
+    }
+
+    /// Source `commit` : jamais relue sur `GitChanged`.
+    #[gpui::test]
+    fn commit_source_not_live(cx: &mut TestAppContext) {
+        let leaf = LEAF.replace(r#"{"kind":"unstaged"}"#, r#"{"kind":"commit","a":"abc"}"#);
+        let d = diff_fake(cx, &leaf, vec![response::Result::DiffPatch(text_patch())]);
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        git_changed(cx, &d, "lab");
+        assert_eq!(reads(&d.fake).len(), 1);
+        assert!(!t.read_with(cx, |t, _| t.stale));
+    }
+
+    /// Clone partiel approuvé : rien relu sans geste ; « Diff périmé », puis « Actualiser » relit.
+    #[gpui::test]
+    fn partial_clone_goes_stale(cx: &mut TestAppContext) {
+        let d = diff_fake_setup(cx, LEAF, |fake| {
+            trusted_lab(fake, true);
+            fake.reply("GitDiffFile", response::Result::DiffPatch(text_patch()));
+            fake.reply("GitDiffFile", response::Result::DiffPatch(text_patch()));
+        });
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        git_changed(cx, &d, "lab");
+        assert_eq!(reads(&d.fake).len(), 1);
+        assert!(t.read_with(cx, |t, _| t.stale));
+        click(cx, &d, "diff-refresh-v-1");
+        loaded(cx, &t, 2);
+        assert!(!t.read_with(cx, |t, _| t.stale));
+    }
+
+    /// Confiance de `lab` changée côté app (instantané relu).
+    fn app_trust(cx: &mut TestAppContext, d: &D, approved: bool, partial: bool) {
+        let projects = d.link.read_with(cx, |l, _| l.projects.clone());
+        projects.update(cx, |p, cx| {
+            let mut snap = p.snapshot().unwrap().clone();
+            let checkout = snap
+                .projects
+                .iter_mut()
+                .flat_map(|p| p.checkouts.iter_mut())
+                .find(|c| c.id == "c-lab")
+                .unwrap();
+            checkout.git_trust = Some(v1::GitTrust {
+                approved,
+                partial,
+                hash: "h1".into(),
+                ..Default::default()
+            });
+            p.set_snapshot(snap, cx);
+        });
+    }
+
+    /// Clone partiel pas encore approuvé : jamais relu sans geste non plus.
+    #[gpui::test]
+    fn unapproved_partial_goes_stale(cx: &mut TestAppContext) {
+        let d = diff_fake(cx, LEAF, vec![response::Result::DiffPatch(text_patch())]);
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        app_trust(cx, &d, false, true);
+        git_changed(cx, &d, "lab");
+        assert_eq!(reads(&d.fake).len(), 1);
+        assert!(t.read_with(cx, |t, _| t.stale));
+    }
+
+    /// Le dépôt devient un clone partiel pendant l'attente : la relecture ne part pas, « périmé ».
+    #[gpui::test]
+    fn trust_rechecked_before_live_read(cx: &mut TestAppContext) {
+        let d = diff_fake(cx, LEAF, vec![response::Result::DiffPatch(text_patch())]);
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        let event = v1::Event {
+            kind: Some(v1::event::Kind::GitChanged(v1::GitChanged {
+                workspace_id: "lab".into(),
+                kinds: vec!["status".into()],
+                ..Default::default()
+            })),
+        };
+        d.link.update(cx, |_, cx| cx.emit(LinkEvent::Event(event)));
+        app_trust(cx, &d, true, true);
+        cx.executor().advance_clock(DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(reads(&d.fake).len(), 1);
+        assert!(t.read_with(cx, |t, _| t.stale));
+        assert!(t.read_with(cx, |t, _| !t.held_reload && !t.live_again));
+    }
+
+    /// Relue, la liste perd son premier fichier : le fichier courant et celui du haut restent les
+    /// mêmes chemins ; le fichier courant disparu, plus de bloc courant.
+    #[gpui::test]
+    fn reread_keeps_files_by_path(cx: &mut TestAppContext) {
+        let lists = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            vec![name(1), name(2)],
+            vec![name(0), name(1), name(2)],
+        ]));
+        let next = lists.clone();
+        let d = diff_fake_setup(cx, COMBINED, move |fake| {
+            *fake.answer.lock().unwrap() = Some(Box::new(move |m| match m {
+                Method::GitDiffList(_) => {
+                    let mut lists = next.lock().unwrap();
+                    let paths = match lists.len() {
+                        1 => lists[0].clone(),
+                        _ => lists.pop().unwrap(),
+                    };
+                    let files = paths
+                        .into_iter()
+                        .map(|path| v1::DiffFileEntry {
+                            path,
+                            status: "M".into(),
+                            additions: 1,
+                            deletions: 1,
+                            ..Default::default()
+                        })
+                        .collect::<Vec<_>>();
+                    let total = files.len() as u32;
+                    Some(response::Result::DiffSummary(v1::DiffSummary {
+                        files,
+                        total,
+                        ..Default::default()
+                    }))
+                }
+                Method::GitDiffFile(f) => Some(response::Result::DiffPatch(file_patch(&f.path))),
+                _ => None,
+            }));
+        });
+        let t = tab(cx, &d);
+        settled(cx, &t, 3);
+        t.update(cx, |t, _| {
+            t.current_file = 2;
+            t.top_file = 2;
+            t.current = Some(0);
+        });
+        git_changed(cx, &d, "lab");
+        settled(cx, &t, 2);
+        assert_eq!(
+            t.read_with(cx, |t, _| (t.current_file, t.top_file, t.current)),
+            (1, 1, Some(0))
+        );
+        // Fichier courant f001 (rang 0) ; relu sans lui : plus de bloc courant.
+        lists.lock().unwrap()[0] = vec![name(2)];
+        t.update(cx, |t, _| {
+            t.current_file = 0;
+            t.top_file = 1;
+            t.current = Some(0);
+        });
+        git_changed(cx, &d, "lab");
+        settled(cx, &t, 1);
+        assert_eq!(t.read_with(cx, |t, _| (t.top_file, t.current)), (0, None));
+    }
+
+    /// Liste des fichiers : lignes de 26 px, 52 px au zoom 2.
+    #[gpui::test]
+    fn file_list_scales_with_zoom(cx: &mut TestAppContext) {
+        let d = combined_fake(cx, 3, |_| {}, |_, _| None);
+        let t = tab(cx, &d);
+        settled(cx, &t, 3);
+        click(cx, &d, "diff-files-v-1");
+        let height = |cx: &mut TestAppContext| {
+            painted(cx, &d)
+                .debug_bounds("diff-file-0-v-1")
+                .expect("ligne de la liste")
+                .size
+                .height
+        };
+        assert_eq!(height(cx), px(FILE_ROW_HEIGHT));
+        cx.update(|cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
+        assert_eq!(height(cx), px(2. * FILE_ROW_HEIGHT));
+    }
+
+    /// `truncated` : bandeau « 5 000 premiers fichiers sur 6 210 ».
+    #[gpui::test]
+    fn truncated_list_banner(cx: &mut TestAppContext) {
+        let d = combined_fake(
+            cx,
+            3,
+            |s| {
+                s.truncated = true;
+                s.total = 6_210;
+            },
+            |_, _| None,
+        );
+        let t = tab(cx, &d);
+        settled(cx, &t, 3);
+        let banners = t.read_with(cx, |t, _| t.banners());
+        assert_eq!(banners, ["3 premiers fichiers sur 6 210"]);
     }
 
     #[gpui::test]

@@ -204,6 +204,10 @@ message GitTrust {
   repeated GitTrustKey keys = 2;
   bool approved = 3;
   string hash = 4;
+  // J5b : clone partiel (`extensions.partialClone`, `remote.<n>.promisor`) ; approuvé, une lecture y
+  // récupère des objets : l'app n'y relit jamais un diff sans geste. Absent (démon J5a) : faux, et ce
+  // démon ne sert aucun diff.
+  bool partial = 5;
 }
 // `kinds` : `status`, `refs` ; `review`, `checks` en J5d.
 message GitChanged {
