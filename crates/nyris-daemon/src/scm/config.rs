@@ -446,15 +446,13 @@ async fn include_target(
         err("git_hooks_unreadable", message)
     };
     let out = read(workspace, queue, args).await.map_err(unresolved)?;
-    let out = String::from_utf8(out).map_err(|_| unreadable(workspace))?;
-    Ok(beside(&git::line(out)?))
+    Ok(beside(&path_lines(&out, 1, workspace)?.remove(0)))
 }
 
-/// Chemin d'une ligne rendue par `git <args>` dans `cwd`, refusé hors UTF-8.
+/// Chemin d'une ligne rendue par `git <args>` dans `cwd` (`path_lines`).
 async fn read_path(cwd: &Path, queue: Queue, args: &[&str]) -> Result<PathBuf, v1::Error> {
     let out = read(cwd, queue, args.iter().map(OsString::from).collect()).await?;
-    let out = String::from_utf8(out).map_err(|_| unreadable(cwd))?;
-    git::line(out)
+    Ok(path_lines(&out, 1, cwd)?.remove(0))
 }
 
 fn is_hooks_path(key: &str) -> bool {
@@ -651,7 +649,10 @@ const CONFIG_LIST: [&str; 6] = [
 
 /// Lignes de chemins absolus de `rev-parse` : exactement `n`, sinon refus (un chemin à saut de ligne).
 fn path_lines(out: &[u8], n: usize, what: &Path) -> Result<Vec<PathBuf>, v1::Error> {
-    let lines: Vec<&[u8]> = trim_eol(out).split(|b| *b == b'\n').collect();
+    // Un seul `\n` de fin par chemin : un chemin qui finit lui-même par `\n` ou `\r` (`core.hooksPath =
+    // "hk\n"`) laisse une ligne vide ou un `\r`, refusés ; jamais tronqué vers un chemin voisin.
+    let body = out.strip_suffix(b"\n").unwrap_or(out);
+    let lines: Vec<&[u8]> = body.split(|b| *b == b'\n').collect();
     if lines.len() != n || lines.iter().any(|l| l.is_empty() || l.contains(&b'\r')) {
         return Err(err(
             "git_hooks_unreadable",
@@ -659,12 +660,6 @@ fn path_lines(out: &[u8], n: usize, what: &Path) -> Result<Vec<PathBuf>, v1::Err
         ));
     }
     lines.into_iter().map(path_of).collect()
-}
-
-/// Sans les `\r` et `\n` de fin.
-fn trim_eol(bytes: &[u8]) -> &[u8] {
-    let end = bytes.iter().rposition(|b| !matches!(b, b'\r' | b'\n'));
-    &bytes[..end.map_or(0, |e| e + 1)]
 }
 
 /// Configuration propre (portées `local`, `worktree`) d'un sous-module, portée renommée `submodule`,
@@ -711,7 +706,13 @@ async fn layout(sub: &Path, queue: Queue) -> Result<Option<Layout>, v1::Error> {
     cmd.env.push(("GIT_CEILING_DIRECTORIES".into(), ceiling));
     let out = match cmd.run(None, |_| {}).await {
         Ok(out) => out.stdout,
-        Err(e) if e.code == "not_a_git_repository" => return Ok(None),
+        Err(e)
+            if e.message
+                .trim_start()
+                .starts_with("fatal: not a git repository") =>
+        {
+            return Ok(None);
+        }
         Err(e) => {
             let message = format!("{}: {}", sub.display(), e.message);
             return Err(err("git_hooks_unreadable", message));
@@ -787,6 +788,11 @@ async fn survey_submodules(
                 .await?
                 .stdout;
             for link in index_gitlinks(&out).map_err(|()| unreadable(&top))? {
+                // Chemin à `\r` ou `\n` : refusé (les sorties ligne à ligne de git ne le diraient pas).
+                if link.iter().any(|b| matches!(b, b'\r' | b'\n')) {
+                    let message = format!("{}: submodule path with a line break", top.display());
+                    return Err(err("git_hooks_unreadable", message));
+                }
                 let sub = top.join(path_of(link)?);
                 match std::fs::symlink_metadata(sub.join(".git")) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -830,9 +836,30 @@ async fn survey_submodules(
             continue;
         }
         count()?;
+        let failed = |e: v1::Error| {
+            let message = format!("{}: {}", m.display(), e.message);
+            err("git_hooks_unreadable", message)
+        };
         let mut args = vec![git_dir_arg(&m)];
         args.extend(os_args(&CONFIG_LIST));
-        entries.extend(own_config(offline(&m, queue, args, false), &m).await?);
+        entries.extend(
+            own_config(offline(&m, queue, args, false), &m)
+                .await
+                .map_err(failed)?,
+        );
+        // Haut de l'arbre du module (`core.worktree`, résolu par git) : un `core.hooksPath` relatif se lit
+        // de là, comme git quand il y entre ; sans arbre, le dossier du module.
+        let mut args = vec![git_dir_arg(&m)];
+        args.extend(os_args(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+        ]));
+        let top = match offline(&m, queue, args, false).run(None, |_| {}).await {
+            Ok(out) => path_lines(&out.stdout, 1, &m)?.remove(0),
+            Err(_) => m.clone(),
+        };
+        let cwd = if top.is_dir() { top } else { m.clone() };
         let mut args = vec![git_dir_arg(&m)];
         let rest = [
             "rev-parse",
@@ -842,7 +869,10 @@ async fn survey_submodules(
             "hooks",
         ];
         args.extend(os_args(&rest));
-        let out = offline(&m, queue, args, true).run(None, |_| {}).await?;
+        let out = offline(&cwd, queue, args, true)
+            .run(None, |_| {})
+            .await
+            .map_err(failed)?;
         let mut lines = path_lines(&out.stdout, 2, &m)?.into_iter();
         let (c, dir) = (
             lines.next().unwrap_or_default(),
@@ -1672,7 +1702,8 @@ local\0file:.git/config\0y.flag\0";
             cmd.config
                 .contains(&("core.fsmonitor".into(), "false".into()))
         );
-        assert!(cmd.config.iter().any(|(k, _)| k == "core.hooksPath"));
+        let no_hooks = git::no_hooks_dir().to_string_lossy().into_owned();
+        assert!(cmd.config.contains(&("core.hooksPath".into(), no_hooks)));
         assert!(LS_GITLINKS.contains(&"--sparse"));
         // `--git-path hooks` seul voit le `core.hooksPath` du dépôt ; le reste reste hors ligne.
         let hooks = offline(Path::new("/"), Queue::Status, Vec::new(), true);
@@ -1762,6 +1793,85 @@ local\0file:.git/config\0y.flag\0";
             assert_ne!(last, now, "{name}/hk n'est pas dans l'empreinte");
             last = now;
         }
+    }
+
+    /// F1 : un chemin que git rend avec un `\n` ou `\r` final n'est jamais tronqué vers un voisin leurre.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trailing_line_break_paths_fail_closed() {
+        use crate::projects::git::set_env;
+        use crate::projects::test_git::{isolated_env, repo, sh_git};
+        let unreadable = |r: Result<Classified, v1::Error>| match r {
+            Err(e) => assert_eq!(e.code, "git_hooks_unreadable", "{}", e.message),
+            Ok(c) => panic!("accepté : {:?}", c.hook_files),
+        };
+        // a. Lien `sub\n` (fichier `.git` vers un dossier git), leurre `sub` à côté.
+        let dir = tempfile::tempdir().unwrap();
+        let outer = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let g = dir.path().join("g");
+        std::fs::create_dir(&g).unwrap();
+        sh_git(&g, &["init", "-q", "--bare"]);
+        sh_git(&g, &["config", "core.bare", "false"]);
+        let lf = outer.join("sub\n");
+        std::fs::create_dir(&lf).unwrap();
+        std::fs::write(lf.join(".git"), format!("gitdir: {}\n", g.display())).unwrap();
+        std::fs::create_dir(outer.join("sub")).unwrap();
+        let info = "160000,4b825dc642cb6eb9a060e54bf8d69288fbee4904,sub\n";
+        sh_git(&outer, &["update-index", "--add", "--cacheinfo", info]);
+        unreadable(classify(&outer, Queue::Status).await);
+        // b. `core.worktree` qui finit par `\n`, leurre `w` ; `core.hooksPath` relatif.
+        let dir = tempfile::tempdir().unwrap();
+        let outer = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let sub = plain_repo(&outer, "sub2");
+        sh_git(&outer, &["add", "sub2"]);
+        for w in ["w", "w\n"] {
+            std::fs::create_dir_all(dir.path().join(w).join("hk")).unwrap();
+        }
+        let tree = format!("{}\n", dir.path().join("w").display());
+        sh_git(&sub, &["config", "core.worktree", &tree]);
+        sh_git(&sub, &["config", "core.hooksPath", "hk"]);
+        unreadable(classify(&outer, Queue::Status).await);
+        // c. `core.hooksPath` à `\n` final dans un sous-module, à `\r` final au premier niveau.
+        let dir = tempfile::tempdir().unwrap();
+        let outer = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let sub = plain_repo(&outer, "sub");
+        sh_git(&outer, &["add", "sub"]);
+        sh_git(&sub, &["config", "core.hooksPath", "hk\n"]);
+        unreadable(classify(&outer, Queue::Status).await);
+        sh_git(&sub, &["config", "--unset", "core.hooksPath"]);
+        classify(&outer, Queue::Status).await.unwrap();
+        sh_git(&outer, &["config", "core.hooksPath", "hk\r"]);
+        unreadable(classify(&outer, Queue::Status).await);
+    }
+
+    /// F2 : module sans lien (`<commun>/modules/m`), `core.hooksPath` relatif : lu depuis son arbre
+    /// (`core.worktree`), comme git quand il y entre.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unlinked_module_hooks_from_its_tree() {
+        use crate::projects::git::set_env;
+        use crate::projects::test_git::{isolated_env, repo, sh_git};
+        let dir = tempfile::tempdir().unwrap();
+        let outer = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let src = plain_repo(dir.path(), "src");
+        let add = ["-c", "protocol.file.allow=always", "submodule", "add", "-q"];
+        sh_git(
+            &outer,
+            &[&add[..], &[src.to_str().unwrap(), "sub"]].concat(),
+        );
+        sh_git(&outer, &["rm", "-q", "--cached", "sub"]);
+        let sub = outer.join("sub");
+        sh_git(&sub, &["config", "core.hooksPath", "hk"]);
+        std::fs::create_dir(sub.join("hk")).unwrap();
+        std::fs::write(sub.join("hk/pre-commit"), "#!/bin/sh\n").unwrap();
+        let before = classify(&outer, Queue::Status).await.unwrap().hash();
+        std::fs::write(sub.join("hk/pre-commit"), "#!/bin/sh\ntouch x\n").unwrap();
+        let after = classify(&outer, Queue::Status).await.unwrap().hash();
+        assert_ne!(before, after, "sub/hk n'est pas dans l'empreinte");
     }
 
     /// Liens de sous-module lus en octets dans `ls-files -s -z` (aussi sous macOS).
