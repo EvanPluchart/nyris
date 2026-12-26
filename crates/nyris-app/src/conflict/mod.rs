@@ -336,17 +336,26 @@ impl ConflictTab {
         self.saved = result.clone();
         self.conflict = Some(c);
         self.ix = 0;
-        self.set_text(result, window, cx);
+        self.set_text(result, false, window, cx);
     }
 
     /// Le résultat devient `text` (lecture, bloc gardé) ; échappé et en lecture seule s'il porte un
-    /// caractère caché.
-    fn set_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// caractère caché. `undoable` : une modification que ⌘Z défait ; sinon l'historique repart de
+    /// zéro (lecture).
+    fn set_text(
+        &mut self,
+        text: String,
+        undoable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (shown, hidden) = escape_hidden(&text);
         self.hidden = hidden;
         self.raw = text;
-        self.result
-            .update(cx, |s, cx| s.set_value(shown, window, cx));
+        self.result.update(cx, |s, cx| match undoable {
+            true => s.replace_all(shown, window, cx),
+            false => s.set_value(shown, window, cx),
+        });
         self.changed(cx);
     }
 
@@ -362,10 +371,8 @@ impl ConflictTab {
 
     /// [Actuel] [Entrant] [Les deux] [Base] sur le bloc courant.
     pub(crate) fn take_part(&mut self, take: Take, window: &mut Window, cx: &mut Context<Self>) {
-        // ponytail: `set_value` vide l'historique d'annulation de l'éditeur ; un remplacement de
-        // plage le garderait.
         if let Some(text) = model::apply_take(&self.text(cx), self.ix, take) {
-            self.set_text(text, window, cx);
+            self.set_text(text, true, window, cx);
             self.align(window, cx);
         }
     }

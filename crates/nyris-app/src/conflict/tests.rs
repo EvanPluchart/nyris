@@ -147,6 +147,20 @@ fn hunk_buttons_splice_parts(cx: &mut TestAppContext) {
     assert!(t.read_with(cx, |t, cx| t.unsaved(cx)));
 }
 
+/// T10 tour 1 : garder un bloc passe par une modification annulable de l'éditeur ; ⌘Z (`Undo`)
+/// rend le résultat d'avant, avec ses deux blocs (`set_value` vidait l'historique).
+#[gpui::test]
+fn take_is_undoable(cx: &mut TestAppContext) {
+    let (d, t) = opened(cx, uu());
+    click(cx, &d, "conflict-take-both-v-1");
+    let both = model::apply_take(RESULT, 0, Take::Both).unwrap();
+    assert_eq!(text(cx, &t), both);
+    act(cx, &d, &t, gpui_kit::component::input::Undo);
+    assert_eq!(text(cx, &t), RESULT);
+    assert_eq!(t.read_with(cx, |t, _| t.count), 2);
+    assert!(!t.read_with(cx, |t, cx| t.unsaved(cx)));
+}
+
 /// F7 : bloc suivant, volets du haut alignés sur sa partie (`anchor_line`), focus au résultat.
 #[gpui::test]
 fn step_aligns_top_panes(cx: &mut TestAppContext) {
