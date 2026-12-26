@@ -2153,9 +2153,10 @@ impl DiffTab {
         self.find_highlights(cx);
     }
 
-    /// Surlignages des correspondances, la courante soulignée.
+    /// Surlignages des correspondances, la courante soulignée. Fond gris neutre : la sélection
+    /// d'Atelier est ambre, réservé au focus, au non-lu, au setup en cours et à la ligne de dépôt.
     fn find_highlights(&mut self, cx: &mut Context<Self>) {
-        let selection = cx.theme().selection;
+        let hit = cx.theme().muted_foreground.opacity(0.3);
         let Some(f) = &mut self.find else {
             return;
         };
@@ -2164,8 +2165,7 @@ impl DiffTab {
             .iter()
             .enumerate()
             .map(|(i, (pos, span))| {
-                let h =
-                    DiffSpanHighlight::new(pos.clone(), span.clone()).with_background(selection);
+                let h = DiffSpanHighlight::new(pos.clone(), span.clone()).with_background(hit);
                 match f.active == Some(i) {
                     true => h.with_underline(),
                     false => h,
@@ -4156,6 +4156,20 @@ pub(crate) mod tests {
         );
         let n = t.read_with(&vcx, |t, _| t.find.as_ref().unwrap().matches.len());
         assert_eq!(n, 6);
+        // Surlignage neutre : l'ambre (la sélection d'Atelier) est réservé au focus, au non-lu, au
+        // setup en cours et à la ligne de dépôt.
+        let bgs = t.read_with(&vcx, |t, _| {
+            let f = t.find.as_ref().unwrap();
+            f.highlights
+                .iter()
+                .map(|h| h.background())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(bgs.len(), 6);
+        for bg in bgs {
+            let bg = bg.expect("fond de correspondance");
+            assert!(bg.s < 0.2, "fond coloré : {bg:?}");
+        }
         vcx.simulate_keystrokes("enter");
         assert_eq!(status(&mut vcx)[0], "2 sur 6");
         vcx.simulate_keystrokes("shift-enter");
