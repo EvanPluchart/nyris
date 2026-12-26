@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, DragMoveEvent, ElementId, EmptyView,
-    InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, ScrollStrategy, Size,
-    StatefulInteractiveElement as _, Styled as _, Task, canvas, div, prelude::*, px, uniform_list,
+    InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, Role, ScrollStrategy,
+    Size, StatefulInteractiveElement as _, Styled as _, Task, canvas, div, prelude::*, px,
+    uniform_list,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
@@ -307,8 +308,15 @@ impl GraphView {
                 (h.h(scaled(HANDLE, cx)).w_full().border_t_1()).cursor_row_resize()
             })
             .on_drag(ResizeDetail, |_, _, _, cx| cx.new(|_| EmptyView));
+        // Région nommée par le commit suivi (sha court), sinon « Détail du commit ».
+        let spoken = match &self.detail.sha {
+            Some(sha) => format!("Détail du commit {}", &hex(sha)[..7.min(2 * sha.len())]),
+            None => "Détail du commit".into(),
+        };
         let pane = div()
             .id("graph-detail")
+            .role(Role::Region)
+            .aria_label(spoken)
             .debug_selector(|| "graph-detail".into())
             .flex_none()
             .overflow_hidden()
@@ -450,6 +458,7 @@ impl GraphView {
             .child(
                 Button::new("graph-detail-copy")
                     .label("Copier")
+                    .accessibility_label("Copier le sha")
                     .xsmall()
                     .ghost()
                     .debug_selector(|| "graph-detail-copy".into())
@@ -465,6 +474,7 @@ impl GraphView {
             parents = parents.child(
                 Button::new(("graph-detail-parent", i))
                     .label(display(&short))
+                    .accessibility_label(format!("Aller au parent {}", display(&short)))
                     .xsmall()
                     .ghost()
                     .debug_selector(move || format!("graph-detail-parent-{i}"))

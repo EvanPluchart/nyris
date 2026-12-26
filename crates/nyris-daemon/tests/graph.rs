@@ -1779,3 +1779,197 @@ async fn shutdown_during_commit_graph_write() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// Le flux synthétique des bancs : `commits` commits tous atteints depuis les branches, une fusion par
+/// `merge_every`, commit-graph selon le drapeau ; refait à l'identique (même sha de `main`).
+#[test]
+fn synthetic_repo_shape() {
+    use common::synthetic::{add_remote_refs, synthetic_repo};
+    let dir = tempfile::tempdir().unwrap();
+    let repo = synthetic_repo(dir.path(), 500, 5, 50, false);
+    let count = |args: &[&str]| out(&repo, args).lines().count();
+    assert_eq!(count(&["rev-list", "--branches"]), 500);
+    assert_eq!(count(&["rev-list", "--branches", "--merges"]), 9);
+    assert_eq!(count(&["branch", "--format=%(refname)"]), 5);
+    assert!(!repo.join(".git/objects/info/commit-graph").exists());
+    let main = out(&repo, &["rev-parse", "main"]);
+    let other = tempfile::tempdir().unwrap();
+    let again = synthetic_repo(other.path(), 500, 5, 50, true);
+    assert_eq!(
+        out(&again, &["rev-parse", "main"]),
+        main,
+        "flux déterministe"
+    );
+    assert!(again.join(".git/objects/info/commit-graph").is_file());
+    add_remote_refs(&again, 30);
+    add_remote_refs(&again, 30);
+    assert_eq!(count(&["for-each-ref", "refs/remotes/"]), 0);
+    assert_eq!(
+        out(&again, &["for-each-ref", "refs/remotes/"])
+            .lines()
+            .count(),
+        30
+    );
+}
+
+/// Bancs du graphe (spec §5.21) sur le dépôt synthétique de 150 000 commits (40 branches, une fusion tous
+/// les 50 commits), gardé sous `target/nyris-bench/`. À lancer seuls : `--ignored --test-threads=1`.
+const BENCH_COMMITS: usize = 150_000;
+
+fn bench_repo(commit_graph: bool) -> PathBuf {
+    common::synthetic::synthetic_repo(
+        &common::synthetic::bench_dir(),
+        BENCH_COMMITS,
+        40,
+        50,
+        commit_graph,
+    )
+}
+
+/// Ouverture chronométrée du graphe de `repo` (`filter`) sur un démon neuf : jusqu'à la page des 200
+/// premières lignes reçue, puis jusqu'à `complete` ; les infos à la fin.
+async fn timed_open(repo: &Path, filter: v1::GraphFilter) -> (Duration, Duration, v1::GraphInfo) {
+    let mut home = Home::new().await;
+    let conn = home.desktop_git().await;
+    let a = added(&conn, repo).await;
+    let start = Instant::now();
+    let info = conn
+        .git_graph_open(open_req(&a.ws, filter.clone()))
+        .await
+        .unwrap();
+    let id = info.graph_id.clone();
+    let mut ready = info.ready;
+    while ready < 200 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        ready = conn.git_graph_rows(&id, 0, 1).await.unwrap().ready;
+    }
+    let page = conn.git_graph_rows(&id, 0, 200).await.unwrap();
+    let first = start.elapsed();
+    assert_eq!(page.rows.len(), 200);
+    loop {
+        if conn.git_graph_rows(&id, 0, 1).await.unwrap().complete {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "flux jamais fini"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let full = start.elapsed();
+    let info = conn.git_graph_open(open_req(&a.ws, filter)).await.unwrap();
+    assert!(info.error.is_none(), "{:?}", info.error);
+    assert!(
+        !info.truncated && info.skipped == 0 && !info.flat,
+        "{info:?}"
+    );
+    (first, full, info)
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.
+}
+
+/// Première page (200 lignes prêtes et reçues) : ≤ 250 ms commit-graph présent ; sans, pour référence.
+#[tokio::test]
+#[ignore = "banc : chiffres au rapport, jamais en CI"]
+async fn bench_first_page_150k() {
+    for cg in [true, false] {
+        let repo = bench_repo(cg);
+        let (first, _, info) = timed_open(&repo, Default::default()).await;
+        assert_eq!(info.commit_graph, cg);
+        assert_eq!(info.ready as usize, BENCH_COMMITS);
+        eprintln!(
+            "BANC bench_first_page_150k commit_graph={cg} : {:.1} ms",
+            ms(first)
+        );
+        if cg {
+            assert!(first <= Duration::from_millis(250), "{first:?}");
+        }
+    }
+}
+
+/// 150 000 commits lus et disposés (`complete`) : ≤ 3 s commit-graph présent ; sans, pour référence.
+#[tokio::test]
+#[ignore = "banc : chiffres au rapport, jamais en CI"]
+async fn bench_full_150k() {
+    for cg in [true, false] {
+        let repo = bench_repo(cg);
+        let (_, full, info) = timed_open(&repo, Default::default()).await;
+        assert_eq!(info.ready as usize, BENCH_COMMITS);
+        eprintln!(
+            "BANC bench_full_150k commit_graph={cg} : {:.0} ms, {} couloirs",
+            ms(full),
+            info.lanes
+        );
+        if cg {
+            assert!(full <= Duration::from_secs(3), "{full:?}");
+        }
+    }
+}
+
+/// Page de 300 lignes servie par le démon, transport local compris : médiane ≤ 5 ms sur 200 pages
+/// réparties dans l'historique.
+#[tokio::test]
+#[ignore = "banc : chiffres au rapport, jamais en CI"]
+async fn bench_page_300() {
+    let repo = bench_repo(true);
+    let mut home = Home::new().await;
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let info = conn
+        .git_graph_open(open_req(&a.ws, Default::default()))
+        .await
+        .unwrap();
+    complete(&conn, &info.graph_id).await;
+    let mut times = Vec::new();
+    for i in 0..200u32 {
+        let from = i * 7_919 % (BENCH_COMMITS as u32 - 300);
+        let start = Instant::now();
+        let page = conn
+            .git_graph_rows(&info.graph_id, from, 300)
+            .await
+            .unwrap();
+        times.push(start.elapsed());
+        assert_eq!(page.rows.len(), 300);
+    }
+    times.sort();
+    let (median, p95, max) = (times[100], times[190], times[199]);
+    eprintln!(
+        "BANC bench_page_300 : médiane {:.2} ms, p95 {:.2} ms, max {:.2} ms",
+        ms(median),
+        ms(p95),
+        ms(max)
+    );
+    assert!(median <= Duration::from_millis(5), "{median:?}");
+}
+
+/// 30 000 références distantes, « Distants » coché : ouverture (première page) et flux complet mesurés,
+/// sans budget. Dépôt à part : les autres bancs n'ont pas ces références.
+#[tokio::test]
+#[ignore = "banc : chiffres au rapport, jamais en CI"]
+async fn bench_remotes_30k() {
+    let repo = common::synthetic::synthetic_repo(
+        &common::synthetic::bench_dir().join("remotes-30000"),
+        BENCH_COMMITS,
+        40,
+        50,
+        true,
+    );
+    common::synthetic::add_remote_refs(&repo, 30_000);
+    let filter = v1::GraphFilter {
+        remotes: true,
+        ..Default::default()
+    };
+    let (first, full, info) = timed_open(&repo, filter).await;
+    assert_eq!(info.remote_refs, 30_000);
+    assert!(info.slow, "plus de 2 000 pointes");
+    eprintln!(
+        "BANC bench_remotes_30k : première page {:.1} ms, complet {:.0} ms, {} lignes, {} couloirs, {} références",
+        ms(first),
+        ms(full),
+        info.ready,
+        info.lanes,
+        info.refs.len()
+    );
+}

@@ -87,7 +87,13 @@ pub(crate) fn short_count(info: &v1::GraphInfo) -> String {
 }
 
 /// Bascule d'un filtre : identifiant (et sélecteur), libellé, état, réglage.
-type Toggle = (&'static str, String, bool, fn(&mut v1::GraphFilter, bool));
+type Toggle = (
+    &'static str,
+    String,
+    String,
+    bool,
+    fn(&mut v1::GraphFilter, bool),
+);
 
 /// Largeur de vue (px à 100 %) sous laquelle le compte se raccourcit, puis celle sous laquelle les
 /// bascules passent dans « ⋯ » : la barre entière en demande environ 960, sans compte 900.
@@ -493,28 +499,30 @@ impl GraphView {
         let measured = width > gpui::px(0.);
         let short = measured && width < scaled(FULL_W, cx);
         let fold = measured && width < scaled(FOLD_W, cx);
-        let check =
-            |id: &'static str, label: String, on: bool, set: fn(&mut v1::GraphFilter, bool)| {
-                Button::new(id)
-                    .label(label)
-                    .xsmall()
-                    .ghost()
-                    .selected(on)
-                    .toggled(on)
-                    .debug_selector(move || id.into())
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.set_filter(|f| set(f, !on), cx);
-                    }))
-            };
+        let check = |(id, label, spoken, on, set): Toggle| {
+            Button::new(id)
+                .label(label)
+                .accessibility_label(spoken)
+                .xsmall()
+                .ghost()
+                .selected(on)
+                .toggled(on)
+                .debug_selector(move || id.into())
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.set_filter(|f| set(f, !on), cx);
+                }))
+        };
         let remotes = info.map_or(0, |i| i.remote_refs);
         let tags = info.map_or(0, |i| i.tags);
         let code_button = match self.bar.code {
             Some(_) => Button::new("graph-code-cancel")
                 .label("Annuler")
+                .accessibility_label("Annuler la recherche dans le code")
                 .debug_selector(|| "graph-code-cancel".into())
                 .on_click(cx.listener(|v, _, _, cx| v.cancel_code_search(cx))),
             None => Button::new("graph-code-search")
                 .label("Chercher dans le code (-S)")
+                .accessibility_label("Chercher dans le code")
                 .debug_selector(|| "graph-code-search".into())
                 .on_click(cx.listener(|v, _, _, cx| v.code_search(cx))),
         };
@@ -522,37 +530,46 @@ impl GraphView {
             (
                 "graph-remotes",
                 format!("Distants ({})", grouped(remotes)),
+                format!("Montrer les branches distantes ({})", grouped(remotes)),
                 f.remotes,
                 |f, on| f.remotes = on,
             ),
             (
                 "graph-tags",
                 format!("Tags ({})", grouped(tags)),
+                format!("Montrer les tags ({})", grouped(tags)),
                 f.tags,
                 |f, on| f.tags = on,
             ),
             (
                 "graph-first-parent",
                 "Premier parent".into(),
+                "Premier parent seulement".into(),
                 f.first_parent,
                 |f, on| f.first_parent = on,
             ),
-            ("graph-date-order", "Date".into(), f.date_order, |f, on| {
-                f.date_order = on
-            }),
+            (
+                "graph-date-order",
+                "Date".into(),
+                "Trier par date".into(),
+                f.date_order,
+                |f, on| f.date_order = on,
+            ),
         ];
         let more = fold.then(|| {
             let weak = cx.entity().downgrade();
             let items = toggles.clone();
             Button::new("graph-more")
                 .label("⋯")
+                .accessibility_label("Autres filtres")
                 .xsmall()
                 .ghost()
                 .debug_selector(|| "graph-more".into())
                 .dropdown_menu(move |mut menu, _, _| {
-                    for (_, label, on, set) in &items {
+                    // Dans le menu, la place ne manque plus : le libellé entier.
+                    for (_, _, spoken, on, set) in &items {
                         let (weak, on, set) = (weak.clone(), *on, *set);
-                        menu = menu.item(PopupMenuItem::new(label.clone()).checked(on).on_click(
+                        menu = menu.item(PopupMenuItem::new(spoken.clone()).checked(on).on_click(
                             move |_, _, cx| {
                                 weak.update(cx, |v, cx| v.set_filter(|f| set(f, !on), cx))
                                     .ok();
@@ -562,11 +579,7 @@ impl GraphView {
                     menu
                 })
         });
-        let inline = (!fold).then(|| {
-            toggles
-                .into_iter()
-                .map(|(id, label, on, set)| check(id, label, on, set))
-        });
+        let inline = (!fold).then(|| toggles.into_iter().map(check));
         // Commandes à gauche, coupées s'il le faut ; « ⋯ » et le compte à droite, jamais.
         let controls = h_flex()
             .flex_1()
@@ -594,6 +607,10 @@ impl GraphView {
                     .label(match f.authors.len() {
                         0 => "Auteurs ▾".to_owned(),
                         n => format!("Auteurs ({n}) ▾"),
+                    })
+                    .accessibility_label(match f.authors.len() {
+                        0 => "Filtrer par auteur".to_owned(),
+                        n => format!("Filtrer par auteur ({n} choisis)"),
                     })
                     .xsmall()
                     .ghost()
@@ -665,8 +682,13 @@ impl GraphView {
             0 => "Branches ▾".to_owned(),
             n => format!("Branches ({n}) ▾"),
         };
+        let spoken = match chosen.len() {
+            0 => "Filtrer par branche".to_owned(),
+            n => format!("Filtrer par branche ({n} choisies)"),
+        };
         Button::new("graph-branches")
             .label(label)
+            .accessibility_label(spoken)
             .xsmall()
             .ghost()
             .debug_selector(|| "graph-branches".into())

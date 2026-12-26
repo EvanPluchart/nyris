@@ -8,6 +8,10 @@ pub(crate) mod preview;
 mod scope;
 mod search;
 mod store;
+/// Dépôt synthétique des bancs (spec §5.21), partagé avec les tests d'intégration.
+#[cfg(test)]
+#[path = "../../../tests/common/synthetic.rs"]
+mod synthetic;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1509,5 +1513,113 @@ mod tests {
         live.ingest(&parsed('a', &[], ""));
         assert_eq!(from_node(&live, 0), 1);
         assert_eq!(live.lanes.width(), 1, "aucun couloir pour le second parent");
+    }
+
+    /// Graphe du dépôt synthétique de 150 000 commits (commit-graph présent), portée par défaut, lu
+    /// jusqu'au bout dans ce processus ; le fil garde l'environnement git isolé.
+    async fn opened_150k() -> (tempfile::TempDir, OpCtx, Arc<Graph>) {
+        let repo =
+            super::synthetic::synthetic_repo(&super::synthetic::bench_dir(), 150_000, 40, 50, true);
+        let dir = tempfile::tempdir().unwrap();
+        set_env(isolated_env(dir.path()));
+        let projects = project(dir.path(), "git", &repo);
+        let row = WorkspaceRow {
+            id: "w1".into(),
+            checkout_id: Some("c".into()),
+            path: repo.display().to_string(),
+            kind: "main".into(),
+            instance_id: "w1".into(),
+            origin: "nyris".into(),
+            ..Default::default()
+        };
+        projects.db().workspace_upsert(&row).unwrap();
+        let ctx = ctx(&projects, dir.path());
+        let reg = &ctx.projects.scm.graphs;
+        let id = reg
+            .open(&ctx, open_req("w1", Default::default()))
+            .await
+            .unwrap()
+            .graph_id;
+        complete(reg, &id).await;
+        let g = lock(&reg.inner).graphs[&id].clone();
+        let live = g.current();
+        let live = lock(&live.live);
+        assert_eq!(live.store.len(), 150_000);
+        assert!(!live.truncated && live.skipped == 0 && !live.lanes.flat());
+        drop(live);
+        (dir, ctx, g)
+    }
+
+    fn mib(bytes: usize) -> f64 {
+        bytes as f64 / f64::from(1 << 20)
+    }
+
+    /// `Lanes::push` seul sur les 150 000 lignes déjà lues (ordre du flux, parents par indice de ligne) :
+    /// cible ≤ 300 ms.
+    #[tokio::test]
+    #[ignore = "banc : chiffres au rapport, jamais en CI"]
+    async fn bench_lanes_150k() {
+        let (_dir, _ctx, g) = opened_150k().await;
+        let rows: Vec<(u32, Vec<u32>)> = {
+            let era = g.current();
+            let live = lock(&era.live);
+            (live.store.rows(0, u32::MAX, usize::MAX).into_iter())
+                .enumerate()
+                .map(|(i, r)| (i as u32, r.parents))
+                .collect()
+        };
+        assert_eq!(rows.len(), 150_000);
+        assert!(rows.iter().all(|(_, p)| !p.contains(&store::NO_ROW)));
+        let mut lanes = Lanes::new();
+        let start = std::time::Instant::now();
+        for (sha, parents) in &rows {
+            std::hint::black_box(lanes.push(*sha, parents));
+        }
+        let took = start.elapsed();
+        eprintln!(
+            "BANC bench_lanes_150k : {:.1} ms, {} couloirs",
+            took.as_secs_f64() * 1000.,
+            lanes.width()
+        );
+        assert!(took <= Duration::from_millis(300), "{took:?}");
+    }
+
+    /// `Store::heap_bytes` des 150 000 lignes, portée par défaut : ≤ 64 Mio. Pic d'un échange : la
+    /// génération servie et la relue, tenues ensemble jusqu'au remplacement, mesuré et rapporté.
+    #[tokio::test]
+    #[ignore = "banc : chiffres au rapport, jamais en CI"]
+    async fn bench_memory_150k() {
+        let (_dir, ctx, g) = opened_150k().await;
+        let old = g.current();
+        let (store, live, segments) = {
+            let l = lock(&old.live);
+            let rows = l.store.rows(0, u32::MAX, usize::MAX);
+            let segments: usize = rows.iter().map(|r| r.segments.len()).sum();
+            (l.store.heap_bytes(), l.heap_bytes(), segments)
+        };
+        // Empreinte faussée : la relance relit tout, sans toucher au dépôt gardé.
+        lock(&g.fresh).fingerprint = [0; 32];
+        ctx.projects.scm.graphs.refs_changed(&ctx.projects, "c");
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while g.current().generation == old.generation {
+            assert!(std::time::Instant::now() < deadline, "relance jamais finie");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let new = g.current();
+        let (new_store, new_live) = {
+            let l = lock(&new.live);
+            assert!(l.complete && l.error.is_none());
+            (l.store.heap_bytes(), l.heap_bytes())
+        };
+        eprintln!(
+            "BANC bench_memory_150k : Store {:.1} Mio, dont segments {:.1} Mio (génération {:.1} Mio) ; échange : \
+             deux Store {:.1} Mio (deux générations {:.1} Mio)",
+            mib(store),
+            mib(segments),
+            mib(live),
+            mib(store + new_store),
+            mib(live + new_live)
+        );
+        assert!(store <= 64 << 20, "{store}");
     }
 }

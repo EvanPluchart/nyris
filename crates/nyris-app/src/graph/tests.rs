@@ -2082,3 +2082,88 @@ fn choose_merge_runs_plan(cx: &mut TestAppContext) {
         "espace relu avant le plan"
     );
 }
+
+// T10 : accessibilité.
+
+/// Lecteur d'écran : la liste « Graphe git, N commits », une option nommée par ligne bâtie, une seule
+/// choisie et suivie (descendant actif) ; la colonne des couloirs sans nœud ; le détail, une région
+/// nommée par son sha court ; les commandes de la barre, des libellés entiers.
+#[gpui::test]
+fn graph_accessibility_tree(cx: &mut TestAppContext) {
+    use crate::test_support::{a11y_role, a11y_tree};
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 5)),
+            ("GitGraphRows", rows("g1", 0, 5, 5)),
+            ("GitCommitGet", detail_reply(commit_detail(1))),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 4);
+    let mut vcx = painted(cx, &g);
+    let focus = v.read_with(&vcx, |v, _| v.focus.clone());
+    vcx.update(|window, cx| window.focus(&focus, cx));
+    vcx.dispatch_action(SelectNext);
+    vcx.dispatch_action(SelectNext);
+    vcx.run_until_parked();
+    cx.executor().advance_clock(detail::DETAIL_DEBOUNCE);
+    until(cx, "détail lu", |cx| shown_sha(cx, &v).is_some());
+    // Assez large pour que la barre montre ses bascules.
+    painted_wide(cx, &g, 1800.);
+    let mut vcx = frame(cx, g.win.1);
+    vcx.simulate_accessibility_activation();
+    painted_wide(cx, &g, 1800.);
+    let mut vcx = frame(cx, g.win.1);
+    let (nodes, _) = a11y_tree(&mut vcx);
+    let lists = a11y_role(&nodes, "ListBox");
+    assert_eq!(lists.len(), 1, "{lists:?}");
+    assert_eq!(lists[0]["label"], "Graphe git, 5 commits");
+    let options = a11y_role(&nodes, "ListBoxOption");
+    assert_eq!(options.len(), 5, "{options:?}");
+    let chosen: Vec<_> = options.iter().filter(|o| o["selected"] == true).collect();
+    assert_eq!(chosen.len(), 1, "{options:?}");
+    let label = chosen[0]["label"].as_str().unwrap();
+    assert!(label.starts_with("sujet 1, Ann, il y a "), "{label}");
+    let json = vcx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .unwrap();
+    let tree: Value = serde_json::from_str(&json).unwrap();
+    let chosen_key = nodes
+        .iter()
+        .find(|(_, n)| n["aria"]["role"] == "ListBoxOption" && n["aria"]["selected"] == true)
+        .map(|(k, _)| k.clone());
+    assert_eq!(
+        tree["active_descendant_focus"].as_str(),
+        chosen_key.as_deref(),
+        "descendant actif"
+    );
+    assert!(
+        !json.contains("graph-col"),
+        "la colonne des couloirs a un nœud"
+    );
+    let region = a11y_role(&nodes, "Region");
+    assert!(
+        region
+            .iter()
+            .any(|r| r["label"] == "Détail du commit 0000000"),
+        "{region:?}"
+    );
+    let buttons: Vec<&str> = a11y_role(&nodes, "Button")
+        .iter()
+        .filter_map(|b| b["label"].as_str())
+        .collect();
+    for want in [
+        "Chercher dans le code",
+        "Filtrer par branche",
+        "Filtrer par auteur",
+        "Montrer les branches distantes (0)",
+        "Montrer les tags (0)",
+        "Premier parent seulement",
+        "Trier par date",
+        "Copier le sha",
+    ] {
+        assert!(buttons.contains(&want), "« {want} » absent : {buttons:?}");
+    }
+}

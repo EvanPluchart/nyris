@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use gpui::{
     App, AppContext as _, Context, DragMoveEvent, EmptyView, Entity, FocusHandle, Focusable as _,
-    FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement, Render,
+    FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement, Render, Role,
     ScrollEvent, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled,
     Subscription, Task, UniformListScrollHandle, Window, canvas, div, prelude::*, px, uniform_list,
 };
@@ -650,8 +650,13 @@ impl GraphView {
         } else {
             theme.accent
         };
+        // Une option de la liste : lue par son libellé (posé plus bas), choisie, et suivie par le lecteur
+        // d'écran tant que la vue garde le focus (jamais quand c'est la ligne qui l'a : Maj-F10).
         let row = h_flex()
             .id(("graph-row", ix))
+            .role(Role::ListBoxOption)
+            .aria_selected(chosen)
+            .when(focused, |r| r.aria_active_descendant())
             .debug_selector(move || format!("graph-row-{ix}"))
             .h(scaled(ROW_H, cx))
             .w_full()
@@ -687,28 +692,30 @@ impl GraphView {
                 .child(text)
         };
         if self.cache.get(ix as u32).is_none() && self.cache.is_cut(ix as u32) {
+            const CUT: &str = "Tronqué : page de plus de 4 Mio";
             return row
+                .aria_label(CUT)
                 .child(column)
-                .child(note("graph-cut", "Tronqué : page de plus de 4 Mio"))
+                .child(note("graph-cut", CUT))
                 .into_any_element();
         }
         if self.cache.get(ix as u32).is_none() && self.cache.failed(ix as u32) {
             // Un clic redemande la page sans attendre.
+            const FAILED: &str = "Lecture impossible, nouvel essai bientôt";
             return row
+                .aria_label(FAILED)
                 .on_click(cx.listener(move |v, _, _, cx| {
                     v.cache.unblock(Some(ix as u32));
                     cx.notify();
                 }))
                 .child(column)
-                .child(note(
-                    "graph-failed",
-                    "Lecture impossible, nouvel essai bientôt",
-                ))
+                .child(note("graph-failed", FAILED))
                 .into_any_element();
         }
         let Some(r) = self.cache.get(ix as u32) else {
             // Squelette : colonne vide, barre sur le sujet.
             return row
+                .aria_label("Chargement du commit")
                 .child(column)
                 .child(
                     div()
@@ -816,12 +823,14 @@ impl GraphView {
                 c.child(div().text_color(muted).child(format!("+{hidden}")))
             });
         let now = crate::source_control::banners::now_ms() / 1000;
+        let spoken = labels::row_label(r, table, now);
         let tip: SharedString = absolute(r.time).into();
         let sha = hex(&r.sha);
         // Trait de dépôt ambre sous la ligne visée, jamais sous la sienne.
         let (ring, line) = (theme.ring, scaled(2., cx));
         let own = row_sha.clone();
         let row = row
+            .aria_label(spoken)
             .drag_over::<drag::DraggedBranch>(move |style, d, window, _| {
                 if d.sha != own && d.started(window.mouse_position()) {
                     style.border_b(line).border_color(ring)
@@ -966,7 +975,19 @@ impl Render for GraphView {
                 )
                 .track_scroll(&self.scroll)
                 .size_full();
+                // La liste lue « Graphe git, N commits » ; la colonne des couloirs, peinte, sans rôle.
+                let spoken = match info {
+                    Some(i) => format!(
+                        "Graphe git, {} commit{}",
+                        toolbar::grouped(i.ready),
+                        if i.ready == 1 { "" } else { "s" }
+                    ),
+                    None => "Graphe git, chargement".into(),
+                };
                 div()
+                    .id("graph-listbox")
+                    .role(Role::ListBox)
+                    .aria_label(spoken)
                     .size_full()
                     .child(list)
                     .context_menu(menu::builder(cx.entity().downgrade()))
@@ -977,8 +998,12 @@ impl Render for GraphView {
         let toolbar = self.render_toolbar(cx);
         let authors = self.render_authors(cx);
         let banners = self.render_banners(cx);
+        // Nœud du focus de la vue (un élément focalisé sans rôle n'a pas de nœud) : la ligne choisie y
+        // est le descendant actif.
         v_flex()
             .id("graph")
+            .role(Role::Group)
+            .aria_label("Graphe git")
             .key_context("Graph")
             .track_focus(&self.focus)
             .size_full()
