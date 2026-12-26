@@ -513,13 +513,7 @@ async fn undo_locked(
         .await??;
     let names: Vec<String> = row.refs.iter().map(|r| r.name.clone()).collect();
     let (head, refs) = journal::values(&ws, &names, &neutral).await?;
-    let operation = match super::status::git_dir(&ws) {
-        Some(dir) => tokio::task::spawn_blocking(move || super::status::detect_operation(&dir))
-            .await
-            .map_err(|e| err("io", format!("operation probe: {e}")))?
-            .is_some(),
-        None => false,
-    };
+    let operation = super::commit::operation(&ws).await?.is_some();
     let now = RefsNow {
         refs,
         head,

@@ -15,9 +15,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::OwnedMutexGuard;
 
-use super::redact::redact;
 use super::{err, path_key};
-use crate::scm::admission::{Permit, Queue};
+use crate::scm::admission::Permit;
 
 /// Délai de tout appel git.
 pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -32,8 +31,8 @@ const PIPE_GRACE: Duration = Duration::from_secs(1);
 
 /// `Read` n'écrit rien (`GIT_OPTIONAL_LOCKS=0`) ; `Write` prend d'abord `write_lock`. `Long` : écriture
 /// sans délai ; sa sortie n'est là que pour un message (voir `PIPE_GRACE`). `Net` : réseau, sans délai et
-/// jamais tué (`run_net`) ; par `git`, sans `write_lock` : git verrouille lui-même chaque référence, et un
-/// distant muet ne bloque pas le checkout.
+/// jamais tué (`run_net`), seulement par `GitCmd` (`git` le refuse), sans `write_lock` : git verrouille
+/// lui-même chaque référence, et un distant muet ne bloque pas le checkout.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Mode {
     Read,
@@ -107,11 +106,11 @@ pub(crate) async fn git_locked(
 }
 
 /// Lance `cmd`, git préparé par `command` pour `cwd` et `mode` ; stdout si git réussit. `on_line` : chaque
-/// ligne de stderr d'un git long (`Long`, `Net`).
+/// ligne de stderr d'un git long (`Long`).
 async fn exec(
     lock: Option<OwnedMutexGuard<()>>,
     cwd: &Path,
-    mut cmd: Command,
+    cmd: Command,
     mode: Mode,
     on_line: impl FnMut(&str),
 ) -> Result<String, v1::Error> {
@@ -124,27 +123,18 @@ async fn exec(
     }
     let out = match mode {
         Mode::Long => run_lines(cmd, &mut { lock }, None, on_line).await?,
-        // Seul appelant : la récupération de la base à la création d'un espace, un geste.
+        // Tout git réseau passe par `GitCmd` (`Kind::Net`), seul à le neutraliser : `--upload-pack`, aides
+        // d'identifiants et mandataire locaux, `no_net`.
         Mode::Net => {
-            // Le même environnement que `GitCmd` en `Net` : transports limités, `ssh` hors de la configuration
-            // locale, git qui sort seul d'un distant muet.
-            cmd.envs(crate::scm::exec::net_env(cwd, &[], false).await?);
-            let permit = crate::scm::admission()
-                .admit(Queue::Interactive, true)
-                .await?;
-            run_net(cmd, lock, permit, on_line).await?
+            let message = "network git goes through GitCmd";
+            return Err(err("invalid_argument", message));
         }
         // `lock` tenu jusqu'à la fin.
         Mode::Read | Mode::Write => run(cmd, GIT_TIMEOUT, None).await?,
     };
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
-        let code = failure_code(&stderr);
-        // Réseau : l'URL du distant, réécrite ou non, peut porter un secret ; le message est journalisé.
-        return Err(match mode {
-            Mode::Net => err(code, redact(&stderr, None)),
-            _ => err(code, stderr),
-        });
+        return Err(err(failure_code(&stderr), stderr));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -1062,6 +1052,7 @@ mod tests {
     use super::*;
     use crate::projects::path_key;
     use crate::projects::test_git::{IDENTITY_VARS, isolated_env, repo, sh_git};
+    use crate::scm::admission::Queue;
 
     /// Lignes coupées sur `\r` et `\n` ; seule la fin reste en mémoire.
     #[tokio::test]
@@ -1289,7 +1280,7 @@ mod tests {
         unsafe { libc::kill(pid, libc::SIGKILL) };
     }
 
-    /// `Net` abandonné par `git()` : aucun signal, ni à git ni à son enfant, qu'il sache nettoyer ou non.
+    /// `Net` abandonné par `GitCmd::run` : aucun signal, ni à git ni à son enfant, qu'il sache nettoyer ou non.
     #[cfg(unix)]
     #[tokio::test]
     async fn net_is_never_signalled() {
@@ -1304,7 +1295,13 @@ mod tests {
             let path = format!("{}:/usr/bin:/bin", bin.display());
             set_env(vec![("PATH".into(), path)]);
             {
-                let fetch = git(dir.path(), &["fetch"], &[], Mode::Net);
+                let cmd = crate::scm::exec::GitCmd::new(
+                    dir.path(),
+                    Queue::Interactive,
+                    crate::scm::exec::Kind::Net,
+                    &["fetch"],
+                );
+                let fetch = cmd.run(None, |_| {});
                 let started = until("git lancé", || pids.exists());
                 tokio::select! {
                     r = fetch => panic!("{r:?}"),
@@ -1432,7 +1429,13 @@ mod tests {
         std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:/usr/bin:/bin", bin.display());
         set_env(vec![("PATH".into(), path)]);
-        git(dir.path(), &["fetch"], &[], Mode::Net).await.unwrap();
+        let cmd = crate::scm::exec::GitCmd::new(
+            dir.path(),
+            Queue::Interactive,
+            crate::scm::exec::Kind::Net,
+            &["fetch"],
+        );
+        cmd.run(None, |_| {}).await.unwrap();
         let env = std::fs::read_to_string(&seen).unwrap();
         for var in [
             "GCM_INTERACTIVE=never",
@@ -1491,13 +1494,6 @@ mod tests {
         let marker = dir.path().join("lance");
         let command = format!("touch '{}'; false", marker.display());
         sh_git(&repo, &["config", "core.sshCommand", &command]);
-        let _ = git(
-            &repo,
-            &["ls-remote", "ssh://faux.invalid/x"],
-            &[],
-            Mode::Net,
-        )
-        .await;
         let mut cmd = crate::scm::exec::GitCmd::new(
             &repo,
             Queue::Interactive,

@@ -243,10 +243,10 @@ pub(crate) fn config_env(
     env
 }
 
-/// Environnement de tout git réseau (`GitCmd` en `Net`, `git::git` en `Mode::Net`) : `base_env`, transports
-/// limités à `TRANSPORTS` (le `protocol.<x>.allow` d'une configuration n'y change rien), et `GIT_SSH_COMMAND`
-/// toujours posé (`ssh_command`). Relevé impossible : refus, jamais une valeur par défaut. Reste à
-/// neutraliser (tâche 3) : `credential.helper`, crochets, `uploadpack`/`receivepack` et `gitProxy` locaux.
+/// Environnement de tout git réseau (`GitCmd` en `Net`) : `base_env`, transports limités à `TRANSPORTS` (le
+/// `protocol.<x>.allow` d'une configuration n'y change rien), et `GIT_SSH_COMMAND` toujours posé
+/// (`ssh_command`). Relevé impossible : refus, jamais une valeur par défaut. Le reste (aides d'identifiants,
+/// crochets, `uploadpack`/`receivepack`, `gitProxy` locaux) : `Neutral::apply`.
 pub(crate) async fn net_env(
     cwd: &Path,
     extra: &[(String, String)],

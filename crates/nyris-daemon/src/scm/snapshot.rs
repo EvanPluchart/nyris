@@ -586,9 +586,9 @@ pub(crate) async fn write_back(
 /// Remet les chemins de `snaps` dont l'empreinte est encore celle d'après l'écriture : contenu par
 /// `read_blob` (emplacement `checkout`), mode, lien ; entrée d'index. Rend les chemins refusés (modifiés
 /// depuis, ou impossibles à écrire) ; les autres sont remis.
-// ponytail: « Annuler » enchaîne `changed_since`, `fetch` et `write_back` (une réinitialisation dure lit ses
-// blobs avant `reset --keep`) ; premier appelant direct attendu en tâche 6 (abandon), sinon le retirer.
-#[allow(dead_code)]
+/// Test seulement : « Annuler » enchaîne lui-même `changed_since`, `fetch` et `write_back` (une
+/// réinitialisation dure lit ses blobs avant `reset --keep`).
+#[cfg(test)]
 pub(crate) async fn restore(
     ws: &Path,
     checkout: &Path,

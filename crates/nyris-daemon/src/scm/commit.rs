@@ -10,6 +10,7 @@ use super::admission::Queue;
 use super::config::Neutral;
 use super::exec::{GitCmd, Kind};
 use super::journal::{self, HEAD, OP_AMEND, OP_COMMIT};
+use super::remote::read;
 use crate::projects::err;
 use crate::projects::git::GIT_TIMEOUT;
 use crate::projects::operations::{self, OpCtx, OpHandle};
@@ -212,14 +213,6 @@ async fn committed(
     journal::push(ctx, row).await?;
     ctx.projects.scm.gesture_done(ws_id);
     Ok(())
-}
-
-/// Sortie d'une lecture, coupée.
-async fn read(ws: &Path, args: &[&str], n: &Neutral) -> Result<String, v1::Error> {
-    let mut cmd = GitCmd::new(ws, Queue::Interactive, Kind::Read(GIT_TIMEOUT), args);
-    n.apply(&mut cmd);
-    let out = cmd.run(None, |_| {}).await?;
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 /// Sujet de `MERGE_MSG` (fin de fusion sans message).

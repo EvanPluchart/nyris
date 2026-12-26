@@ -5,9 +5,6 @@ pub(crate) mod admission;
 pub(crate) mod catfile;
 pub(crate) mod commit;
 pub(crate) mod config;
-// ponytail: en partie sans appelant hors des tests jusqu'aux tâches 4 à 7 de J5a, qui le consomment ;
-// retirer alors.
-#[allow(dead_code)]
 pub(crate) mod exec;
 pub(crate) mod journal;
 pub(crate) mod refs;
