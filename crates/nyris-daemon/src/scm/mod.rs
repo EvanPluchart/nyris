@@ -328,7 +328,12 @@ fn trust_view(c: &Classified, approved: bool) -> v1::GitTrust {
 }
 
 /// `GitChanged { kinds: [kind] }` de l'espace `workspace_id` (vide : tout l'emplacement).
-fn publish_changed(projects: &Projects, workspace_id: &str, checkout_id: &str, kind: &str) {
+pub(crate) fn publish_changed(
+    projects: &Projects,
+    workspace_id: &str,
+    checkout_id: &str,
+    kind: &str,
+) {
     projects.publish(v1::event::Kind::GitChanged(v1::GitChanged {
         workspace_id: workspace_id.to_owned(),
         checkout_id: checkout_id.to_owned(),

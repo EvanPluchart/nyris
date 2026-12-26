@@ -1301,6 +1301,12 @@ pub(crate) mod tests {
                     Method::GitUndo(_) => {
                         return response::Result::UndoPlan(v1::UndoPlan::default());
                     }
+                    Method::ReviewNoteList(list) => {
+                        return response::Result::ReviewNotes(v1::ReviewNotes {
+                            workspace_id: list.workspace_id.clone(),
+                            ..Default::default()
+                        });
+                    }
                     _ => {}
                 }
                 if matches!(method, Method::LayoutGet(get) if get.name == layout::WINDOWS) {

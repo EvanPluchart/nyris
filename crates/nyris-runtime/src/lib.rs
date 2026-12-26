@@ -1,11 +1,12 @@
 //! Chemins, dossier privé, jeton local, publication du point d'accès et
-//! client du démon Nyris, arbre de disposition des panneaux et onglets.
+//! client du démon Nyris, arbre de disposition des panneaux et onglets, format des notes de revue.
 
 pub mod client;
 pub mod endpoint;
 pub mod layout;
 mod mux;
 mod paths;
+pub mod review;
 pub mod tabs;
 pub mod token;
 #[cfg(windows)]

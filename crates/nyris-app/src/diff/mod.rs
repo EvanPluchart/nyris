@@ -12,6 +12,7 @@
 pub(crate) mod image;
 pub(crate) mod load;
 pub(crate) mod model;
+pub(crate) mod notes;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -47,6 +48,7 @@ use crate::space_doc::SpaceDoc;
 use crate::terminal::hyperlink::display;
 use load::{Load, Loader};
 use model::{DiffSpec, merge_spec, spec_from_extra};
+use notes::{DiffAddNote, Notes};
 
 gpui::actions!(
     diff,
@@ -147,10 +149,16 @@ pub(crate) struct DiffTab {
     /// Région vivante : le bloc atteint par F7.
     pub(crate) announce: Option<String>,
     find: Option<Find>,
-    /// Geste de sélection en cours ; saisie d'une note ouverte (tâche 8) : lots et relectures
-    /// attendent leur fin (décision 12).
+    /// Geste de sélection en cours ; saisie d'une note ouverte : lots et relectures attendent leur
+    /// fin (décision 12).
     selecting: bool,
     note_open: bool,
+    /// Notes de l'espace (partagées par ses onglets) ; saisie ouverte ; dernière ligne cliquée (⌘⇧A
+    /// sans sélection).
+    notes: Entity<Notes>,
+    composer: Option<notes::Composer>,
+    last_line: Option<DiffLinePosition>,
+    _notes: Subscription,
     /// Lecture (fichier ou liste) en vol ; une relecture vivante de plus est due ; une attend la fin
     /// d'un geste.
     reading: bool,
@@ -261,6 +269,8 @@ impl DiffTab {
         });
         let spec = spec_from_extra(extra);
         let link = Link::global(cx).map(|link| cx.subscribe(&link, Self::link_event));
+        let notes = Notes::of(spec.as_ref().map_or("", |s| s.workspace.as_str()), cx);
+        let notes_changed = cx.observe(&notes, |_, _, cx| cx.notify());
         let mut tab = Self {
             leaf,
             doc,
@@ -289,6 +299,10 @@ impl DiffTab {
             find: None,
             selecting: false,
             note_open: false,
+            notes,
+            composer: None,
+            last_line: None,
+            _notes: notes_changed,
             reading: false,
             live_again: false,
             held_reload: false,
@@ -897,10 +911,19 @@ impl DiffTab {
             .sticky_header(true)
             .change_indicator(DiffChangeIndicator::Signs)
             .soft_wrap(self.spec.wrap)
-            .span_highlights(highlights)
+            .span_highlights(highlights);
+        let (diff, markers) = self.with_notes(diff, markers, cx);
+        let diff = diff
             .gutter_markers(markers)
             .render_gutter_marker(move |marker, _, _| {
                 let id = marker.id().to_string();
+                if id.starts_with("note-") {
+                    return Button::new(marker.id().clone())
+                        .label("✎")
+                        .accessibility_label(marker.label().clone())
+                        .ghost()
+                        .xsmall();
+                }
                 let mut parts = id.rsplit('-').filter_map(|n| n.parse::<usize>().ok());
                 let ix = parts.next().unwrap_or(0);
                 let file = parts.next().unwrap_or(0);
@@ -925,7 +948,12 @@ impl DiffTab {
                     })
             })
             .on_line_click(move |position, _, _, cx| {
-                click.update(cx, |t, cx| t.choose_line(position, cx)).ok();
+                click
+                    .update(cx, |t, cx| {
+                        t.last_line = Some(position.clone());
+                        t.choose_line(position, cx)
+                    })
+                    .ok();
             });
         if !combined {
             return diff;
@@ -1267,8 +1295,6 @@ impl DiffTab {
         }
     }
 
-    // La saisie d'une note arrive en tâche 8 ; d'ici là, seuls les tests l'ouvrent.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_note_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.note_open = open;
         self.release(cx);
@@ -2101,6 +2127,7 @@ impl Render for DiffTab {
             false => None,
         };
         let hunk_bar = self.hunk_bar(cx);
+        let shelf = self.shelf(cx);
         let find = self.find_bar(cx);
         let announce = self.announce.clone().map(|text| {
             LiveRegion::new(SharedString::from(self.selector("announce")), text)
@@ -2122,7 +2149,9 @@ impl Render for DiffTab {
             .on_action(cx.listener(|t, _: &DiffNextHunk, _, cx| t.step_hunk(true, cx)))
             .on_action(cx.listener(|t, _: &DiffPrevHunk, _, cx| t.step_hunk(false, cx)))
             .on_action(cx.listener(|t, _: &DiffFind, w, cx| t.open_find(w, cx)))
+            .on_action(cx.listener(|t, _: &DiffAddNote, w, cx| t.add_note(w, cx)))
             .children(toolbar)
+            .children(shelf)
             .children(stale)
             .children(banners)
             .children(find)
@@ -2274,14 +2303,14 @@ pub(crate) mod tests {
         })
     }
 
-    fn painted(cx: &mut TestAppContext, d: &D) -> VisualTestContext {
+    pub(crate) fn painted(cx: &mut TestAppContext, d: &D) -> VisualTestContext {
         let mut vcx = frame(cx, d.win.1);
         vcx.update(|window, _| window.activate_window());
         vcx.run_until_parked();
         frame(cx, d.win.1)
     }
 
-    fn click(cx: &mut TestAppContext, d: &D, selector: &str) {
+    pub(crate) fn click(cx: &mut TestAppContext, d: &D, selector: &str) {
         let mut vcx = painted(cx, d);
         let b = vcx
             .debug_bounds(Box::leak(selector.to_owned().into_boxed_str()))
@@ -2290,13 +2319,13 @@ pub(crate) mod tests {
         vcx.run_until_parked();
     }
 
-    fn shown(cx: &mut TestAppContext, d: &D, selector: &str) -> bool {
+    pub(crate) fn shown(cx: &mut TestAppContext, d: &D, selector: &str) -> bool {
         let mut vcx = painted(cx, d);
         vcx.debug_bounds(Box::leak(selector.to_owned().into_boxed_str()))
             .is_some()
     }
 
-    fn loaded(cx: &mut TestAppContext, t: &Entity<DiffTab>, n: usize) {
+    pub(crate) fn loaded(cx: &mut TestAppContext, t: &Entity<DiffTab>, n: usize) {
         until(cx, "patch lu", |cx| {
             t.read_with(cx, |t, _| t.patch.is_some() && t.reads == n)
         });
@@ -3289,7 +3318,7 @@ pub(crate) mod tests {
     }
 
     /// Patch d'un bloc de 100 lignes de contexte dont la ligne 50 dit `mark`.
-    fn long_patch(mark: &str) -> response::Result {
+    pub(crate) fn long_patch(mark: &str) -> response::Result {
         let mut text = String::from(
             "diff --git a/src/app.rs b/src/app.rs\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -1,100 +1,100 @@\n",
         );

@@ -737,3 +737,86 @@ async fn gone_worktree_keeps_terminal() {
     terminal_exited(&mut events, &id).await;
     assert!(snapshot(&conn).await.workspaces.iter().all(|w| w.id != wt));
 }
+
+/// Note de revue valide sur `src/a.rs`, lignes 40 à 52.
+fn review_note(ws: &str, body: &str) -> v1::ReviewNoteSet {
+    v1::ReviewNoteSet {
+        workspace_id: ws.into(),
+        note: Some(v1::ReviewNote {
+            path: "src/a.rs".into(),
+            side: "new".into(),
+            line_start: 40,
+            line_end: 52,
+            body: body.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// Deux clients `git.v1` : la note écrite par l'un arrive à l'autre en `GitChanged{notes}`, et sa liste
+/// la montre.
+#[tokio::test]
+async fn notes_event_to_other_client() {
+    let home = Home::new().await;
+    let p = tempfile::tempdir().unwrap();
+    seed(&home.paths, |db| {
+        seed_folder_workspace(db, "w1", &p.path().to_string_lossy())
+    });
+    let writer = home.desktop().await;
+    let other = nyris_runtime::client::connect(&home.paths, ClientKind::Desktop)
+        .await
+        .unwrap();
+    let mut events = other.events();
+    writer
+        .review_note_set(review_note("w1", "à revoir"))
+        .await
+        .unwrap();
+    let changed = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(v1::event::Kind::GitChanged(c)) = events.recv().await.unwrap().kind {
+                return c;
+            }
+        }
+    })
+    .await
+    .expect("GitChanged{notes} jamais reçu");
+    assert_eq!(changed.workspace_id, "w1");
+    assert_eq!(changed.kinds, ["notes"]);
+    let list = other.review_note_list("w1").await.unwrap();
+    assert_eq!(list.notes.len(), 1);
+    assert_eq!(list.notes[0].body, "à revoir");
+}
+
+/// Démon arrêté puis relancé sur la même base : les notes (et leur état) sont là.
+#[tokio::test]
+async fn notes_survive_restart() {
+    let home = Home::new().await;
+    let p = tempfile::tempdir().unwrap();
+    seed(&home.paths, |db| {
+        seed_folder_workspace(db, "w1", &p.path().to_string_lossy())
+    });
+    let conn = home.desktop().await;
+    let made = conn
+        .review_note_set(review_note("w1", "garde-moi"))
+        .await
+        .unwrap();
+    let id = made.notes[0].id.clone();
+    let sent = v1::ReviewNoteSet {
+        workspace_id: "w1".into(),
+        ids: vec![id.clone()],
+        state: "sent".into(),
+        ..Default::default()
+    };
+    conn.review_note_set(sent).await.unwrap();
+    conn.shutdown().await.unwrap();
+    let conn = home.desktop().await;
+    let list = conn.review_note_list("w1").await.unwrap();
+    assert_eq!(list.notes.len(), 1);
+    let n = &list.notes[0];
+    assert_eq!(
+        (n.id.as_str(), n.body.as_str(), n.state.as_str()),
+        (id.as_str(), "garde-moi", "sent")
+    );
+    assert!(n.sent_at > 0);
+}

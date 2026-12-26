@@ -160,6 +160,9 @@ fn refusal_text(e: &ClientError) -> String {
         "invalid_argument" if message.ends_with("is a symbolic link: keep a side") => {
             "Lien symbolique en conflit : gardez un côté".into()
         }
+        "invalid_argument" if message == "too many notes" => {
+            "200 notes au plus par espace : résolvez-en ou supprimez-en".into()
+        }
         "invalid_argument" => "Action refusée par le démon".into(),
         "not_gone" => "Cet espace existe encore : seul un espace disparu s'oublie".into(),
         "orca_not_found" => "Aucun profil Orca sur cette machine".into(),

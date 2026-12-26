@@ -209,7 +209,7 @@ message GitTrust {
   // démon ne sert aucun diff.
   bool partial = 5;
 }
-// `kinds` : `status`, `refs` ; `review`, `checks` en J5d.
+// `kinds` : `status`, `refs`, `notes` (J5b : notes de revue) ; `review`, `checks` en J5d.
 message GitChanged {
   string workspace_id = 1;
   string checkout_id = 2;
