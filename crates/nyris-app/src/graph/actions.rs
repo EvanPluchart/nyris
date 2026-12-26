@@ -135,12 +135,23 @@ pub(crate) fn shown(full: &str) -> String {
     display(name)
 }
 
-/// Branche locale qui suit `refs/remotes/<distant>/<b>` : `<b>`.
+/// Nom prérempli du dialogue « Renommer » de la branche `full` : vide s'il a des caractères cachés (le
+/// champ montrerait le nom brut, réordonné).
+pub(crate) fn rename_initial(full: &str) -> String {
+    let name = full.strip_prefix("refs/heads/").unwrap_or(full);
+    if display(name) == name {
+        name.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// Branche locale qui suit `refs/remotes/<distant>/<b>` : `<b>` ; jamais `HEAD` (symbolique du distant).
 // ponytail: le distant est le premier composant ; un distant dont le nom a un `/` se tromperait (lire
 // `git remote` si ça arrive).
 pub(crate) fn local_of(remote: &str) -> Option<&str> {
     let (_, branch) = remote.strip_prefix("refs/remotes/")?.split_once('/')?;
-    (!branch.is_empty()).then_some(branch)
+    (!branch.is_empty() && branch != "HEAD").then_some(branch)
 }
 
 /// L'op de `a`, sans espace (posé par l'exécution).
@@ -652,6 +663,38 @@ mod tests {
         {
             assert!(!text.contains(hidden), "caractère caché brut : {text:?}");
         }
+    }
+
+    /// « Renommer » préremplit le nom court ; un nom à caractères cachés : champ vide (le champ ne
+    /// montre jamais le nom brut réordonné).
+    #[test]
+    fn rename_prefill_escaped() {
+        assert_eq!(rename_initial("refs/heads/feat/x"), "feat/x");
+        assert_eq!(rename_initial("refs/heads/a\u{202e}b"), "");
+    }
+
+    /// `origin/HEAD` (symbolique) : aucune entrée « suit » ; `origin/x` en a une.
+    #[test]
+    fn remote_head_not_tracked() {
+        let ctx = ExecCtx::default();
+        let remote = |name: &str| v1::GraphRef {
+            name: name.into(),
+            kind: GraphRefKind::Remote as i32,
+            ..Default::default()
+        };
+        let (head, x) = (
+            remote("refs/remotes/origin/HEAD"),
+            remote("refs/remotes/origin/x"),
+        );
+        let entries = flat(&row_menu(SHA, &[&head, &x], &ctx));
+        assert!(
+            !entries.iter().any(|e| e.contains("origin/HEAD")),
+            "{entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| e.ends_with("qui suit origin/x")),
+            "{entries:?}"
+        );
     }
 
     /// Les ops portent des noms complets ou des sha, jamais un nom relatif ; une création porte le nom

@@ -132,7 +132,7 @@ pub(crate) fn run(view: WeakEntity<GraphView>, act: Act, window: &mut Window, cx
             cx,
         ),
         Act::Rename(full) => {
-            let current = full.strip_prefix("refs/heads/").unwrap_or(&full).to_owned();
+            let current = super::actions::rename_initial(&full);
             ask(
                 format!("Renommer la branche {}", shown(&full)),
                 current,
