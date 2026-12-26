@@ -6,6 +6,7 @@ pub(crate) mod catfile;
 pub(crate) mod commit;
 pub(crate) mod config;
 pub(crate) mod exec;
+mod graph;
 pub(crate) mod journal;
 pub(crate) mod refs;
 pub(crate) mod remote;

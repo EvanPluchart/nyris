@@ -2,6 +2,7 @@
 
 mod frame;
 pub mod git_config;
+pub mod graph;
 pub mod term;
 
 pub use frame::{FrameError, read_frame, write_frame};
