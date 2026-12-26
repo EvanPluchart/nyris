@@ -311,10 +311,11 @@ fn skip_label(kind: &str) -> &'static str {
 }
 
 /// `text` tel qu'on le lit avant de l'approuver, et le nombre de caractères cachés qu'il porte
-/// (`escape_hidden`). Tabulations en espaces, CRLF en fin de ligne simple.
+/// (`escape_hidden`, sur le texte d'origine : un CR seul devant un CRLF reste compté). Tabulations
+/// en espaces, CRLF en fin de ligne simple.
 pub(crate) fn visible(text: &str) -> (String, usize) {
-    let (out, hidden) = escape_hidden(&text.replace("\r\n", "\n"));
-    (out.replace('\t', "    "), hidden)
+    let (out, hidden) = escape_hidden(text);
+    (out.replace("\r\n", "\n").replace('\t', "    "), hidden)
 }
 
 /// `text` avec chaque caractère caché échappé en `\u{…}`, et leur nombre : contrôles, sens
@@ -870,6 +871,13 @@ pub(crate) mod tests {
             assert_eq!((text.contains(c), n), (false, 1), "{c:?}");
         }
         assert_eq!(visible("é\r\n\tà"), ("é\n    à".into(), 0));
+    }
+
+    /// Un CR seul devant un CRLF reste caché : l'échappement passe avant la normalisation.
+    #[test]
+    fn lone_cr_before_crlf_is_hidden() {
+        assert_eq!(visible("a\r\r\nb"), ("a\\u{d}\nb".into(), 1));
+        assert_eq!(visible("a\r\nb\r\n"), ("a\nb\n".into(), 0));
     }
 
     /// Le titre et les boutons suivent la nature de ce qu'on approuve (C23).

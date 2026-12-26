@@ -729,10 +729,13 @@ impl DiffTab {
     }
 }
 
-/// Commande copiée telle quelle si elle ne porte aucun caractère caché (contrôle, bidi) ; sinon
-/// refusée : le presse-papiers ne reçoit jamais d'octet de contrôle.
+/// Commande copiée telle quelle si elle ne porte aucun caractère caché (contrôle, bidi, blanc
+/// exotique : règle de `trust::escape_hidden`) ; sinon refusée : le presse-papiers ne reçoit
+/// jamais d'octet de contrôle.
 fn copy_command(command: &str, cx: &mut App) {
-    if command.chars().any(crate::terminal::hyperlink::hidden) {
+    if command.chars().any(crate::terminal::hyperlink::hidden)
+        || crate::sidebar::trust::escape_hidden(command).1 > 0
+    {
         let text = "Commande non copiée : le chemin porte des caractères cachés";
         return toast(Notification::warning(text), text, cx);
     }
@@ -1069,6 +1072,22 @@ pub(crate) mod tests {
             assert_eq!((text.contains(c), n), (false, 1), "{c:?}");
         }
         assert_eq!(escape_hidden("+a\tb\r\n"), ("+a\tb\r\n".into(), 0));
+        // Le diff échappe le texte d'origine : un CR seul devant un CRLF reste caché.
+        assert_eq!(escape_hidden("+a\r\r\nb"), ("+a\\u{d}\r\nb".into(), 1));
+    }
+
+    /// Un chemin avec séparateur de ligne, blanc idéographique ou blanc braille : commande refusée.
+    #[gpui::test]
+    fn copy_refuses_blank_characters(cx: &mut TestAppContext) {
+        for c in ['\u{2028}', '\u{3000}', '\u{2800}'] {
+            cx.write_to_clipboard(ClipboardItem::new_string("avant".into()));
+            cx.update(|cx| copy_command(&format!("git diff -- 'a{c}b.rs'"), cx));
+            let copied = cx.read_from_clipboard().and_then(|c| c.text());
+            assert_eq!(copied.as_deref(), Some("avant"), "{c:?}");
+        }
+        cx.update(|cx| copy_command("git diff -- 'a b.rs'", cx));
+        let copied = cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied.as_deref(), Some("git diff -- 'a b.rs'"));
     }
 
     /// Commande à copier avec un caractère caché : refusée, toast, presse-papiers intact.
