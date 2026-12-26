@@ -325,23 +325,21 @@ fn target_in_tree(target: &Path, roots: &[(u64, u64)], git_dir: (u64, u64)) -> R
 }
 
 /// Dossier `dir` quitté par un `..` : depuis lui-même, le dossier git le plus proche l'exempte, une racine
-/// d'arbre elle-même passe (`.git/../../dehors`), tout dossier strictement dans un arbre refuse (un tirer
-/// pourrait le remplacer par un lien).
+/// d'arbre elle-même passe (`.git/../../dehors`) mais ses ancêtres sont jugés à leur tour (un worktree lié
+/// `arbre/lie` reste dans `arbre`), tout dossier strictement dans un arbre refuse (un tirer pourrait le
+/// remplacer par un lien).
 fn left_judged(dir: &Path, roots: &[(u64, u64)], git_dir: (u64, u64)) -> Result<(), String> {
     for (i, up) in dir.ancestors().enumerate() {
         let here = identity(up).map_err(|e| format!("{}: {e}", up.display()))?;
         if here == git_dir {
             return Ok(());
         }
-        if roots.contains(&here) {
-            return match i {
-                0 => Ok(()),
-                _ => Err(format!(
-                    "leaves {} inside worktree {}",
-                    dir.display(),
-                    up.display()
-                )),
-            };
+        if i > 0 && roots.contains(&here) {
+            return Err(format!(
+                "leaves {} inside worktree {}",
+                dir.display(),
+                up.display()
+            ));
         }
     }
     Ok(())
@@ -713,6 +711,27 @@ mod tests {
             let got = target_in_tree(&target, &roots, git_dir);
             assert_eq!(got.is_ok(), ok, "{name} : {got:?}");
         }
+    }
+
+    /// Racine d'arbre imbriquée dans une autre (worktree lié `arbre/lie`) : quitter `lie` par `..` reste
+    /// dans `arbre`, refusé ; quitter `arbre` lui-même passe.
+    #[cfg(unix)]
+    #[test]
+    fn nested_root_left_by_dotdot_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (tree, out) = (base.join("arbre"), base.join("dehors"));
+        let lie = tree.join("lie");
+        for d in [tree.join(".git"), lie.clone(), out.clone()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(out.join("real.cfg"), "[core]\n\tabbrev = 12\n").unwrap();
+        let roots = [identity(&tree).unwrap(), identity(&lie).unwrap()];
+        let git_dir = identity(&tree.join(".git")).unwrap();
+        let nested = target_in_tree(&lie.join("../../dehors/real.cfg"), &roots, git_dir);
+        assert!(nested.is_err(), "{nested:?}");
+        let top = target_in_tree(&tree.join("../dehors/real.cfg"), &roots, git_dir);
+        assert!(top.is_ok(), "{top:?}");
     }
 
     /// B2 : `/proc/self/cwd` par un lien, résolu par le démon dans son propre contexte : refusé.
