@@ -107,6 +107,8 @@ pub(crate) struct Combined {
     hidden: Vec<usize>,
     /// Patch de chaque fichier lu en `-w` ou en entier : ses blocs ne s'indexent pas (`read_ws`).
     wide: Vec<bool>,
+    /// Fichier refusé « en conflit » : son en-tête ouvre la vue de conflit.
+    conflicted: Vec<bool>,
     /// Lecture de la liste : une réponse d'une lecture plus ancienne est ignorée.
     generation: u64,
     /// Liste des fichiers ouverte ; dossiers repliés (chemin complet).
@@ -887,14 +889,27 @@ impl DiffTab {
             })
     }
 
-    /// Les entrées du menu ⋯ : retour à la ligne, côte à côte, ignorer les espaces (leur action porte
-    /// le raccourci), afficher tout le fichier, copier la commande git diff. Cette dernière n'existe que
-    /// si le démon en a donné une (patch trop volumineux) : sinon grisée.
-    pub(crate) fn more_entries(&self) -> Vec<MoreEntry> {
-        let command = match self.patch.as_ref().and_then(|p| p.body.as_ref()) {
-            Some(v1::diff_patch::Body::TooLarge(t)) => t.command.clone(),
-            _ => String::new(),
+    /// `git diff` du fichier montré, construit par l'app (`model::git_command`) : source, chemin, `-w`
+    /// de la lecture. `None` sans patch lu (diff combiné, refus) ou sans citation sûre.
+    fn git_command(&self) -> Option<String> {
+        let patch = self.patch.as_ref()?;
+        let blobless = patch.old_blob.is_empty() && patch.new_blob.is_empty();
+        // Non suivi : patch écrit par le démon, sans ligne `index` (`added_file_patch`) ; trop
+        // volumineux, sa commande le dit.
+        let untracked = match patch.body.as_ref()? {
+            v1::diff_patch::Body::TooLarge(t) => t.command.starts_with("git diff --no-index"),
+            v1::diff_patch::Body::Text(t) => blobless && t.contains("\nnew file mode "),
+            v1::diff_patch::Body::Binary(_) => blobless,
         };
+        let (rev, ws) = (&patch.old_rev, self.read_ws);
+        model::git_command(&self.spec, rev, untracked, ws, cfg!(windows))
+    }
+
+    /// Les entrées du menu ⋯ : retour à la ligne, côte à côte, ignorer les espaces (leur action porte
+    /// le raccourci), afficher tout le fichier, copier la commande git diff (grisée sans patch lu ou
+    /// sans citation sûre du chemin).
+    pub(crate) fn more_entries(&self) -> Vec<MoreEntry> {
+        let command = self.git_command().unwrap_or_default();
         let entry = |label, what, checked, disabled| MoreEntry {
             label,
             what,
@@ -1134,20 +1149,25 @@ impl DiffTab {
             let muted = cx.theme().muted_foreground;
             let button = |what: &str, label: String| {
                 let selector = format!("diff-{what}-{ix}-{suffix_leaf}");
-                let load = load.clone();
+                let (load, conflict) = (load.clone(), what == "conflict");
                 Button::new(SharedString::from(selector.clone()))
                     .debug_selector(move || selector.clone())
                     .label(label)
                     .ghost()
                     .xsmall()
                     .on_click(move |_, _, cx| {
-                        load.update(cx, |t, cx| t.request_file(ix, cx)).ok();
+                        load.update(cx, |t, cx| match conflict {
+                            true => t.open_file_conflict(ix, cx),
+                            false => t.request_file(ix, cx),
+                        })
+                        .ok();
                     })
                     .into_any_element()
             };
             match suffix {
                 Suffix::Manual(text) => button("load", text),
                 Suffix::Failed(text) => button("retry", text),
+                Suffix::Conflict(text) => button("conflict", text),
                 Suffix::Text(text) => div()
                     .text_xs()
                     .text_color(muted)
@@ -1160,8 +1180,8 @@ impl DiffTab {
     /// Trop volumineux : son texte, « Ouvrir dans l'éditeur du système », « Copier la commande git diff ».
     fn centered(&self, text: String, cx: &mut Context<Self>) -> impl IntoElement {
         let too_large = match self.patch.as_ref().and_then(|p| p.body.as_ref()) {
-            Some(v1::diff_patch::Body::TooLarge(t)) if self.note.is_none() => {
-                Some(t.command.clone())
+            Some(v1::diff_patch::Body::TooLarge(_)) if self.note.is_none() => {
+                Some(self.git_command())
             }
             _ => None,
         };
@@ -1198,13 +1218,13 @@ impl DiffTab {
                             .small()
                             .on_click(cx.listener(|t, _, _, cx| t.open_in_system(cx))),
                     )
-                    .child(
+                    .children(command.map(|command| {
                         Button::new(SharedString::from(copy.clone()))
                             .debug_selector(move || copy.clone())
                             .label("Copier la commande git diff")
                             .small()
-                            .on_click(move |_, _, cx| copy_command(&command, cx)),
-                    )
+                            .on_click(move |_, _, cx| copy_command(&command, cx))
+                    }))
             }))
     }
 }
@@ -1216,6 +1236,8 @@ pub(crate) enum Suffix {
     Manual(String),
     /// « Chargement impossible — Réessayer » : bouton.
     Failed(String),
+    /// Fichier en conflit : « Ouvrir la vue de conflit », bouton.
+    Conflict(String),
     /// « Chargement… », ou ce qu'un fichier sans texte montre (binaire, trop volumineux).
     Text(String),
 }
@@ -1279,7 +1301,7 @@ pub(crate) enum More {
     Split,
     Whitespace,
     WholeFile,
-    /// La commande à copier (vide : le démon n'en a pas donné).
+    /// La commande à copier (vide : pas de commande, entrée grisée).
     Copy(String),
 }
 
@@ -1364,12 +1386,22 @@ impl DiffTab {
                 )))
             }
             Load::Loading(_) => Some(Suffix::Text("Chargement…".into())),
+            Load::Failed if c.conflicted[ix] => {
+                Some(Suffix::Conflict("Ouvrir la vue de conflit".into()))
+            }
             Load::Failed => Some(Suffix::Failed("Chargement impossible — Réessayer".into())),
             Load::Loaded => c.patches[ix]
                 .as_ref()
                 .and_then(patch_note)
                 .map(Suffix::Text),
             Load::Pending => None,
+        }
+    }
+
+    /// « Ouvrir la vue de conflit » sur le fichier `ix` du diff combiné.
+    fn open_file_conflict(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(e) = self.combined.as_ref().and_then(|c| c.summary.files.get(ix)) {
+            crate::conflict::open_conflict(&self.spec.workspace, &e.path, cx);
         }
     }
 
@@ -1699,6 +1731,7 @@ impl DiffTab {
             patches,
             hidden,
             wide,
+            conflicted: vec![false; n],
             generation: old.as_ref().map_or(1, |c| c.generation + 1),
             list_open: old.as_ref().is_some_and(|c| c.list_open),
             folders: old.map(|c| c.folders).unwrap_or_default(),
@@ -1784,6 +1817,8 @@ impl DiffTab {
         if c.generation != generation || !c.loader.done(ix, got.is_ok()) {
             return;
         }
+        c.conflicted[ix] = matches!(&got, Err(ClientError::Daemon(d))
+            if d.code == "conflicts" && d.message == CONFLICT_REFUSAL);
         if let Ok(patch) = got {
             let mut file = empty_file(&c.summary.files[ix]);
             let mut hidden = 0;
@@ -2871,15 +2906,17 @@ pub(crate) mod tests {
         assert_eq!(copied.as_deref(), Some("git diff -- 'a b.rs'"));
     }
 
-    /// Commande à copier avec un caractère caché : refusée, toast, presse-papiers intact.
+    /// Commande à copier avec un caractère caché (chemin à bidi) : refusée, toast, presse-papiers
+    /// intact ; la commande du démon n'est plus lue.
     #[gpui::test]
     fn copy_refuses_hidden_command(cx: &mut TestAppContext) {
         let body = v1::diff_patch::Body::TooLarge(v1::DiffTooLarge {
             bytes: 9 << 20,
             lines: 1,
-            command: "git diff -- 'a\u{202e}b\u{1b}.rs'".into(),
+            command: "git diff -- src/app.rs".into(),
         });
-        let d = diff_fake(cx, LEAF, vec![patch(body)]);
+        let leaf = LEAF.replace("src/app.rs", "a\\u202eb.rs");
+        let d = diff_fake(cx, &leaf, vec![patch(body)]);
         let t = tab(cx, &d);
         loaded(cx, &t, 1);
         cx.write_to_clipboard(ClipboardItem::new_string("avant".into()));
@@ -3025,7 +3062,7 @@ pub(crate) mod tests {
     }
 
     /// Le menu ⋯ : retour à la ligne (avec son action, donc son raccourci), côte à côte, ignorer les
-    /// espaces, afficher tout le fichier, copier la commande git diff (grisée sans commande du démon).
+    /// espaces, afficher tout le fichier, copier la commande git diff (construite par l'app).
     #[gpui::test]
     fn more_menu_entries(cx: &mut TestAppContext) {
         let d = diff_fake(cx, LEAF, vec![response::Result::DiffPatch(text_patch())]);
@@ -3062,8 +3099,13 @@ pub(crate) mod tests {
                     false
                 ),
                 ("Afficher tout le fichier", None, false, false),
-                ("Copier la commande git diff", None, false, true),
+                ("Copier la commande git diff", None, false, false),
             ]
+        );
+        // Construite par l'app depuis la source, le chemin et `-w` : jamais grisée sur un diff lu.
+        assert_eq!(
+            t.read_with(cx, |t, _| t.more_entries()[4].what.clone()),
+            More::Copy("git diff -- src/app.rs".into())
         );
         t.update(cx, |t, cx| {
             t.spec.wrap = true;
@@ -3147,6 +3189,27 @@ pub(crate) mod tests {
         loaded(cx, &t, 1);
         assert!(shown(cx, &u, "diff-hunk-bar-v-1"));
         assert!(!shown(cx, &u, "diff-stage-v-1") && !shown(cx, &u, "diff-discard-v-1"));
+    }
+
+    /// Non suivi (patch écrit par le démon, sans ligne `index`) : la commande copiée est
+    /// `git diff --no-index -- /dev/null <chemin>` ; `git diff -- <chemin>` n'en montrerait rien.
+    #[gpui::test]
+    fn untracked_copy_uses_no_index(cx: &mut TestAppContext) {
+        let text = "diff --git a/src/app.rs b/src/app.rs\nnew file mode 100644\n\
+            --- /dev/null\n+++ b/src/app.rs\n@@ -0,0 +1,1 @@\n+a\n";
+        let untracked = v1::DiffPatch {
+            path: "src/app.rs".into(),
+            body: Some(v1::diff_patch::Body::Text(text.into())),
+            old_rev: ":0".into(),
+            ..Default::default()
+        };
+        let u = diff_fake(cx, LEAF, vec![response::Result::DiffPatch(untracked)]);
+        let t = tab(cx, &u);
+        loaded(cx, &t, 1);
+        assert_eq!(
+            t.read_with(cx, |t, _| t.more_entries()[4].what.clone()),
+            More::Copy("git diff --no-index -- /dev/null src/app.rs".into())
+        );
     }
 
     /// « Abandonner le bloc » : confirmé, `GitDiscard` avec le bloc, puis le toast « Annuler : … ».
@@ -3663,6 +3726,36 @@ pub(crate) mod tests {
         assert_eq!(first, 2);
     }
 
+    /// Diff combiné, un fichier en conflit : son en-tête offre « Ouvrir la vue de conflit » (pas
+    /// « Réessayer », le refus reviendrait), et le bouton ouvre la vue de conflit du fichier.
+    #[gpui::test]
+    fn combined_conflict_opens_view(cx: &mut TestAppContext) {
+        let d = combined_fake(
+            cx,
+            3,
+            |_| {},
+            |path, _| (path == "f001.rs").then(|| refused("conflicts", "open the conflict view")),
+        );
+        let t = tab(cx, &d);
+        until(cx, "conflit dit", |cx| {
+            t.read_with(cx, |t, _| t.suffix(1))
+                == Some(Suffix::Conflict("Ouvrir la vue de conflit".into()))
+        });
+        d.fake.reply(
+            "GitConflictGet",
+            response::Result::Conflict(v1::Conflict::default()),
+        );
+        click(cx, &d, "diff-conflict-1-v-1");
+        let area = d.win.2.read_with(cx, |s, _| s.workspace.clone().unwrap());
+        until(cx, "vue de conflit", |cx| {
+            area.read_with(cx, |a, _| {
+                a.leaf_views
+                    .values()
+                    .any(|v| v.clone().downcast::<crate::conflict::ConflictTab>().is_ok())
+            })
+        });
+    }
+
     fn settled_but_first(cx: &mut TestAppContext, t: &Entity<DiffTab>) {
         until(cx, "f001 lu", |cx| {
             t.read_with(cx, |t, _| {
@@ -3729,7 +3822,7 @@ pub(crate) mod tests {
             cx,
             8,
             |_| {},
-            |path, _| (path == "f007.rs").then(|| refused("conflicts", "open the conflict view")),
+            |path, _| (path == "f007.rs").then(|| refused("not_found", "gone")),
         );
         let t = tab(cx, &d);
         settled(cx, &t, 6);

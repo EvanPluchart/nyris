@@ -268,6 +268,63 @@ fn quoted(prefix: &str, path: &str) -> String {
     out
 }
 
+/// « Copier la commande git diff » : `git diff`, les arguments de la source (ceux du démon,
+/// `scm::diff::source_args`), `-w` si le patch montré a été lu sans les espaces, `--`, l'ancien
+/// chemin d'un renommage puis le chemin. Non suivi : `git diff --no-index -- /dev/null <chemin>`.
+/// Chaque mot variable est cité pour le shell de l'OS (`quote_path`, règles d'Orca). `None` : un mot
+/// qu'aucune citation ne protège, une base de branche pas lue, une source sans commande.
+/// `old_rev` : celui du patch lu (base de la branche résolue par le démon).
+pub(crate) fn git_command(
+    spec: &DiffSpec,
+    old_rev: &str,
+    untracked: bool,
+    ignore_ws: bool,
+    windows: bool,
+) -> Option<String> {
+    let s = &spec.source;
+    let path = spec.path.as_deref()?;
+    // Une révision lue en option par git (`-x`) : jamais copiée.
+    let rev = |r: &str| (!r.is_empty() && !r.starts_with('-')).then(|| r.to_owned());
+    let worktree = matches!(
+        s.kind(),
+        K::DiffSourceUnstaged | K::DiffSourceHead | K::DiffSourceBranch
+    );
+    let (flags, revs): (&[&str], Vec<String>) = match s.kind() {
+        _ if untracked && worktree => (&["--no-index"], vec![]),
+        K::DiffSourceUnstaged => (&[], vec![]),
+        K::DiffSourceStaged => (&["--cached"], vec![]),
+        K::DiffSourceHead => (&[], vec!["HEAD".into()]),
+        K::DiffSourceBranch => (&[], vec![rev(old_rev)?]),
+        K::DiffSourceCommit => {
+            let a = rev(&s.a)?;
+            (&[], vec![format!("{a}^{}", s.parent + 1), a])
+        }
+        K::DiffSourceRange => {
+            let dots = if s.symmetric { "..." } else { ".." };
+            (&[], vec![format!("{}{dots}{}", rev(&s.a)?, rev(&s.b)?)])
+        }
+        _ => return None,
+    };
+    let mut words: Vec<String> = vec!["git".into(), "diff".into()];
+    words.extend(flags.iter().map(|f| f.to_string()));
+    let quote = |w: &str| crate::terminal::clipboard::quote_path(w, windows);
+    for r in &revs {
+        words.push(quote(r)?);
+    }
+    if ignore_ws {
+        words.push("-w".into());
+    }
+    words.push("--".into());
+    if untracked && worktree {
+        words.push("/dev/null".into());
+    }
+    if let Some(old) = spec.old_path.as_deref().filter(|o| *o != path) {
+        words.push(quote(old)?);
+    }
+    words.push(quote(path)?);
+    Some(words.join(" "))
+}
+
 /// Plages (octets de `line`) où `query` apparaît, sans casse ; prises dans `line` même, jamais dans
 /// une copie en minuscules (dont les longueurs peuvent différer).
 #[cfg(test)]
@@ -462,6 +519,100 @@ mod tests {
         assert_eq!(grouped(12_400), "12 400");
         assert_eq!(grouped(6_210), "6 210");
         assert_eq!(grouped(999), "999");
+    }
+
+    /// La commande de chaque source, `-w`, renommage, non suivi ; citée selon l'OS ; refusée quand
+    /// aucune citation ne protège un mot.
+    #[test]
+    fn git_command_per_source() {
+        let cmd = |kind: K, path: &str, f: &dyn Fn(&mut DiffSpec)| {
+            let mut spec = DiffSpec::file("lab", kind, path);
+            f(&mut spec);
+            move |old_rev: &str, untracked: bool, ws: bool, windows: bool| {
+                git_command(&spec, old_rev, untracked, ws, windows)
+            }
+        };
+        let none = |_: &mut DiffSpec| {};
+        let unstaged = cmd(K::DiffSourceUnstaged, "src/app.rs", &none);
+        assert_eq!(
+            unstaged(":0", false, false, false).as_deref(),
+            Some("git diff -- src/app.rs")
+        );
+        assert_eq!(
+            unstaged(":0", true, false, false).as_deref(),
+            Some("git diff --no-index -- /dev/null src/app.rs")
+        );
+        let staged = cmd(K::DiffSourceStaged, "a b.rs", &none);
+        assert_eq!(
+            staged("HEAD", false, true, false).as_deref(),
+            Some("git diff --cached -w -- 'a b.rs'")
+        );
+        assert_eq!(
+            staged("HEAD", false, false, true).as_deref(),
+            Some("git diff --cached -- \"a b.rs\"")
+        );
+        // Non suivi hors du worktree : sans objet, la source décide.
+        assert_eq!(
+            staged("HEAD", true, false, false).as_deref(),
+            Some("git diff --cached -- 'a b.rs'")
+        );
+        let head = cmd(K::DiffSourceHead, "it's.rs", &none);
+        assert_eq!(
+            head("HEAD", false, false, false).as_deref(),
+            Some(r"git diff HEAD -- 'it'\''s.rs'")
+        );
+        let branch = cmd(K::DiffSourceBranch, "x.rs", &none);
+        assert_eq!(
+            branch("abc123", false, false, false).as_deref(),
+            Some("git diff abc123 -- x.rs")
+        );
+        assert_eq!(branch("", false, false, false), None, "base pas lue");
+        assert_eq!(
+            branch("-x", false, false, false),
+            None,
+            "révision en option"
+        );
+        let commit = cmd(K::DiffSourceCommit, "x.rs", &|s| {
+            s.source.a = "a1".into();
+            s.source.parent = 1;
+        });
+        assert_eq!(
+            commit("a1^2", false, false, false).as_deref(),
+            Some("git diff 'a1^2' a1 -- x.rs")
+        );
+        let range = cmd(K::DiffSourceRange, "x.rs", &|s| {
+            s.source.a = "a".into();
+            s.source.b = "b".into();
+            s.source.symmetric = true;
+        });
+        assert_eq!(
+            range("mb", false, false, false).as_deref(),
+            Some("git diff a...b -- x.rs")
+        );
+        let renamed = cmd(K::DiffSourceStaged, "new.rs", &|s| {
+            s.old_path = Some("old.rs".into())
+        });
+        assert_eq!(
+            renamed("HEAD", false, false, false).as_deref(),
+            Some("git diff --cached -- old.rs new.rs")
+        );
+        // Aucune citation sûre : `\` sous Unix (fish), `$` sous Windows, caractère de contrôle.
+        assert_eq!(
+            cmd(K::DiffSourceUnstaged, r"a\b", &none)(":0", false, false, false),
+            None
+        );
+        assert_eq!(
+            cmd(K::DiffSourceUnstaged, "a$b", &none)(":0", false, false, true),
+            None
+        );
+        assert_eq!(
+            cmd(K::DiffSourceUnstaged, "a\u{1b}b", &none)(":0", false, false, false),
+            None
+        );
+        assert_eq!(
+            cmd(K::DiffSourceReview, "x.rs", &none)("", false, false, false),
+            None
+        );
     }
 
     /// Un fichier non chargé : un `DiffFile` vide au bon chemin, espaces et guillemets compris.

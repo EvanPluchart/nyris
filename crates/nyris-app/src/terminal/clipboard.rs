@@ -69,7 +69,7 @@ pub fn quote_paths(paths: &[PathBuf], windows: bool) -> (String, usize) {
 /// contrôle (le collage le retirerait) ; sous Unix, `\` (fish le lit entre apostrophes) ; sous
 /// Windows, ce que PowerShell (`$`, `` ` ``, guillemets typographiques lus comme `"`) ou cmd (`%`,
 /// `!`, `^`) développent entre guillemets, et `"`.
-fn quote_path(path: &str, windows: bool) -> Option<String> {
+pub(crate) fn quote_path(path: &str, windows: bool) -> Option<String> {
     if path.chars().any(char::is_control) {
         return None;
     }
