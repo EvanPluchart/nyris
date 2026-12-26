@@ -6720,6 +6720,42 @@ mod right_bar_tests {
         assert_eq!(sets(&fake), written, "ui.windows non réécrit");
     }
 
+    /// Poignée de la barre de droite glissée de 200 px à 200 %, barre de gauche fermée : la largeur
+    /// relâchée enregistrée à 100 % ((640 + 200) / 2 = 420), une seule écriture d'`ui.windows` ; la
+    /// largeur de la barre de gauche, fermée, reste la sienne.
+    #[gpui::test]
+    fn right_handle_release_writes_width_at_100(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, point};
+        let fake = Fake::new(cx, &[], Vec::new());
+        let (link, win) = launched_win(cx, &fake);
+        cx.simulate_window_resize(win.1, size(px(2000.), px(1000.)));
+        bar(cx, &win).update(cx, |b, cx| b.toggle(cx));
+        crate::windows::tests::in_win(cx, &win, |s, w, cx| s.toggle_sidebar(w, cx));
+        cx.update(|cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        cx.run_until_parked();
+        settled(cx, &link);
+        let written = sets(&fake);
+        let projects = win.2.read_with(cx, |s, _| s.projects.clone());
+        let left = projects.read_with(cx, |m, _| m.state().width);
+        let mut vcx = frame(cx, win.1);
+        assert_eq!(width(&mut vcx, "right-bar"), px(640.));
+        let edge = vcx.debug_bounds("right-bar").unwrap().left();
+        let (y, none) = (px(400.), Modifiers::default());
+        vcx.simulate_mouse_down(point(edge - px(2.), y), MouseButton::Left, none);
+        vcx.simulate_mouse_move(point(edge - px(10.), y), Some(MouseButton::Left), none);
+        vcx.simulate_mouse_move(point(edge - px(200.), y), Some(MouseButton::Left), none);
+        vcx.simulate_mouse_up(point(edge - px(200.), y), MouseButton::Left, none);
+        vcx.run_until_parked();
+        assert_eq!(bar(cx, &win).read_with(cx, |b, _| b.width), 420.);
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        until(cx, "écrit", |_| sets(&fake) > written);
+        settled(cx, &link);
+        assert_eq!(sets(&fake), written + 1, "une écriture");
+        assert_eq!(stored_right(&fake, &win.0).map(|r| r.width), Some(420.));
+        assert_eq!(projects.read_with(cx, |m, _| m.state().width), left);
+    }
+
     /// Démon J4 (`layout.tabs.v1` sans `git.v1`) : barre absente, même ouverte ; un toast « Démon
     /// trop ancien : git indisponible » avec « Redémarrer le démon ».
     #[gpui::test]
