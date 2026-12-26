@@ -23,7 +23,6 @@ use super::new_workspace::file_error;
 use super::{call, error_text, menu, model, operations, project_conn};
 use crate::menus::show_toast;
 use crate::shell::Shell;
-use crate::terminal::hyperlink;
 use crate::terminal::quick_commands::Review;
 use nyris_ui::zoom::scaled;
 
@@ -327,7 +326,7 @@ pub(crate) fn escape_hidden(text: &str) -> (String, usize) {
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         let kept = matches!(c, '\n' | '\t' | ' ') || (c == '\r' && chars.peek() == Some(&'\n'));
-        if !kept && (hyperlink::hidden(c) || c.is_whitespace() || blank(c)) {
+        if !kept && nyris_runtime::hidden::hidden(c) {
             hidden += 1;
             out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
         } else {
@@ -344,16 +343,6 @@ pub(crate) fn hidden_text(n: usize) -> Option<String> {
         1 => Some("1 caractère caché, montré en \\u{…}".to_owned()),
         n => Some(format!("{n} caractères cachés, montrés en \\u{{…}}")),
     }
-}
-
-/// Caractère sans dessin que `hyperlink::hidden` ne compte pas : remplissages hangul, trait
-/// d'union conditionnel, blanc braille, sélecteurs de variante, étiquettes, annotations.
-fn blank(c: char) -> bool {
-    matches!(c,
-        '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
-        | '\u{180b}'..='\u{180f}' | '\u{2065}' | '\u{206a}'..='\u{206f}' | '\u{2800}'
-        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffc}'
-        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// Texte du dépôt (script, sortie), en entier : passe à la ligne, défile au clavier.

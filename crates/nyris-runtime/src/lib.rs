@@ -3,6 +3,7 @@
 
 pub mod client;
 pub mod endpoint;
+pub mod hidden;
 pub mod layout;
 mod mux;
 mod paths;

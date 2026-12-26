@@ -26,10 +26,9 @@ pub fn format_notes(notes: &[NoteRef]) -> String {
     notes.iter().map(one).collect::<Vec<_>>().join("\n\n")
 }
 
-/// L'échappement d'Orca (`\\`, `\"`, `\r`, `\n`), étendu en `\u{…}` à toute autre fin de ligne
-/// et tout contrôle (U+0085, U+2028, U+2029, C0, C1), aux marques de sens d'écriture et aux
-/// invisibles (`hidden`) ; la tabulation reste. Un chemin échappe en plus tout blanc autre que
-/// l'espace (insécables compris) ; un corps garde les insécables d'un texte français.
+/// L'échappement d'Orca (`\\`, `\"`, `\r`, `\n`), étendu en `\u{…}` à tout autre caractère
+/// caché (`hidden::hidden` : contrôles, fins de ligne, sens d'écriture, invisibles, blancs). Le corps
+/// garde la tabulation et les insécables d'un texte français (U+00A0, U+202F) ; le chemin, rien.
 fn escape(text: &str, path: bool) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -38,32 +37,12 @@ fn escape(text: &str, path: bool) -> String {
             '"' => out.push_str("\\\""),
             '\r' => out.push_str("\\r"),
             '\n' => out.push_str("\\n"),
-            '\t' if !path => out.push(c),
-            c if c.is_control()
-                || hidden(c)
-                || matches!(c, '\u{2028}' | '\u{2029}')
-                || (path && c.is_whitespace() && c != ' ') =>
-            {
-                out.push_str(&format!("\\u{{{:x}}}", u32::from(c)))
-            }
+            '\t' | '\u{a0}' | '\u{202f}' if !path => out.push(c),
+            c if crate::hidden::hidden(c) => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
             c => out.push(c),
         }
     }
     out
-}
-
-/// Marques de sens d'écriture (U+061C, U+200E-200F, U+202A-202E, U+2066-2069) et invisibles
-/// (U+200B-200D, U+2060, U+FEFF).
-fn hidden(c: char) -> bool {
-    matches!(
-        c,
-        '\u{61c}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}'
-    )
 }
 
 #[cfg(test)]
@@ -163,5 +142,23 @@ mod tests {
         );
         let files = text.lines().filter(|l| l.starts_with("File:")).count();
         assert_eq!(files, 2, "{text}");
+        // Étiquettes, sélecteurs de variante, trait d'union conditionnel, opérateurs invisibles,
+        // remplissage hangul : échappés dans le chemin comme dans le corps.
+        for c in [
+            '\u{e0041}',
+            '\u{e007f}',
+            '\u{fe0f}',
+            '\u{ad}',
+            '\u{2061}',
+            '\u{2064}',
+            '\u{3164}',
+        ] {
+            let (path, body) = (format!("a{c}b"), format!("x{c}y"));
+            let text = format_notes(&[note(&path, 1, 1, &body)]);
+            let esc = format!("\\u{{{:x}}}", u32::from(c));
+            assert!(text.contains(&format!("File: a{esc}b\n")), "{text}");
+            assert!(text.contains(&format!("\"x{esc}y\"")), "{text}");
+            assert!(!text.contains(c), "{text}");
+        }
     }
 }
