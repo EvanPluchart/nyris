@@ -19,8 +19,7 @@ use crate::scm::{Reader, read_location, workspace_location};
 
 /// Durée d'un aperçu au plus.
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(15);
-/// Chemins en conflit rendus au plus, et octets gardés de chacun.
-// ponytail: au-delà, la liste est coupée sans le dire (`MergePreview` n'a pas de champ pour ça).
+/// Chemins en conflit rendus au plus (au-delà, `truncated`), et octets gardés de chacun.
 const CONFLICTS_MAX: usize = 5000;
 const PATH_MAX: usize = 4096;
 
@@ -89,7 +88,7 @@ pub(crate) async fn merge_preview(
     let common = String::from_utf8(common).map_err(|_| err("io", "non-UTF-8 git directory"))?;
     let objects = Path::new(common.trim_end_matches(['\n', '\r'])).join("objects");
     let dir = crate::projects::git::quarantine_dir().join(uuid::Uuid::now_v7().to_string());
-    std::fs::create_dir_all(&dir).map_err(|e| err("io", format!("quarantine: {e}")))?;
+    crate::private::dir(&dir).map_err(|e| err("io", format!("quarantine: {e}")))?;
     let _quarantine = Quarantine(dir.clone());
     let merge = [
         "merge-tree",
@@ -140,7 +139,7 @@ fn alternate(path: &str) -> String {
 /// sortie 1 après l'arbre : conflits ; toute autre fin : l'erreur de git.
 async fn read(cmd: GitCmd) -> Result<v1::MergePreview, v1::Error> {
     let mut stream = cmd.stream().await?;
-    let (mut tree, mut clean, mut conflicted) = (false, true, Vec::new());
+    let (mut tree, mut clean, mut conflicted, mut truncated) = (false, true, Vec::new(), false);
     while let Some(rec) = stream.next_record_capped(0, PATH_MAX).await {
         match rec {
             Ok(_) if !tree => tree = true,
@@ -148,6 +147,7 @@ async fn read(cmd: GitCmd) -> Result<v1::MergePreview, v1::Error> {
             Ok(path) => {
                 clean = false;
                 if conflicted.len() == CONFLICTS_MAX {
+                    truncated = true;
                     break; // git lâché, tué
                 }
                 conflicted.push(String::from_utf8_lossy(&path).into_owned());
@@ -159,7 +159,11 @@ async fn read(cmd: GitCmd) -> Result<v1::MergePreview, v1::Error> {
     if !tree {
         return Err(err("git_failed", "merge-tree printed no tree"));
     }
-    Ok(v1::MergePreview { clean, conflicted })
+    Ok(v1::MergePreview {
+        clean,
+        conflicted,
+        truncated,
+    })
 }
 
 #[cfg(test)]

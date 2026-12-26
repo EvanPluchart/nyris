@@ -364,4 +364,6 @@ message CommitDetail {
 message MergePreview {
   bool clean = 1;
   repeated string conflicted = 2;
+  // Plus de 5000 chemins en conflit : les 5000 premiers seulement.
+  bool truncated = 3;
 }

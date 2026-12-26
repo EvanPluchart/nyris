@@ -592,7 +592,7 @@ impl Registry {
 
 /// Recherche `CODE` : `log -S<q>` sur la portée et les filtres de la génération `era`, dans l'emplacement,
 /// neutralisé par son relevé ; indices des sha trouvés dans `era` (les autres ignorés), triés,
-/// `MATCHES_MAX` au plus. Une recherche `CODE` suivante sur le même graphe, ou une à `q` vide, annule
+/// `MATCHES_MAX` au plus ; au bout de `GIT_TIMEOUT`, ce qui est trouvé (`truncated`). Une recherche `CODE` suivante sur le même graphe, ou une à `q` vide, annule
 /// celle-ci : son git est tué (lecture locale), elle rend `cancelled`. `q` vide : rien.
 async fn code_search(
     g: &Graph,
@@ -614,9 +614,21 @@ async fn code_search(
     if q.is_empty() {
         return Ok((Vec::new(), false));
     }
+    // Borné comme toute lecture `Interactive` : rien d'autre ne lâche son créneau (un client parti non plus).
+    // Délai atteint pendant la lecture : ce qui est trouvé, `truncated` (opération longue) ; git tué.
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    let timed_out = || {
+        err(
+            "git_timeout",
+            format!("git timed out after {GIT_TIMEOUT:?}"),
+        )
+    };
     let run = async {
         let location = (g.checkout.clone(), g.checkout_id.clone());
-        let r = super::read_location(projects, location.0, location.1, Queue::Interactive).await?;
+        let r = super::read_location(projects, location.0, location.1, Queue::Interactive);
+        let r = tokio::time::timeout_at(deadline, r)
+            .await
+            .map_err(|_| timed_out())??;
         let fixed = [
             "log",
             "-z",
@@ -631,9 +643,20 @@ async fn code_search(
         cmd.args.extend(era.scope.args.iter().cloned());
         cmd.stdin = (!era.scope.stdin.is_empty()).then(|| era.scope.stdin.clone());
         r.neutral.apply(&mut cmd);
-        let mut stream = cmd.stream().await?;
+        let mut stream = tokio::time::timeout_at(deadline, cmd.stream())
+            .await
+            .map_err(|_| timed_out())??;
         let (mut rows, mut truncated) = (Vec::new(), false);
-        while let Some(rec) = stream.next_record_capped(0, 2 * g.hash_len + 1).await {
+        loop {
+            let next = stream.next_record_capped(0, 2 * g.hash_len + 1);
+            let rec = match tokio::time::timeout_at(deadline, next).await {
+                Ok(Some(rec)) => rec,
+                Ok(None) => break,
+                Err(_) => {
+                    truncated = true;
+                    break;
+                }
+            };
             let Some(sha) = sha_bytes(&rec?, g.hash_len) else {
                 continue;
             };
@@ -648,13 +671,6 @@ async fn code_search(
         }
         rows.sort_unstable();
         Ok((rows, truncated))
-    };
-    // Borné comme toute lecture `Interactive` : rien d'autre ne lâche son créneau (un client parti non plus).
-    let run = async {
-        let timed_out = format!("git timed out after {GIT_TIMEOUT:?}");
-        tokio::time::timeout(GIT_TIMEOUT, run)
-            .await
-            .unwrap_or_else(|_| Err(err("git_timeout", timed_out)))
     };
     tokio::select! {
         found = run => found,
@@ -900,7 +916,7 @@ const ACCELERATE: &str = "Accélérer le graphe";
 
 /// `GIT_REF_KIND_COMMIT_GRAPH_WRITE` (Ruling B1), hors du chemin des gestes : entretien sans crochet ni
 /// filtre, donc ni approbation (`gesture_guard`) ni barrière de l'arbre ni journal ; toujours neutralisé
-/// par le relevé de l'espace (`background_args`), aucun transport. `git commit-graph write --reachable
+/// par le relevé de l'espace (`neutralize`, approuvé compris), aucun transport. `git commit-graph write --reachable
 /// --changed-paths` sous le seul `write_lock` de l'espace, attendu jusqu'à l'arrêt ou l'annulation ; puis
 /// `GitChanged{graph}` (le drapeau `commit_graph` est relu par `info`) avant `OperationDone`.
 pub(crate) async fn accelerate(
@@ -955,7 +971,8 @@ async fn write_commit_graph(ctx: &OpCtx, op: &OpHandle, r: &Reader) -> Result<()
     let _lock = op.or_cancelled(wait).await??;
     let args = ["commit-graph", "write", "--reachable", "--changed-paths"];
     let mut cmd = GitCmd::new(&r.path, Queue::Interactive, Kind::Long, &args);
-    r.neutral.apply(&mut cmd);
+    // Approuvé compris (Ruling B1) : entretien d'arrière-plan, jamais la configuration du dépôt.
+    super::config::neutralize(&r.classified).apply(&mut cmd);
     // `--changed-paths` lit les arbres : jamais récupérés d'un clone partiel.
     cmd.no_net = true;
     cmd.env.push(("GIT_NO_LAZY_FETCH".into(), "1".into()));

@@ -1280,16 +1280,17 @@ async fn commit_get_caps_rename_detection() {
     }
 }
 
-/// Une recherche `CODE` bloquée (faux git qui dort sur `-S`) et que rien n'annule rend `git_timeout` au
-/// bout de `GIT_TIMEOUT` (15 s), comme les autres lectures `Interactive`, et son git est tué.
+/// Une recherche `CODE` bloquée (faux git qui rend un sha puis dort sur `-S`) et que rien n'annule rend au
+/// bout de `GIT_TIMEOUT` (15 s) ce qu'elle a trouvé, `truncated` (opération longue), et son git est tué.
 #[tokio::test]
 async fn code_search_times_out() {
     let mut home = Home::new().await;
     let root = std::fs::canonicalize(home.dir.path()).unwrap();
     let repo = common::git_repo(&root);
     let pid = root.join("pid");
+    let head = out(&repo, &["rev-parse", "HEAD"]);
     let body = format!(
-        "case \" $* \" in *\" -Saiguille \"*) echo $$ > '{}'; exec sleep 60;; esac",
+        "case \" $* \" in *\" -Saiguille \"*) echo $$ > '{}'; printf '{head}\\000'; exec sleep 60;; esac",
         pid.display()
     );
     let path = fake_git(&root, &body);
@@ -1305,10 +1306,8 @@ async fn code_search_times_out() {
     let r = timeout(Duration::from_secs(30), conn.git_graph_search(search))
         .await
         .expect("recherche jamais bornée");
-    assert!(
-        matches!(r, Err(nyris_runtime::client::ClientError::Daemon(ref e)) if e.code == "git_timeout"),
-        "{r:?}"
-    );
+    let m = r.expect("résultats partiels, pas une erreur");
+    assert_eq!((m.rows, m.truncated), (vec![0], true));
     assert!(
         at.elapsed() >= Duration::from_secs(14),
         "{:?}",
@@ -1435,6 +1434,49 @@ async fn merge_preview_clean_and_conflicts() {
             .git_merge_preview(preview_req(&a.ws, ours, theirs))
             .await;
         assert_eq!(daemon_code(r), "invalid_argument", "{ours} {theirs}");
+    }
+}
+
+/// Plus de 5000 chemins en conflit (faux `merge-tree` qui en rend 5001) : 5000 gardés, `truncated`.
+#[tokio::test]
+async fn merge_preview_truncates_conflicts() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let body = "case \" $* \" in *\" merge-tree \"*) printf 'abc\\000'; i=0; \
+        while [ $i -le 5000 ]; do printf 'p%d\\000' $i; i=$((i+1)); done; exit 1;; esac";
+    let path = fake_git(&root, body);
+    let conn = home.desktop_git_with(&[("PATH", path.as_os_str())]).await;
+    let a = added(&conn, &repo).await;
+    let p = conn
+        .git_merge_preview(preview_req(&a.ws, "refs/heads/main", "refs/heads/main"))
+        .await
+        .unwrap();
+    assert!(!p.clean);
+    assert_eq!((p.conflicted.len(), p.truncated), (5000, true));
+}
+
+/// La quarantaine (et son dossier parent) est privée : 0700.
+#[tokio::test]
+async fn quarantine_is_private() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let modes = root.join("modes");
+    let body = format!(
+        "case \" $* \" in *\" merge-tree \"*) ls -ld \"$GIT_OBJECT_DIRECTORY\" \"$GIT_OBJECT_DIRECTORY/..\" >> '{}';; esac",
+        modes.display()
+    );
+    let path = fake_git(&root, &body);
+    let conn = home.desktop_git_with(&[("PATH", path.as_os_str())]).await;
+    let a = added(&conn, &repo).await;
+    conn.git_merge_preview(preview_req(&a.ws, "refs/heads/main", "refs/heads/main"))
+        .await
+        .unwrap();
+    let modes = std::fs::read_to_string(&modes).unwrap();
+    assert_eq!(modes.lines().count(), 2, "{modes}");
+    for line in modes.lines() {
+        assert!(line.starts_with("drwx------"), "{line}");
     }
 }
 
@@ -1618,6 +1660,32 @@ async fn commit_graph_write_flips_flag() {
         .unwrap();
     assert!(info.commit_graph);
     assert!(!witness.exists());
+}
+
+/// « Accélérer le graphe » sur un emplacement approuvé tourne quand même neutralisé (Ruling B1 : toujours,
+/// entretien d'arrière-plan) : crochets coupés, `gc.auto=0`.
+#[tokio::test]
+async fn commit_graph_write_neutral_when_approved() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let seen = root.join("env");
+    let body = format!(
+        "case \" $* \" in *\" commit-graph \"*) env | grep '^GIT_CONFIG_' >> '{}';; esac",
+        seen.display()
+    );
+    let path = fake_git(&root, &body);
+    let conn = home.desktop_git_with(&[("PATH", path.as_os_str())]).await;
+    let a = added(&conn, &repo).await;
+    conn.git_status_get(&a.ws).await.unwrap();
+    approve(&conn, &a).await;
+    let mut events = conn.events();
+    let write = ref_req(&a.ws, v1::GitRefKind::CommitGraphWrite, "", "");
+    let op = conn.git_ref_op(write).await.unwrap();
+    outcome(&mut events, &op).await.unwrap();
+    let seen = std::fs::read_to_string(&seen).unwrap();
+    assert!(seen.contains("=core.hooksPath"), "{seen}");
+    assert!(seen.contains("=gc.auto"), "{seen}");
 }
 
 /// Arrêt pendant « Accélérer le graphe » (faux git qui dort sur `commit-graph`) et une seconde qui attend le
