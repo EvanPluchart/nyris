@@ -252,6 +252,9 @@ pub(crate) struct GraphView {
     lane_offset: f32,
     /// Largeur choisie de la colonne du graphe (px à 100 %).
     graph_w: Option<f32>,
+    /// Réouverture refusée alors que des lignes sont là (graphe expiré, bail non renouvelé) : son
+    /// texte, dit au-dessus d'elles avec « Réessayer ».
+    pub(crate) reopen_error: Option<String>,
     /// Espace de la dernière action lancée depuis cette vue : ⌘Z y annule (sinon dans `space`).
     pub(crate) last_space: Option<String>,
     /// Nœud de la ligne choisie : Maj-F10 y ouvre le menu, sous elle.
@@ -317,6 +320,7 @@ impl GraphView {
             detail: detail::Detail::default(),
             lane_offset: 0.,
             graph_w: None,
+            reopen_error: None,
             last_space: None,
             row_focus: cx.focus_handle(),
             #[cfg(test)]
@@ -366,6 +370,7 @@ impl GraphView {
                 }
                 self.info = Some(info);
                 self.state = State::Ready;
+                self.reopen_error = None;
                 if swapped {
                     self.cursor = None;
                     self.bar.forget();
@@ -375,8 +380,8 @@ impl GraphView {
             Err(ClientError::Daemon(e)) if e.code == "unknown_method" => {
                 self.state = State::OldDaemon;
             }
-            // Lignes déjà là (bail renouvelé hors ligne) : gardées.
-            Err(_) if self.info.is_some() => {}
+            // Lignes déjà là : gardées, le refus dit au-dessus d'elles.
+            Err(e) if self.info.is_some() => self.reopen_error = Some(error_text(&e)),
             Err(e) => self.state = State::Failed(error_text(&e)),
         }
         if std::mem::take(&mut self.again) {
@@ -401,7 +406,7 @@ impl GraphView {
                 if self.detail.sha.is_some() {
                     self.read_detail_later(cx);
                 }
-                if self.state != State::Ready {
+                if self.state != State::Ready || self.reopen_error.is_some() {
                     self.open(cx);
                 }
                 cx.notify();
@@ -417,6 +422,30 @@ impl GraphView {
         let snap = projects.snapshot()?;
         let ws = snap.workspaces.iter().find(|w| w.id == self.space)?;
         Some(ws.checkout_id.clone())
+    }
+
+    /// Page de `from` en échec : elle le dit, redemandée après un délai (ou un geste), jamais à
+    /// chaque image.
+    fn back_off(&mut self, from: u32, cx: &mut Context<Self>) {
+        let delay = self.cache.fail(from);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, |v, cx| {
+                v.cache.unblock(Some(from));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// « Réessayer » d'une réouverture refusée : rouverte, les pages redemandées sans attendre.
+    pub(crate) fn reopen_now(&mut self, cx: &mut Context<Self>) {
+        self.reopen_error = None;
+        self.cache.unblock(None);
+        self.open(cx);
+        cx.notify();
     }
 
     /// Lignes `visible` montrées : les pages manquantes autour demandées.
@@ -453,26 +482,13 @@ impl GraphView {
     ) {
         let page = match got {
             Ok(page) => page,
-            // Graphe expiré chez le démon : rouvert, la page redemandée ensuite.
+            // Graphe expiré chez le démon : rouvert (un nouveau graphe oublie l'échec) ; la page attend
+            // comme une autre, pour qu'une réouverture refusée ne boucle pas.
             Err(ClientError::Daemon(e)) if e.code == "not_found" => {
-                self.cache.settle(from);
+                self.back_off(from, cx);
                 return self.open(cx);
             }
-            // Autre échec : la page le dit, redemandée après un délai (ou un geste), jamais à
-            // chaque image.
-            Err(_) => {
-                let delay = self.cache.fail(from);
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(delay).await;
-                    this.update(cx, |v, cx| {
-                        v.cache.unblock(Some(from));
-                        cx.notify();
-                    })
-                    .ok();
-                })
-                .detach();
-                return cx.notify();
-            }
+            Err(_) => return self.back_off(from, cx),
         };
         let Some(info) = self.info.as_mut().filter(|i| i.graph_id == page.graph_id) else {
             return self.cache.settle(from);

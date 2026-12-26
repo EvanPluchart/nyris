@@ -160,7 +160,10 @@ mod tests {
             assert_eq!(rgb_u8(theme.background), [0x0e, 0x0f, 0x11, 0xff]);
             let lanes: Vec<_> = TAB_TONES[..8].iter().map(|t| hex_color(t.2)).collect();
             assert_eq!(tokens(cx).graph_lanes.to_vec(), lanes, "tons sombres");
-            assert_eq!(tokens(cx).graph_head, theme.ring);
+            // Atelier : l'ambre est au focus, au non-lu, à la mise en place, à la ligne de dépôt ;
+            // le nœud de l'espace prend le premier plan.
+            assert_eq!(tokens(cx).graph_head, theme.foreground);
+            assert_ne!(tokens(cx).graph_head, theme.ring);
             let themes = ThemeRegistry::global(cx).themes();
             assert!(themes.contains_key(DARK_THEME) && themes.contains_key(LIGHT_THEME));
             set_theme_choice(ThemeChoice::Light, None, cx);

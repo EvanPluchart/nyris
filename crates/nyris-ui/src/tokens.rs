@@ -38,7 +38,8 @@ pub struct NyrisTokens {
     pub daemon_down: Hsla,
     /// Couloirs du graphe : les 8 premiers `TAB_TONES` (gris retiré), ton du mode du thème.
     pub graph_lanes: [Hsla; 8],
-    /// Nœud de l'espace de la vue : l'ambre du focus (`ring`).
+    /// Anneau du nœud de l'espace de la vue : le premier plan (l'ambre reste au focus, au non-lu,
+    /// à la mise en place et à la ligne de dépôt).
     pub graph_head: Hsla,
 }
 
@@ -59,7 +60,7 @@ impl NyrisTokens {
                 let (.., dark, light) = TAB_TONES[i];
                 hex_color(if theme.mode.is_dark() { dark } else { light })
             }),
-            graph_head: theme.ring,
+            graph_head: theme.foreground,
         }
     }
 }

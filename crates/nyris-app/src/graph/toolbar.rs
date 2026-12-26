@@ -6,13 +6,15 @@ use std::time::Duration;
 
 use gpui::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement,
-    ScrollStrategy, Styled, Subscription, Task, Window, actions, div,
+    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
+    Window, actions, div, prelude::FluentBuilder as _,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex};
 use nyris_protocol::v1;
 use nyris_runtime::client::ClientError;
@@ -77,6 +79,22 @@ pub(crate) fn commit_count(info: &v1::GraphInfo) -> String {
     let more = if info.complete { "" } else { "…" };
     format!("{} {unit}{more}", grouped(info.ready))
 }
+
+/// Compte d'une barre étroite : le nombre seul (« 12 345… »), le texte entier en infobulle.
+pub(crate) fn short_count(info: &v1::GraphInfo) -> String {
+    let more = if info.complete { "" } else { "…" };
+    format!("{}{more}", grouped(info.ready))
+}
+
+/// Bascule d'un filtre : identifiant (et sélecteur), libellé, état, réglage.
+type Toggle = (&'static str, String, bool, fn(&mut v1::GraphFilter, bool));
+
+/// Largeur de vue (px à 100 %) sous laquelle le compte se raccourcit, puis celle sous laquelle les
+/// bascules passent dans « ⋯ » : la barre entière en demande environ 960, sans compte 900.
+// ponytail: seuils fixes, marge pour les libellés qui varient (nombres, recherche) ; mesurer la
+// largeur des commandes si une langue ou une police les dépasse.
+const FULL_W: f32 = 1080.;
+const FOLD_W: f32 = 1000.;
 
 /// « Graphe lent : 28 228 références » : les pointes cochées, comme le démon les compte.
 pub(crate) fn slow_text(info: &v1::GraphInfo, filter: &v1::GraphFilter) -> String {
@@ -470,6 +488,11 @@ impl GraphView {
         let branches = self.branches_button(cx);
         // Bascules plutôt que `Checkbox` : une case cochée se peint en `primary`, l'ambre réservé
         // (focus, non-lu, setup, ligne de dépôt) ; une bascule choisie reste neutre.
+        let width = self.detail.area.width;
+        // Avant la première mesure : la barre entière.
+        let measured = width > gpui::px(0.);
+        let short = measured && width < scaled(FULL_W, cx);
+        let fold = measured && width < scaled(FOLD_W, cx);
         let check =
             |id: &'static str, label: String, on: bool, set: fn(&mut v1::GraphFilter, bool)| {
                 Button::new(id)
@@ -495,19 +518,61 @@ impl GraphView {
                 .debug_selector(|| "graph-code-search".into())
                 .on_click(cx.listener(|v, _, _, cx| v.code_search(cx))),
         };
-        h_flex()
-            .id("graph-toolbar")
-            .debug_selector(|| "graph-toolbar".into())
-            .flex_none()
-            .h(scaled(TOOLBAR_H, cx))
-            .w_full()
+        let toggles: [Toggle; 4] = [
+            (
+                "graph-remotes",
+                format!("Distants ({})", grouped(remotes)),
+                f.remotes,
+                |f, on| f.remotes = on,
+            ),
+            (
+                "graph-tags",
+                format!("Tags ({})", grouped(tags)),
+                f.tags,
+                |f, on| f.tags = on,
+            ),
+            (
+                "graph-first-parent",
+                "Premier parent".into(),
+                f.first_parent,
+                |f, on| f.first_parent = on,
+            ),
+            ("graph-date-order", "Date".into(), f.date_order, |f, on| {
+                f.date_order = on
+            }),
+        ];
+        let more = fold.then(|| {
+            let weak = cx.entity().downgrade();
+            let items = toggles.clone();
+            Button::new("graph-more")
+                .label("⋯")
+                .xsmall()
+                .ghost()
+                .debug_selector(|| "graph-more".into())
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (_, label, on, set) in &items {
+                        let (weak, on, set) = (weak.clone(), *on, *set);
+                        menu = menu.item(PopupMenuItem::new(label.clone()).checked(on).on_click(
+                            move |_, _, cx| {
+                                weak.update(cx, |v, cx| v.set_filter(|f| set(f, !on), cx))
+                                    .ok();
+                            },
+                        ));
+                    }
+                    menu
+                })
+        });
+        let inline = (!fold).then(|| {
+            toggles
+                .into_iter()
+                .map(|(id, label, on, set)| check(id, label, on, set))
+        });
+        // Commandes à gauche, coupées s'il le faut ; « ⋯ » et le compte à droite, jamais.
+        let controls = h_flex()
+            .flex_1()
+            .min_w_0()
             .overflow_hidden()
-            .px(scaled(8., cx))
             .gap(scaled(8., cx))
-            .border_b_1()
-            .border_color(border)
-            .text_xs()
-            .on_action(cx.listener(|v, _: &Escape, window, cx| window.focus(&v.focus, cx)))
             .child(
                 div().flex_none().w(scaled(SEARCH_W, cx)).child(
                     Input::new(&self.bar.input)
@@ -538,37 +603,37 @@ impl GraphView {
                         cx.notify();
                     })),
             )
-            .child(check(
-                "graph-remotes",
-                format!("Distants ({})", grouped(remotes)),
-                f.remotes,
-                |f, on| f.remotes = on,
-            ))
-            .child(check(
-                "graph-tags",
-                format!("Tags ({})", grouped(tags)),
-                f.tags,
-                |f, on| f.tags = on,
-            ))
-            .child(check(
-                "graph-first-parent",
-                "Premier parent".into(),
-                f.first_parent,
-                |f, on| f.first_parent = on,
-            ))
-            .child(check(
-                "graph-date-order",
-                "Date".into(),
-                f.date_order,
-                |f, on| f.date_order = on,
-            ))
-            .child(div().flex_1())
+            .children(inline.into_iter().flatten());
+        h_flex()
+            .id("graph-toolbar")
+            .debug_selector(|| "graph-toolbar".into())
+            .flex_none()
+            .h(scaled(TOOLBAR_H, cx))
+            .w_full()
+            .overflow_hidden()
+            .px(scaled(8., cx))
+            .gap(scaled(8., cx))
+            .border_b_1()
+            .border_color(border)
+            .text_xs()
+            .on_action(cx.listener(|v, _: &Escape, window, cx| window.focus(&v.focus, cx)))
+            .child(controls)
+            .children(more.map(|m| div().flex_none().child(m)))
             .children(info.map(|i| {
+                let full: SharedString = commit_count(i).into();
                 div()
+                    .id("graph-count")
                     .flex_none()
                     .debug_selector(|| "graph-count".into())
                     .text_color(muted)
-                    .child(commit_count(i))
+                    .child(if short {
+                        short_count(i)
+                    } else {
+                        full.to_string()
+                    })
+                    .when(short, |c| {
+                        c.tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                    })
             }))
     }
 
@@ -747,6 +812,20 @@ impl GraphView {
                 line("graph-partial", cx)
                     .text_color(muted)
                     .child(note)
+                    .into_any_element(),
+            );
+        }
+        if let Some(text) = &self.reopen_error {
+            out.push(
+                line("graph-reopen-error", cx)
+                    .child(text.clone())
+                    .child(
+                        Button::new("graph-reopen-retry")
+                            .label("Réessayer")
+                            .xsmall()
+                            .debug_selector(|| "graph-reopen-retry".into())
+                            .on_click(cx.listener(|v, _, _, cx| v.reopen_now(cx))),
+                    )
                     .into_any_element(),
             );
         }

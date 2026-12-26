@@ -82,7 +82,7 @@ pub(crate) fn row_shapes(r: &Row) -> Vec<Shape> {
     out
 }
 
-/// La ligne `r` porte la référence `WORKSPACE` de l'espace `space` : son nœud est peint en ambre.
+/// La ligne `r` porte la référence `WORKSPACE` de l'espace `space` : son nœud porte un anneau au premier plan.
 pub(crate) fn is_here(r: &Row, table: &[v1::GraphRef], space: &str) -> bool {
     !space.is_empty()
         && r.refs.iter().any(|&i| {

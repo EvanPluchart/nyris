@@ -681,8 +681,9 @@ fn filter_change_reopens_and_keeps_selection(cx: &mut TestAppContext) {
     until(cx, "sélection restaurée", |cx| {
         v.read_with(cx, |v, _| v.cursor == Some(0))
     });
-    let mut vcx = painted(cx, &g);
-    crate::source_control::tests::click(&mut vcx, "graph-first-parent");
+    // Assez large pour les bascules en ligne (sinon dans « ⋯ »).
+    painted_wide(cx, &g, 1600.);
+    crate::source_control::tests::click(&mut frame(cx, g.win.1), "graph-first-parent");
     until(cx, "rouvert", |_| graph_opens(&g.fake).len() == 2);
     assert!(graph_opens(&g.fake)[1].first_parent);
     until(cx, "resélectionnée", |cx| {
@@ -1645,5 +1646,172 @@ fn remote_only_offers_local_branch(cx: &mut TestAppContext) {
             "refs/remotes/origin/main",
             true
         )
+    );
+}
+
+// ---- T5–T7 tour 2 ----
+
+/// I1 : graphe expiré (`not_found`) et réouverture refusée : la page attend (2 s, doublé) au lieu de
+/// boucler, le refus est dit en français avec « Réessayer », qui rouvre aussitôt.
+#[gpui::test]
+fn expired_graph_reopen_failure_backs_off(cx: &mut TestAppContext) {
+    let mut replies = vec![("GitGraphOpen", info("g1", 3))];
+    for _ in 0..20 {
+        replies.push(("GitGraphRows", refused("not_found", "graph expired")));
+        replies.push((
+            "GitGraphOpen",
+            refused("git_config_unknown", "include.path"),
+        ));
+    }
+    let g = graph_fake(cx, Some(LEAF), replies);
+    let v = view(cx, &g);
+    until(cx, "page demandée", |_| !row_requests(&g.fake).is_empty());
+    for _ in 0..3 {
+        painted(cx, &g);
+    }
+    assert_eq!(row_requests(&g.fake).len(), 1, "page redemandée sans délai");
+    assert_eq!(opens(&g.fake), 2, "réouverture en boucle");
+    let mut vcx = painted(cx, &g);
+    assert!(
+        vcx.debug_bounds("graph-reopen-error").is_some(),
+        "refus de la réouverture tu"
+    );
+    let said = v
+        .read_with(cx, |v, _| v.reopen_error.clone())
+        .unwrap_or_default();
+    assert!(
+        said.contains("approuvez-le d'abord"),
+        "refus pas en clair : {said}"
+    );
+    cx.executor().advance_clock(Duration::from_secs(2));
+    for _ in 0..3 {
+        painted(cx, &g);
+    }
+    assert_eq!(
+        row_requests(&g.fake).len(),
+        2,
+        "pas de nouvel essai après 2 s"
+    );
+    assert_eq!(opens(&g.fake), 3);
+    let mut vcx = painted(cx, &g);
+    let retry = vcx.debug_bounds("graph-reopen-retry").expect("Réessayer");
+    vcx.simulate_click(retry.center(), Modifiers::none());
+    vcx.run_until_parked();
+    // Rouvert, la page redemandée aussitôt : encore expirée, elle rouvre une fois puis attend.
+    assert_eq!(
+        (opens(&g.fake), row_requests(&g.fake).len()),
+        (5, 3),
+        "Réessayer ne rouvre pas"
+    );
+    for _ in 0..3 {
+        painted(cx, &g);
+    }
+    assert_eq!((opens(&g.fake), row_requests(&g.fake).len()), (5, 3));
+}
+
+/// Bornes de `selector` dans la dernière image, s'il est peint.
+fn bounds_of(cx: &mut TestAppContext, g: &G, selector: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
+    frame(cx, g.win.1).debug_bounds(Box::leak(selector.to_owned().into_boxed_str()))
+}
+
+/// I2 : la barre se replie sous la largeur qu'il lui faut, rien n'y est coupé : d'abord le compte
+/// court, puis les bascules dans « ⋯ ». À 1 200 et 900 px, tout ce qui est peint tient dans la barre.
+#[gpui::test]
+fn toolbar_degrades_when_narrow(cx: &mut TestAppContext) {
+    let wide_info = response::Result::GraphInfo(v1::GraphInfo {
+        graph_id: "g1".into(),
+        generation: 1,
+        ready: 12_345,
+        remote_refs: 12_345,
+        tags: 6_789,
+        lanes: 1,
+        ..Default::default()
+    });
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", wide_info),
+            ("GitGraphRows", rows("g1", 0, 3, 12_345)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 0);
+    // Le compte (à droite) est la limite : une commande coupée par son groupe finirait au-delà.
+    let controls = [
+        "graph-search-count",
+        "graph-code-search",
+        "graph-branches",
+        "graph-authors",
+        "graph-remotes",
+        "graph-tags",
+        "graph-first-parent",
+        "graph-date-order",
+        "graph-more",
+    ];
+    for width in [1920., 1200., 900.] {
+        painted_wide(cx, &g, width);
+        let bar = bounds_of(cx, &g, "graph-toolbar").expect("barre");
+        let count = bounds_of(cx, &g, "graph-count").expect("compte absent");
+        assert!(
+            count.right() <= bar.right() + px(0.5),
+            "{width} px : compte coupé"
+        );
+        for id in controls {
+            if let Some(b) = bounds_of(cx, &g, id) {
+                assert!(
+                    b.right() <= count.left() + px(0.5),
+                    "{width} px : {id} coupé ({:?} > {:?})",
+                    b.right(),
+                    count.left()
+                );
+            }
+        }
+        let inline = bounds_of(cx, &g, "graph-date-order").is_some();
+        let folded = bounds_of(cx, &g, "graph-more").is_some();
+        assert!(
+            inline != folded,
+            "{width} px : bascules en ligne {inline}, « ⋯ » {folded}"
+        );
+        if width == 1920. {
+            assert!(inline, "large : bascules repliées");
+        }
+        if width == 900. {
+            assert!(folded, "étroit : bascules en ligne");
+        }
+    }
+}
+
+/// Fusion pieuvre de 512 parents (plafond du démon) : 16 boutons, puis « … et plus de 496 autres ».
+#[gpui::test]
+fn octopus_parents_capped(cx: &mut TestAppContext) {
+    let mut d = commit_detail(2);
+    d.parents = (0..512u32).map(|i| hex(&sha(i))).collect();
+    d.parents_truncated = true;
+    let (g, v) = picked(cx, 2, vec![("GitCommitGet", detail_reply(d))]);
+    cx.executor().advance_clock(detail::DETAIL_DEBOUNCE);
+    until(cx, "détail lu", |cx| shown_sha(cx, &v).is_some());
+    assert!(shown(cx, &g, "graph-detail-parent-15"));
+    assert!(
+        !shown(cx, &g, "graph-detail-parent-16"),
+        "plus de 16 boutons"
+    );
+    assert!(shown(cx, &g, "graph-detail-parents-more"));
+    assert_eq!(
+        detail::parents_more(512, true).as_deref(),
+        Some("… et plus de 496 autres")
+    );
+    assert_eq!(
+        detail::parents_more(17, false).as_deref(),
+        Some("… et 1 autre")
+    );
+    assert_eq!(
+        detail::parents_more(20, false).as_deref(),
+        Some("… et 4 autres")
+    );
+    assert_eq!(detail::parents_more(16, false), None);
+    assert_eq!(
+        detail::parents_more(3, true).as_deref(),
+        Some("… et d'autres parents")
     );
 }

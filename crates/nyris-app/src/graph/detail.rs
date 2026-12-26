@@ -56,7 +56,7 @@ pub(crate) struct Detail {
     /// Taille choisie du volet à 100 %, selon qu'il est sous la liste ou à droite.
     size: [Option<f32>; 2],
     /// Taille de la liste et du volet, relevée à la dernière image.
-    area: Size<Pixels>,
+    pub(crate) area: Size<Pixels>,
 }
 
 impl Default for Detail {
@@ -143,6 +143,21 @@ pub(crate) fn files_title(n: usize, truncated: bool) -> String {
 /// « 2026-12-26 14:45 UTC (il y a 3 h) ».
 fn time_text(now: i64, t: i64) -> String {
     format!("{} ({})", absolute(t), relative(now, t))
+}
+
+/// Parents montrés en boutons, au plus ; les autres dits.
+pub(crate) const PARENTS_SHOWN: usize = 16;
+
+/// Ce qui suit les boutons des parents : `count` reçus (`truncated` : le démon en a coupé).
+pub(crate) fn parents_more(count: usize, truncated: bool) -> Option<String> {
+    let rest = count.saturating_sub(PARENTS_SHOWN);
+    let more = if truncated { "plus de " } else { "" };
+    match (rest, truncated) {
+        (0, false) => None,
+        (0, true) => Some("… et d'autres parents".into()),
+        (1, false) => Some("… et 1 autre".into()),
+        (n, _) => Some(format!("… et {more}{n} autres")),
+    }
 }
 
 /// Taille du volet (px réels) : au plus `total - min`, au moins `min` (trop étroit pour deux minimums :
@@ -443,7 +458,8 @@ impl GraphView {
                     }),
             );
         let mut parents = row(cx).child(label("Parents", cx));
-        for (i, p) in d.parents.iter().enumerate() {
+        // Une pieuvre (jusqu'à 512 parents) : 16 boutons, rebâtis à chaque image, puis le compte.
+        for (i, p) in d.parents.iter().take(PARENTS_SHOWN).enumerate() {
             let target = p.clone();
             let short: String = p.chars().take(7).collect();
             parents = parents.child(
@@ -458,12 +474,12 @@ impl GraphView {
         if d.parents.is_empty() {
             parents = parents.child(div().text_color(muted).child("aucun (commit racine)"));
         }
-        if d.parents_truncated {
+        if let Some(more) = parents_more(d.parents.len(), d.parents_truncated) {
             parents = parents.child(
                 div()
                     .debug_selector(|| "graph-detail-parents-more".into())
                     .text_color(muted)
-                    .child("… et d'autres parents"),
+                    .child(more),
             );
         }
         let signature = signature_text(&d.signature).map(|text| {
