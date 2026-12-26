@@ -87,7 +87,7 @@ impl Store {
         let row = self.len();
         let key = self.key(&p.sha);
         let parents: Vec<u32> = p.parents.iter().map(|s| self.key(s)).collect();
-        if row as usize % CHECKPOINT == 0 {
+        if (row as usize).is_multiple_of(CHECKPOINT) {
             let snapshot = self.lanes.clone();
             self.checkpoint_bytes += snapshot.heap_bytes();
             self.checkpoints.push(snapshot);
@@ -154,7 +154,10 @@ impl Store {
     /// La ligne `r` rejouée dans `lanes`, comme le flux l'a poussée.
     fn replay(&self, lanes: &mut Lanes, r: usize) -> RowLayout {
         let key = self.keys[self.sha(end(r))];
-        lanes.push(key, &lane_parents(&self.parents[span(&self.parent_ends, r)], self.first_parent))
+        lanes.push(
+            key,
+            &lane_parents(&self.parents[span(&self.parent_ends, r)], self.first_parent),
+        )
     }
 
     fn row(&self, i: usize, layout: RowLayout) -> v1::GraphRow {
@@ -446,11 +449,18 @@ mod tests {
         };
         // Chaque ligne ouvre un couloir qui ne se ferme pas : plat après `LANES_MAX`.
         let fan = |n: u32| vec![n + 1, 1_000_000 + n];
-        let cases: [(&str, u32, &dyn Fn(u32) -> Vec<u32>, bool, Lanes); 4] = [
+        type Parents<'a> = &'a dyn Fn(u32) -> Vec<u32>;
+        let cases: [(&str, u32, Parents, bool, Lanes); 4] = [
             ("mêlé", 3000, &mixed, false, Lanes::new()),
             ("premier parent", 3000, &mixed, true, Lanes::new()),
             ("auteurs", 600, &mixed, false, Lanes::plain()),
-            ("éventail", LANES_MAX as u32 + 300, &fan, false, Lanes::new()),
+            (
+                "éventail",
+                LANES_MAX as u32 + 300,
+                &fan,
+                false,
+                Lanes::new(),
+            ),
         ];
         for (name, n, parents, first_parent, lanes) in cases {
             let mut reference = lanes.clone();
@@ -468,7 +478,11 @@ mod tests {
                     let w = &want[from as usize + j];
                     assert_eq!(
                         (row.lane, row.color, &row.segments),
-                        (u32::from(w.lane), u32::from(w.color), &encode_segments(&w.segments)),
+                        (
+                            u32::from(w.lane),
+                            u32::from(w.color),
+                            &encode_segments(&w.segments)
+                        ),
                         "{name} : ligne {}",
                         from as usize + j
                     );

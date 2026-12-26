@@ -218,9 +218,7 @@ impl Live {
 
     /// Mémoire tenue par la génération : lignes (index des sha compris), table des références.
     fn heap_bytes(&self) -> usize {
-        self.store.heap_bytes()
-            + self.refs.capacity() * size_of::<v1::GraphRef>()
-            + self.side_bytes
+        self.store.heap_bytes() + self.refs.capacity() * size_of::<v1::GraphRef>() + self.side_bytes
     }
 
     /// Enregistrement `rec` du flux : lu et ajouté, ou sauté et compté. Faux une fois le budget dépassé.
@@ -1360,14 +1358,22 @@ mod tests {
                 date_order: bits & 8 != 0,
                 ..Default::default()
             };
-            let id = reg.open(&b.ctx, open_req("w1", filter)).await.unwrap().graph_id;
+            let id = reg
+                .open(&b.ctx, open_req("w1", filter))
+                .await
+                .unwrap()
+                .graph_id;
             ids.push(id);
             assert!(lock(&reg.inner).graphs.len() <= GRAPHS_MAX);
         }
         assert_eq!(reg.rows(&ids[0], 0, 1).unwrap_err().code, "not_found");
         assert!(reg.rows(ids.last().unwrap(), 0, 1).is_ok());
         let inner = lock(&reg.inner);
-        assert_eq!(inner.keys.len(), inner.graphs.len(), "clés libérées avec leur graphe");
+        assert_eq!(
+            inner.keys.len(),
+            inner.graphs.len(),
+            "clés libérées avec leur graphe"
+        );
     }
 
     /// Plafond d'octets : les moins récemment lus partent d'abord, jamais celui qu'on ouvre.
@@ -1378,7 +1384,11 @@ mod tests {
         let g = |s: u64, mib: usize, id: &str| (at(s), mib << 20, id.to_owned());
         let three = vec![g(3, 100, "c"), g(1, 100, "a"), g(2, 100, "b")];
         assert_eq!(over_cap(three.clone(), "x", 8, 256 << 20), ["a"]);
-        assert_eq!(over_cap(three.clone(), "a", 8, 256 << 20), ["b"], "jamais `keep`");
+        assert_eq!(
+            over_cap(three.clone(), "a", 8, 256 << 20),
+            ["b"],
+            "jamais `keep`"
+        );
         assert_eq!(over_cap(three.clone(), "x", 2, usize::MAX), ["a"]);
         assert!(over_cap(three, "x", 8, 300 << 20).is_empty());
     }

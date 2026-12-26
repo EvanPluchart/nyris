@@ -302,7 +302,10 @@ mod tests {
                 code: "merge_preview_unavailable".into(),
                 message: message.into(),
             });
-            assert_eq!(error_text(&e), refused("merge_preview_unavailable", message));
+            assert_eq!(
+                error_text(&e),
+                refused("merge_preview_unavailable", message)
+            );
         }
         let other = ClientError::Daemon(v1::Error {
             code: "git_config_unknown".into(),
