@@ -19,7 +19,9 @@ pub(crate) struct RowLayout {
     pub segments: Vec<Segment>,
 }
 
-/// État des couloirs entre deux lignes. Les clés de sha sont internées par l'appelant.
+/// État des couloirs entre deux lignes. Les clés de sha sont internées par l'appelant. Cloné en
+/// instantané : une page du `Store` rejoue ses lignes depuis le dernier qui la précède.
+#[derive(Clone)]
 pub(crate) struct Lanes {
     /// Couloir → (sha attendu, ton) ; `None` est un couloir libre.
     slots: Vec<Option<(u32, u8)>>,
@@ -149,6 +151,11 @@ impl Lanes {
     /// Passé en mode plat (`LANES_MAX`).
     pub(crate) fn flat(&self) -> bool {
         self.flat
+    }
+
+    /// Octets tenus hors de la structure.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.slots.capacity() * size_of::<Option<(u32, u8)>>()
     }
 
     /// Le plus grand nombre de couloirs vu.

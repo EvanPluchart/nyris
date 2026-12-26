@@ -84,9 +84,8 @@ mod tests {
 
     /// Lignes `(sha, auteur, sujet)` dans cet ordre.
     fn store(rows: &[(Vec<u8>, &str, &str)]) -> Store {
-        let mut s = Store::new(20);
-        let mut lanes = Lanes::new();
-        for (i, (sha, author, subject)) in rows.iter().enumerate() {
+        let mut s = Store::new(20, false, Lanes::new());
+        for (sha, author, subject) in rows {
             let p = Parsed {
                 sha: sha.clone(),
                 parents: Vec::new(),
@@ -97,7 +96,7 @@ mod tests {
                 decorations: Vec::new(),
                 subject: (*subject).to_owned(),
             };
-            s.push(&p, lanes.push(i as u32, &[]), Vec::new());
+            s.push(&p, Vec::new());
         }
         s
     }

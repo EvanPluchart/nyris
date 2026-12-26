@@ -13,7 +13,7 @@ mod store;
 #[path = "../../../tests/common/synthetic.rs"]
 mod synthetic;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -150,10 +150,6 @@ struct Live {
     /// Table des références : ajout seulement, aucun indice ne change. Une référence ne décore qu'un
     /// commit d'un flux : chacune y entre une fois.
     refs: Vec<v1::GraphRef>,
-    /// Clés de sha des couloirs, parents pas encore lus compris.
-    keys: HashMap<Vec<u8>, u32>,
-    lanes: Lanes,
-    first_parent: bool,
     complete: bool,
     error: Option<v1::Error>,
     /// `STORE_MAX`, plus petit en test.
@@ -162,7 +158,7 @@ struct Live {
     hash_len: usize,
     /// Enregistrements illisibles (sha ou parents), sautés : `GraphInfo.skipped`.
     skipped: u32,
-    /// Octets des clés de `keys` et des noms et libellés de `refs`, tenus à l'ajout.
+    /// Octets des noms et libellés de `refs`, tenus à l'ajout.
     side_bytes: usize,
     /// Octets encodés de `refs`, et leur plafond (`REFS_BYTES`, plus petit en test).
     refs_bytes: usize,
@@ -182,11 +178,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Live {
     fn new(hash_len: usize, first_parent: bool) -> Self {
         Live {
-            store: Store::new(hash_len),
+            store: Store::new(hash_len, first_parent, Lanes::new()),
             refs: Vec::new(),
-            keys: HashMap::new(),
-            lanes: Lanes::new(),
-            first_parent,
             complete: false,
             error: None,
             budget: STORE_MAX,
@@ -208,18 +201,16 @@ impl Live {
     fn of(hash_len: usize, filter: &v1::GraphFilter, mut side: Side) -> Self {
         let mut live = Live::new(hash_len, filter.first_parent);
         if !filter.authors.is_empty() {
-            live.lanes = Lanes::plain();
+            live.store = Store::new(hash_len, filter.first_parent, Lanes::plain());
             side.stashes.clear();
         }
         live.side = side;
         live
     }
 
-    /// Mémoire tenue par la génération : lignes, clés des couloirs, table des références.
-    // ponytail: tables de hachage comptées à l'entrée près, sans leur surcoût interne (comme `Store`).
+    /// Mémoire tenue par la génération : lignes (index des sha compris), table des références.
     fn heap_bytes(&self) -> usize {
         self.store.heap_bytes()
-            + self.keys.capacity() * size_of::<(Vec<u8>, u32)>()
             + self.refs.capacity() * size_of::<v1::GraphRef>()
             + self.side_bytes
     }
@@ -236,8 +227,8 @@ impl Live {
         }
     }
 
-    /// Commit suivant du flux : couloirs (parents sans doublon, le premier seul sous `--first-parent`, où
-    /// `%P` les donne tous), références, ligne. Faux, et rien d'ajouté, une fois le budget dépassé.
+    /// Commit suivant du flux : références, ligne (disposée par le `Store`). Faux, et rien d'ajouté, une
+    /// fois le budget dépassé.
     fn ingest(&mut self, p: &Parsed) -> bool {
         if self.truncated || self.heap_bytes() > self.budget {
             self.truncated = true;
@@ -250,17 +241,6 @@ impl Live {
         if let Some(stashes) = self.side.stashes.remove(&p.sha) {
             self.stashes_above(&p.sha, stashes);
         }
-        let sha = self.key(&p.sha);
-        let take = if self.first_parent { 1 } else { usize::MAX };
-        let mut parents: Vec<u32> = Vec::new();
-        let mut seen = HashSet::new();
-        for parent in p.parents.iter().take(take) {
-            let k = self.key(parent);
-            if seen.insert(k) {
-                parents.push(k);
-            }
-        }
-        let layout = self.lanes.push(sha, &parents);
         let mut refs: Vec<u32> = p
             .decorations
             .iter()
@@ -274,19 +254,16 @@ impl Live {
                 ..Default::default()
             }));
         }
-        self.store.push(p, layout, refs);
+        self.store.push(p, refs);
         true
     }
 
     /// Lignes des `stashes` de la base `base`, juste au-dessus d'elle, chacune reliée à elle seule.
     fn stashes_above(&mut self, base: &[u8], stashes: Vec<Stash>) {
-        let parent = self.key(base);
         for st in stashes {
             if self.store.index_of(&st.sha).is_some() {
                 continue;
             }
-            let key = self.key(&st.sha);
-            let layout = self.lanes.push(key, &[parent]);
             let r = self.push_ref(v1::GraphRef {
                 kind: v1::GraphRefKind::Stash.into(),
                 label: format!("{}: {}", st.name, st.subject),
@@ -303,18 +280,8 @@ impl Live {
                 decorations: Vec::new(),
                 subject: st.subject,
             };
-            self.store.push(&p, layout, r.into_iter().collect());
+            self.store.push(&p, r.into_iter().collect());
         }
-    }
-
-    fn key(&mut self, sha: &[u8]) -> u32 {
-        if let Some(&k) = self.keys.get(sha) {
-            return k;
-        }
-        let next = u32::try_from(self.keys.len()).unwrap_or(u32::MAX);
-        self.side_bytes += sha.len();
-        self.keys.insert(sha.to_vec(), next);
-        next
     }
 
     /// Indice de `d`, ajoutée à la fin de la table.
@@ -418,8 +385,8 @@ impl Graph {
             tags: self.tags,
             commit_graph: has_commit_graph(&self.objects_info),
             slow: tips > SLOW_TIPS,
-            flat: live.lanes.flat(),
-            lanes: u32::from(live.lanes.width()),
+            flat: live.store.lanes().flat(),
+            lanes: u32::from(live.store.lanes().width()),
             error: live.error.clone(),
             truncated: live.truncated || live.refs_full,
             skipped: live.skipped,
@@ -860,6 +827,8 @@ async fn stream_into(
         }
         live.complete = true;
         live.error = failed;
+        live.store.shrink();
+        live.refs.shrink_to_fit();
         live.store.len()
     };
     era.progress.send_replace((ready, true));
@@ -1387,7 +1356,7 @@ mod tests {
             "{} octets",
             live.store.heap_bytes()
         );
-        assert!(live.lanes.flat());
+        assert!(live.store.lanes().flat());
     }
 
     /// Mémoire du `Store` au-delà du budget : le flux s'arrête, la page dit `truncated`.
@@ -1457,8 +1426,8 @@ mod tests {
             "{kept} lignes, {} octets",
             live.heap_bytes()
         );
-        let keys = live.keys.len() * 20;
-        assert!(live.heap_bytes() >= live.store.heap_bytes() + keys);
+        // Les clés des parents pas encore lus : `store::tests::unread_parents_counted`.
+        assert!(live.heap_bytes() >= live.store.heap_bytes() + live.side_bytes);
     }
 
     /// La table des références s'arrête à son budget d'octets (une `GraphInfo` tient dans une trame) ; les
@@ -1512,7 +1481,11 @@ mod tests {
         live.ingest(&parsed('f', &['a', 'b'], ""));
         live.ingest(&parsed('a', &[], ""));
         assert_eq!(from_node(&live, 0), 1);
-        assert_eq!(live.lanes.width(), 1, "aucun couloir pour le second parent");
+        assert_eq!(
+            live.store.lanes().width(),
+            1,
+            "aucun couloir pour le second parent"
+        );
     }
 
     /// Graphe du dépôt synthétique de 150 000 commits (commit-graph présent), portée par défaut, lu
@@ -1545,7 +1518,7 @@ mod tests {
         let live = g.current();
         let live = lock(&live.live);
         assert_eq!(live.store.len(), 150_000);
-        assert!(!live.truncated && live.skipped == 0 && !live.lanes.flat());
+        assert!(!live.truncated && live.skipped == 0 && !live.store.lanes().flat());
         drop(live);
         (dir, ctx, g)
     }
@@ -1612,8 +1585,8 @@ mod tests {
             (l.store.heap_bytes(), l.heap_bytes())
         };
         eprintln!(
-            "BANC bench_memory_150k : Store {:.1} Mio, dont segments {:.1} Mio (génération {:.1} Mio) ; échange : \
-             deux Store {:.1} Mio (deux générations {:.1} Mio)",
+            "BANC bench_memory_150k : Store {:.1} Mio, segments rejoués par page {:.1} Mio (non gardés) \
+             (génération {:.1} Mio) ; échange : deux Store {:.1} Mio (deux générations {:.1} Mio)",
             mib(store),
             mib(segments),
             mib(live),
