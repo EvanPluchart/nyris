@@ -9,6 +9,7 @@ pub(crate) mod config;
 pub(crate) mod diff;
 pub(crate) mod exec;
 pub(crate) mod graph;
+pub(crate) mod hunk;
 pub(crate) mod journal;
 pub(crate) mod refs;
 pub(crate) mod remote;

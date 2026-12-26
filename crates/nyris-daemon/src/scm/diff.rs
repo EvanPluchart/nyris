@@ -28,7 +28,7 @@ const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// Fichiers listés au plus (`truncated`, `total`).
 const LIST_MAX: usize = 5000;
 /// Patch gardé au plus ; au-delà, compté sans être gardé (`too_large`).
-const PATCH_MAX: u64 = 8 << 20;
+pub(crate) const PATCH_MAX: u64 = 8 << 20;
 /// Lignes d'un côté au plus (Orca `MAX_RENDERED_DIFF_LINES_PER_SIDE`).
 const SIDE_LINES_MAX: u64 = 120_000;
 /// Caractères au plus (Orca `MAX_RENDERED_DIFF_COMBINED_CHARACTERS`).

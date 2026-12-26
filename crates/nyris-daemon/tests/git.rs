@@ -496,6 +496,13 @@ async fn git_too_old_blocks_j5_only() {
 
 /// `git <args>` dans `dir` (configuration du test), sortie coupée, quel que soit son code.
 fn out(dir: &Path, args: &[&str]) -> String {
+    String::from_utf8_lossy(&out_bytes(dir, args))
+        .trim()
+        .to_owned()
+}
+
+/// `git <args>` dans `dir` (configuration du test), sortie brute, quel que soit son code.
+fn out_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
     let config = dir
         .ancestors()
         .map(|a| a.join("gitconfig"))
@@ -512,7 +519,7 @@ fn out(dir: &Path, args: &[&str]) -> String {
         .env_remove("GIT_COMMITTER_DATE")
         .output()
         .unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    out.stdout
 }
 
 /// Code d'erreur du démon.
@@ -4503,4 +4510,240 @@ async fn diff_needs_git_2_38() {
         code(conn.git_blob_get(Default::default()).await),
         "git_too_old"
     );
+}
+
+// J5b, tâche 3 : patch de bloc.
+
+/// Référence du bloc `i` d'un patch servi, comme l'app l'envoie.
+fn hunk_of(p: &v1::DiffPatch, i: usize) -> v1::HunkRef {
+    let h = &p.hunks[i];
+    v1::HunkRef {
+        old_blob: p.old_blob.clone(),
+        new_blob: p.new_blob.clone(),
+        old_start: h.old_start,
+        old_lines: h.old_lines,
+        new_start: h.new_start,
+        new_lines: h.new_lines,
+    }
+}
+
+fn hunk_stage(ws: &str, path: &str, h: v1::HunkRef, unstage: bool) -> v1::GitStage {
+    v1::GitStage {
+        hunk: Some(h),
+        unstage,
+        ..stage_req(ws, &[path])
+    }
+}
+
+fn hunk_discard(ws: &str, path: &str, h: v1::HunkRef) -> v1::GitDiscard {
+    v1::GitDiscard {
+        hunk: Some(h),
+        ..discard_req(ws, &[path])
+    }
+}
+
+/// `a.txt` de 20 lignes validé, puis lignes 2 et 18 changées dans l'arbre (deux blocs) ; rend le contenu
+/// validé et le contenu changé.
+fn two_hunks(repo: &Path) -> (String, String) {
+    let lines: Vec<String> = (1..=20).map(|n| format!("l{n}\n")).collect();
+    committed(repo, "a.txt", &lines.concat());
+    let mut changed = lines.clone();
+    changed[1] = "deux\n".into();
+    changed[17] = "dix-huit\n".into();
+    std::fs::write(repo.join("a.txt"), changed.concat()).unwrap();
+    (lines.concat(), changed.concat())
+}
+
+async fn patch_of(
+    conn: &Connection,
+    ws: &str,
+    kind: v1::DiffSourceKind,
+    path: &str,
+) -> v1::DiffPatch {
+    let src = source(ws, kind, "", "");
+    conn.git_diff_file(diff_req(src, path)).await.unwrap()
+}
+
+#[tokio::test]
+async fn hunk_stage_then_stale() {
+    use v1::DiffSourceKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    two_hunks(&repo);
+    std::fs::write(repo.join("neuf.txt"), "x\n").unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let p = patch_of(&conn, &a.ws, K::DiffSourceUnstaged, "a.txt").await;
+    assert_eq!(p.hunks.len(), 2);
+    conn.git_stage(hunk_stage(&a.ws, "a.txt", hunk_of(&p, 1), false))
+        .await
+        .unwrap();
+    let cached = out(&repo, &["diff", "--cached"]);
+    assert!(
+        cached.contains("+dix-huit") && !cached.contains("+deux"),
+        "{cached}"
+    );
+    assert!(out(&repo, &["diff"]).contains("+deux"));
+    // Diff relu, puis fichier changé : la même référence est périmée, l'index intact.
+    let p = patch_of(&conn, &a.ws, K::DiffSourceUnstaged, "a.txt").await;
+    let index = out(&repo, &["ls-files", "-s"]);
+    std::fs::write(repo.join("a.txt"), "autre\n").unwrap();
+    let r = conn
+        .git_stage(hunk_stage(&a.ws, "a.txt", hunk_of(&p, 0), false))
+        .await;
+    assert_eq!(code(r), "stale_diff");
+    assert_eq!(out(&repo, &["ls-files", "-s"]), index);
+    // Un non suivi, ou plus d'un chemin : refusés.
+    let r = conn
+        .git_stage(hunk_stage(&a.ws, "neuf.txt", hunk_of(&p, 0), false))
+        .await;
+    assert_eq!(code(r), "invalid_argument");
+    let mut two = hunk_stage(&a.ws, "a.txt", hunk_of(&p, 0), false);
+    two.paths.push("neuf.txt".into());
+    assert_eq!(code(conn.git_stage(two).await), "invalid_argument");
+}
+
+#[tokio::test]
+async fn hunk_unstage() {
+    use v1::DiffSourceKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let (_, changed) = two_hunks(&repo);
+    common::git(&repo, &["add", "a.txt"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let p = patch_of(&conn, &a.ws, K::DiffSourceStaged, "a.txt").await;
+    assert_eq!(p.hunks.len(), 2);
+    conn.git_stage(hunk_stage(&a.ws, "a.txt", hunk_of(&p, 0), true))
+        .await
+        .unwrap();
+    let cached = out(&repo, &["diff", "--cached"]);
+    assert!(
+        cached.contains("+dix-huit") && !cached.contains("+deux"),
+        "{cached}"
+    );
+    assert_eq!(read(&repo, "a.txt"), changed);
+}
+
+/// windows-1252 et fins CRLF : le bloc indexé arrive dans l'index octet pour octet.
+#[tokio::test]
+async fn hunk_bytes_exact_windows1252_crlf() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let line = |s: &str| [s.as_bytes(), b" caf\xe9\r\n"].concat();
+    let lines: Vec<Vec<u8>> = (1..=20).map(|n| line(&format!("l{n}"))).collect();
+    std::fs::write(repo.join("w.txt"), lines.concat()).unwrap();
+    common::git(&repo, &["add", "w.txt"]);
+    common::git(&repo, &["commit", "-q", "-m", "w"]);
+    let mut changed = lines.clone();
+    changed[1] = b"deux th\xe9\r\n".to_vec();
+    changed[17] = b"dix-huit th\xe9\r\n".to_vec();
+    std::fs::write(repo.join("w.txt"), changed.concat()).unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let p = patch_of(
+        &conn,
+        &a.ws,
+        v1::DiffSourceKind::DiffSourceUnstaged,
+        "w.txt",
+    )
+    .await;
+    assert_eq!((p.encoding.as_str(), p.hunks.len()), ("windows-1252", 2));
+    conn.git_stage(hunk_stage(&a.ws, "w.txt", hunk_of(&p, 1), false))
+        .await
+        .unwrap();
+    let mut expected = lines.clone();
+    expected[17] = changed[17].clone();
+    assert_eq!(out_bytes(&repo, &["show", ":w.txt"]), expected.concat());
+}
+
+#[tokio::test]
+async fn hunk_discard_is_undoable() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let (original, changed) = two_hunks(&repo);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let p = patch_of(
+        &conn,
+        &a.ws,
+        v1::DiffSourceKind::DiffSourceUnstaged,
+        "a.txt",
+    )
+    .await;
+    conn.git_discard(hunk_discard(&a.ws, "a.txt", hunk_of(&p, 0)))
+        .await
+        .unwrap();
+    let left = read(&repo, "a.txt");
+    assert_eq!(left, original.replace("l18\n", "dix-huit\n"));
+    assert_eq!(last_label(&conn, &a.ws).await, "Abandon d'un bloc de a.txt");
+    let plan = conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert!(plan.done && plan.refused_paths.is_empty(), "{plan:?}");
+    assert_eq!(read(&repo, "a.txt"), changed);
+}
+
+/// Dépôt d'archive dont un filtre lance une commande : tout geste de bloc demande l'approbation, rien ne
+/// tourne.
+#[tokio::test]
+async fn hunk_needs_trust() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let source = common::git_repo(&root);
+    two_hunks(&source);
+    common::git(&source, &["commit", "-q", "-am", "deux blocs"]);
+    common::git(&root, &["clone", "-q", "repo", "archive"]);
+    let repo = root.join("archive");
+    std::fs::write(repo.join("a.txt"), "changé\n").unwrap();
+    let witness = root.join("témoin");
+    let clean = root.join("bin").join("cl");
+    script(&clean, &witness, "cat");
+    common::git(
+        &repo,
+        &["config", "filter.x.clean", clean.to_str().unwrap()],
+    );
+    std::fs::write(repo.join(".git/info/attributes"), "* filter=x\n").unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let h = v1::HunkRef::default;
+    for unstage in [false, true] {
+        let r = conn
+            .git_stage(hunk_stage(&a.ws, "a.txt", h(), unstage))
+            .await;
+        assert_eq!(code(r), "git_trust_required");
+    }
+    let r = conn.git_discard(hunk_discard(&a.ws, "a.txt", h())).await;
+    assert_eq!(code(r), "git_trust_required");
+    assert!(!witness.exists(), "filtre lancé sans approbation");
+}
+
+/// Abandonner un bloc écrit l'arbre : une inclusion suivie dans l'arbre le refuse (`include_in_tree`).
+#[tokio::test]
+async fn hunk_discard_include_in_tree() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "partage.cfg", "[core]\n\tabbrev = 12\n");
+    let (_, changed) = two_hunks(&repo);
+    common::git(&repo, &["config", "include.path", "../partage.cfg"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    // Inclusion non approuvée : statut refusé (`git_config_unknown`), relevé fait.
+    let _ = conn.git_status_get(&a.ws).await;
+    approve(&conn, &a).await;
+    let p = patch_of(
+        &conn,
+        &a.ws,
+        v1::DiffSourceKind::DiffSourceUnstaged,
+        "a.txt",
+    )
+    .await;
+    let r = conn
+        .git_discard(hunk_discard(&a.ws, "a.txt", hunk_of(&p, 0)))
+        .await;
+    assert_eq!(code(r), "include_in_tree");
+    assert_eq!(read(&repo, "a.txt"), changed);
 }

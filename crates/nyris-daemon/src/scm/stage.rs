@@ -12,6 +12,7 @@ use nyris_protocol::v1;
 use super::admission::Queue;
 use super::config::Neutral;
 use super::exec::{GitCmd, Kind};
+use super::hunk::{HunkMode, apply_hunk_locked};
 use super::journal::{self, OP_DISCARD};
 use super::snapshot;
 use crate::projects::err;
@@ -39,8 +40,15 @@ pub(crate) fn has_markers(text: &[u8]) -> bool {
     })
 }
 
-fn unsupported_hunk() -> v1::Error {
-    err("unsupported", "hunk staging arrives with J5b")
+/// Un bloc (`hunk`) vient d'un seul fichier.
+fn hunk_path(hunk: bool, paths: &[String]) -> Result<(), v1::Error> {
+    match hunk && paths.len() != 1 {
+        true => Err(err(
+            "invalid_argument",
+            "a hunk belongs to exactly one path",
+        )),
+        false => Ok(()),
+    }
 }
 
 /// Chemins d'un geste : au moins un, relatifs à l'espace sans `..` ni `.git` (`snapshot::checked`), jamais
@@ -94,7 +102,7 @@ async fn write_paths(
 }
 
 /// Sortie de `git <args> -z -- <chemins littéraux>`, par paquets de `READ_CHUNK`, enregistrements NUL.
-async fn read_paths(
+pub(crate) async fn read_paths(
     ws: &Path,
     args: &[&str],
     paths: &[String],
@@ -173,17 +181,27 @@ fn markers_left(ws: &Path, rel: &str) -> Result<bool, v1::Error> {
 /// `GitStage` : `add`, `unstage` (`reset -q`, ou `rm --cached` sans commit), marquer résolu (refusé tant
 /// qu'un marqueur reste, `conflicts`) ou garder un côté d'un conflit (`take`).
 pub(crate) async fn stage(ctx: &OpCtx, req: v1::GitStage) -> Result<(), v1::Error> {
-    if req.hunk.is_some() {
-        return Err(unsupported_hunk());
-    }
     let take = req.take();
-    if req.unstage && take != v1::ConflictSide::None {
-        return Err(err("invalid_argument", "unstage cannot take a side"));
+    if (req.unstage || req.hunk.is_some()) && take != v1::ConflictSide::None {
+        return Err(err(
+            "invalid_argument",
+            "unstage or a hunk cannot take a side",
+        ));
     }
+    hunk_path(req.hunk.is_some(), &req.paths)?;
     paths_ok(&req.paths)?;
     let ws_id = req.workspace_id.as_str();
     let first = super::gesture_guard(ctx, ws_id).await?;
     let (g, _lock) = super::lock_gesture(ctx, ws_id, &first, None).await?;
+    if let Some(h) = &req.hunk {
+        let mode = match req.unstage {
+            true => HunkMode::Unstage,
+            false => HunkMode::Stage,
+        };
+        apply_hunk_locked(ctx, &g, ws_id, &req.paths[0], h, mode).await?;
+        ctx.projects.scm.gesture_done(ws_id);
+        return Ok(());
+    }
     let (ws, n, paths) = (g.path.as_path(), g.writes(), &req.paths);
     if req.unstage {
         let args = ["rev-parse", "--verify", "-q", "HEAD"];
@@ -345,13 +363,16 @@ fn remove_untracked(ws: &Path, files: &[String]) -> Result<(), v1::Error> {
 /// de `UNTRACKED_MAX` octets de non suivis : `too_large`, sauf `allow_permanent` (suppression définitive,
 /// rien au journal ; de même si l'instantané est trop gros). Rien à abandonner : `nothing_to_discard`.
 pub(crate) async fn discard(ctx: &OpCtx, req: v1::GitDiscard) -> Result<(), v1::Error> {
-    if req.hunk.is_some() {
-        return Err(unsupported_hunk());
-    }
+    hunk_path(req.hunk.is_some(), &req.paths)?;
     paths_ok(&req.paths)?;
     let ws_id = req.workspace_id.as_str();
     let first = super::gesture_guard(ctx, ws_id).await?;
     let (g, _lock) = super::lock_gesture(ctx, ws_id, &first, None).await?;
+    if let Some(h) = &req.hunk {
+        let wrote = apply_hunk_locked(ctx, &g, ws_id, &req.paths[0], h, HunkMode::Discard).await;
+        ctx.projects.scm.gesture_done(ws_id);
+        return wrote;
+    }
     let (ws, n, paths) = (g.path.as_path(), g.writes(), &req.paths);
     // Sous-modules jamais abandonnés (approuvé ou non) : leur contenu n'irait pas dans l'instantané.
     let diff = [

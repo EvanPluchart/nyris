@@ -1683,7 +1683,7 @@ mod tests {
     }
 
     /// `GitStage`, `GitDiscard` et `GitCommit` sont servis sous la barrière d'écriture : un espace inconnu
-    /// est refusé (`unknown_workspace`), un bloc pas encore (`unsupported`, J5b).
+    /// est refusé (`unknown_workspace`), un bloc compris (J5b, il passe par `gesture_guard`).
     #[tokio::test]
     async fn git_stage_discard_commit_served() {
         let dir = tempfile::tempdir().unwrap();
@@ -1714,11 +1714,19 @@ mod tests {
             ),
             (
                 Method::GitStage(v1::GitStage {
+                    paths: paths.clone(),
+                    hunk: hunk.clone(),
+                    ..Default::default()
+                }),
+                "unknown_workspace",
+            ),
+            (
+                Method::GitDiscard(v1::GitDiscard {
                     paths,
                     hunk,
                     ..Default::default()
                 }),
-                "unsupported",
+                "unknown_workspace",
             ),
         ];
         for (method, code) in methods {
