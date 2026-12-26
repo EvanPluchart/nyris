@@ -656,6 +656,65 @@ impl Connection {
         }
     }
 
+    /// Ouvre le graphe de l'emplacement de l'espace (ou renouvelle son bail) : ses infos.
+    pub async fn git_graph_open(
+        &self,
+        req: v1::GitGraphOpen,
+    ) -> Result<v1::GraphInfo, ClientError> {
+        match self.git_request(Method::GitGraphOpen(req)).await? {
+            Reply::GraphInfo(info) => Ok(info),
+            other => Err(unexpected("GraphInfo", other)),
+        }
+    }
+
+    /// Lignes `from..from + count` du graphe ; expiré : `not_found`, à rouvrir.
+    pub async fn git_graph_rows(
+        &self,
+        graph_id: &str,
+        from: u32,
+        count: u32,
+    ) -> Result<v1::GraphRows, ClientError> {
+        let rows = v1::GitGraphRows {
+            graph_id: graph_id.into(),
+            from,
+            count,
+        };
+        match self.git_request(Method::GitGraphRows(rows)).await? {
+            Reply::GraphRows(rows) => Ok(rows),
+            other => Err(unexpected("GraphRows", other)),
+        }
+    }
+
+    pub async fn git_graph_search(
+        &self,
+        req: v1::GitGraphSearch,
+    ) -> Result<v1::GraphMatches, ClientError> {
+        match self.git_request(Method::GitGraphSearch(req)).await? {
+            Reply::GraphMatches(m) => Ok(m),
+            other => Err(unexpected("GraphMatches", other)),
+        }
+    }
+
+    pub async fn git_commit_get(
+        &self,
+        req: v1::GitCommitGet,
+    ) -> Result<v1::CommitDetail, ClientError> {
+        match self.git_request(Method::GitCommitGet(req)).await? {
+            Reply::CommitDetail(d) => Ok(d),
+            other => Err(unexpected("CommitDetail", other)),
+        }
+    }
+
+    pub async fn git_merge_preview(
+        &self,
+        req: v1::GitMergePreview,
+    ) -> Result<v1::MergePreview, ClientError> {
+        match self.git_request(Method::GitMergePreview(req)).await? {
+            Reply::MergePreview(p) => Ok(p),
+            other => Err(unexpected("MergePreview", other)),
+        }
+    }
+
     /// Annule une opération en cours. Les méthodes de worktrees qui suivent échouent toutes en
     /// `unknown_method`, sans rien envoyer, face à un démon sans `CAP_WORKTREE`.
     pub async fn operation_cancel(&self, op_id: &str) -> Result<(), ClientError> {
@@ -1240,6 +1299,39 @@ mod tests {
             .block_on(async {
                 git_calls_unsent().await;
                 git_status_sent().await;
+            });
+    }
+
+    /// Méthodes du graphe (J5c) : démon sans `git.v1` → `unknown_method` local, rien d'envoyé.
+    #[test]
+    fn graph_methods_need_git_cap() {
+        use std::task::{Context, Poll, Waker};
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+                let conn = conn_with(&[nyris_protocol::CAP_WORKTREE], ours);
+                let mut cx = Context::from_waker(Waker::noop());
+                fn code<T: std::fmt::Debug>(r: Poll<Result<T, ClientError>>) -> String {
+                    match r {
+                        Poll::Ready(Err(ClientError::Daemon(e))) => e.code,
+                        other => panic!("unknown_method attendu : {other:?}"),
+                    }
+                }
+                let codes = [
+                    code(std::pin::pin!(conn.git_graph_open(Default::default())).poll(&mut cx)),
+                    code(std::pin::pin!(conn.git_graph_rows("g", 0, 300)).poll(&mut cx)),
+                    code(std::pin::pin!(conn.git_graph_search(Default::default())).poll(&mut cx)),
+                    code(std::pin::pin!(conn.git_commit_get(Default::default())).poll(&mut cx)),
+                    code(std::pin::pin!(conn.git_merge_preview(Default::default())).poll(&mut cx)),
+                ];
+                assert!(codes.iter().all(|c| c == "unknown_method"), "{codes:?}");
+                drop(conn);
+                let mut sent = Vec::new();
+                daemon.read_to_end(&mut sent).await.unwrap();
+                assert!(sent.is_empty(), "{} octets envoyés", sent.len());
             });
     }
 

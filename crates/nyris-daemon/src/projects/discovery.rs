@@ -303,6 +303,8 @@ pub(crate) fn spawn_watch(projects: Arc<Projects>) -> JoinHandle<()> {
                         if let Err(e) = refresh_checkout(&projects, &id).await {
                             tracing::warn!("relecture de l'emplacement {id} : {} {}", e.code, e.message);
                         }
+                        // Un HEAD seul (extraction, commit en HEAD détachée) ne touche aucune référence.
+                        projects.scm.graphs.refs_changed(&projects, &id);
                     }
                     Vec::new()
                 }

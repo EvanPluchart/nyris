@@ -198,6 +198,8 @@ pub(crate) fn ref_args(
             }
         }
         K::Unspecified => return Err(bad("unknown ref operation")),
+        // Son propre chemin, sans geste ni journal (Ruling B1) : tâche 4.
+        K::CommitGraphWrite => return Err(err("unsupported", "commit-graph write not served yet")),
     };
     Ok(args.into_iter().map(OsString::from).collect())
 }
@@ -223,7 +225,7 @@ fn journal_of(kind: v1::GitRefKind) -> Option<&'static str> {
         K::Rebase => OP_REBASE,
         K::CherryPick => OP_CHERRY_PICK,
         K::Revert => OP_REVERT,
-        K::Continue | K::Abort | K::Skip | K::Unspecified => return None,
+        K::Continue | K::Abort | K::Skip | K::Unspecified | K::CommitGraphWrite => return None,
     })
 }
 

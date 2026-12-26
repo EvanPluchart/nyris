@@ -962,6 +962,25 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             Ok(()) => crate::scm::refs::ref_op(&state.op_ctx(), r).await,
             Err(e) => Err(e),
         }),
+        // J5c : lectures, hors de la barrière d'écriture.
+        Some(Method::GitGraphOpen(r)) => {
+            let ctx = state.op_ctx();
+            let opened = match git_ready(&state) {
+                Ok(()) => ctx.projects.scm.graphs.open(&ctx, r).await,
+                Err(e) => Err(e),
+            };
+            opened.map_or_else(Error, response::Result::GraphInfo)
+        }
+        Some(Method::GitGraphRows(r)) => git_ready(&state)
+            .and_then(|()| (state.projects.scm.graphs).rows(&r.graph_id, r.from, r.count))
+            .map_or_else(Error, response::Result::GraphRows),
+        // Recherche, détail et aperçu de fusion : tâches 3 et 4.
+        Some(Method::GitGraphSearch(_) | Method::GitCommitGet(_) | Method::GitMergePreview(_)) => {
+            Error(match git_ready(&state) {
+                Ok(()) => crate::projects::err("unsupported", "not served yet"),
+                Err(e) => e,
+            })
+        }
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1576,6 +1595,30 @@ mod tests {
                 (response::Result::Error(e), Some(code)) => assert_eq!(e.code, code),
                 (other, _) => panic!("{code:?} attendu : {other:?}"),
             }
+        }
+    }
+
+    /// Méthodes 65 à 69 (J5c) : hors de la barrière d'écriture ; ouvrir pour un espace inconnu est refusé
+    /// (`unknown_workspace`), un graphe inconnu a expiré (`not_found`), 67 à 69 pas encore (`unsupported`).
+    #[tokio::test]
+    async fn graph_requests_routed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let methods = [
+            (
+                Method::GitGraphOpen(Default::default()),
+                "unknown_workspace",
+            ),
+            (Method::GitGraphRows(Default::default()), "not_found"),
+            (Method::GitGraphSearch(Default::default()), "unsupported"),
+            (Method::GitCommitGet(Default::default()), "unsupported"),
+            (Method::GitMergePreview(Default::default()), "unsupported"),
+        ];
+        for (method, code) in methods {
+            assert!(!mutates(Some(&method)), "{method:?}");
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            assert_eq!(error_code(reply(rx.recv().await.unwrap())), code);
         }
     }
 

@@ -154,6 +154,8 @@ fn seg(kind: SegKind, from: usize, to: usize, color: u8) -> Segment {
 }
 
 /// Ligne du mode plat : couloir 0, ton 0, aucun segment.
+// Branché par le filtre d'auteurs (tâche 3).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn flat_row() -> RowLayout {
     RowLayout {
         lane: 0,

@@ -6,7 +6,7 @@ pub(crate) mod catfile;
 pub(crate) mod commit;
 pub(crate) mod config;
 pub(crate) mod exec;
-mod graph;
+pub(crate) mod graph;
 pub(crate) mod journal;
 pub(crate) mod refs;
 pub(crate) mod remote;
@@ -19,7 +19,7 @@ pub(crate) mod watch;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use admission::{Admission, Queue};
 use config::{Classified, Neutral};
@@ -61,6 +61,8 @@ pub(crate) struct Scm {
     live: Mutex<Live>,
     /// Réveille la cadence (`watch::spawn`) : ensemble montré changé, événement, geste, résumé.
     pub(crate) wake: tokio::sync::Notify,
+    /// Graphes des commits ouverts (J5c).
+    pub(crate) graphs: graph::Registry,
 }
 
 /// Statut vivant des espaces.
@@ -330,9 +332,11 @@ fn publish_changed(projects: &Projects, workspace_id: &str, checkout_id: &str, k
 }
 
 /// Les références de l'emplacement `checkout_id` ont changé (`refs/**`, `packed-refs`, `FETCH_HEAD`) :
-/// `GitChanged { refs }`, puis relecture du statut de chacun de ses espaces (avance, retard).
-pub(crate) fn refs_changed(projects: &Projects, checkout_id: &str) {
+/// `GitChanged { refs }`, ses graphes relus si leur portée a bougé, puis relecture du statut de chacun de
+/// ses espaces (avance, retard).
+pub(crate) fn refs_changed(projects: &Arc<Projects>, checkout_id: &str) {
     publish_changed(projects, "", checkout_id, "refs");
+    projects.scm.graphs.refs_changed(projects, checkout_id);
     let workspaces = projects.db().workspaces().unwrap_or_default();
     let ids = workspaces
         .into_iter()

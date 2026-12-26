@@ -4,13 +4,16 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use nyris_protocol::v1;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::OwnedMutexGuard;
+use tokio::task::JoinHandle;
 
-use super::admission::Queue;
+use super::admission::{Permit, Queue};
 use crate::projects::err;
 use crate::projects::git::{self, GIT_TIMEOUT, Mode, TRANSPORTS};
 use crate::projects::redact::redact;
@@ -131,10 +134,86 @@ impl GitCmd {
     /// l'état sous le même verrou (valeurs d'après du journal). Lâché avant, il le garde jusqu'à la mort
     /// de git, comme `run`.
     pub(crate) async fn run_keeping(
-        self,
+        mut self,
         lock: &mut Option<OwnedMutexGuard<()>>,
         mut on_line: impl FnMut(&str),
     ) -> Result<Output, v1::Error> {
+        let (kind, no_local, stdin) = (self.kind, self.no_local_push, self.stdin.take());
+        let (cmd, permit) = self.prepare().await?;
+        let masked = |line: &str| on_line(&redact(line, None));
+        let out = match kind {
+            // `lock` et le créneau tenus jusqu'à la fin.
+            Kind::Read(limit) => git::run(cmd, limit, stdin).await,
+            Kind::Write => git::run(cmd, GIT_TIMEOUT, stdin).await,
+            Kind::Long => git::run_lines(cmd, lock, stdin, masked).await,
+            Kind::Net => git::run_net(cmd, lock.take(), permit, masked).await,
+        }?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() {
+            if no_local && stderr.contains("transport 'file' not allowed") {
+                let message =
+                    "pushing to a local repository runs its hooks: approve this repository first";
+                return Err(err("git_trust_required", message));
+            }
+            // « nothing to commit » sort sur stdout, stderr vide.
+            let said = match stderr.trim().is_empty() {
+                true => String::from_utf8_lossy(&out.stdout),
+                false => stderr.clone(),
+            };
+            return Err(err(git::failure_code(&said), redact(&said, None)));
+        }
+        let stderr = redact(&stderr, None).into_bytes();
+        Ok(Output { stderr, ..out })
+    }
+
+    /// Lecture longue dont la sortie est lue à mesure (`GitStream::next_record`) : le graphe, `log -S`.
+    /// Toujours `Mode::Read` sans délai (`kind` ignoré), aucun transport, `GIT_NO_LAZY_FETCH` : jamais une
+    /// récupération d'un clone partiel. Le créneau d'admission est tenu toute la vie du flux ; lâché, git est
+    /// tué (lecture locale, rien à nettoyer).
+    pub(crate) async fn stream(mut self) -> Result<GitStream, v1::Error> {
+        self.kind = Kind::Read(Duration::MAX);
+        self.no_net = true;
+        self.env
+            .push(("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned()));
+        let input = self.stdin.take();
+        let (mut cmd, permit) = self.prepare().await?;
+        let mut child = cmd
+            .stdin(match input {
+                Some(_) => Stdio::piped(),
+                None => Stdio::null(),
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(git::launch_error)?;
+        // Écrite à part : une longue entrée ne bloque pas sur un tube plein. Git qui ne la lit pas jusqu'au
+        // bout n'est pas une erreur ici : son code de sortie le dira.
+        if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+            tokio::spawn(async move {
+                let _ = stdin.write_all(&input).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
+        let stdout = BufReader::new(child.stdout.take().expect("stdout en tube"));
+        let mut stderr = child.stderr.take().expect("stderr en tube");
+        let stderr = tokio::spawn(async move {
+            let mut errs = Vec::new();
+            let _ = stderr.read_to_end(&mut errs).await;
+            errs
+        });
+        Ok(GitStream {
+            child: Some(child),
+            stdout,
+            stderr: Some(stderr),
+            _permit: permit,
+            done: false,
+        })
+    }
+
+    /// Prélude commun de `run_keeping` et `stream` : refus précoces, environnement, admission ; git prêt à
+    /// lancer et le créneau obtenu.
+    async fn prepare(self) -> Result<(Command, Permit), v1::Error> {
         // Un `current_dir` absent ferait `NotFound` au lancement, pris à tort pour git absent.
         if !self.cwd.is_dir() {
             return Err(err(
@@ -193,30 +272,80 @@ impl GitCmd {
         if self.abort.as_ref().is_some_and(|a| *a.borrow()) {
             return Err(err("cancelled", "cancelled"));
         }
-        let masked = |line: &str| on_line(&redact(line, None));
-        let out = match self.kind {
-            // `lock` et le créneau tenus jusqu'à la fin.
-            Kind::Read(limit) => git::run(cmd, limit, self.stdin).await,
-            Kind::Write => git::run(cmd, GIT_TIMEOUT, self.stdin).await,
-            Kind::Long => git::run_lines(cmd, lock, self.stdin, masked).await,
-            Kind::Net => git::run_net(cmd, lock.take(), permit, masked).await,
-        }?;
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if !out.status.success() {
-            if no_local && stderr.contains("transport 'file' not allowed") {
-                let message =
-                    "pushing to a local repository runs its hooks: approve this repository first";
-                return Err(err("git_trust_required", message));
-            }
-            // « nothing to commit » sort sur stdout, stderr vide.
-            let said = match stderr.trim().is_empty() {
-                true => String::from_utf8_lossy(&out.stdout),
-                false => stderr.clone(),
-            };
-            return Err(err(git::failure_code(&said), redact(&said, None)));
+        Ok((cmd, permit))
+    }
+}
+
+/// Sortie d'un git lue à mesure (`GitCmd::stream`). Lâché : git tué et ramassé, créneau rendu.
+pub(crate) struct GitStream {
+    child: Option<Child>,
+    stdout: BufReader<ChildStdout>,
+    stderr: Option<JoinHandle<Vec<u8>>>,
+    _permit: Permit,
+    done: bool,
+}
+
+impl GitStream {
+    /// Enregistrement suivant de stdout, jusqu'à `sep` (retiré) ou la fin. Fin : `None` si git a réussi,
+    /// sinon une seule fois son échec (stderr masqué par `redact`), puis `None`.
+    pub(crate) async fn next_record(&mut self, sep: u8) -> Option<Result<Vec<u8>, v1::Error>> {
+        if self.done {
+            return None;
         }
-        let stderr = redact(&stderr, None).into_bytes();
-        Ok(Output { stderr, ..out })
+        let mut record = Vec::new();
+        match self.stdout.read_until(sep, &mut record).await {
+            Ok(0) => {
+                self.done = true;
+                self.finish().await.err().map(Err)
+            }
+            Ok(_) => {
+                if record.last() == Some(&sep) {
+                    record.pop();
+                }
+                Some(Ok(record))
+            }
+            Err(e) => {
+                self.done = true;
+                Some(Err(err("git_failed", format!("git output: {e}"))))
+            }
+        }
+    }
+
+    /// Git sorti : son échec, stderr masqué.
+    async fn finish(&mut self) -> Result<(), v1::Error> {
+        let child = self.child.as_mut().expect("git lancé");
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| err("git_failed", format!("git: {e}")))?;
+        self.child = None;
+        let stderr = match self.stderr.take() {
+            Some(task) => task.await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        if status.success() {
+            return Ok(());
+        }
+        let said = String::from_utf8_lossy(&stderr);
+        Err(err(git::failure_code(&said), redact(&said, None)))
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.child.as_ref().and_then(Child::id)
+    }
+}
+
+impl Drop for GitStream {
+    fn drop(&mut self) {
+        // `kill_on_drop` tue ; ramassé ici quand un runtime tourne (sinon par celui de tokio, plus tard).
+        if let Some(mut child) = self.child.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                let _ = child.kill().await;
+            });
+        }
     }
 }
 
@@ -567,6 +696,53 @@ mod tests {
             }
             assert!(lines.iter().all(|l| !l.contains(&token)), "{lines:?}");
         }
+    }
+
+    /// `stream` : le premier enregistrement arrive pendant que git vit encore ; lâché, git est tué et
+    /// ramassé ; lu jusqu'au bout, chaque commit vient une fois, puis `None`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stream_yields_before_exit() {
+        use crate::projects::test_git::{fast_import, linear_commits};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        fast_import(&repo, &linear_commits("long", 3000, None, 0));
+        let log = || {
+            let args = ["log", "-z", "--format=%H", "refs/heads/long"];
+            GitCmd::new(&repo, Queue::Background, Kind::Read(GIT_TIMEOUT), &args)
+        };
+        let mut s = log().stream().await.unwrap();
+        let first = s.next_record(0).await.unwrap().unwrap();
+        assert_eq!(first.len(), 40, "{first:?}");
+        let pid = s.pid().expect("git vivant après le premier enregistrement") as i32;
+        // SAFETY: `kill(2)` sans signal ne fait que tester l'existence du processus.
+        let alive = || unsafe { libc::kill(pid, 0) } == 0;
+        assert!(alive());
+        drop(s);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while alive() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "git vit après le flux lâché"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut s = log().stream().await.unwrap();
+        let mut n = 0;
+        while let Some(r) = s.next_record(0).await {
+            assert_eq!(r.unwrap().len(), 40);
+            n += 1;
+        }
+        assert_eq!(n, 3000);
+        assert!(s.next_record(0).await.is_none());
+        // Échec de git : une erreur masquée, une seule fois.
+        let bad = ["log", "-z", "refs/heads/absente"];
+        let cmd = GitCmd::new(&repo, Queue::Background, Kind::Read(GIT_TIMEOUT), &bad);
+        let mut s = cmd.stream().await.unwrap();
+        let e = s.next_record(0).await.unwrap().unwrap_err();
+        assert_eq!(e.code, "git_failed", "{}", e.message);
+        assert!(s.next_record(0).await.is_none());
     }
 
     /// L'identité de `set_env`, jamais celle de la machine.
