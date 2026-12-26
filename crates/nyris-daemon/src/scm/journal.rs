@@ -196,12 +196,23 @@ impl Pending {
         Pending { snapshot, ..self }
     }
 
+    /// Journalisée comme `op` (libellé `label`) plutôt que la sorte d'avant : un `stash pop` en conflit
+    /// garde son stash, c'est une application.
+    pub(crate) fn journaled_as(self, op: &str, label: String) -> Pending {
+        Pending {
+            op: op.to_owned(),
+            label,
+            ..self
+        }
+    }
+
     /// Après l'écriture : valeurs d'après, empreinte du disque de l'instantané (`seal`), ligne ajoutée au
-    /// journal.
+    /// journal. Rien n'a bougé (ni HEAD, ni référence, aucun instantané : rien à remiser, fusion déjà
+    /// faite) : aucune ligne, l'annulation suivante vise toujours la dernière vraie écriture.
     pub(crate) async fn finish(self, ctx: &OpCtx) -> Result<(), v1::Error> {
         let names: Vec<String> = self.refs.iter().map(|r| r.name.clone()).collect();
         let (head_after, after) = values(&self.ws, &names, &self.neutral).await?;
-        let refs = self
+        let refs: Vec<RefMove> = self
             .refs
             .into_iter()
             .map(|r| RefMove {
@@ -209,6 +220,12 @@ impl Pending {
                 ..r
             })
             .collect();
+        if self.snapshot.is_empty()
+            && head_after == self.head_before
+            && refs.iter().all(|r| r.before == r.after)
+        {
+            return Ok(());
+        }
         let (ws, mut snapshot) = (self.ws.clone(), self.snapshot);
         let snapshot = tokio::task::spawn_blocking(move || {
             snapshot::seal(&mut snapshot, &ws);

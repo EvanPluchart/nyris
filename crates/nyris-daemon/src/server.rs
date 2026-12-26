@@ -937,13 +937,10 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             Ok(()) => crate::scm::remote::remote_op(&state.op_ctx(), r).await,
             Err(e) => Err(e),
         }),
-        Some(Method::GitRefOp(_)) => match git_ready(&state) {
-            Err(e) => Error(e),
-            Ok(()) => Error(v1::Error {
-                code: "unsupported".into(),
-                message: "not implemented yet".into(),
-            }),
-        },
+        Some(Method::GitRefOp(r)) => op(match git_ready(&state) {
+            Ok(()) => crate::scm::refs::ref_op(&state.op_ctx(), r).await,
+            Err(e) => Err(e),
+        }),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1623,10 +1620,9 @@ mod tests {
         }
     }
 
-    /// Méthode 53 de `git.v1` : routée, `unsupported` tant que sa tâche ne la sert pas ; la 52
-    /// (`GitRemoteOp`) est servie. Toutes deux passent par la barrière d'écriture.
+    /// Méthodes 52 (`GitRemoteOp`) et 53 (`GitRefOp`) de `git.v1` : servies, par la barrière d'écriture.
     #[tokio::test]
-    async fn git_requests_routed_but_unsupported() {
+    async fn git_requests_routed() {
         let dir = tempfile::tempdir().unwrap();
         let state = bare_state(dir.path());
         let fetch = v1::GitRemoteOp {
@@ -1636,7 +1632,7 @@ mod tests {
         let methods = [
             (Method::GitRemoteOp(Default::default()), "invalid_argument"),
             (Method::GitRemoteOp(fetch), "unknown_workspace"),
-            (Method::GitRefOp(Default::default()), "unsupported"),
+            (Method::GitRefOp(Default::default()), "invalid_argument"),
         ];
         for (method, code) in methods {
             assert!(mutates(Some(&method)), "{method:?}");

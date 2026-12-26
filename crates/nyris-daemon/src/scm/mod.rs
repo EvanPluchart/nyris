@@ -10,6 +10,7 @@ pub(crate) mod config;
 #[allow(dead_code)]
 pub(crate) mod exec;
 pub(crate) mod journal;
+pub(crate) mod refs;
 pub(crate) mod remote;
 pub(crate) mod snapshot;
 pub(crate) mod stage;

@@ -225,6 +225,9 @@ fn refusal_text(e: &ClientError) -> String {
         "pull_include_in_tree" => {
             "Ce dépôt inclut une configuration suivie dans son arbre : tirez depuis un terminal".into()
         }
+        "include_in_tree" => {
+            "Ce dépôt inclut une configuration suivie dans son arbre : passez par un terminal".into()
+        }
         "upstream_name_differs" => {
             "La branche suivie porte un autre nom ; publiez sous le même nom".into()
         }

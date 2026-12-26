@@ -137,10 +137,14 @@ pub(crate) fn plan(row: &UndoRow, now: &RefsNow) -> Result<Vec<Step>, v1::Error>
             let before = before.or_else(|| row.head_before.clone());
             vec![Step::Checkout(before.ok_or_else(missing)?)]
         }
-        OP_BRANCH_CREATE | OP_TAG_CREATE => created
-            .iter()
-            .map(|r| Step::DeleteRef(r.name.clone()))
-            .collect(),
+        // Créée et extraite (« Créer une branche ici ») : HEAD revient d'abord, jamais sur une branche retirée.
+        OP_BRANCH_CREATE | OP_TAG_CREATE => {
+            let moved = of(HEAD).filter(|h| h.before != h.after);
+            let back = moved.map(|h| h.before.clone().map(Step::Checkout).ok_or_else(missing));
+            let mut steps = back.into_iter().collect::<Result<Vec<_>, _>>()?;
+            steps.extend(created.iter().map(|r| Step::DeleteRef(r.name.clone())));
+            steps
+        }
         OP_BRANCH_DELETE | OP_TAG_DELETE => deleted
             .iter()
             .map(|r| Step::SetRef(r.name.clone(), r.before.clone().unwrap_or_default()))
@@ -449,14 +453,38 @@ async fn undo_registered(
 ) -> Result<v1::UndoPlan, v1::Error> {
     let ws_id = req.workspace_id.as_str();
     let (g, lock) = super::lock_gesture(ctx, ws_id, &g, Some(op)).await?;
+    let out = undo_locked(ctx, req, row, &g, checkout, op).await;
+    // Quelle que soit l'issue, relevé refait avant de rendre le verrou (modèle du tirer).
+    if !req.dry_run {
+        super::remote::reclassify(ctx, &g).await;
+    }
+    drop(lock);
+    if out.as_ref().is_ok_and(|p| p.done) {
+        ctx.projects.scm.poke(ws_id);
+    }
+    out
+}
+
+/// Corps de l'annulation sous le `write_lock` de l'espace. HEAD et l'arbre reviennent sur un contenu qui a
+/// pu venir d'un distant : modèle du tirer (`remote::tree_moving`, `refs::tree_gate`).
+async fn undo_locked(
+    ctx: &OpCtx,
+    req: &v1::GitUndo,
+    row: UndoRow,
+    g: &super::Gesture,
+    checkout: &Path,
+    op: &operations::OpHandle,
+) -> Result<v1::UndoPlan, v1::Error> {
+    let ws_id = req.workspace_id.as_str();
     let ws = g.path.clone();
-    let neutral = g.writes();
+    let neutral = super::remote::tree_moving(g);
     // Branches, tags et `refs/stash` sont partagés par les worktrees : verrou du dossier commun pris avant
     // de lire les références, gardé jusqu'à la fin.
     // Attente annulable : l'arrêt annule l'opération (règle J5b–e : jamais d'attente sourde sous la barrière).
     let _common = op
         .or_cancelled(git::common_lock(&ws, &neutral.env()))
         .await??;
+    super::refs::tree_gate(ctx, g, &neutral).await?;
     let names: Vec<String> = row.refs.iter().map(|r| r.name.clone()).collect();
     let (head, refs) = journal::values(&ws, &names, &neutral).await?;
     let operation = match super::status::git_dir(&ws) {
@@ -541,8 +569,6 @@ async fn undo_registered(
     }
     pending.finish(ctx).await?;
     ctx.projects.db().undo_delete(row.id).map_err(db_err)?;
-    drop(lock);
-    ctx.projects.scm.poke(ws_id);
     plan.done = true;
     Ok(plan)
 }
@@ -657,6 +683,14 @@ mod tests {
         assert_eq!(
             planned(&row(OP_BRANCH_DELETE, still, x(Some(A), None))),
             [SetRef("refs/heads/x".into(), A.into())]
+        );
+        let here = vec![
+            mv(HEAD, Some(A), Some("refs/heads/x")),
+            mv("refs/heads/x", None, Some(A)),
+        ];
+        assert_eq!(
+            planned(&row(OP_BRANCH_CREATE, still, here)),
+            [Checkout(A.into()), DeleteRef("refs/heads/x".into())]
         );
         let renamed = vec![
             mv("refs/heads/x", Some(A), None),

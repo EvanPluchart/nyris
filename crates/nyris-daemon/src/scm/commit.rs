@@ -20,7 +20,7 @@ pub(crate) const GIT_COMMIT: &str = "git-commit";
 const MESSAGE_TAIL: usize = 4096;
 
 /// Opération git en cours dans `ws` (`merge`, `rebase`, `am`…), lue sur le disque.
-async fn operation(ws: &Path) -> Result<Option<String>, v1::Error> {
+pub(super) async fn operation(ws: &Path) -> Result<Option<String>, v1::Error> {
     let Some(dir) = super::status::git_dir(ws) else {
         return Ok(None);
     };

@@ -2514,3 +2514,524 @@ async fn include_leaving_tree_dir_refused() {
         assert_eq!(out(&repo, &["config", "--get", "z.evil"]), "", "{kind:?}");
     }
 }
+
+// Tâche 8 : opérations de références.
+
+fn ref_req(ws: &str, kind: v1::GitRefKind) -> v1::GitRefOp {
+    v1::GitRefOp {
+        workspace_id: ws.into(),
+        kind: kind.into(),
+        ..Default::default()
+    }
+}
+
+/// Opération de références lancée et finie.
+async fn ref_op(
+    conn: &Connection,
+    events: &mut broadcast::Receiver<v1::Event>,
+    req: v1::GitRefOp,
+) -> Result<v1::OperationResult, v1::Error> {
+    let op = match conn.git_ref_op(req).await {
+        Ok(op) => op,
+        Err(ClientError::Daemon(e)) => return Err(e),
+        Err(e) => panic!("{e:?}"),
+    };
+    outcome(events, &op).await
+}
+
+/// Ce qu'une annulation doit remettre : références, HEAD, stashes, index et disque des fichiers suivis.
+fn state(repo: &Path) -> String {
+    [
+        out(repo, &["for-each-ref", "--format=%(refname) %(objectname)"]),
+        out(repo, &["symbolic-ref", "-q", "HEAD"]),
+        out(repo, &["rev-parse", "HEAD"]),
+        out(repo, &["stash", "list", "--format=%H"]),
+        out(repo, &["status", "--porcelain=v1", "-uall"]),
+        out(repo, &["diff", "HEAD"]),
+        out(repo, &["diff", "--cached"]),
+    ]
+    .join("\n--\n")
+}
+
+/// Cas de `ref_ops_then_undo` : nom, préparation au terminal, opération, effet attendu.
+type RefCase<'a> = (
+    &'a str,
+    Box<dyn Fn() + 'a>,
+    v1::GitRefOp,
+    Box<dyn Fn() -> bool + 'a>,
+);
+
+/// Chaque opération de références journalisée, puis `GitUndo` : l'état d'avant revient.
+#[tokio::test]
+async fn ref_ops_then_undo() {
+    use v1::GitRefKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "f", "un\n");
+    common::git(&repo, &["branch", "autre"]);
+    committed(&repo, "f", "deux\n");
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let req = |kind: K, name: &str| v1::GitRefOp {
+        name: name.into(),
+        ..ref_req(&a.ws, kind)
+    };
+    // Chaque cas : préparation au terminal, opération, effet attendu, puis annulation.
+    let cases: Vec<RefCase> = vec![
+        (
+            "extraction",
+            Box::new(|| {}),
+            req(K::Checkout, "autre"),
+            Box::new(|| read(&repo, "f") == "un\n"),
+        ),
+        (
+            "branche créée",
+            Box::new(|| {}),
+            req(K::BranchCreate, "nouvelle"),
+            Box::new(|| !out(&repo, &["rev-parse", "-q", "--verify", "nouvelle"]).is_empty()),
+        ),
+        (
+            "branche renommée",
+            Box::new(|| common::git(&repo, &["branch", "b1"])),
+            v1::GitRefOp {
+                new_name: "b2".into(),
+                ..req(K::BranchRename, "b1")
+            },
+            Box::new(|| !out(&repo, &["rev-parse", "-q", "--verify", "b2"]).is_empty()),
+        ),
+        (
+            "branche supprimée",
+            Box::new(|| {}),
+            req(K::BranchDelete, "b1"),
+            Box::new(|| out(&repo, &["rev-parse", "-q", "--verify", "b1"]).is_empty()),
+        ),
+        (
+            "tag annoté créé",
+            Box::new(|| {}),
+            v1::GitRefOp {
+                message: "version 1".into(),
+                ..req(K::TagCreate, "v1")
+            },
+            Box::new(|| out(&repo, &["cat-file", "-t", "v1"]) == "tag"),
+        ),
+        (
+            "tag supprimé",
+            Box::new(|| common::git(&repo, &["tag", "v2"])),
+            req(K::TagDelete, "v2"),
+            Box::new(|| out(&repo, &["tag"]).is_empty()),
+        ),
+        (
+            "remisage",
+            Box::new(|| std::fs::write(repo.join("f"), "sale\n").unwrap()),
+            req(K::StashPush, ""),
+            Box::new(|| read(&repo, "f") == "deux\n"),
+        ),
+        (
+            "stash appliqué",
+            Box::new(|| {
+                common::git(&repo, &["checkout", "-q", "--", "f"]);
+                std::fs::write(repo.join("f"), "remisé\n").unwrap();
+                std::fs::write(repo.join("neuf"), "non suivi\n").unwrap();
+                common::git(&repo, &["stash", "push", "-q", "-u"]);
+            }),
+            req(K::StashApply, ""),
+            Box::new(|| read(&repo, "f") == "remisé\n" && repo.join("neuf").exists()),
+        ),
+        (
+            "stash restauré",
+            Box::new(|| {}),
+            req(K::StashPop, ""),
+            Box::new(|| {
+                read(&repo, "f") == "remisé\n" && out(&repo, &["stash", "list"]).is_empty()
+            }),
+        ),
+        (
+            "stash supprimé",
+            Box::new(|| {}),
+            req(K::StashDrop, ""),
+            Box::new(|| out(&repo, &["stash", "list"]).is_empty()),
+        ),
+        (
+            "réinitialisation dure, fichier sale",
+            Box::new(|| std::fs::write(repo.join("f"), "sale\n").unwrap()),
+            v1::GitRefOp {
+                target: "HEAD~1".into(),
+                ..req(K::ResetHard, "")
+            },
+            Box::new(|| read(&repo, "f") == "un\n"),
+        ),
+        (
+            "réinitialisation dure, non suivi écrasé",
+            Box::new(|| {
+                common::git(&repo, &["checkout", "-q", "-b", "avec"]);
+                committed(&repo, "vieux", "suivi\n");
+                common::git(&repo, &["checkout", "-q", "main"]);
+                std::fs::write(repo.join("vieux"), "à moi\n").unwrap();
+            }),
+            v1::GitRefOp {
+                target: "avec".into(),
+                ..req(K::ResetHard, "")
+            },
+            Box::new(|| read(&repo, "vieux") == "suivi\n"),
+        ),
+    ];
+    for (name, prepare, op, done) in cases {
+        prepare();
+        let before = state(&repo);
+        ref_op(&conn, &mut events, op)
+            .await
+            .unwrap_or_else(|e| panic!("{name} : {e:?}"));
+        assert!(done(), "{name} : effet absent\n{}", state(&repo));
+        conn.git_undo(undo_req(&a.ws))
+            .await
+            .unwrap_or_else(|e| panic!("{name} : annulation : {e:?}"));
+        assert_eq!(state(&repo), before, "{name} : état d'avant pas revenu");
+        assert!(repo.join("f").exists(), "{name}");
+    }
+    assert_eq!(
+        read(&repo, "vieux"),
+        "à moi\n",
+        "non suivi écrasé pas remis"
+    );
+    // Rien à remiser : aucune ligne au journal (la dernière reste l'annulation précédente).
+    common::git(&repo, &["reset", "-q", "--hard"]);
+    let label = last_label(&conn, &a.ws).await;
+    ref_op(&conn, &mut events, req(K::StashPush, ""))
+        .await
+        .unwrap();
+    assert_eq!(last_label(&conn, &a.ws).await, label);
+}
+
+/// Libellé de la dernière ligne du journal de `ws` (plan d'annulation, rien d'exécuté).
+async fn last_label(conn: &Connection, ws: &str) -> String {
+    let dry = v1::GitUndo {
+        workspace_id: ws.into(),
+        dry_run: true,
+    };
+    conn.git_undo(dry).await.unwrap().label
+}
+
+/// Emplacement du projet `project` approuvé, d'après l'instantané.
+async fn trusted(conn: &Connection, project: &str) -> bool {
+    let s = snapshot(conn).await;
+    let p = s.projects.iter().find(|p| p.id == project).unwrap();
+    p.checkouts[0].git_trust.as_ref().unwrap().approved
+}
+
+/// Base `B` (`f`, `g`, `h`, `bin` binaire), `leur` (`T`) et `main` (`O`) en un commit chacun, conflits de
+/// chaque sorte entre eux ; `inverse` : un commit qui remet l'arbre de `B` sur `T` (le revert d'`inverse`
+/// rejoue `T` sur `O`).
+fn every_conflict(repo: &Path) {
+    let bin = |tail: &[u8]| [b"\0\x01binaire\0".as_slice(), tail].concat();
+    std::fs::write(repo.join("f"), "base\n").unwrap();
+    std::fs::write(repo.join("g"), "g\n").unwrap();
+    std::fs::write(repo.join("h"), "h\n").unwrap();
+    std::fs::write(repo.join("bin"), bin(b"base")).unwrap();
+    common::git(repo, &["add", "."]);
+    common::git(repo, &["commit", "-q", "-m", "base"]);
+    common::git(repo, &["checkout", "-q", "-b", "leur"]);
+    std::fs::write(repo.join("f"), "entrant\n").unwrap();
+    std::fs::write(repo.join("g"), "g leur\n").unwrap();
+    std::fs::remove_file(repo.join("h")).unwrap();
+    std::fs::write(repo.join("n"), "leur\n").unwrap();
+    std::fs::write(repo.join("bin"), bin(b"leur")).unwrap();
+    common::git(repo, &["add", "-A"]);
+    common::git(repo, &["commit", "-q", "-m", "leur"]);
+    let tree = out(repo, &["rev-parse", "main^{tree}"]);
+    let inverse = out(repo, &["commit-tree", &tree, "-p", "HEAD", "-m", "inverse"]);
+    common::git(repo, &["branch", "inverse", &inverse]);
+    common::git(repo, &["checkout", "-q", "main"]);
+    std::fs::write(repo.join("f"), "actuel\n").unwrap();
+    std::fs::remove_file(repo.join("g")).unwrap();
+    std::fs::write(repo.join("h"), "h nôtre\n").unwrap();
+    std::fs::write(repo.join("n"), "nôtre\n").unwrap();
+    std::fs::write(repo.join("bin"), bin(b"notre")).unwrap();
+    common::git(repo, &["add", "-A"]);
+    common::git(repo, &["commit", "-q", "-m", "nôtre"]);
+}
+
+/// Fusion, rebase, cherry-pick, revert en conflit : opération finie en succès, statut avec l'opération et
+/// ses conflits (UU, UD, DU, AA, binaire), marqueurs à trois versions ; abandonner rend l'état d'avant.
+#[tokio::test]
+async fn conflicts_of_each_kind() {
+    use v1::GitRefKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    every_conflict(&repo);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let before = state(&repo);
+    for (kind, target, operation) in [
+        (K::Merge, "leur", "merge"),
+        (K::Rebase, "leur", "rebase"),
+        (K::CherryPick, "leur", "cherry_pick"),
+        (K::Revert, "inverse", "revert"),
+    ] {
+        let req = v1::GitRefOp {
+            target: target.into(),
+            ..ref_req(&a.ws, kind)
+        };
+        ref_op(&conn, &mut events, req)
+            .await
+            .unwrap_or_else(|e| panic!("{kind:?} : {e:?}"));
+        let s = conn.git_status_get(&a.ws).await.unwrap();
+        let op = s.operation.as_ref().map(|o| o.kind.as_str());
+        assert_eq!(op, Some(operation), "{kind:?}");
+        let mut codes: Vec<&str> = s
+            .entries
+            .iter()
+            .map(|e| e.conflict.as_str())
+            .filter(|c| !c.is_empty())
+            .collect();
+        codes.sort_unstable();
+        assert_eq!(codes, ["AA", "DU", "UD", "UU", "UU"], "{kind:?} : {s:?}");
+        let bin = s.entries.iter().find(|e| e.path == "bin").unwrap();
+        assert_eq!(bin.conflict, "UU", "{kind:?}");
+        assert!(read(&repo, "f").contains("|||||||"), "{kind:?} : diff3");
+        ref_op(&conn, &mut events, ref_req(&a.ws, K::Abort))
+            .await
+            .unwrap_or_else(|e| panic!("{kind:?} abandon : {e:?}"));
+        assert_eq!(state(&repo), before, "{kind:?} : abandon");
+    }
+}
+
+/// Rebase en conflit, résolu : `CONTINUE` le finit sans lancer l'éditeur du dépôt (approuvé).
+#[tokio::test]
+async fn continue_without_editor() {
+    use v1::GitRefKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "f", "base\n");
+    common::git(&repo, &["checkout", "-q", "-b", "leur"]);
+    committed(&repo, "f", "entrant\n");
+    common::git(&repo, &["checkout", "-q", "main"]);
+    committed(&repo, "f", "actuel\n");
+    let witness = root.join("éditeur lancé");
+    let editor = root.join("bin").join("editeur");
+    script(&editor, &witness, "exit 0");
+    common::git(&repo, &["config", "core.editor", editor.to_str().unwrap()]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let rebase = v1::GitRefOp {
+        target: "leur".into(),
+        ..ref_req(&a.ws, K::Rebase)
+    };
+    ref_op(&conn, &mut events, rebase).await.unwrap();
+    std::fs::write(repo.join("f"), "résolu\n").unwrap();
+    conn.git_stage(stage_req(&a.ws, &["f"])).await.unwrap();
+    ref_op(&conn, &mut events, ref_req(&a.ws, K::Continue))
+        .await
+        .unwrap();
+    let s = conn.git_status_get(&a.ws).await.unwrap();
+    assert!(s.operation.is_none(), "{s:?}");
+    assert_eq!(
+        out(&repo, &["rev-parse", "HEAD~1"]),
+        out(&repo, &["rev-parse", "leur"])
+    );
+    assert_eq!(read(&repo, "f"), "résolu\n");
+    assert!(!witness.exists(), "éditeur lancé");
+}
+
+/// Tirer qui s'arrête en conflit de rebase : `GitUndo` refusé (`conflicts`, « abort »), `ABORT` rend
+/// l'état d'avant le tirer.
+#[tokio::test]
+async fn undo_refused_during_rebase() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "f", "base\n");
+    let bare = bare_origin(&root, &repo);
+    common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let second = other_clone(&root, &bare, "second");
+    committed(&second, "f", "amont\n");
+    common::git(&second, &["push", "-q"]);
+    common::git(&repo, &["config", "pull.rebase", "true"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    // Commit local journalisé : le dernier geste que `GitUndo` voudrait annuler.
+    std::fs::write(repo.join("f"), "ici\n").unwrap();
+    conn.git_stage(stage_req(&a.ws, &["f"])).await.unwrap();
+    commit(&conn, &mut events, commit_req(&a.ws, "ici", false))
+        .await
+        .unwrap();
+    let before = state(&repo);
+    let _ = remote(
+        &conn,
+        &mut events,
+        remote_req(&a.ws, v1::GitRemoteKind::Pull),
+    )
+    .await;
+    let s = conn.git_status_get(&a.ws).await.unwrap();
+    assert_eq!(s.operation.map(|o| o.kind).as_deref(), Some("rebase"));
+    match conn.git_undo(undo_req(&a.ws)).await {
+        Err(ClientError::Daemon(e)) => {
+            assert_eq!(e.code, "conflicts");
+            assert!(e.message.contains("abort"), "{}", e.message);
+        }
+        other => panic!("conflicts attendu : {other:?}"),
+    }
+    ref_op(&conn, &mut events, ref_req(&a.ws, v1::GitRefKind::Abort))
+        .await
+        .unwrap();
+    let after = state(&repo);
+    // `refs/remotes/origin/main` a avancé (le tirer a récupéré) : seul écart admis.
+    let strip = |s: &str| {
+        s.lines()
+            .filter(|l| !l.starts_with("refs/remotes/"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(strip(&after), strip(&before));
+}
+
+/// HEAD détachée : « Créer une branche ici » (`BRANCH_CREATE` + `checkout`) met HEAD sur la branche ;
+/// l'annuler la retire et rend la HEAD détachée.
+#[tokio::test]
+async fn branch_here_from_detached() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "f", "un\n");
+    common::git(&repo, &["switch", "-q", "--detach"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let before = state(&repo);
+    let req = v1::GitRefOp {
+        name: "fix".into(),
+        checkout: true,
+        ..ref_req(&a.ws, v1::GitRefKind::BranchCreate)
+    };
+    ref_op(&conn, &mut events, req).await.unwrap();
+    assert_eq!(out(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/fix");
+    conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert_eq!(state(&repo), before);
+}
+
+/// Noms qui ressemblent à des options : refusés avant tout git (`invalid_argument`).
+#[tokio::test]
+async fn option_shaped_ref_names_refused() {
+    use v1::GitRefKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let before = state(&repo);
+    for req in [
+        v1::GitRefOp {
+            name: "-f".into(),
+            ..ref_req(&a.ws, K::BranchCreate)
+        },
+        v1::GitRefOp {
+            target: "--hard".into(),
+            ..ref_req(&a.ws, K::ResetMixed)
+        },
+        v1::GitRefOp {
+            name: "stash@{0}; x".into(),
+            ..ref_req(&a.ws, K::StashDrop)
+        },
+    ] {
+        let e = ref_op(&conn, &mut events, req.clone()).await.unwrap_err();
+        assert_eq!(e.code, "invalid_argument", "{req:?}");
+    }
+    assert_eq!(state(&repo), before);
+}
+
+/// Modèle du tirer (m6) : une extraction apporte un crochet suivi (`core.hooksPath=.githooks`) changé :
+/// jamais lancé, crochets coupés même approuvé, et l'emplacement redevient à approuver ; l'annulation ne
+/// le lance pas non plus. Une inclusion de configuration dans l'arbre refuse extraction et annulation (`include_in_tree`).
+#[tokio::test]
+async fn ref_ops_follow_the_pull_model() {
+    use v1::GitRefKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let witness = root.join("crochet lancé");
+    script(&repo.join(".githooks/post-checkout"), &witness, "");
+    common::git(&repo, &["add", ".githooks"]);
+    common::git(&repo, &["commit", "-q", "-m", "crochets"]);
+    common::git(&repo, &["checkout", "-q", "-b", "autre"]);
+    script(
+        &repo.join(".githooks/post-checkout"),
+        &witness,
+        "echo changé",
+    );
+    common::git(&repo, &["commit", "-q", "-am", "crochet changé"]);
+    common::git(&repo, &["checkout", "-q", "main"]);
+    common::git(&repo, &["config", "core.hooksPath", ".githooks"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let checkout = v1::GitRefOp {
+        name: "autre".into(),
+        ..ref_req(&a.ws, K::Checkout)
+    };
+    ref_op(&conn, &mut events, checkout).await.unwrap();
+    assert_eq!(out(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/autre");
+    assert!(!witness.exists(), "crochet lancé par l'extraction");
+    assert!(
+        !trusted(&conn, &a.project).await,
+        "crochet changé, emplacement approuvé"
+    );
+    approve(&conn, &a).await;
+    conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert_eq!(out(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    assert!(!witness.exists(), "crochet lancé par l'annulation");
+    // Inclusion suivie dans l'arbre : extraction et annulation refusées, rien ne bouge.
+    committed(&repo, "partage.cfg", "[core]\n\tabbrev = 12\n");
+    common::git(&repo, &["config", "include.path", "../partage.cfg"]);
+    let _ = conn.git_status_get(&a.ws).await;
+    approve(&conn, &a).await;
+    let checkout = v1::GitRefOp {
+        name: "autre".into(),
+        ..ref_req(&a.ws, K::Checkout)
+    };
+    let e = ref_op(&conn, &mut events, checkout).await.unwrap_err();
+    assert_eq!(e.code, "include_in_tree", "{}", e.message);
+    let tag = v1::GitRefOp {
+        name: "v1".into(),
+        ..ref_req(&a.ws, K::TagCreate)
+    };
+    ref_op(&conn, &mut events, tag).await.unwrap_err();
+    assert_eq!(out(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    let e = conn.git_undo(undo_req(&a.ws)).await.unwrap_err();
+    assert!(
+        matches!(&e, ClientError::Daemon(e) if e.code == "include_in_tree"),
+        "{e:?}"
+    );
+}
+
+/// `stash pop` en conflit : succès (le statut montre les conflits), le stash reste, la ligne du journal est
+/// une application ; l'annuler rend le fichier et l'index d'avant, le stash toujours là.
+#[tokio::test]
+async fn conflicted_stash_pop_is_an_apply() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "f", "base\n");
+    std::fs::write(repo.join("f"), "remisé\n").unwrap();
+    common::git(&repo, &["stash", "push", "-q"]);
+    committed(&repo, "f", "autre\n");
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let before = state(&repo);
+    ref_op(&conn, &mut events, ref_req(&a.ws, v1::GitRefKind::StashPop))
+        .await
+        .unwrap();
+    let s = conn.git_status_get(&a.ws).await.unwrap();
+    assert!(s.entries.iter().any(|e| e.conflict == "UU"), "{s:?}");
+    assert_eq!(out(&repo, &["stash", "list"]).lines().count(), 1);
+    assert_eq!(last_label(&conn, &a.ws).await, "Application du stash");
+    conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert_eq!(state(&repo), before);
+}

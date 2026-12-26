@@ -274,12 +274,7 @@ pub(crate) async fn includes_in_tree(
     if c.include_targets.is_empty() {
         return Ok(());
     }
-    let refused = |why: String| {
-        err(
-            "pull_include_in_tree",
-            format!("{why}: pull it from a terminal"),
-        )
-    };
+    let refused = |why: String| err("pull_include_in_tree", format!("{why}: use a terminal"));
     let id = |p: &Path| identity(p).map_err(|e| refused(format!("{}: {e}", p.display())));
     let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
     let git_dir = id(Path::new(&read(path, &common, n).await?))?;
@@ -420,8 +415,8 @@ async fn fetch(op: &OpHandle, g: &Gesture, wanted: &str) -> Result<(), v1::Error
 /// - toujours `--no-autostash`, `rebase.autoStash` et `merge.autoStash` à `false` (`req.autostash` ignoré) :
 ///   le `git stash apply` lancé après la mise à jour de l'arbre relirait la configuration apportée ; un arbre
 ///   sale qui bloque rend `dirty_worktree` ;
-/// - `rebase.backend=merge` (le moteur `apply` relirait la configuration dans son `git am`) ;
-/// - crochets coupés (`hooks_off`), `gc.auto=0`, `maintenance.auto=false`, `core.fsmonitor=false` ;
+/// - `rebase.backend=merge` (le moteur `apply` relirait la configuration dans son `git am`), crochets
+///   coupés, ni `gc`, ni maintenance, ni `fsmonitor` (`tree_moving`) ;
 /// - quelle que soit l'issue, l'emplacement relevé à nouveau **avant** de rendre le verrou : une empreinte
 ///   changée le rend à approuver (`Checkout.git_trust`), et aucune relecture de fond ne lit la nouvelle
 ///   configuration sous l'ancien relevé.
@@ -440,7 +435,7 @@ async fn pull(
     // bloquerait toute annulation des autres worktrees. Les verrous de référence de git gardent chaque
     // écriture atomique, et annuler compare au sha attendu.
     let (g, lock) = super::lock_gesture(ctx, ws_id, first, Some(op)).await?;
-    let mut n = g.writes();
+    let n = tree_moving(&g);
     let main = super::undo::checkout_of(ctx, &g.checkout_id)
         .ok()
         .map(|(m, _)| m);
@@ -471,23 +466,7 @@ async fn pull(
     if t.merge_here().is_none() {
         cmd.operands.push(full.clone().into());
     }
-    n.config.extend(super::config::hooks_off(&g.classified));
     n.apply(&mut cmd);
-    let set = [
-        // Décision 8 : conflits à trois versions.
-        ("merge.conflictStyle", "diff3"),
-        ("rebase.autoStash", "false"),
-        ("merge.autoStash", "false"),
-        // Le moteur `apply` lance un `git am` enfant, qui relit la configuration après l'arbre changé.
-        ("rebase.backend", "merge"),
-        // Une fusion recréée lance `git merge`, qui la relit aussi.
-        ("rebase.rebaseMerges", "false"),
-        ("gc.auto", "0"),
-        ("maintenance.auto", "false"),
-        ("core.fsmonitor", "false"),
-    ];
-    cmd.config
-        .extend(set.map(|(k, v)| (k.to_owned(), v.to_owned())));
     // Verrou gardé ici, pas rendu à la fin de git : la tâche n'est jamais lâchée avant (`net` attend git
     // même annulé).
     let pulled = net(op, cmd, None, "Tirage").await;
@@ -503,10 +482,37 @@ async fn pull(
     Ok(g)
 }
 
+/// Neutralisation d'un git qui met HEAD ou l'arbre sur un contenu qui peut venir d'un distant (tirer,
+/// opérations de références, annuler), approuvé ou non : celle du geste (`Gesture::writes`), puis crochets
+/// coupés (`hooks_off`), aucun remisage automatique, moteur `merge` du rebase sans fusion recréée ni autre
+/// branche déplacée, ni `gc`, ni maintenance, ni `fsmonitor`.
+pub(crate) fn tree_moving(g: &Gesture) -> Neutral {
+    let mut n = g.writes();
+    n.config.extend(super::config::hooks_off(&g.classified));
+    let set = [
+        // Décision 8 : conflits à trois versions.
+        ("merge.conflictStyle", "diff3"),
+        ("rebase.autoStash", "false"),
+        ("merge.autoStash", "false"),
+        // Le moteur `apply` lance un `git am` enfant, qui relit la configuration après l'arbre changé.
+        ("rebase.backend", "merge"),
+        // Une fusion recréée lance `git merge`, qui la relit aussi.
+        ("rebase.rebaseMerges", "false"),
+        // Jamais une branche hors du journal déplacée par un rebase.
+        ("rebase.updateRefs", "false"),
+        ("gc.auto", "0"),
+        ("maintenance.auto", "false"),
+        ("core.fsmonitor", "false"),
+    ];
+    n.config
+        .extend(set.map(|(k, v)| (k.to_owned(), v.to_owned())));
+    n
+}
+
 /// Relève de nouveau l'espace de `g` et son checkout principal (le relevé du principal est retenu et
 /// l'instantané republié s'il change). Un worktree lié resté à approuver est montré aussitôt
 /// (`Scm::pulled`), pas au geste suivant.
-async fn reclassify(ctx: &OpCtx, g: &Gesture) {
+pub(crate) async fn reclassify(ctx: &OpCtx, g: &Gesture) {
     let main = super::undo::checkout_of(ctx, &g.checkout_id)
         .ok()
         .map(|(m, _)| m);
@@ -598,7 +604,7 @@ async fn net(
 }
 
 /// Sortie d'une lecture, coupée.
-async fn read(ws: &Path, args: &[&str], n: &Neutral) -> Result<String, v1::Error> {
+pub(super) async fn read(ws: &Path, args: &[&str], n: &Neutral) -> Result<String, v1::Error> {
     let mut cmd = GitCmd::new(ws, Queue::Interactive, Kind::Read(GIT_TIMEOUT), args);
     n.apply(&mut cmd);
     let out = cmd.run(None, |_| {}).await?;

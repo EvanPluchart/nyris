@@ -190,6 +190,8 @@ impl Home {
         for var in test_git::IDENTITY_VARS {
             cmd.env_remove(var);
         }
+        // L'éditeur de git est choisi par le démon (`GitRefOp` continuer), jamais hérité du test.
+        cmd.env_remove("GIT_EDITOR");
         let child = cmd
             .envs(test_git::isolated_env(self.dir.path()))
             .env("NYRIS_HOME", &self.paths.data_dir)
