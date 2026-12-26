@@ -38,6 +38,8 @@ use paint::{LANE_W, MAX_LANES, Painter, ROW_H, is_here, row_shapes};
 
 /// Le graphe ouvert est rouvert (bail du démon renouvelé) à ce rythme tant que la vue vit.
 const LEASE_RENEW: Duration = Duration::from_secs(60);
+/// Pause sans déplacement avant d'écrire la ligne choisie dans la feuille.
+const SELECT_WRITE: Duration = Duration::from_millis(300);
 /// Lignes de squelette montrées avant les premières infos.
 const SKELETON_ROWS: usize = 12;
 /// Colonnes à 100 % : marge, écart, auteur, date, sha, étiquettes au plus.
@@ -239,6 +241,11 @@ pub(crate) struct GraphView {
     /// Lignes bâties par la liste (tests : seules les visibles le sont).
     #[cfg(test)]
     pub(crate) built: usize,
+    /// Écritures de `selected` faites dans la feuille (tests).
+    #[cfg(test)]
+    pub(crate) writes: usize,
+    /// Écriture de `selected` en attente (`write_selected`).
+    write: Task<()>,
     _lease: Task<()>,
     _subs: Vec<Subscription>,
 }
@@ -290,6 +297,9 @@ impl GraphView {
             graph_w: None,
             #[cfg(test)]
             built: 0,
+            #[cfg(test)]
+            writes: 0,
+            write: Task::ready(()),
             _lease: lease,
             _subs: subs,
         };
@@ -353,7 +363,13 @@ impl GraphView {
             {
                 self.open(cx)
             }
-            LinkEvent::Connected { .. } if self.state != State::Ready => self.open(cx),
+            LinkEvent::Connected { .. } => {
+                self.cache.unblock(None);
+                if self.state != State::Ready {
+                    self.open(cx);
+                }
+                cx.notify();
+            }
             _ => {}
         }
     }
@@ -401,7 +417,21 @@ impl GraphView {
                 self.cache.settle(from);
                 return self.open(cx);
             }
-            Err(_) => return self.cache.settle(from),
+            // Autre échec : la page le dit, redemandée après un délai (ou un geste), jamais à
+            // chaque image.
+            Err(_) => {
+                let delay = self.cache.fail(from);
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(delay).await;
+                    this.update(cx, |v, cx| {
+                        v.cache.unblock(Some(from));
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+                return cx.notify();
+            }
         };
         let Some(info) = self.info.as_mut().filter(|i| i.graph_id == page.graph_id) else {
             return self.cache.settle(from);
@@ -431,8 +461,21 @@ impl GraphView {
         }
     }
 
-    /// `selected` (sha en hexadécimal) écrit dans la feuille.
+    /// `selected` écrit dans la feuille après `SELECT_WRITE` sans autre choix : une touche
+    /// maintenue n'écrit qu'une fois.
     fn write_selected(&mut self, cx: &mut Context<Self>) {
+        self.write = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SELECT_WRITE).await;
+            this.update(cx, |v, cx| v.flush_selected(cx)).ok();
+        });
+    }
+
+    /// `selected` (sha en hexadécimal) écrit dans la feuille.
+    fn flush_selected(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.writes += 1;
+        }
         let (leaf, sha) = (self.leaf.clone(), self.selected.as_deref().map(hex));
         self.doc.update(cx, |sd, cx| {
             sd.update(cx, |d| {
@@ -537,6 +580,32 @@ impl GraphView {
             .w(width)
             .h_full()
             .relative();
+        let note = |selector: &'static str, text: &'static str| {
+            div()
+                .debug_selector(move || format!("{selector}-{ix}"))
+                .text_color(theme.muted_foreground)
+                .child(text)
+        };
+        if self.cache.get(ix as u32).is_none() && self.cache.is_cut(ix as u32) {
+            return row
+                .child(column)
+                .child(note("graph-cut", "Tronqué : page de plus de 4 Mio"))
+                .into_any_element();
+        }
+        if self.cache.get(ix as u32).is_none() && self.cache.failed(ix as u32) {
+            // Un clic redemande la page sans attendre.
+            return row
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.cache.unblock(Some(ix as u32));
+                    cx.notify();
+                }))
+                .child(column)
+                .child(note(
+                    "graph-failed",
+                    "Lecture impossible, nouvel essai bientôt",
+                ))
+                .into_any_element();
+        }
         let Some(r) = self.cache.get(ix as u32) else {
             // Squelette : colonne vide, barre sur le sujet.
             return row

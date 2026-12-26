@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::time::Duration;
 
 use nyris_protocol::graph::{Segment, decode_segments};
 use nyris_protocol::v1;
@@ -13,6 +14,9 @@ use crate::terminal::hyperlink::display;
 pub(crate) const PAGE: u32 = 300;
 /// Lignes gardées au plus : au-delà, les pages les plus loin de ce qui est visible sont évincées.
 pub(crate) const KEEP: usize = 5_000;
+/// Délai avant de redemander une page en échec : doublé à chaque échec, borné.
+pub(crate) const RETRY_MIN: Duration = Duration::from_secs(2);
+const RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// Une ligne décodée ; sujet et auteur (venus du dépôt) déjà échappés pour l'affichage.
 #[derive(Clone, Debug, Default)]
@@ -49,6 +53,10 @@ pub(crate) struct RowCache {
     generation: u64,
     rows: HashMap<u32, Row>,
     in_flight: HashSet<u32>,
+    /// Pages en échec : dernier délai, et bloquée (pas redemandée) tant qu'il court.
+    failed: HashMap<u32, (Duration, bool)>,
+    /// Pages coupées par le démon (4 Mio) : fin des lignes servies. Le reste n'est jamais lu.
+    cut: HashMap<u32, u32>,
 }
 
 impl RowCache {
@@ -62,10 +70,49 @@ impl RowCache {
         if page.generation > self.generation {
             self.renew(page.generation);
         }
+        let start = page.from / PAGE * PAGE;
+        self.failed.remove(&start);
+        // Moins de lignes que demandées alors que d'autres étaient prêtes : page coupée.
+        let want = PAGE.min(page.ready.saturating_sub(page.from)) as usize;
+        if page.rows.len() < want {
+            self.cut.insert(start, page.from + page.rows.len() as u32);
+        }
         for (i, row) in (page.from..).zip(page.rows) {
             self.rows.insert(i, row.into());
         }
         true
+    }
+
+    /// Page de `from` en échec : bloquée ; rend le délai avant de la redemander (2 s, doublé, 30 s
+    /// au plus).
+    pub(crate) fn fail(&mut self, from: u32) -> Duration {
+        let start = from / PAGE * PAGE;
+        self.in_flight.remove(&start);
+        let entry = self.failed.entry(start).or_insert((Duration::ZERO, true));
+        entry.0 = (entry.0 * 2).clamp(RETRY_MIN, RETRY_MAX);
+        entry.1 = true;
+        entry.0
+    }
+
+    /// Délai écoulé ou geste : la page de `from` (toutes si `None`) redemandable.
+    pub(crate) fn unblock(&mut self, from: Option<u32>) {
+        for (start, entry) in &mut self.failed {
+            if from.is_none_or(|f| f / PAGE * PAGE == *start) {
+                entry.1 = false;
+            }
+        }
+    }
+
+    /// La ligne `ix` est dans une page en échec, bloquée.
+    pub(crate) fn failed(&self, ix: u32) -> bool {
+        self.failed.get(&(ix / PAGE * PAGE)).is_some_and(|e| e.1)
+    }
+
+    /// La ligne `ix` est après la coupure de sa page : jamais lue.
+    pub(crate) fn is_cut(&self, ix: u32) -> bool {
+        self.cut
+            .get(&(ix / PAGE * PAGE))
+            .is_some_and(|end| ix >= *end)
     }
 
     /// Demande de la page qui commence à `from` finie sans page (refus, erreur) : redemandable.
@@ -78,6 +125,8 @@ impl RowCache {
         self.generation = generation;
         self.rows.clear();
         self.in_flight.clear();
+        self.failed.clear();
+        self.cut.clear();
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -112,8 +161,10 @@ impl RowCache {
         for page in lo..=hi {
             let start = page * PAGE;
             let end = (start + PAGE).min(ready);
-            let kept = self.rows.contains_key(&start) && self.rows.contains_key(&(end - 1));
-            if !kept && self.in_flight.insert(start) {
+            let kept = self.cut.contains_key(&start)
+                || (self.rows.contains_key(&start) && self.rows.contains_key(&(end - 1)));
+            let blocked = self.failed.get(&start).is_some_and(|e| e.1);
+            if !kept && !blocked && self.in_flight.insert(start) {
                 out.push(start);
             }
         }
@@ -136,6 +187,7 @@ impl RowCache {
             }
             let start = page * PAGE;
             self.rows.retain(|i, _| !(start..start + PAGE).contains(i));
+            self.cut.remove(&start);
         }
     }
 }
@@ -172,6 +224,32 @@ mod tests {
         assert!(c.wanted(0..30, 400).is_empty());
         assert_eq!(c.wanted(0..30, 450), [300], "page 300 incomplète");
         assert!(c.wanted(0..30, 0).is_empty());
+    }
+
+    /// Échec : bloquée, délai doublé jusqu'à 30 s ; débloquée, redemandée ; une page reçue l'oublie.
+    #[test]
+    fn failed_page_backs_off() {
+        let mut c = RowCache::default();
+        assert_eq!(c.wanted(0..30, 300), [0]);
+        let delays: Vec<u64> = (0..6).map(|_| c.fail(0).as_secs()).collect();
+        assert_eq!(delays, [2, 4, 8, 16, 30, 30]);
+        assert!(c.failed(5));
+        assert!(c.wanted(0..30, 300).is_empty(), "bloquée");
+        c.unblock(Some(10));
+        assert_eq!(c.wanted(0..30, 300), [0]);
+        c.insert(page(1, 0, 300));
+        assert_eq!(c.fail(0).as_secs(), 2, "succès oublié");
+    }
+
+    /// Page coupée (moins de lignes que prêtes) : sa fin marquée, la page gardée telle quelle.
+    #[test]
+    fn cut_page_kept() {
+        let mut c = RowCache::default();
+        let mut p = page(1, 0, 120);
+        p.ready = 500;
+        c.insert(p);
+        assert!(!c.is_cut(119) && c.is_cut(120) && c.is_cut(299) && !c.is_cut(300));
+        assert_eq!(c.wanted(0..30, 500), [300], "page coupée redemandée");
     }
 
     #[test]

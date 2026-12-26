@@ -396,6 +396,8 @@ fn arrows_select_and_write_leaf(cx: &mut TestAppContext) {
     vcx.dispatch_action(SelectNext);
     vcx.dispatch_action(SelectNext);
     vcx.run_until_parked();
+    cx.executor().advance_clock(SELECT_WRITE);
+    cx.run_until_parked();
     let sha = hex(&[1u32.to_be_bytes(); 5].concat());
     assert_eq!(
         v.read_with(cx, |v, _| v.selected.clone().map(|s| hex(&s))),
@@ -446,4 +448,79 @@ fn arrows_reach_graph_after_open(cx: &mut TestAppContext) {
     vcx.dispatch_action(SelectNext);
     vcx.run_until_parked();
     assert_eq!(v.read_with(cx, |v, _| v.current()), Some(0));
+}
+
+/// T5 tour 1 (a) : une page en échec (autre que `not_found`) n'est pas redemandée à chaque image ;
+/// ses lignes disent l'échec, puis un nouvel essai part après 2 s.
+#[gpui::test]
+fn page_error_backs_off(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 3)),
+            ("GitGraphRows", refused("git_failed", "boom")),
+            ("GitGraphRows", rows("g1", 0, 3, 3)),
+        ],
+    );
+    let v = view(cx, &g);
+    until(cx, "page demandée", |_| !row_requests(&g.fake).is_empty());
+    for _ in 0..3 {
+        painted(cx, &g);
+    }
+    assert_eq!(row_requests(&g.fake).len(), 1, "redemandée à chaque image");
+    assert!(shown(cx, &g, "graph-failed-0"));
+    cx.executor().advance_clock(Duration::from_secs(2));
+    painted(cx, &g);
+    loaded(cx, &v, 0);
+    assert_eq!(row_requests(&g.fake).len(), 2);
+}
+
+/// T5 tour 1 (b) : les flèches n'écrivent la feuille qu'une fois, après une courte pause.
+#[gpui::test]
+fn selection_writes_debounced(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 5)),
+            ("GitGraphRows", rows("g1", 0, 5, 5)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 4);
+    let mut vcx = painted(cx, &g);
+    let focus = v.read_with(&vcx, |v, _| v.focus.clone());
+    vcx.update(|window, cx| window.focus(&focus, cx));
+    for _ in 0..3 {
+        vcx.dispatch_action(SelectNext);
+    }
+    vcx.run_until_parked();
+    assert_eq!(v.read_with(cx, |v, _| v.writes), 0, "écrit à chaque touche");
+    cx.executor().advance_clock(SELECT_WRITE);
+    cx.run_until_parked();
+    assert_eq!(v.read_with(cx, |v, _| v.writes), 1);
+    let sha = hex(&[2u32.to_be_bytes(); 5].concat());
+    assert_eq!(graph_leaves(cx, &g)[0]["selected"], Value::String(sha));
+}
+
+/// T5 tour 1 (c) : page coupée par le démon (4 Mio) : sa fin dit « tronqué », jamais redemandée.
+#[gpui::test]
+fn cut_page_shows_marker(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 5)),
+            ("GitGraphRows", rows("g1", 0, 2, 5)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 1);
+    for _ in 0..3 {
+        painted(cx, &g);
+    }
+    assert_eq!(row_requests(&g.fake).len(), 1, "page coupée redemandée");
+    assert!(shown(cx, &g, "graph-cut-2"));
+    assert!(!shown(cx, &g, "graph-skeleton-2"));
 }
