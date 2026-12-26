@@ -5,6 +5,9 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+// Clés de transport (`http.*`, `remote.<n>.proxy*`, `url.*`, `remotes.*`) : liste partagée avec la boîte
+// d'approbation de l'app. Locale et non approuvée, aucun git réseau (`Neutral::no_net`).
+use nyris_protocol::git_config::{is_transport, parts};
 use nyris_protocol::v1;
 
 use super::admission::Queue;
@@ -67,17 +70,6 @@ pub(crate) fn parse_config_list(z: &[u8]) -> Option<Vec<ConfigEntry>> {
             })
         })
         .collect()
-}
-
-/// `(section, sous-section, nom)` de `key`, section et nom en minuscules. La sous-section peut contenir des
-/// points (`credential.https://h.com.helper`) : le nom est après le dernier.
-fn parts(key: &str) -> (String, Option<&str>, String) {
-    let (section, rest) = key.split_once('.').unwrap_or((key, ""));
-    let (sub, name) = match rest.rsplit_once('.') {
-        Some((sub, name)) => (Some(sub), name),
-        None => (None, rest),
-    };
-    (section.to_ascii_lowercase(), sub, name.to_ascii_lowercase())
 }
 
 /// Booléen pour git (`core.fsmonitor` vaut alors le démon intégré, sinon une commande). Prudent : un
@@ -489,23 +481,6 @@ async fn nested_includes(
         }
     }
     Ok(targets)
-}
-
-/// Clé de transport : toute `http.*` (et `http.<url>.*`), `remote.<n>.proxy*`, `url.*` et `remotes.*`. Fermée par
-/// défaut : git ajoute des clés `http.*` avec le temps. Locale et non approuvée, un tiers lirait le jeton
-/// d'une aide d'identifiants de confiance : aucun git réseau (`Neutral::no_net`).
-fn is_transport(key: &str) -> bool {
-    let (section, sub, name) = parts(key);
-    match section.as_str() {
-        "http" => true,
-        "remote" => sub.is_some() && name.starts_with("proxy"),
-        "url" => sub.is_some(),
-        // Groupe de distants : `git fetch <groupe>` lance un `git fetch` par membre, sans `--` (un membre
-        // `--upload-pack=…` y devient une option). Une valeur vide ne retire rien (git ajoute chaque valeur) :
-        // jamais surchargé, toujours à approuver.
-        "remotes" => true,
-        _ => false,
-    }
 }
 
 /// `include.path`, `includeIf.<condition>.path`.
