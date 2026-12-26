@@ -62,6 +62,8 @@ gpui::actions!(graph, [GraphRowMenu]);
 pub(crate) const OLD_DAEMON: &str = "Démon trop ancien : graphe indisponible";
 /// Espace sans dépôt.
 pub(crate) const NOT_GIT: &str = "Pas un dépôt git";
+/// Document de l'espace pas encore chargé (ou démon absent) : rien d'ouvert, l'utilisateur le sait.
+pub(crate) const NOT_READY: &str = "Espace en cours d'ouverture : réessayez dans un instant";
 
 /// Un onglet de graphe pour l'espace montré par `shell` (⌘⇧H, palette, menu Affichage).
 pub(crate) fn open_graph(shell: &Shell, _: &mut Window, cx: &mut App) {
@@ -71,8 +73,9 @@ pub(crate) fn open_graph(shell: &Shell, _: &mut Window, cx: &mut App) {
 /// Un onglet de graphe pour `space` dans le document de cet espace, activé ; un graphe de cet espace y
 /// est déjà : il est activé à la place. Espace dossier (ou aucun) : « Pas un dépôt git ».
 pub(crate) fn open_graph_for(space: &str, cx: &mut App) {
+    let not_ready = |cx: &mut App| toast(Notification::info(NOT_READY), NOT_READY, cx);
     let Some(link) = Link::global(cx) else {
-        return;
+        return not_ready(cx);
     };
     let git = {
         let projects = link.read(cx).projects.read(cx);
@@ -85,11 +88,13 @@ pub(crate) fn open_graph_for(space: &str, cx: &mut App) {
         return toast(Notification::info(NOT_GIT), NOT_GIT, cx);
     }
     let name = layout::workspace_layout(space);
+    // Document absent ou pas encore chargé : dit, rien d'ouvert.
     let Some(doc) = (link.read(cx).docs())
         .find(|(n, _)| n.as_ref() == name)
         .map(|(_, d)| d.clone())
+        .filter(|d| d.read(cx).doc.is_some())
     else {
-        return;
+        return not_ready(cx);
     };
     let space = space.to_owned();
     doc.update(cx, |sd, cx| {
@@ -415,9 +420,8 @@ impl GraphView {
                 if self.detail.sha.is_some() {
                     self.read_detail_later(cx);
                 }
-                if self.state != State::Ready || self.reopen_error.is_some() {
-                    self.open(cx);
-                }
+                // Toujours rouvert (idempotent) : un démon relancé ne connaît plus `graph_id`.
+                self.open(cx);
                 cx.notify();
             }
             _ => {}

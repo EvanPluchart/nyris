@@ -2466,3 +2466,104 @@ fn graph_daily_use(cx: &mut TestAppContext) {
         rows.len() == 6 && rows[0].1 == 2
     });
 }
+
+// Vague de corrections de la revue finale.
+
+/// Un auteur choisi : les suggestions viennent du graphe sans filtre d'auteur (sinon seul l'auteur
+/// choisi y figure, et aucun second ne peut s'ajouter).
+#[gpui::test]
+fn second_author_suggested(cx: &mut TestAppContext) {
+    let leaf = leaf_with(r#"{"authors":["Ann"]}"#, None);
+    let g = graph_fake(
+        cx,
+        Some(&leaf),
+        vec![
+            ("GitGraphOpen", info_with(|i| i.flat = true)),
+            ("GitGraphRows", rows("g1", 0, 3, 3)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 0);
+    g.fake.reply("GitGraphOpen", info("g0", 3));
+    g.fake.reply(
+        "GitGraphSearch",
+        response::Result::GraphMatches(v1::GraphMatches {
+            graph_id: "g0".into(),
+            generation: 1,
+            authors: vec!["Ann".into(), "Bob".into()],
+            ..Default::default()
+        }),
+    );
+    let mut vcx = painted(cx, &g);
+    let input = v.read_with(&vcx, |v, _| v.bar.author_input.clone());
+    vcx.update(|window, cx| input.update(cx, |s, cx| s.set_value("o", window, cx)));
+    v.update(cx, |v, cx| v.suggest_authors(cx));
+    until(cx, "Bob proposé", |cx| {
+        v.read_with(cx, |v, _| v.bar.proposals == ["Bob"])
+    });
+    let searched = g.fake.sent(|m| match m {
+        Method::GitGraphSearch(s) => Some(s.graph_id.clone()),
+        _ => None,
+    });
+    assert_eq!(searched, ["g0"]);
+    let opens = graph_opens(&g.fake);
+    assert!(
+        opens.iter().any(|f| f.authors.is_empty()),
+        "graphe sans filtre d'auteur ouvert : {opens:?}"
+    );
+}
+
+/// ⌘⇧H avant que le document de l'espace soit chargé : un toast le dit, aucun onglet.
+#[gpui::test]
+fn open_graph_before_doc_says_so(cx: &mut TestAppContext) {
+    let g = graph_fake(cx, None, vec![]);
+    cx.update(|cx| open_graph_for("api", cx));
+    assert!(toasts().iter().any(|t| t == NOT_READY), "{:?}", toasts());
+    assert!(graph_leaves(cx, &g).is_empty());
+    assert_eq!(opens(&g.fake), 0);
+}
+
+/// Recherche sur un graphe expiré chez le démon : rouvert sans bruit, jamais « Dossier introuvable ».
+#[gpui::test]
+fn expired_search_reopens_quietly(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 3)),
+            ("GitGraphRows", rows("g1", 0, 3, 3)),
+            ("GitGraphSearch", refused("not_found", "graph expired")),
+            ("GitGraphOpen", info("g2", 3)),
+            ("GitGraphRows", rows("g2", 0, 3, 3)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 0);
+    let mut vcx = painted(cx, &g);
+    let input = v.read_with(&vcx, |v, _| v.bar.input.clone());
+    type_in(&mut vcx, &input, "sujet");
+    vcx.simulate_keystrokes("enter");
+    until(cx, "recherche envoyée", |_| !searches(&g.fake).is_empty());
+    until(cx, "rouvert", |_| opens(&g.fake) == 2);
+    assert!(toasts().is_empty(), "{:?}", toasts());
+}
+
+/// Démon relancé : un graphe prêt est rouvert tout de suite (son identifiant est mort), sans attendre
+/// le bail.
+#[gpui::test]
+fn reconnect_reopens_ready_graph(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 3)),
+            ("GitGraphRows", rows("g1", 0, 3, 3)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 0);
+    let before = opens(&g.fake);
+    g.link
+        .update(cx, |_, cx| cx.emit(LinkEvent::Connected { focus: false }));
+    until(cx, "rouvert", |_| opens(&g.fake) > before);
+}

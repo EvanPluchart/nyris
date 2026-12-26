@@ -316,6 +316,8 @@ impl GraphView {
         let m = match got {
             Ok(m) => m,
             Err(ClientError::Daemon(e)) if e.code == "cancelled" => return cx.notify(),
+            // Graphe expiré chez le démon (bail, démon relancé) : rouvert sans bruit, comme une page.
+            Err(ClientError::Daemon(e)) if e.code == "not_found" => return self.open(cx),
             Err(e) => {
                 let text = error_text(&e);
                 toast(
@@ -446,7 +448,7 @@ impl GraphView {
         cx.notify();
     }
 
-    fn suggest_authors(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn suggest_authors(&mut self, cx: &mut Context<Self>) {
         let query = self.bar.author_input.read(cx).value().to_string();
         let (Some(info), Some(conn)) = (&self.info, self.doc.read(cx).conn.clone()) else {
             return;
@@ -455,12 +457,26 @@ impl GraphView {
             self.bar.proposals.clear();
             return cx.notify();
         }
-        let req = v1::GitGraphSearch {
+        let mut req = v1::GitGraphSearch {
             graph_id: info.graph_id.clone(),
             query,
             kind: v1::GraphSearchKind::Authors as i32,
         };
-        let task = crate::sidebar::call(cx, async move { conn.git_graph_search(req).await });
+        // Un auteur choisi : ce graphe-ci n'a que ses commits. Cherché dans le graphe du même filtre sans
+        // auteur (ouverture idempotente, flux partagé ; d'ordinaire encore vivant).
+        let unfiltered = (!self.filter.authors.is_empty()).then(|| v1::GitGraphOpen {
+            workspace_id: self.space.clone(),
+            filter: Some(v1::GraphFilter {
+                authors: Vec::new(),
+                ..self.filter.clone()
+            }),
+        });
+        let task = crate::sidebar::call(cx, async move {
+            if let Some(open) = unfiltered {
+                req.graph_id = conn.git_graph_open(open).await?.graph_id;
+            }
+            conn.git_graph_search(req).await
+        });
         cx.spawn(async move |this, cx| {
             let got = task.await;
             this.update(cx, |v, cx| {
