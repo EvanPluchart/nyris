@@ -50,13 +50,85 @@ fn format_of(path: &str) -> Option<ImageFormat> {
     })
 }
 
-/// Largeur et hauteur lues dans l'en-tête (formats décodables par `image`) ; svg : `None`.
+/// Pixels au plus d'une image décodée (largeur × hauteur) : au-delà, une bombe de décompression.
+const MAX_PIXELS: u64 = 40_000_000;
+/// Côté le plus long d'un svg rastérisé.
+const SVG_MAX_SIDE: f32 = 4096.;
+
+/// Largeur et hauteur lues dans l'en-tête (formats décodables par `image`).
 fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
         .into_dimensions()
         .ok()
+}
+
+/// Options de lecture d'un svg du dépôt : aucun `href` externe n'est jamais suivi (fichier local, ou
+/// chemin UNC sous Windows qui livrerait l'identité NTLM) ; `seen` voit chacun. Les `data:` restent
+/// permis, leurs svg imbriqués n'ont pas de résolution externe (`usvg`).
+fn svg_options<'a>(seen: impl Fn(&str) + Send + Sync + 'a) -> usvg::Options<'a> {
+    let mut opt = usvg::Options::default();
+    opt.image_href_resolver.resolve_string = Box::new(move |href, _| {
+        seen(href);
+        None
+    });
+    opt
+}
+
+/// svg rastérisé par `resvg` en png, côté le plus long borné à `SVG_MAX_SIDE` ; gpui ne voit que ce
+/// png. Rend aussi la taille déclarée.
+fn rasterize_svg(data: &[u8], opt: &usvg::Options) -> Option<(Vec<u8>, (u32, u32))> {
+    let tree = usvg::Tree::from_data(data, opt).ok()?;
+    let size = tree.size();
+    let scale = (SVG_MAX_SIDE / size.width().max(size.height())).min(1.);
+    let (w, h) = (
+        (size.width() * scale).ceil().max(1.) as u32,
+        (size.height() * scale).ceil().max(1.) as u32,
+    );
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
+    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    let dims = (size.width().round() as u32, size.height().round() as u32);
+    Some((pixmap.encode_png().ok()?, dims))
+}
+
+/// Côté montré pour le blob `data` (`size` octets) du fichier `path`. Une image dont l'en-tête est
+/// illisible, ou de plus de `MAX_PIXELS`, n'est jamais décodée ; gif et webp : première image seule,
+/// réencodée en png ; svg : rastérisé ici.
+pub(crate) fn prepare(path: &str, data: Vec<u8>, size: u64) -> Side {
+    let too_large = || Side::Text(format!("Image trop volumineuse ({})", size_text(size)));
+    let Some(format) = format_of(path) else {
+        return Side::Text(size_text(size));
+    };
+    let shown = |format, bytes, dims| Side::Shown {
+        image: Arc::new(gpui::Image::from_bytes(format, bytes)),
+        dims: Some(dims),
+        size,
+    };
+    if format == ImageFormat::Svg {
+        return match rasterize_svg(&data, &svg_options(|_| {})) {
+            Some((png, dims)) => shown(ImageFormat::Png, png, dims),
+            None => Side::Text("Image illisible".into()),
+        };
+    }
+    let Some((w, h)) = dimensions(&data) else {
+        return Side::Text("Image illisible".into());
+    };
+    if u64::from(w) * u64::from(h) > MAX_PIXELS {
+        return too_large();
+    }
+    if matches!(format, ImageFormat::Gif | ImageFormat::Webp) {
+        // `load_from_memory` ne décode que la première image d'une animation.
+        let mut png = Vec::new();
+        let first = image::load_from_memory(&data)
+            .and_then(|i| i.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png));
+        return match first {
+            Ok(()) => shown(ImageFormat::Png, png, (w, h)),
+            Err(_) => Side::Text("Image illisible".into()),
+        };
+    }
+    shown(format, data, (w, h))
 }
 
 /// Légende d'un côté : « 2 × 3 px · 70 o ».
@@ -106,22 +178,18 @@ impl ImageDiff {
             let conn = conn.clone();
             let task = crate::sidebar::call(cx, async move { conn.git_blob_get(req).await });
             cx.spawn(async move |this, cx| {
-                let got = task.await;
+                let side = match task.await {
+                    Ok(b) if b.too_large => {
+                        Side::Text(format!("Image trop volumineuse ({})", size_text(b.size)))
+                    }
+                    Ok(b) => {
+                        let work = async move { prepare(&path, b.data, b.size) };
+                        cx.background_spawn(work).await
+                    }
+                    Err(e) => Side::Text(crate::source_control::error_text(&e)),
+                };
                 this.update(cx, |d, cx| {
-                    d.sides[ix] = match got {
-                        Ok(b) if b.too_large => {
-                            Side::Text(format!("Image trop volumineuse ({})", size_text(b.size)))
-                        }
-                        Ok(b) => match format_of(&path) {
-                            Some(format) => Side::Shown {
-                                dims: dimensions(&b.data),
-                                size: b.size,
-                                image: Arc::new(gpui::Image::from_bytes(format, b.data)),
-                            },
-                            None => Side::Text(size_text(b.size)),
-                        },
-                        Err(e) => Side::Text(crate::source_control::error_text(&e)),
-                    };
+                    d.sides[ix] = side;
                     cx.notify();
                 })
                 .ok();
@@ -205,6 +273,71 @@ mod tests {
             .write_image(&pixels, w, h, image::ExtendedColorType::Rgba8)
             .unwrap();
         out
+    }
+
+    /// svg du dépôt : un `href` vers un fichier local ou un partage UNC n'est jamais résolu (le
+    /// résolveur le voit et refuse) ; le svg est quand même rastérisé.
+    #[test]
+    fn svg_hrefs_never_resolved() {
+        use std::sync::Mutex;
+        for href in ["file:///etc/passwd", r"\\host\share\x.png"] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"><image href="{href}" width="4" height="2"/></svg>"#
+            );
+            let seen = Mutex::new(Vec::new());
+            let opt = svg_options(|h| seen.lock().unwrap().push(h.to_owned()));
+            let (png, dims) = rasterize_svg(svg.as_bytes(), &opt).expect("rastérisé");
+            drop(opt);
+            assert_eq!(seen.into_inner().unwrap(), [href]);
+            assert_eq!(dims, (4, 2));
+            assert_eq!(dimensions(&png), Some((4, 2)));
+        }
+        let side = prepare(
+            "logo.svg",
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"/>"#.to_vec(),
+            60,
+        );
+        assert!(matches!(&side, Side::Shown { image, .. } if image.format == ImageFormat::Png));
+    }
+
+    /// Bombe : un en-tête png de 10 000 × 5 000 (50 Mpx) n'est jamais décodé ; en-tête illisible :
+    /// refusé ; gif : première image réencodée en png.
+    #[test]
+    fn image_budget_refuses_bombs() {
+        let mut header = png(1, 1);
+        // IHDR : largeur puis hauteur, octets 16 à 24, puis son CRC (type et données, 12 à 29).
+        header[16..20].copy_from_slice(&10_000u32.to_be_bytes());
+        header[20..24].copy_from_slice(&5_000u32.to_be_bytes());
+        let crc = header[12..29].iter().fold(!0u32, |mut c, &b| {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if c & 1 == 1 {
+                    (c >> 1) ^ 0xedb8_8320
+                } else {
+                    c >> 1
+                };
+            }
+            c
+        });
+        header[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        assert_eq!(dimensions(&header), Some((10_000, 5_000)));
+        let side = prepare("big.png", header, 70);
+        assert_eq!(caption(&side), "Image trop volumineuse (70 o)");
+        assert_eq!(
+            caption(&prepare("x.png", b"pas une image".to_vec(), 13)),
+            "Image illisible"
+        );
+        let mut gif = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
+            for _ in 0..2 {
+                let frame = image::Frame::new(image::RgbaImage::new(2, 3));
+                enc.encode_frame(frame).unwrap();
+            }
+        }
+        let side = prepare("a.gif", gif, 40);
+        assert!(matches!(&side, Side::Shown { image, .. } if image.format == ImageFormat::Png));
+        assert!(caption(&side).starts_with("2 × 3 px"));
     }
 
     /// png de 2 × 3 modifié : deux `GitBlobGet` (index, puis worktree), « 2 × 3 px » sous chacun.

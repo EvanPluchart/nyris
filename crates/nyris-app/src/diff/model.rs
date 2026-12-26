@@ -5,6 +5,8 @@ use nyris_protocol::v1;
 use nyris_protocol::v1::DiffSourceKind as K;
 use serde_json::{Map, Value, json};
 
+use crate::terminal::hyperlink::display;
+
 /// Ce que montre une vue `diff` et comment.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DiffSpec {
@@ -148,17 +150,17 @@ pub(crate) fn merge_spec(extra: &Map<String, Value>, spec: &DiffSpec) -> Map<Str
 pub(crate) fn title(spec: &DiffSpec) -> String {
     if let Some(path) = &spec.path {
         let name = path.rsplit('/').next().unwrap_or(path);
-        return format!("Δ {name}");
+        return format!("Δ {}", display(name));
     }
     let s = &spec.source;
     let what = match s.kind() {
         K::DiffSourceStaged => "Index".to_owned(),
         K::DiffSourceHead => "Espace".to_owned(),
         K::DiffSourceBranch => "Branche".to_owned(),
-        K::DiffSourceCommit => s.a.chars().take(7).collect(),
+        K::DiffSourceCommit => display(&s.a.chars().take(7).collect::<String>()),
         K::DiffSourceRange => {
             let dots = if s.symmetric { "..." } else { ".." };
-            let short = |r: &str| r.chars().take(7).collect::<String>();
+            let short = |r: &str| display(&r.chars().take(7).collect::<String>());
             format!("{}{dots}{}", short(&s.a), short(&s.b))
         }
         _ => "Modifications".to_owned(),
@@ -253,6 +255,14 @@ mod tests {
             ),
             (K::DiffSourceRange, "a", "b", "Δ a..b (12 fichiers)"),
         ];
+        let hidden = DiffSpec::file("lab", K::DiffSourceUnstaged, "src/a\u{202e}b.rs");
+        assert_eq!(title(&hidden), "Δ a\\u{202e}b.rs");
+        let cases = cases.into_iter().chain([(
+            K::DiffSourceRange,
+            "a\u{202e}",
+            "b",
+            "Δ a\\u{202e}..b (12 fichiers)",
+        )]);
         for (kind, a, b, want) in cases {
             all.source.kind = kind as i32;
             all.source.a = a.into();

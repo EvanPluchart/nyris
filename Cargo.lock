@@ -4906,6 +4906,7 @@ dependencies = [
  "nyris-runtime",
  "nyris-ui",
  "objc2 0.6.5",
+ "resvg",
  "serde",
  "serde_json",
  "tempfile",
@@ -4915,6 +4916,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "url",
+ "usvg",
  "uuid",
 ]
 

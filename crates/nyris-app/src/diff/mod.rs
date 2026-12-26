@@ -62,6 +62,8 @@ pub(crate) struct DiffTab {
     note: Option<String>,
     /// Bloc choisi (marqueur « ± », clic sur une ligne) ; `None` : celui de la première ligne visible.
     current: Option<usize>,
+    /// Caractères cachés du patch montré (Trojan Source), échappés dans le texte rendu.
+    hidden: usize,
     /// Lectures lancées (tests : aucune relecture sans geste).
     pub(crate) reads: usize,
     _load: Task<()>,
@@ -145,6 +147,7 @@ impl DiffTab {
             state: None,
             images: None,
             current: None,
+            hidden: 0,
             reads: 0,
             _load: Task::ready(()),
             _doc: observe,
@@ -197,6 +200,7 @@ impl DiffTab {
         self.current = None;
         self.state = None;
         self.images = None;
+        self.hidden = 0;
         let patch = match got {
             Ok(patch) => patch,
             Err(e) => {
@@ -212,7 +216,9 @@ impl DiffTab {
         self.note = None;
         match &patch.body {
             Some(v1::diff_patch::Body::Text(text)) => {
-                match DiffFile::parse_with(text, DiffParseOptions::new()) {
+                let (text, hidden) = visible(text);
+                self.hidden = hidden;
+                match DiffFile::parse_with(&text, DiffParseOptions::new()) {
                     Ok(files) => self.state = Some(self.build_state(files, cx)),
                     Err(_) => self.note = Some("Diff illisible".into()),
                 }
@@ -467,6 +473,10 @@ impl DiffTab {
             "unknown_method" | "unsupported" => {
                 crate::daemon_link::old_daemon_toast(&error_text(e), cx)
             }
+            // Dépôt à approuver : la boîte d'approbation du panneau ; le geste se refait ensuite.
+            "git_trust_required" => {
+                crate::source_control::trust_dialog::ask(&self.spec.workspace, None, cx)
+            }
             _ => {
                 let text = error_text(e);
                 toast(Notification::error(text.clone()), &text, cx);
@@ -550,6 +560,10 @@ impl DiffTab {
                 .xsmall()
         };
         let mut bar = h_flex()
+            .debug_selector({
+                let s = self.selector("hunk-bar");
+                move || s
+            })
             .h(scaled(BAR_HEIGHT, cx))
             .flex_shrink_0()
             .px_2()
@@ -582,10 +596,17 @@ impl DiffTab {
         Some(bar.into_any_element())
     }
 
-    /// Bandeau de l'encodage supposé, s'il y en a un.
-    pub(crate) fn banner(&self) -> Option<String> {
-        let patch = self.patch.as_ref()?;
-        (patch.encoding == "windows-1252").then(|| "Encodage supposé : windows-1252".into())
+    /// Bandeaux : caractères cachés échappés, encodage supposé.
+    pub(crate) fn banners(&self) -> Vec<String> {
+        let Some(patch) = &self.patch else {
+            return Vec::new();
+        };
+        let encoding =
+            (patch.encoding == "windows-1252").then(|| "Encodage supposé : windows-1252".into());
+        crate::sidebar::trust::hidden_text(self.hidden)
+            .into_iter()
+            .chain(encoding)
+            .collect()
     }
 
     /// Texte du corps quand il n'y a pas de diff à montrer (trop volumineux, binaire).
@@ -702,12 +723,36 @@ impl DiffTab {
                             .debug_selector(move || copy.clone())
                             .label("Copier la commande git diff")
                             .small()
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(command.clone()))
-                            }),
+                            .on_click(move |_, _, cx| copy_command(&command, cx)),
                     )
             }))
     }
+}
+
+/// Commande copiée telle quelle si elle ne porte aucun caractère caché (contrôle, bidi) ; sinon
+/// refusée : le presse-papiers ne reçoit jamais d'octet de contrôle.
+fn copy_command(command: &str, cx: &mut App) {
+    if command.chars().any(crate::terminal::hyperlink::hidden) {
+        let text = "Commande non copiée : le chemin porte des caractères cachés";
+        return toast(Notification::warning(text), text, cx);
+    }
+    cx.write_to_clipboard(ClipboardItem::new_string(command.to_owned()));
+}
+
+/// `text` avec chaque caractère caché (Trojan Source : bidi, contrôle) échappé en `\u{…}`, sauf
+/// tabulation, CR et LF ; et leur nombre. Les lignes restent les mêmes : les blocs du patch valent.
+fn visible(text: &str) -> (String, usize) {
+    let mut hidden = 0;
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if crate::terminal::hyperlink::hidden(c) && !matches!(c, '\t' | '\r' | '\n') {
+            hidden += 1;
+            out.push_str(&crate::terminal::hyperlink::display(&c.to_string()));
+        } else {
+            out.push(c);
+        }
+    }
+    (out, hidden)
 }
 
 const OFFLINE: &str = "Hors ligne : le diff reviendra à la reconnexion";
@@ -750,15 +795,16 @@ impl Render for DiffTab {
                 .centered(text.unwrap_or_else(|| "Aucune modification".into()), cx)
                 .into_any_element(),
         };
-        let banner = self.banner().map(|text| {
+        let (muted, border) = (cx.theme().muted_foreground, cx.theme().border);
+        let banners = self.banners().into_iter().map(|text| {
             h_flex()
                 .h(bar)
                 .flex_shrink_0()
                 .px_2()
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(muted)
                 .border_b_1()
-                .border_color(cx.theme().border)
+                .border_color(border)
                 .child(text)
         });
         let toolbar = match shows_diff || self.images.is_some() {
@@ -771,7 +817,7 @@ impl Render for DiffTab {
             .size_full()
             .bg(cx.theme().background)
             .children(toolbar)
-            .children(banner)
+            .children(banners)
             .children(hunk_bar)
             .child(body)
     }
@@ -992,8 +1038,62 @@ pub(crate) mod tests {
         let t = tab(cx, &d);
         loaded(cx, &t, 1);
         assert_eq!(
-            t.read_with(cx, |t, _| t.banner()).as_deref(),
-            Some("Encodage supposé : windows-1252")
+            t.read_with(cx, |t, _| t.banners()),
+            ["Encodage supposé : windows-1252"]
+        );
+    }
+
+    /// Trojan Source : un bidi dans le patch, bandeau qui le compte ; montré échappé ; le bloc indexé
+    /// garde l'en-tête du patch.
+    #[gpui::test]
+    fn hidden_chars_banner(cx: &mut TestAppContext) {
+        let mut p = text_patch();
+        if let Some(v1::diff_patch::Body::Text(t)) = &mut p.body {
+            *t = t.replace("+c\n", "+c\u{202e}d\n");
+        }
+        let d = diff_fake(cx, LEAF, vec![response::Result::DiffPatch(p)]);
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        assert_eq!(
+            t.read_with(cx, |t, _| t.banners()),
+            ["1 caractère caché, montré en \\u{…}"]
+        );
+        let state = t.read_with(cx, |t, _| t.state.clone().unwrap());
+        let shown: Vec<String> = state.read_with(cx, |s, _| {
+            s.files()[0]
+                .source_lines()
+                .map(|(_, l)| l.to_string())
+                .collect()
+        });
+        assert!(shown.iter().any(|l| l.contains("c\\u{202e}d")), "{shown:?}");
+        assert!(shown.iter().all(|l| !l.contains('\u{202e}')));
+        click(cx, &d, "diff-stage-v-1");
+        until(cx, "indexé", |_| stages(&d.fake).len() == 1);
+        assert_eq!(
+            stages(&d.fake)[0].hunk.as_ref().map(|h| h.new_lines),
+            Some(2)
+        );
+    }
+
+    /// Commande à copier avec un caractère caché : refusée, toast, presse-papiers intact.
+    #[gpui::test]
+    fn copy_refuses_hidden_command(cx: &mut TestAppContext) {
+        let body = v1::diff_patch::Body::TooLarge(v1::DiffTooLarge {
+            bytes: 9 << 20,
+            lines: 1,
+            command: "git diff -- 'a\u{202e}b\u{1b}.rs'".into(),
+        });
+        let d = diff_fake(cx, LEAF, vec![patch(body)]);
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        cx.write_to_clipboard(ClipboardItem::new_string("avant".into()));
+        click(cx, &d, "diff-copy-command-v-1");
+        let copied = cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied.as_deref(), Some("avant"));
+        assert!(
+            toasts().contains(
+                &"Commande non copiée : le chemin porte des caractères cachés".to_owned()
+            )
         );
     }
 
@@ -1079,6 +1179,36 @@ pub(crate) mod tests {
             })
         );
         loaded(cx, &t, 2);
+    }
+
+    /// Source `staged` : « Retirer de l'index » seul, `GitStage{unstage}` avec le bloc. Un non suivi
+    /// (`unstaged` sans ancien blob, test suivant) n'a aucune action de bloc.
+    #[gpui::test]
+    fn staged_hunk_unstages(cx: &mut TestAppContext) {
+        let leaf = LEAF.replace("unstaged", "staged");
+        let d = diff_fake(cx, &leaf, vec![response::Result::DiffPatch(text_patch())]);
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        assert!(!shown(cx, &d, "diff-stage-v-1") && !shown(cx, &d, "diff-discard-v-1"));
+        click(cx, &d, "diff-unstage-v-1");
+        until(cx, "retiré", |_| stages(&d.fake).len() == 1);
+        let s = &stages(&d.fake)[0];
+        assert!(s.unstage);
+        assert_eq!(
+            s.hunk.as_ref().map(|h| (h.old_start, h.new_start)),
+            Some((1, 1))
+        );
+    }
+
+    #[gpui::test]
+    fn untracked_has_no_hunk_actions(cx: &mut TestAppContext) {
+        let mut untracked = text_patch();
+        untracked.old_blob.clear();
+        let u = diff_fake(cx, LEAF, vec![response::Result::DiffPatch(untracked)]);
+        let t = tab(cx, &u);
+        loaded(cx, &t, 1);
+        assert!(shown(cx, &u, "diff-hunk-bar-v-1"));
+        assert!(!shown(cx, &u, "diff-stage-v-1") && !shown(cx, &u, "diff-discard-v-1"));
     }
 
     /// « Abandonner le bloc » : confirmé, `GitDiscard` avec le bloc, puis le toast « Annuler : … ».
