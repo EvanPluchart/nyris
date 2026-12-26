@@ -157,6 +157,9 @@ fn refusal_text(e: &ClientError) -> String {
         "invalid_argument" if message.ends_with("is a submodule conflict: resolve it in a terminal") => {
             "Conflit de sous-module : résolvez-le dans un terminal".into()
         }
+        "invalid_argument" if message.ends_with("is a symbolic link: keep a side") => {
+            "Lien symbolique en conflit : gardez un côté".into()
+        }
         "invalid_argument" => "Action refusée par le démon".into(),
         "not_gone" => "Cet espace existe encore : seul un espace disparu s'oublie".into(),
         "orca_not_found" => "Aucun profil Orca sur cette machine".into(),
@@ -408,6 +411,10 @@ mod tests {
                 "s is a submodule conflict: resolve it in a terminal"
             )
             .contains("sous-module")
+        );
+        assert_eq!(
+            text("invalid_argument", "l is a symbolic link: keep a side"),
+            "Lien symbolique en conflit : gardez un côté"
         );
         assert!(
             text(

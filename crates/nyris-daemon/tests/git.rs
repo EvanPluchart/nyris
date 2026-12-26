@@ -5107,6 +5107,62 @@ async fn resolve_guards() {
     assert!(!out(&repo, &["ls-files", "-u", "h"]).is_empty());
 }
 
+/// Conflit de liens symboliques : jamais édité comme un texte (`binary`, `single_pane`, aucun étage) ; ⌘S
+/// refusé, le lien intact ; garder un côté reste permis.
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_conflict_never_written() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let link = |to: &str| {
+        let _ = std::fs::remove_file(repo.join("l"));
+        std::os::unix::fs::symlink(to, repo.join("l")).unwrap();
+    };
+    link("a");
+    common::git(&repo, &["add", "l"]);
+    common::git(&repo, &["commit", "-q", "-m", "base"]);
+    common::git(&repo, &["checkout", "-q", "-b", "leur"]);
+    link("b");
+    common::git(&repo, &["commit", "-q", "-am", "leur"]);
+    common::git(&repo, &["checkout", "-q", "main"]);
+    link("c");
+    common::git(&repo, &["commit", "-q", "-am", "nôtre"]);
+    out(&repo, &["merge", "leur"]);
+    assert!(
+        !out(&repo, &["ls-files", "-u"]).is_empty(),
+        "pas de conflit"
+    );
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "l").await.unwrap();
+    assert!(c.binary && c.single_pane, "{c:?}");
+    assert!(c.current.is_empty() && c.incoming.is_empty() && c.base.is_empty());
+    for mark_resolved in [false, true] {
+        let req = v1::GitConflictResolve {
+            content: Some(b"texte\n".to_vec()),
+            mark_resolved,
+            ..resolve_req(&a.ws, "l", &c)
+        };
+        match conn.git_conflict_resolve(req).await {
+            Err(ClientError::Daemon(e)) => assert_eq!(
+                (e.code.as_str(), e.message.as_str()),
+                ("invalid_argument", "l is a symbolic link: keep a side")
+            ),
+            other => panic!("refus attendu : {other:?}"),
+        }
+        let meta = std::fs::symlink_metadata(repo.join("l")).unwrap();
+        assert!(meta.file_type().is_symlink(), "lien remplacé");
+        assert_eq!(std::fs::read_link(repo.join("l")).unwrap(), Path::new("c"));
+    }
+    let take = v1::GitConflictResolve {
+        take: v1::ConflictSide::Incoming as i32,
+        ..resolve_req(&a.ws, "l", &c)
+    };
+    conn.git_conflict_resolve(take).await.unwrap();
+    assert_eq!(std::fs::read_link(repo.join("l")).unwrap(), Path::new("b"));
+}
+
 /// ⌘S deux fois sans indexer : la seconde avec l'empreinte rendue par la première ; le chemin reste en conflit.
 #[tokio::test]
 async fn save_twice_without_add() {

@@ -15,6 +15,8 @@ const STAGE_LINES: usize = 20_000;
 const RESULT_MAX: u64 = 8 << 20;
 /// Mode d'un lien de sous-module.
 const GITLINK: u32 = 0o160000;
+/// Mode d'un lien symbolique : son conflit se résout en gardant un côté, jamais en texte.
+const SYMLINK: u32 = 0o120000;
 
 /// Une entrée non fusionnée de l'index (`ls-files -u`).
 #[derive(Debug, PartialEq)]
@@ -126,7 +128,7 @@ pub(crate) async fn get(ctx: &OpCtx, ws: &str, path: &str) -> Result<v1::Conflic
     // Empreinte avant la lecture : un fichier écrit entre les deux rend la résolution `conflict_stale`, jamais
     // une empreinte d'un contenu que l'app n'a pas vu.
     let (root, rel) = (r.path.clone(), path.to_owned());
-    let (read_hash, result, (current_label, incoming_label)) =
+    let (read_hash, result, (current_label, incoming_label), on_disk_link) =
         tokio::task::spawn_blocking(move || {
             let hash = snapshot::fingerprint(&root, &rel)
                 .filter(|h| h != "dir")
@@ -135,7 +137,7 @@ pub(crate) async fn get(ctx: &OpCtx, ws: &str, path: &str) -> Result<v1::Conflic
                 true => None,
                 false => Some(super::blob::read_worktree(&root, &rel, RESULT_MAX)?),
             };
-            Ok::<_, v1::Error>((hash, result, labels(&root)))
+            Ok::<_, v1::Error>((hash, result, labels(&root), is_link(&root, &rel)))
         })
         .await
         .map_err(|e| err("io", format!("conflict read: {e}")))??;
@@ -144,7 +146,10 @@ pub(crate) async fn get(ctx: &OpCtx, ws: &str, path: &str) -> Result<v1::Conflic
     }
     let result = result.map(|b| b.data);
     let present = || parts.iter().flatten().chain(&result);
-    let binary = present().any(|p| diff::looks_binary(p));
+    // Un lien (un étage, ou le fichier sur disque) : son texte est une cible, jamais un contenu à éditer.
+    let link = on_disk_link || entries.iter().any(|u| u.mode == SYMLINK);
+    single_pane |= link;
+    let binary = link || present().any(|p| diff::looks_binary(p));
     let utf8 = present().all(|p| is_utf8(p));
     let lines = parts.iter().flatten().map(|p| bytecount(p));
     single_pane |= !utf8 || lines.max().unwrap_or(0) > STAGE_LINES;
@@ -172,6 +177,11 @@ pub(crate) async fn get(ctx: &OpCtx, ws: &str, path: &str) -> Result<v1::Conflic
         incoming_label,
         utf8,
     })
+}
+
+/// `rel` est un lien symbolique sur disque (jamais suivi).
+fn is_link(root: &std::path::Path, rel: &str) -> bool {
+    std::fs::symlink_metadata(root.join(rel)).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 fn bytecount(bytes: &[u8]) -> usize {
@@ -222,13 +232,19 @@ pub(crate) async fn resolve(
         let g = guard().await?;
         stage::take_locked(ctx, &g, ws_id, &paths, None, &held).await?;
     } else if let Some(content) = req.content {
+        // Écrire remplacerait le lien par un fichier.
+        if is_link(&root, &path) {
+            let message = format!("{path} is a symbolic link: keep a side");
+            return Err(err("invalid_argument", message));
+        }
         if req.mark_resolved && !req.allow_markers && stage::has_markers(&content) {
             let message = format!("conflict markers left in {path}");
             return Err(err("conflicts", message));
         }
         // Le fichier écrit peut être une inclusion suivie ou un programme de l'arbre : barrière d'inclusion
-        // avant l'écriture (modèle du tirer), puis un relevé neuf avant `add`, qui lirait la configuration
-        // écrite.
+        // avant l'écriture (modèle du tirer). Le relevé neuf d'après l'écriture, avant `add`, ne voit rien
+        // de ce contenu (la barrière l'a déjà refusé) : il défend contre une configuration changée dehors
+        // (terminal, agent) pendant l'écriture.
         let first = match req.mark_resolved {
             true => {
                 let g = guard().await?;
@@ -243,15 +259,22 @@ pub(crate) async fn resolve(
             .map_err(|e| err("io", format!("conflict write: {e}")))?
             .map_err(|e| err("io", format!("{path}: {e}")))?;
         if let Some(first) = first {
-            let g = guard().await?;
-            if g.classified.hash() != first.classified.hash() {
-                return Err(err(
-                    "git_trust_required",
-                    "this repository's configuration changed: approve it again",
-                ));
-            }
-            super::refs::tree_gate(ctx, &g, &super::remote::tree_moving(&g)).await?;
-            stage::add_locked(&g, &paths, false).await?;
+            let after = async {
+                let g = guard().await?;
+                if g.classified.hash() != first.classified.hash() {
+                    return Err(err(
+                        "git_trust_required",
+                        "this repository's configuration changed: approve it again",
+                    ));
+                }
+                super::refs::tree_gate(ctx, &g, &super::remote::tree_moving(&g)).await?;
+                stage::add_locked(&g, &paths, false).await
+            };
+            // Écrit mais pas indexé : l'empreinte de l'app est périmée, le message le dit.
+            after.await.map_err(|mut e| {
+                e.message.push_str("; the file was written: reload it");
+                e
+            })?;
         }
     } else if req.mark_resolved {
         let g = guard().await?;
