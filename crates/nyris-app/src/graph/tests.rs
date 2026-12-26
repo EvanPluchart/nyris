@@ -2167,3 +2167,302 @@ fn graph_accessibility_tree(cx: &mut TestAppContext) {
         assert!(buttons.contains(&want), "« {want} » absent : {buttons:?}");
     }
 }
+
+// T10 : bancs de l'app.
+
+/// Page de `n` lignes de 94 couloirs (largeur du dépôt synthétique de 150 000 commits), une étiquette
+/// sur une ligne sur dix.
+fn wide_page(n: u32) -> v1::GraphRows {
+    let segments = encode_segments(
+        &(0..94u16)
+            .map(|l| Segment {
+                kind: if l == 0 {
+                    SegKind::IntoNode
+                } else {
+                    SegKind::Through
+                },
+                from: l,
+                to: l,
+                color: (l % 8) as u8,
+            })
+            .collect::<Vec<_>>(),
+    );
+    let mut p = page("g1", 0, n, n);
+    for (i, r) in p.rows.iter_mut().enumerate() {
+        r.segments = segments.clone();
+        r.parents = vec![i as u32 + 1, i as u32 + 7];
+        r.subject = format!("Corrige graphe : changement synthétique numéro {i}");
+        r.refs = if i % 10 == 0 { vec![0] } else { vec![] };
+    }
+    p
+}
+
+/// Banc (spec J5 §5.21) : `row_shapes` de 60 lignes, puis la fenêtre entière redessinée avec 60 lignes
+/// du graphe visibles (rien en cache) ; cible 4 ms. Médianes sur 21 images.
+/// `#[gpui::test]` met le texte en forme avec le `NoopTextSystem` : chiffres planchers ; la variante
+/// `_coretext` (macOS) passe par CoreText.
+#[gpui::test]
+#[ignore = "banc : chiffres au rapport, jamais en CI"]
+fn bench_paint_60_rows(cx: &mut TestAppContext) {
+    paint_60_rows(cx);
+}
+
+/// `bench_paint_60_rows`, texte mis en forme par CoreText.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "banc : chiffres au rapport, jamais en CI"]
+fn bench_paint_60_rows_coretext() {
+    crate::test_support::with_platform_text(paint_60_rows);
+}
+
+fn paint_60_rows(cx: &mut TestAppContext) {
+    let info = info_with(|i| {
+        i.ready = 300;
+        i.complete = true;
+        i.lanes = 94;
+        i.refs = vec![v1::GraphRef {
+            name: "refs/heads/main".into(),
+            kind: v1::GraphRefKind::Local.into(),
+            label: "main".into(),
+            ..Default::default()
+        }];
+    });
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info),
+            ("GitGraphRows", response::Result::GraphRows(wide_page(300))),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 299);
+    // 60 lignes de 26 px, barre et onglets compris ; le détail à droite.
+    for _ in 0..2 {
+        let mut vcx = frame(cx, g.win.1);
+        vcx.simulate_resize(size(px(1800.), px(1800.)));
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+    }
+    frame(cx, g.win.1);
+    let rows: Vec<cache::Row> = v.read_with(cx, |v, _| {
+        (0..60).map(|i| v.cache.get(i).unwrap().clone()).collect()
+    });
+    let mut shapes: Vec<_> = (0..21)
+        .map(|_| {
+            let start = std::time::Instant::now();
+            for r in &rows {
+                std::hint::black_box(row_shapes(r));
+            }
+            start.elapsed()
+        })
+        .collect();
+    shapes.sort();
+    let mut vcx = frame(cx, g.win.1);
+    v.update(&mut vcx, |v, _| v.built = 0);
+    let mut times: Vec<_> = (0..21)
+        .map(|_| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let start = std::time::Instant::now();
+                window.draw(cx).clear(cx);
+                start.elapsed()
+            })
+        })
+        .collect();
+    times.sort();
+    let built = v.read_with(&vcx, |v, _| v.built) / 21;
+    eprintln!(
+        "BANC bench_paint_60_rows : row_shapes de 60 lignes {:?}, fenêtre {:?} ({built} lignes bâties par image)",
+        shapes[10], times[10]
+    );
+    assert!(built >= 60, "{built} lignes visibles");
+}
+
+// T10 : bout en bout, démon réel.
+
+/// Commit `mark` de `branch` sur `from`, daté `at` (secondes depuis 1 600 000 000), qui écrit `file`.
+#[cfg(unix)]
+fn commit_with_file(
+    branch: &str,
+    mark: u32,
+    from: &str,
+    at: u32,
+    subject: &str,
+    file: &str,
+) -> String {
+    format!(
+        "commit refs/heads/{branch}\nmark :{mark}\ncommitter Nyris Test <nyris@example.invalid> {} +0000\n\
+         data {}\n{subject}\nfrom {from}\nM 100644 inline {file}\ndata 2\n{mark}\n\n",
+        1_600_000_000 + at,
+        subject.len()
+    )
+}
+
+/// Vue du graphe ouverte dans l'espace montré.
+#[cfg(unix)]
+fn real_graph(h: &mut crate::test_support::Harness) -> Option<Entity<GraphView>> {
+    let area = h.ws();
+    area.read_with(h.cx, |a, _| {
+        a.leaf_views
+            .values()
+            .find_map(|v| v.clone().downcast::<GraphView>().ok())
+    })
+}
+
+/// Sujets des lignes lues, dans l'ordre, et le nombre de parents de chacune.
+#[cfg(unix)]
+fn real_rows(h: &mut crate::test_support::Harness, v: &Entity<GraphView>) -> Vec<(String, usize)> {
+    v.read_with(h.cx, |v, _| {
+        let ready = v.info.as_ref().map_or(0, |i| i.ready);
+        (0..ready)
+            .map_while(|i| v.cache.get(i))
+            .map(|r| (r.subject.clone(), r.parents.len()))
+            .collect()
+    })
+}
+
+/// Usage d'un jour, app au démon réel (git isolé) : dépôt à trois branches (`main`, `feat`, `topic`) et un
+/// espace lié sur `topic`. ⌘⇧H : les lignes ; recherche « Ajoute f » : la ligne de `feat` choisie ;
+/// cherry-pick par le menu (Maj-F10) : une ligne neuve en haut après `GitChanged{graph}` ; ⌘Z, plan
+/// confirmé : l'historique revient ; `topic` glissée sur la ligne de `main` : menu, « Sans conflit »,
+/// « Fusionner » : un commit de fusion en haut.
+#[cfg(unix)]
+#[gpui::test]
+fn graph_daily_use(cx: &mut TestAppContext) {
+    use crate::source_control::tests::{click, confirms};
+    use crate::test_support::{fast_import, git_repo, init, open_shell, sh_git, wait};
+    let dir = tempfile::tempdir().unwrap();
+    let repo = git_repo(dir.path());
+    let mut stream = commit_with_file("main", 1, "main", 0, "Ajoute a", "a.txt");
+    stream += &commit_with_file("feat", 2, ":1", 60, "Ajoute f", "f.txt");
+    stream += &commit_with_file("topic", 3, ":1", 120, "Ajoute t", "t.txt");
+    stream += &commit_with_file("main", 4, ":1", 180, "Change a", "a.txt");
+    fast_import(&repo, &stream);
+    sh_git(&repo, &["reset", "-q", "--hard"]);
+    let linked = dir.path().join("lie");
+    sh_git(
+        &repo,
+        &["worktree", "add", "-q", linked.to_str().unwrap(), "topic"],
+    );
+    crate::source_control::CONFIRMS.with(|c| c.borrow_mut().clear());
+    let Some((daemon, conn)) = init(cx) else {
+        return;
+    };
+    let (mut h, shell) = open_shell(cx, daemon, conn);
+    wait(&mut h, "premier panneau", |h| h.panes().len() == 1);
+    let (conn, path) = (h.conn.clone(), repo.display().to_string());
+    h.block(async move { conn.project_add(&path, false).await })
+        .unwrap();
+    let main_ws = |h: &mut crate::test_support::Harness| {
+        let snap = shell.read_with(h.cx, |s, cx| s.projects.read(cx).snapshot().cloned());
+        let snap = snap?;
+        let main = snap.workspaces.iter().find(|w| w.kind == "main")?.clone();
+        let linked = (snap.workspaces.iter())
+            .filter(|w| w.checkout_id == main.checkout_id)
+            .count();
+        (linked == 2).then_some(main.id)
+    };
+    wait(&mut h, "espace principal et espace lié", |h| {
+        main_ws(h).is_some()
+    });
+    let id = main_ws(&mut h).unwrap();
+    shell.update_in(h.cx, |s, w, cx| s.activate_workspace(&id, true, w, cx));
+    // Montré, son document lu : ⌘⇧H y ajoute l'onglet.
+    wait(&mut h, "espace montré", |h| {
+        shell.read_with(h.cx, |s, cx| s.shown_space(cx)) == Some(id.clone())
+            && h.doc().read_with(h.cx, |d, _| d.doc.is_some())
+    });
+    // ⌘⇧H (macOS seulement, par la spec) ; ailleurs la commande de la palette.
+    if cfg!(target_os = "macos") {
+        h.cx.simulate_keystrokes("cmd-shift-h");
+    } else {
+        h.cx.dispatch_action(OpenGitGraph);
+    }
+    wait(&mut h, "vue du graphe", |h| real_graph(h).is_some());
+    let v = real_graph(&mut h).unwrap();
+    let subjects = |h: &mut crate::test_support::Harness| {
+        real_rows(h, &v)
+            .into_iter()
+            .map(|r| r.0)
+            .collect::<Vec<_>>()
+    };
+    wait(&mut h, "cinq lignes", |h| subjects(h).len() == 5);
+    assert!(h.cx.debug_bounds("graph-row-4").is_some(), "lignes peintes");
+    let before = subjects(&mut h);
+    assert_eq!(before[0], "Change a", "{before:?}");
+    // Recherche.
+    let input = v.read_with(h.cx, |v, _| v.bar.input.clone());
+    type_in(h.cx, &input, "Ajoute f");
+    h.cx.simulate_keystrokes("enter");
+    let feat = before.iter().position(|s| s == "Ajoute f").unwrap();
+    wait(&mut h, "ligne trouvée choisie", |h| {
+        v.read_with(h.cx, |v, _| v.current() == Some(feat))
+    });
+    assert_eq!(
+        v.read_with(h.cx, |v, _| v.bar.count()).as_deref(),
+        Some("1 / 1")
+    );
+    // Cherry-pick par le menu de la ligne (4e entrée).
+    let focus = v.read_with(h.cx, |v, _| v.focus.clone());
+    h.cx.update(|window, cx| window.focus(&focus, cx));
+    crate::test_support::frame(h.cx);
+    h.cx.simulate_keystrokes("shift-f10");
+    crate::test_support::frame(h.cx);
+    h.cx.simulate_keystrokes("down down down down enter");
+    wait(&mut h, "ligne neuve en haut", |h| {
+        let s = subjects(h);
+        s.len() == 6 && s[0] == "Ajoute f"
+    });
+    // ⌘Z : plan montré, confirmé ; l'historique d'avant revient.
+    h.cx.update(|window, cx| window.focus(&focus, cx));
+    crate::test_support::frame(h.cx);
+    h.cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    });
+    wait(&mut h, "plan d'annulation", |h| {
+        !confirms().is_empty() && h.cx.debug_bounds("scm-confirm-ok").is_some()
+    });
+    click(h.cx, "scm-confirm-ok");
+    wait(&mut h, "historique revenu", |h| subjects(h) == before);
+    // Fusion par glisser-déposer : `topic` sur la ligne de `main`.
+    let topic = v.read_with(h.cx, |v, _| {
+        let table = &v.info.as_ref().unwrap().refs;
+        let row = (0..5)
+            .find(|&i| v.cache.get(i).unwrap().subject == "Ajoute t")
+            .unwrap();
+        let (shown, _) = labels::labels(
+            &v.cache.get(row).unwrap().refs,
+            table,
+            &v.space,
+            labels::MAX,
+        );
+        let k = shown.iter().position(|l| l.text == "topic").unwrap();
+        format!("graph-label-{row}-{k}")
+    });
+    let topic: &'static str = topic.leak();
+    let from = h.cx.debug_bounds(topic).expect(topic).center();
+    let to = h.cx.debug_bounds("graph-subject-0").unwrap().center();
+    assert!((to - from).magnitude() >= 20., "plus de 12 px : un glisser");
+    let none = Modifiers::none();
+    h.cx.simulate_mouse_down(from, MouseButton::Left, none);
+    h.cx.simulate_mouse_move(from + point(px(4.), px(0.)), MouseButton::Left, none);
+    crate::test_support::frame(h.cx);
+    h.cx.simulate_mouse_move(to, MouseButton::Left, none);
+    crate::test_support::frame(h.cx);
+    h.cx.simulate_mouse_up(to, MouseButton::Left, none);
+    wait(&mut h, "menu et aperçu « Sans conflit »", |h| {
+        v.read_with(h.cx, |v, _| {
+            v.drop.as_ref().is_some_and(|d| d.preview == "Sans conflit")
+        })
+    });
+    let choices = v.read_with(h.cx, |v, _| v.drop.as_ref().unwrap().choices.clone());
+    assert_eq!(choices[0], "Fusionner topic dans main", "{choices:?}");
+    h.cx.simulate_keystrokes("down enter");
+    wait(&mut h, "commit de fusion en haut", |h| {
+        let rows = real_rows(h, &v);
+        rows.len() == 6 && rows[0].1 == 2
+    });
+}

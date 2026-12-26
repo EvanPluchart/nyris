@@ -305,4 +305,60 @@ mod tests {
         assert_eq!(r.author, "Ève\\u{200b}");
         assert_eq!(r.segments.len(), 1);
     }
+
+    /// Banc (spec J5 §5.21) : 5 000 lignes gardées, 94 couloirs par ligne (largeur du dépôt synthétique de
+    /// 150 000 commits), sujet d'une cinquantaine d'octets : mémoire estimée ≤ 8 Mio (capacités, et la table
+    /// comptée à l'entrée près).
+    #[test]
+    #[ignore = "banc : chiffres au rapport, jamais en CI"]
+    fn bench_app_cache() {
+        use nyris_protocol::graph::{SegKind, encode_segments};
+        let segments = encode_segments(
+            &(0..94u16)
+                .map(|l| Segment {
+                    kind: SegKind::Through,
+                    from: l,
+                    to: l,
+                    color: (l % 8) as u8,
+                })
+                .collect::<Vec<_>>(),
+        );
+        let ready = 6_000;
+        let mut c = RowCache::default();
+        for p in 0..ready / PAGE {
+            let mut page = page(1, p * PAGE, PAGE);
+            for (i, r) in (p * PAGE..).zip(page.rows.iter_mut()) {
+                r.sha = vec![7; 20];
+                r.parents = vec![i + 1, i + 7];
+                r.subject = format!("Corrige graphe : changement synthétique numéro {i}");
+                r.author = "Auteur 12".into();
+                r.refs = vec![i % 3];
+                r.segments = segments.clone();
+            }
+            c.insert(page);
+            c.wanted((p * PAGE) as usize..(p * PAGE + 60) as usize, ready);
+        }
+        assert!(c.rows.len() <= KEEP + PAGE as usize, "{}", c.rows.len());
+        let heap: usize = c
+            .rows
+            .values()
+            .map(|r| {
+                r.sha.capacity()
+                    + 4 * r.parents.capacity()
+                    + r.subject.capacity()
+                    + r.author.capacity()
+                    + 4 * r.refs.capacity()
+                    + size_of::<Segment>() * r.segments.capacity()
+            })
+            .sum();
+        let bytes = heap + c.rows.capacity() * size_of::<(u32, Row)>();
+        eprintln!(
+            "BANC bench_app_cache : {} lignes, {:.2} Mio (Row {} o, Segment {} o)",
+            c.rows.len(),
+            bytes as f64 / f64::from(1 << 20),
+            size_of::<Row>(),
+            size_of::<Segment>()
+        );
+        assert!(bytes <= 8 << 20, "{bytes}");
+    }
 }
