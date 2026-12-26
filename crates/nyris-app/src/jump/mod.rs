@@ -273,7 +273,7 @@ impl JumpPalette {
                             return;
                         };
                         let supported = projects::worktree_supported(&conn);
-                        new_workspace::open(s, project, Some(name), supported, window, cx);
+                        new_workspace::open(s, project, Some(name), None, supported, window, cx);
                     })
                 });
             }

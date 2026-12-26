@@ -15,7 +15,7 @@ pub(crate) struct Label {
     pub bold: bool,
 }
 
-fn icon(kind: K) -> &'static str {
+pub(crate) fn icon(kind: K) -> &'static str {
     match kind {
         K::Local => "⎇",
         K::Remote => "☁",

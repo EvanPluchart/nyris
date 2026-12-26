@@ -1356,3 +1356,294 @@ fn detail_resize_keeps_both_sides(cx: &mut TestAppContext) {
     assert!(pane.size.height <= px(181.), "volet pas réduit : {pane:?}");
     vcx.simulate_mouse_up(grab, MouseButton::Left, Modifiers::none());
 }
+
+// Tâche 8 : menus, actions, ⌘Z.
+
+/// Table des références de `menu_fake` : `main` (extraite dans `lab`), `x` (extraite nulle part), `v1`,
+/// `origin/main`, `stash@{1}`.
+fn menu_refs() -> Vec<v1::GraphRef> {
+    use v1::GraphRefKind as K;
+    let r = |name: &str, kind: K, ws: &str| v1::GraphRef {
+        name: name.into(),
+        kind: kind.into(),
+        workspace_id: ws.into(),
+        ..Default::default()
+    };
+    vec![
+        r("refs/heads/main", K::Local, "lab"),
+        r("refs/heads/x", K::Local, ""),
+        r("refs/tags/v1", K::Tag, ""),
+        r("refs/remotes/origin/main", K::Remote, ""),
+        v1::GraphRef {
+            label: "stash@{1}: On main: wip".into(),
+            ..r("stash@{1}", K::Stash, "")
+        },
+    ]
+}
+
+/// Graphe de `lab` (sur `main`) de 5 lignes, la ligne `ix` choisie : la 2 porte `main`, `x`, `v1` et
+/// `origin/main`, la 3 `stash@{1}`.
+fn menu_fake(cx: &mut TestAppContext, ix: u32) -> (G, Entity<GraphView>) {
+    crate::source_control::tests::clear_toasts();
+    crate::source_control::CONFIRMS.with(|c| c.borrow_mut().clear());
+    let mut p = page("g1", 0, 5, 5);
+    p.rows[2].refs = vec![0, 1, 2, 3];
+    p.rows[3].refs = vec![4];
+    let replies = vec![
+        (
+            "GitGraphOpen",
+            info_with(|i| {
+                i.ready = 5;
+                i.refs = menu_refs();
+            }),
+        ),
+        ("GitGraphRows", response::Result::GraphRows(p)),
+    ];
+    let g = graph_fake(cx, Some(&leaf_with("{}", Some(&sha(ix)))), replies);
+    let mut snap = crate::sidebar::plan::fixture();
+    for w in &mut snap.workspaces {
+        if w.id == "lab" {
+            w.branch = "main".into();
+        }
+    }
+    let projects = g.link.read_with(cx, |l, _| l.projects.clone());
+    projects.update(cx, |m, cx| m.take_snapshot(snap, cx));
+    let v = view(cx, &g);
+    until(cx, "ligne choisie lue", |cx| {
+        v.read_with(cx, |v, _| {
+            v.current() == Some(ix as usize) && v.cache.get(ix).is_some()
+        })
+    });
+    (g, v)
+}
+
+/// Geste de l'entrée `path` (« Parent › Entrée ») du menu de la ligne choisie.
+fn act_of(cx: &mut TestAppContext, v: &Entity<GraphView>, path: &str) -> actions::Act {
+    fn find(entries: &[actions::Entry], path: &str) -> Option<actions::Act> {
+        entries.iter().find_map(|e| match e {
+            actions::Entry::Item(label, act) => (label == path).then(|| act.clone()),
+            actions::Entry::Sub(label, sub) => {
+                find(sub, path.strip_prefix(label)?.strip_prefix(" › ")?)
+            }
+        })
+    }
+    let entries = cx.update(|cx| v.read(cx).menu_entries(cx));
+    find(&entries, path).unwrap_or_else(|| panic!("{path} : {:?}", actions::flat(&entries)))
+}
+
+fn run_act(cx: &mut TestAppContext, g: &G, v: &Entity<GraphView>, act: actions::Act) {
+    let mut vcx = painted(cx, g);
+    let weak = v.downgrade();
+    vcx.update(|window, cx| menu::run(weak, act, window, cx));
+    vcx.run_until_parked();
+}
+
+fn ref_ops(fake: &Fake) -> Vec<v1::GitRefOp> {
+    fake.sent(|m| match m {
+        Method::GitRefOp(r) => Some(r.clone()),
+        _ => None,
+    })
+}
+
+/// Menu d'un commit : ses entrées dans l'ordre de la spec §5.11, puis un sous-menu par étiquette ;
+/// aucune « Comparer avec la copie de travail » ; « Pousser » masqué pour `x`, extraite nulle part. Une
+/// ligne de stash : ses entrées seules, « Supprimer » hors de la tête masqué.
+#[gpui::test]
+fn context_menu_entries(cx: &mut TestAppContext) {
+    let (_g, v) = menu_fake(cx, 2);
+    let entries = cx.update(|cx| v.read(cx).menu_entries(cx));
+    let reset = "Réinitialiser la branche courante ici";
+    assert_eq!(
+        actions::flat(&entries),
+        [
+            "Extraire".to_owned(),
+            "Créer une branche ici".into(),
+            "Créer un tag".into(),
+            "Cherry-pick".into(),
+            "Revert".into(),
+            format!("{reset} › Douce"),
+            format!("{reset} › Mixte"),
+            format!("{reset} › Dure"),
+            "Rebaser la branche courante ici".into(),
+            "Fusionner dans la branche courante".into(),
+            "Créer un espace ici".into(),
+            "Copier le sha".into(),
+            "Copier le message".into(),
+            "⎇ main › Extraire".into(),
+            "⎇ main › Renommer".into(),
+            "⎇ main › Supprimer".into(),
+            "⎇ main › Pousser".into(),
+            "⎇ x › Extraire".into(),
+            "⎇ x › Renommer".into(),
+            "⎇ x › Supprimer".into(),
+            "◇ v1 › Extraire".into(),
+            "◇ v1 › Supprimer".into(),
+            "☁ origin/main › Créer une branche locale qui suit origin/main".into(),
+        ]
+    );
+    assert!(
+        !actions::flat(&entries)
+            .iter()
+            .any(|e| e.contains("Comparer"))
+    );
+    v.update(cx, |v, cx| v.choose(3, cx));
+    let entries = cx.update(|cx| v.read(cx).menu_entries(cx));
+    assert_eq!(actions::flat(&entries), ["Appliquer", "Restaurer"]);
+    // Le sha de la ligne vue, pas un rang qui glisse.
+    assert_eq!(
+        act_of(cx, &v, "Restaurer"),
+        actions::Act::Do(actions::GraphAction::StashPop(hex(&sha(3))))
+    );
+}
+
+/// Cherry-pick au clavier (Maj-F10, 4e entrée) : `GitRefOp CHERRY_PICK` du sha de la ligne dans `lab` ;
+/// journalisé, le toast « Annuler : Cherry-pick de a1b2c3d » ; ⌘Z : `GitUndo { dry_run }` de ce même
+/// espace.
+#[gpui::test]
+fn cherry_pick_then_cmd_z(cx: &mut TestAppContext) {
+    let (g, _v) = menu_fake(cx, 2);
+    g.fake.reply(
+        "GitUndo",
+        response::Result::UndoPlan(v1::UndoPlan {
+            label: "Cherry-pick de a1b2c3d".into(),
+            ..Default::default()
+        }),
+    );
+    let mut vcx = painted(cx, &g);
+    vcx.simulate_keystrokes("shift-f10");
+    let mut vcx = frame(cx, g.win.1);
+    vcx.simulate_keystrokes("down down down down enter");
+    until(cx, "cherry-pick envoyé", |_| ref_ops(&g.fake).len() == 1);
+    let op = &ref_ops(&g.fake)[0];
+    assert_eq!(op.kind(), v1::GitRefKind::CherryPick);
+    assert_eq!(
+        (op.workspace_id.as_str(), op.target.clone()),
+        ("lab", hex(&sha(2)))
+    );
+    let result = v1::OperationResult {
+        journaled: Some(true),
+        ..Default::default()
+    };
+    crate::source_control::tests::done_with(
+        cx,
+        &g.link,
+        "op-1",
+        v1::operation_done::Outcome::Result(result),
+    );
+    until(cx, "toast", |_| {
+        toasts().contains(&"Annuler : Cherry-pick de a1b2c3d".to_owned())
+    });
+    let undos = |fake: &Fake| {
+        fake.sent(|m| match m {
+            Method::GitUndo(u) => Some((u.workspace_id.clone(), u.dry_run)),
+            _ => None,
+        })
+    };
+    assert_eq!(undos(&g.fake).len(), 1, "le toast a lu le libellé");
+    let mut vcx = painted(cx, &g);
+    vcx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    });
+    until(cx, "⌘Z", |_| undos(&g.fake).len() == 2);
+    assert_eq!(undos(&g.fake)[1], ("lab".to_owned(), true));
+}
+
+/// Supprimer une branche : confirmé ; refusé « not fully merged », une seconde confirmation, puis
+/// `force`.
+#[gpui::test]
+fn unmerged_delete_asks_twice(cx: &mut TestAppContext) {
+    use crate::source_control::tests::{click, confirms, done};
+    let (g, v) = menu_fake(cx, 2);
+    let act = act_of(cx, &v, "⎇ x › Supprimer");
+    run_act(cx, &g, &v, act);
+    until(cx, "confirmation", |_| confirms().len() == 1);
+    assert_eq!(
+        confirms()[0],
+        (
+            "Supprimer la branche x ?".to_owned(),
+            "On peut annuler.".to_owned()
+        )
+    );
+    assert!(ref_ops(&g.fake).is_empty(), "rien avant la confirmation");
+    click(&mut frame(cx, g.win.1), "scm-confirm-ok");
+    until(cx, "supprimer", |_| ref_ops(&g.fake).len() == 1);
+    let first = ref_ops(&g.fake)[0].clone();
+    assert_eq!(
+        (first.kind(), first.name.as_str(), first.force),
+        (v1::GitRefKind::BranchDelete, "refs/heads/x", false)
+    );
+    let unmerged = v1::Error {
+        code: "git_failed".into(),
+        message: "error: the branch 'x' is not fully merged".into(),
+    };
+    done(cx, &g.link, "op-1", Some(unmerged));
+    until(cx, "seconde confirmation", |_| confirms().len() == 2);
+    assert_eq!(
+        confirms()[1],
+        (
+            "x n'est pas fusionnée : la supprimer quand même ?".to_owned(),
+            "On peut annuler.".to_owned()
+        )
+    );
+    click(&mut frame(cx, g.win.1), "scm-confirm-ok");
+    until(cx, "forcé", |_| ref_ops(&g.fake).len() == 2);
+    assert!(ref_ops(&g.fake)[1].force);
+}
+
+/// « Créer un espace ici » : le dialogue de J3c, base préremplie avec le sha de la ligne.
+#[gpui::test]
+fn create_workspace_here_prefills_base(cx: &mut TestAppContext) {
+    use crate::sidebar::new_workspace::tests::OPEN;
+    OPEN.with(|c| c.borrow_mut().take());
+    let (g, v) = menu_fake(cx, 2);
+    let act = act_of(cx, &v, "Créer un espace ici");
+    run_act(cx, &g, &v, act);
+    until(cx, "dialogue", |_| OPEN.with(|c| c.borrow().is_some()));
+    let dialog = OPEN.with(|c| c.borrow().clone()).unwrap();
+    let base = dialog.read_with(cx, |d, _| d.request().base_ref);
+    assert_eq!(base, hex(&sha(2)));
+}
+
+/// Extraire une branche distante : le démon refuse (`remote_only_branch`) ; le toast propose « Créer une
+/// branche locale », qui la crée, extraite, sur la distante (elle la suit).
+#[gpui::test]
+fn remote_only_offers_local_branch(cx: &mut TestAppContext) {
+    let (g, v) = menu_fake(cx, 2);
+    g.fake.reply(
+        "GitRefOp",
+        refused(
+            "remote_only_branch",
+            "origin/main exists only on the remote",
+        ),
+    );
+    let act = actions::Act::Do(actions::GraphAction::CheckoutRef(
+        "refs/remotes/origin/main".into(),
+    ));
+    run_act(cx, &g, &v, act);
+    until(cx, "toast", |_| {
+        toasts()
+            .iter()
+            .any(|t| t.ends_with("[Créer une branche locale]"))
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    crate::source_control::tests::click(&mut frame(cx, g.win.1), "track-remote");
+    until(cx, "branche créée", |_| ref_ops(&g.fake).len() == 2);
+    let track = &ref_ops(&g.fake)[1];
+    assert_eq!(
+        (
+            track.kind(),
+            track.name.as_str(),
+            track.target.as_str(),
+            track.checkout
+        ),
+        (
+            v1::GitRefKind::BranchCreate,
+            "main",
+            "refs/remotes/origin/main",
+            true
+        )
+    );
+}

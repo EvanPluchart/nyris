@@ -109,6 +109,8 @@ pub(crate) struct Init {
     pub preview: Result<v1::CreatePreview, String>,
     /// Texte du champ « Nom » à l'ouverture.
     pub name: String,
+    /// Texte du champ « Partir de » à l'ouverture (« Créer un espace ici » du graphe : un sha).
+    pub base: String,
 }
 
 impl Init {
@@ -145,6 +147,7 @@ impl Init {
             spaces,
             preview,
             name: String::new(),
+            base: String::new(),
         }
     }
 }
@@ -184,6 +187,7 @@ pub fn new_workspace(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>
         shell,
         project,
         None,
+        None,
         model::worktree_supported(&conn),
         window,
         cx,
@@ -191,12 +195,14 @@ pub fn new_workspace(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>
 }
 
 /// Ouvre le dialogue sur `project_id` (`None`, ou projet sans emplacement : celui de l'espace
-/// affiché), aperçu lu d'abord ; refusé, le dialogue le dit. `name` remplit « Nom » (palette ⌘J).
-/// `supported` : l'appelant a vu `CAP_WORKTREE` (C13) ; sinon un toast, aucun dialogue.
+/// affiché), aperçu lu d'abord ; refusé, le dialogue le dit. `name` remplit « Nom » (palette ⌘J) ;
+/// `base`, « Partir de » (graphe). `supported` : l'appelant a vu `CAP_WORKTREE` (C13) ; sinon un toast,
+/// aucun dialogue.
 pub fn open(
     shell: &Shell,
     project_id: Option<String>,
     name: Option<String>,
+    base: Option<String>,
     supported: bool,
     window: &mut Window,
     cx: &mut Context<Shell>,
@@ -247,6 +253,7 @@ pub fn open(
             if !window.has_active_dialog(cx) {
                 let mut init = Init::new(&snap, &project, preview.map_err(|e| error_text(&e)));
                 init.name = name;
+                init.base = base.unwrap_or_default();
                 show(init, Some(conn), launch, window, cx);
             }
         })
@@ -622,6 +629,11 @@ impl NewWorkspace {
             view.form.name.clone_from(&init.name);
             view.name
                 .update(cx, |i, cx| i.set_value(init.name, window, cx));
+        }
+        if !init.base.is_empty() {
+            view.form.base.clone_from(&init.base);
+            view.base
+                .update(cx, |i, cx| i.set_value(init.base, window, cx));
         }
         match init.preview {
             Ok(preview) => view.set_preview(preview, window, cx),
@@ -1997,7 +2009,7 @@ pub(crate) mod tests {
         let (shell, cx) = shell_on(cx, conn, "w2");
         OPEN.with(|c| c.borrow_mut().take());
         shell.update_in(cx, |s, window, cx| {
-            open(s, None, Some("feature-x".into()), true, window, cx)
+            open(s, None, Some("feature-x".into()), None, true, window, cx)
         });
         wait_for(cx, "dialogue ouvert", dialog_open);
         let view = OPEN.with(|c| c.borrow().clone()).expect("dialogue");
@@ -2015,7 +2027,7 @@ pub(crate) mod tests {
         let (conn, _dir) = fake(cx, &WORKTREE);
         let (shell, cx) = shell_on(cx, conn, "w2");
         shell.update_in(cx, |s, window, cx| {
-            open(s, Some("p-orca".into()), None, false, window, cx)
+            open(s, Some("p-orca".into()), None, None, false, window, cx)
         });
         frame(cx);
         assert!(!dialog_open(cx));

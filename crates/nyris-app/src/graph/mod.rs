@@ -2,9 +2,11 @@
 //! `TabArea`. Les lignes viennent du démon par pages (`GitGraphRows`) autour de ce qui est visible ;
 //! une ligne pas encore lue se peint en squelette, jamais un écran vide.
 
+pub(crate) mod actions;
 pub(crate) mod cache;
 pub(crate) mod detail;
 pub(crate) mod labels;
+pub(crate) mod menu;
 pub(crate) mod paint;
 pub(crate) mod toolbar;
 
@@ -13,11 +15,12 @@ use std::time::Duration;
 
 use gpui::{
     App, AppContext as _, Context, DragMoveEvent, EmptyView, Entity, FocusHandle, Focusable as _,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement, Render, ScrollEvent,
-    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
-    UniformListScrollHandle, Window, canvas, div, prelude::*, px, uniform_list,
+    FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement, Render,
+    ScrollEvent, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Task, UniformListScrollHandle, Window, canvas, div, prelude::*, px, uniform_list,
 };
 use gpui_kit::component::button::Button;
+use gpui_kit::component::menu::{ContextMenuExt as _, ShowContextMenu};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
@@ -51,6 +54,9 @@ const AUTHOR_W: f32 = 140.;
 const DATE_W: f32 = 96.;
 const SHA_W: f32 = 64.;
 const LABELS_MAX_W: f32 = 280.;
+// Menu de la ligne choisie au clavier (Maj-F10, touche menu), celui du clic droit.
+gpui::actions!(graph, [GraphRowMenu]);
+
 /// Texte de l'état d'un démon sans les méthodes du graphe.
 pub(crate) const OLD_DAEMON: &str = "Démon trop ancien : graphe indisponible";
 /// Espace sans dépôt.
@@ -246,6 +252,10 @@ pub(crate) struct GraphView {
     lane_offset: f32,
     /// Largeur choisie de la colonne du graphe (px à 100 %).
     graph_w: Option<f32>,
+    /// Espace de la dernière action lancée depuis cette vue : ⌘Z y annule (sinon dans `space`).
+    pub(crate) last_space: Option<String>,
+    /// Nœud de la ligne choisie : Maj-F10 y ouvre le menu, sous elle.
+    row_focus: FocusHandle,
     /// Lignes bâties par la liste (tests : seules les visibles le sont).
     #[cfg(test)]
     pub(crate) built: usize,
@@ -307,6 +317,8 @@ impl GraphView {
             detail: detail::Detail::default(),
             lane_offset: 0.,
             graph_w: None,
+            last_space: None,
+            row_focus: cx.focus_handle(),
             #[cfg(test)]
             built: 0,
             #[cfg(test)]
@@ -575,6 +587,18 @@ impl GraphView {
         self.visible.len().max(1) as isize
     }
 
+    /// Entrées du menu de la ligne choisie (vide : aucune ligne lue choisie).
+    pub(crate) fn menu_entries(&self, cx: &App) -> Vec<actions::Entry> {
+        let Some(r) = self.current().and_then(|ix| self.cache.get(ix as u32)) else {
+            return Vec::new();
+        };
+        let table = self.info.as_ref().map_or(&[][..], |i| &i.refs[..]);
+        let refs: Vec<&v1::GraphRef> = (r.refs.iter())
+            .filter_map(|&i| table.get(i as usize))
+            .collect();
+        actions::row_menu(&hex(&r.sha), &refs, &menu::exec_ctx(&self.space, cx))
+    }
+
     /// Couloirs de la colonne du graphe (au moins un).
     fn lanes(&self) -> u32 {
         self.info.as_ref().map_or(1, |i| i.lanes.max(1))
@@ -614,7 +638,15 @@ impl GraphView {
             .on_click(cx.listener(move |v, _, window, cx| {
                 window.focus(&v.focus, cx);
                 v.select(ix, cx);
-            }));
+            }))
+            // Clic droit : la ligne choisie d'abord, le menu de la liste la lit.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |v, _, window, cx| {
+                    window.focus(&v.focus, cx);
+                    v.choose(ix, cx);
+                }),
+            );
         let width = scaled(self.graph_width(), cx);
         let column = div()
             .id(("graph-col", ix))
@@ -722,7 +754,8 @@ impl GraphView {
         let now = crate::source_control::banners::now_ms() / 1000;
         let tip: SharedString = absolute(r.time).into();
         let sha = hex(&r.sha);
-        row.child(column)
+        let row = row
+            .child(column)
             .child(chips)
             .child(
                 div()
@@ -758,8 +791,15 @@ impl GraphView {
                     .font_family("monospace")
                     .text_color(muted)
                     .child(sha[..sha.len().min(7)].to_owned()),
-            )
-            .into_any_element()
+            );
+        if chosen {
+            // Nœud de répartition de la ligne choisie : Maj-F10 y ouvre le menu, sous elle.
+            row.track_focus(&self.row_focus)
+                .context_menu(menu::builder(cx.entity().downgrade()))
+                .into_any_element()
+        } else {
+            row.into_any_element()
+        }
     }
 
     /// Texte centré, avec un bouton.
@@ -838,7 +878,7 @@ impl Render for GraphView {
                     Some(i) if i.ready > 0 => i.ready as usize,
                     _ => SKELETON_ROWS,
                 };
-                uniform_list(
+                let list = uniform_list(
                     "graph-rows",
                     count,
                     cx.processor(|v, range: Range<usize>, window, cx| {
@@ -848,8 +888,12 @@ impl Render for GraphView {
                     }),
                 )
                 .track_scroll(&self.scroll)
-                .size_full()
-                .into_any_element()
+                .size_full();
+                div()
+                    .size_full()
+                    .child(list)
+                    .context_menu(menu::builder(cx.entity().downgrade()))
+                    .into_any_element()
             }
         };
         let z = ui_zoom(cx);
@@ -868,6 +912,19 @@ impl Render for GraphView {
                 input.update(cx, |s, cx| s.select_all(window, cx));
             }))
             .on_action(cx.listener(|v, _: &SelectNext, _, cx| v.step(1, cx)))
+            // ⌘Z : dans l'espace de la dernière action lancée d'ici, sinon dans celui du graphe.
+            .on_action(cx.listener(|v, _: &crate::commands::GitUndo, window, cx| {
+                let space = v.last_space.clone().unwrap_or_else(|| v.space.clone());
+                crate::source_control::undo(&space, window, cx);
+            }))
+            .on_action(cx.listener(|v, _: &GraphRowMenu, window, cx| {
+                if v.current().is_none() {
+                } else if v.row_focus.is_rendered(window) {
+                    v.row_focus.dispatch_action(&ShowContextMenu, window, cx);
+                } else {
+                    window.dispatch_action(Box::new(ShowContextMenu), cx);
+                }
+            }))
             .on_action(cx.listener(|v, _: &SelectPrev, _, cx| v.step(-1, cx)))
             .on_action(cx.listener(|v, _: &SelectPageDown, _, cx| v.step(v.page_len(), cx)))
             .on_action(cx.listener(|v, _: &SelectPageUp, _, cx| v.step(-v.page_len(), cx)))

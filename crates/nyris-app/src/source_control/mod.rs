@@ -291,7 +291,7 @@ fn stage_req(req: v1::GitStage, cx: &mut App) {
 }
 
 /// `run` dans la fenêtre des toasts : relance d'un geste qui demande une fenêtre (abandon, annuler).
-fn in_window(cx: &mut App, run: impl FnOnce(&mut Window, &mut App) + 'static) {
+pub(crate) fn in_window(cx: &mut App, run: impl FnOnce(&mut Window, &mut App) + 'static) {
     if let Some(window) = crate::menus::toast_window(cx) {
         window.update(cx, |_, window, cx| run(window, cx)).ok();
     }
@@ -735,18 +735,60 @@ pub(crate) fn ref_op(space: &str, req: v1::GitRefOp, cx: &mut App) {
 }
 
 /// Suite d'une opération de références faite, avec son résultat.
-type RefThen = Rc<dyn Fn(v1::OperationResult, &mut App)>;
+pub(crate) type RefThen = Rc<dyn Fn(v1::OperationResult, &mut App)>;
+
+/// Refus d'une opération de références que l'appelant dit lui-même : vrai s'il l'a traité.
+pub(crate) type RefFailed = Rc<dyn Fn(&ClientError, &mut App) -> bool>;
 
 /// `ref_op`, puis `then` une fois faite.
 fn ref_then(space: &str, req: v1::GitRefOp, then: RefThen, cx: &mut App) {
+    ref_with(space, req, then, None, cx)
+}
+
+/// `ref_then` ; un refus passe d'abord par `failed`. Extraire une branche distante seule
+/// (`remote_only_branch`) propose « Créer une branche locale » qui la suit ; autres refus : `refused`.
+pub(crate) fn ref_with(
+    space: &str,
+    req: v1::GitRefOp,
+    then: RefThen,
+    failed: Option<RefFailed>,
+    cx: &mut App,
+) {
     let req = v1::GitRefOp {
         workspace_id: space.to_owned(),
         ..req
     };
-    let (ws, again, next) = (space.to_owned(), req.clone(), then.clone());
-    let retry: Retry =
-        Rc::new(move |cx| ref_then(&again.workspace_id.clone(), again.clone(), next.clone(), cx));
-    let r2 = retry.clone();
+    let (ws, again, next, f) = (space.to_owned(), req.clone(), then.clone(), failed.clone());
+    let retry: Retry = Rc::new(move |cx| {
+        let space = again.workspace_id.clone();
+        ref_with(&space, again.clone(), next.clone(), f.clone(), cx)
+    });
+    let name = req.name.clone();
+    let fail = Rc::new(move |e: &ClientError, cx: &mut App| {
+        if failed.as_ref().is_some_and(|f| f(e, cx)) {
+            return;
+        }
+        if code(e) == "remote_only_branch"
+            && let Some(local) = crate::graph::actions::local_of(&name)
+        {
+            let track = v1::GitRefOp {
+                name: local.to_owned(),
+                target: name.clone(),
+                checkout: true,
+                ..ref_kind(v1::GitRefKind::BranchCreate)
+            };
+            let s = ws.clone();
+            return offer(
+                error_text(e),
+                "Créer une branche locale",
+                "track-remote",
+                move |cx| ref_op(&s, track.clone(), cx),
+                cx,
+            );
+        }
+        refused(&ws, e, Some(retry.clone()), cx)
+    });
+    let (ws, f2) = (space.to_owned(), fail.clone());
     send(
         space,
         cx,
@@ -757,9 +799,9 @@ fn ref_then(space: &str, req: v1::GitRefOp, then: RefThen, cx: &mut App) {
                     reread(&ws, cx);
                     then(result, cx)
                 }
-                Err(e) => refused(&ws, &e, Some(r2), cx),
+                Err(e) => f2(&e, cx),
             }),
-            Err(e) => refused(&ws, &e, Some(retry), cx),
+            Err(e) => fail(&e, cx),
         },
     );
 }
@@ -918,7 +960,7 @@ pub(crate) fn ref_kind(kind: v1::GitRefKind) -> v1::GitRefOp {
 }
 
 /// Toast d'un refus qui propose sa suite (`label`).
-fn offer(
+pub(crate) fn offer(
     text: String,
     label: &'static str,
     id: &'static str,
@@ -1093,7 +1135,7 @@ fn undo_run(space: &str, cx: &mut App) {
 }
 
 /// Dialogue de confirmation : « Annuler » (Échap) ou `ok` (danger), qui lance `run`.
-fn confirm(
+pub(crate) fn confirm(
     window: &mut Window,
     cx: &mut App,
     title: String,

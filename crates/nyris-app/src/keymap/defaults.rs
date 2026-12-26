@@ -451,6 +451,10 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
             Box::new(crate::graph::toolbar::GraphFind),
             graph,
         ));
+        // Annuler la dernière action du graphe (même exception) ; menu de la ligne choisie.
+        bindings.push((pick("cmd-z", "ctrl-z"), Box::new(GitUndo), graph));
+        bindings.push(("shift-f10", Box::new(crate::graph::GraphRowMenu), graph));
+        bindings.push(("menu", Box::new(crate::graph::GraphRowMenu), graph));
     }
     // Champ du message, frère de la liste : ses touches n'y vont pas (comme `SidebarEdit`).
     for keys in [
@@ -1475,6 +1479,16 @@ mod tests {
             "graph::GraphFind",
             Some("Graph"),
         ),
+        // Annuler la dernière action du graphe (même exception) ; menu de la ligne choisie (J5c T8).
+        ("cmd-z", "ctrl-z", "ctrl-z", "nyris::GitUndo", Some("Graph")),
+        (
+            "shift-f10",
+            "shift-f10",
+            "shift-f10",
+            "graph::GraphRowMenu",
+            Some("Graph"),
+        ),
+        ("menu", "menu", "menu", "graph::GraphRowMenu", Some("Graph")),
         // Champ du message (contexte `CommitMessage`, frère de la liste) : ses touches n'y vont pas.
         (
             "space",
@@ -1563,8 +1577,8 @@ mod tests {
     }
 
     /// Liaisons de J5 (commandes « Git », actions `source_control::`) : hors macOS, jamais de
-    /// Ctrl+lettre nu en global ni dans `Terminal` ; `ctrl-z` seulement dans `SourceControl` (spec
-    /// J5 §5.19, exception Ctrl+lettre).
+    /// Ctrl+lettre nu en global ni dans `Terminal` ; `ctrl-z` seulement dans `SourceControl` et `Graph`
+    /// (spec J5 §5.19, exception Ctrl+lettre : aucun terminal n'y vit).
     #[test]
     fn no_j5_ctrl_letter_global_or_terminal() {
         let git: Vec<&str> = crate::commands::commands()
@@ -1594,7 +1608,10 @@ mod tests {
                     );
                 }
                 if keys == "ctrl-z" {
-                    assert_eq!(context, Some("SourceControl"), "{os:?} : {name}");
+                    assert!(
+                        matches!(context, Some("SourceControl" | "Graph")),
+                        "{os:?} : {name} en {context:?}"
+                    );
                 }
             }
         }
