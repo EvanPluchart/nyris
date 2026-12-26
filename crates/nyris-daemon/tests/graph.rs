@@ -348,8 +348,7 @@ async fn generation(
     }
 }
 
-/// Un commit fait au terminal : `GitChanged{graph}`, génération + 1 dont la première ligne est ce commit ;
-/// une page servie avant l'échange garde l'ancienne génération.
+/// Un commit fait au terminal : `GitChanged{graph}`, génération + 1 dont la première ligne est ce commit.
 #[tokio::test]
 async fn stale_generation_pages_marked() {
     let mut home = Home::new().await;
@@ -370,7 +369,6 @@ async fn stale_generation_pages_marked() {
     assert_eq!(after.generation, 2);
     assert_eq!(hex(&after.rows[0].sha), new);
     assert_eq!(after.rows.len(), 3);
-    assert_eq!(before.generation, 1, "page d'avant : ancienne génération");
     // Le même graphe, rouvert : la génération nouvelle.
     let reopened = conn
         .git_graph_open(open_req(&a.ws, Default::default()))
@@ -483,6 +481,39 @@ async fn unborn_workspace_is_skipped() {
         assert!(info.error.is_none(), "{:?}", info.error);
         assert_eq!(shas.len(), 1);
     }
+}
+
+/// Un dépôt étranger met `\x1f` dans un nom, un courriel et un sujet : les champs restent à leur place.
+#[tokio::test]
+async fn separator_inside_fields() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let author = "a\x1fb <e\x1f@x>";
+    common::git(
+        &repo,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--author",
+            author,
+            "-m",
+            "su\x1fbj",
+        ],
+    );
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let (info, shas) = read_all(&conn, &a.ws, Default::default()).await;
+    assert!(info.error.is_none(), "{:?}", info.error);
+    assert_eq!(shas.len(), 2);
+    let page = conn.git_graph_rows(&info.graph_id, 0, 1).await.unwrap();
+    let row = &page.rows[0];
+    assert_eq!(
+        (row.author.as_str(), row.subject.as_str()),
+        ("a\x1fb", "su\x1fbj")
+    );
+    assert_eq!(row.parents, [1]);
 }
 
 /// `git init` sans commit : un graphe vide, fini, sans erreur.

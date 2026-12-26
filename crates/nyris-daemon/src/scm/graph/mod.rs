@@ -30,13 +30,18 @@ use parse::{Decoration, Parsed, parse_record};
 use scope::{Scope, Tips};
 use store::Store;
 
-/// Format d'un enregistrement (`parse_record`), avec `-z` et `--decorate=full`.
-const FORMAT: &str = "--format=%H%x1f%P%x1f%aN%x1f%aE%x1f%at%x1f%ct%x1f%D%x1f%s";
+/// Format d'un enregistrement (`parse_record`), avec `-z` et `--decorate=full`. Champs séparés par NUL et
+/// non par `\x1f` (spec) : un dépôt étranger peut mettre `\x1f` dans un nom ou un sujet.
+const FORMAT: &str = "--format=%H%x00%P%x00%aN%x00%aE%x00%at%x00%ct%x00%D%x00%s";
 /// L'ouverture répond dès que tant de lignes sont prêtes, que le flux finit, ou après `OPEN_WAIT`.
 const FIRST_PAGE: u32 = 300;
 const OPEN_WAIT: Duration = Duration::from_millis(200);
-/// Lignes d'une page au plus (`GitGraphRows.count`).
+/// Lignes d'une page au plus (`GitGraphRows.count`), et ses octets encodés (sous la trame de 16 Mio).
 const ROWS_MAX: u32 = 1000;
+const PAGE_BYTES: usize = 4 << 20;
+/// Mémoire d'un `Store` au plus : 2 × la cible de 64 Mio (spec), deux pendant un échange. Au-delà, le flux
+/// s'arrête (`truncated`).
+const STORE_MAX: usize = 128 << 20;
 /// Un graphe sans accès depuis autant est libéré, son processus tué.
 const LEASE: Duration = Duration::from_secs(5 * 60);
 /// Lot de travail du flux ; les infos sont republiées à la fin du premier, puis tous les `REPUBLISH`.
@@ -105,6 +110,9 @@ struct Live {
     first_parent: bool,
     complete: bool,
     error: Option<v1::Error>,
+    /// `STORE_MAX`, plus petit en test.
+    budget: usize,
+    truncated: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -121,12 +129,18 @@ impl Live {
             first_parent,
             complete: false,
             error: None,
+            budget: STORE_MAX,
+            truncated: false,
         }
     }
 
     /// Commit suivant du flux : couloirs (parents sans doublon, le premier seul sous `--first-parent`, où
-    /// `%P` les donne tous), références, ligne.
-    fn ingest(&mut self, p: &Parsed) {
+    /// `%P` les donne tous), références, ligne. Faux, et rien d'ajouté, une fois le budget dépassé.
+    fn ingest(&mut self, p: &Parsed) -> bool {
+        if self.truncated || self.store.heap_bytes() > self.budget {
+            self.truncated = true;
+            return false;
+        }
         let sha = self.key(&p.sha);
         let take = if self.first_parent { 1 } else { usize::MAX };
         let mut parents: Vec<u32> = Vec::new();
@@ -139,6 +153,7 @@ impl Live {
         let layout = self.lanes.push(sha, &parents);
         let refs = p.decorations.iter().map(|d| self.ref_of(d)).collect();
         self.store.push(p, layout, refs);
+        true
     }
 
     fn key(&mut self, sha: &[u8]) -> u32 {
@@ -167,10 +182,11 @@ impl Live {
             graph_id: graph_id.to_owned(),
             generation,
             from,
-            rows: self.store.rows(from, count.min(ROWS_MAX)),
+            rows: self.store.rows(from, count.min(ROWS_MAX), PAGE_BYTES),
             ready: self.store.len(),
             complete: self.complete,
             refs_len: u32::try_from(self.refs.len()).unwrap_or(u32::MAX),
+            truncated: self.truncated,
         }
     }
 }
@@ -211,9 +227,10 @@ impl Graph {
             tags: self.tags,
             commit_graph: self.commit_graph,
             slow: tips > SLOW_TIPS,
-            flat: false,
+            flat: live.lanes.flat(),
             lanes: u32::from(live.lanes.width()),
             error: live.error.clone(),
+            truncated: live.truncated,
         }
     }
 
@@ -456,28 +473,44 @@ async fn stream_into(
             super::publish_changed(projects, "", &g.checkout_id, "graph");
         }
     };
+    // Champs du commit en cours, séparés par NUL ; un commit illisible est sauté et compté.
+    let (mut record, mut fields, mut skipped) = (Vec::new(), 0, 0u32);
     let failed = match cmd.stream().await {
         Err(e) => Some(e),
         Ok(mut stream) => loop {
-            let record = match stream.next_record(0).await {
+            let field = match stream.next_record(0).await {
                 None => break None,
                 Some(Err(e)) => break Some(e),
-                Some(Ok(record)) => record,
+                Some(Ok(field)) => field,
             };
-            let parsed = match parse_record(&record, g.hash_len) {
+            if fields > 0 {
+                record.push(0);
+            }
+            record.extend_from_slice(&field);
+            fields += 1;
+            if fields < parse::FIELDS {
+                continue;
+            }
+            let parsed = parse_record(&record, g.hash_len);
+            record.clear();
+            fields = 0;
+            let parsed = match parsed {
                 Ok(p) => p,
                 Err(why) => {
-                    break Some(err(
-                        "git_failed",
-                        format!("unreadable git log record: {why}"),
-                    ));
+                    skipped += 1;
+                    tracing::debug!(graph = %g.id, "unreadable git log record: {why}");
+                    continue;
                 }
             };
-            let ready = {
+            let (ready, more) = {
                 let mut live = lock(&era.live);
-                live.ingest(&parsed);
-                live.store.len()
+                let more = live.ingest(&parsed);
+                (live.store.len(), more)
             };
+            if !more {
+                tracing::warn!(graph = %g.id, ready, "graph stream stopped at its memory budget");
+                break None;
+            }
             era.progress.send_replace((ready, false));
             if ready == BATCH || ready % REPUBLISH == 0 {
                 changed();
@@ -487,6 +520,12 @@ async fn stream_into(
             }
         },
     };
+    if fields > 0 {
+        skipped += 1; // commit coupé par la fin du flux
+    }
+    if skipped > 0 {
+        tracing::warn!(graph = %g.id, skipped, "unreadable git log records skipped");
+    }
     let ready = {
         let mut live = lock(&era.live);
         live.complete = true;
@@ -737,7 +776,7 @@ mod tests {
             decorations,
             "s",
         ]
-        .join("\x1f");
+        .join("\0");
         parse_record(rec.as_bytes(), 20).unwrap()
     }
 
@@ -769,12 +808,59 @@ mod tests {
         assert_eq!(live.page("g", 1, 1, u32::MAX).rows.len(), 2);
     }
 
+    /// Des milliers de branches parallèles (pointes dont le parent n'est pas encore lu) : la mémoire reste
+    /// bornée, le graphe passe en mode plat.
+    #[test]
+    fn parallel_branches_stay_small() {
+        let mut live = Live::new(20, false);
+        let sha = |i: u32| format!("{i:040x}");
+        for i in 0..5000 {
+            let rec = [&sha(i), &sha(1_000_000 + i), "A", "a@x", "1", "1", "", "s"].join("\0");
+            assert!(live.ingest(&parse_record(rec.as_bytes(), 20).unwrap()));
+        }
+        assert!(
+            live.store.heap_bytes() < 8 << 20,
+            "{} octets",
+            live.store.heap_bytes()
+        );
+        assert!(live.lanes.flat());
+    }
+
+    /// Mémoire du `Store` au-delà du budget : le flux s'arrête, la page dit `truncated`.
+    #[test]
+    fn store_budget_truncates() {
+        let mut live = Live::new(20, false);
+        live.budget = 64 << 10;
+        let sha = |i: u32| format!("{i:040x}");
+        let mut kept = 0;
+        for i in (1..=2000).rev() {
+            let rec = [&sha(i), &sha(i - 1), "A", "a@x", "1", "1", "", "s"].join("\0");
+            if !live.ingest(&parse_record(rec.as_bytes(), 20).unwrap()) {
+                break;
+            }
+            kept += 1;
+        }
+        assert!(kept > 0 && kept < 2000, "{kept}");
+        assert!(live.truncated);
+        // Dépassé au plus d'une croissance de tableau (capacités doublées).
+        assert!(
+            live.store.heap_bytes() <= 2 * (64 << 10),
+            "{}",
+            live.store.heap_bytes()
+        );
+        let len = live.store.len();
+        assert!(!live.ingest(&parsed('e', &[], "")));
+        assert_eq!(live.store.len(), len, "plus rien après l'arrêt");
+        let page = live.page("g", 1, 0, 1);
+        assert!(page.truncated);
+    }
+
     #[test]
     fn page_count_capped() {
         let mut live = Live::new(20, false);
         let sha = |i: u32| format!("{i:040x}");
         for i in (1..=ROWS_MAX + 5).rev() {
-            let rec = [&sha(i), &sha(i - 1), "A", "a@x", "1", "1", "", "s"].join("\x1f");
+            let rec = [&sha(i), &sha(i - 1), "A", "a@x", "1", "1", "", "s"].join("\0");
             live.ingest(&parse_record(rec.as_bytes(), 20).unwrap());
         }
         assert_eq!(live.page("g", 1, 0, u32::MAX).rows.len(), ROWS_MAX as usize);
@@ -787,7 +873,7 @@ mod tests {
     fn ingest_dedupes_and_follows_first_parent() {
         use nyris_protocol::graph::{SegKind, decode_segments};
         let from_node = |live: &Live, row: u32| {
-            let segs = decode_segments(&live.store.rows(row, 1)[0].segments).unwrap();
+            let segs = decode_segments(&live.store.rows(row, 1, usize::MAX)[0].segments).unwrap();
             segs.iter().filter(|s| s.kind == SegKind::FromNode).count()
         };
         let mut live = Live::new(20, false);

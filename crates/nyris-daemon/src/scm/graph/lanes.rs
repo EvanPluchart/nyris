@@ -7,6 +7,9 @@ use nyris_protocol::graph::{SegKind, Segment};
 
 /// Nombre de tons ; les couleurs tournent de 0 à 7.
 const TONES: u8 = 8;
+/// Couloirs au plus sur une ligne. Chaque ligne garde un segment par couloir ouvert : des milliers de
+/// pointes ouvertes coûteraient lignes × couloirs. Au-delà, le flux finit en mode plat.
+pub(crate) const LANES_MAX: usize = 512;
 
 /// Ce qu'une ligne dessine : le nœud du commit (couloir et ton) et ses segments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +25,8 @@ pub(crate) struct Lanes {
     slots: Vec<Option<(u32, u8)>>,
     next_color: u8,
     width: u16,
+    /// Plus de `LANES_MAX` couloirs vus : chaque ligne suivante est `flat_row()`.
+    flat: bool,
 }
 
 impl Lanes {
@@ -30,11 +35,15 @@ impl Lanes {
             slots: Vec::new(),
             next_color: 0,
             width: 0,
+            flat: false,
         }
     }
 
     /// La ligne du commit `sha`, dont les `parents` sont déjà réduits par l'appelant (sans doublon).
     pub(crate) fn push(&mut self, sha: u32, parents: &[u32]) -> RowLayout {
+        if self.flat {
+            return flat_row();
+        }
         let waiting: Vec<usize> = (0..self.slots.len())
             .filter(|&i| self.awaits(i, sha))
             .collect();
@@ -108,11 +117,21 @@ impl Lanes {
         while self.slots.last() == Some(&None) {
             self.slots.pop();
         }
+        if self.slots.len() > LANES_MAX {
+            self.flat = true;
+            self.slots = Vec::new();
+            return flat_row();
+        }
         RowLayout {
             lane: lane(node),
             color,
             segments,
         }
+    }
+
+    /// Passé en mode plat (`LANES_MAX`).
+    pub(crate) fn flat(&self) -> bool {
+        self.flat
     }
 
     /// Le plus grand nombre de couloirs vu.
@@ -154,8 +173,6 @@ fn seg(kind: SegKind, from: usize, to: usize, color: u8) -> Segment {
 }
 
 /// Ligne du mode plat : couloir 0, ton 0, aucun segment.
-// Branché par le filtre d'auteurs (tâche 3).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn flat_row() -> RowLayout {
     RowLayout {
         lane: 0,
@@ -167,6 +184,24 @@ pub(crate) fn flat_row() -> RowLayout {
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
+
+    /// Des milliers de pointes ouvertes (parents jamais lus) : au-delà de 512 couloirs, chaque ligne est
+    /// plate, sans segment, jusqu'à la fin du flux.
+    #[test]
+    fn lanes_capped_then_flat() {
+        let mut l = Lanes::new();
+        for i in 0..2000 {
+            let row = l.push(i, &[100_000 + i]);
+            if i < 512 {
+                assert_eq!(usize::from(row.lane), i as usize, "ligne {i}");
+                assert_eq!(row.segments.len(), i as usize + 1, "ligne {i}");
+            } else {
+                assert!(row == flat_row(), "ligne {i} : couloir {}", row.lane);
+            }
+        }
+        assert!(l.flat());
+        assert!(l.push(5, &[]) == flat_row(), "plat jusqu'au bout");
+    }
 
     use super::*;
 

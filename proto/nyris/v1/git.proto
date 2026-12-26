@@ -4,9 +4,8 @@ package nyris.v1;
 import "nyris/v1/worktree.proto";
 
 // Contrôle de source d'un espace (capacité `git.v1`) : statut, indexation, validation, opérations
-// distantes et de références, annulation, graphe des commits (J5c). N'importe que `worktree.proto`
-// (`Error`, fichier feuille) : `daemon.proto` et `project.proto` l'importent tous deux. Chaînes vides :
-// absent.
+// distantes et de références, annulation. Fichier feuille, sans import : `daemon.proto` et
+// `project.proto` l'importent tous deux. Chaînes vides : absent.
 // Codes d'erreur : `transport_not_allowed` (URL refusée par Nyris avant git) et `protocol_blocked`
 // (transport refusé par git, `GIT_ALLOW_PROTOCOL`) sont deux couches distinctes ; un espace de genre
 // dossier rend `not_a_git_repository` ; `unsupported` : pas encore servi par ce démon.
@@ -201,15 +200,16 @@ message GitTrust {
   bool approved = 3;
   string hash = 4;
 }
-// `kinds` : `status`, `refs` ; `graph` (J5c : graphes de l'emplacement `checkout_id` republiés,
-// `workspace_id` vide) ; `review`, `checks` en J5d.
+// `kinds` : `status`, `refs` ; `review`, `checks` en J5d.
 message GitChanged {
   string workspace_id = 1;
   string checkout_id = 2;
   repeated string kinds = 3;
 }
 
-// J5c : graphe des commits (capacité `git.v1`, chaînes vides = absent). Un flux `git log` par
+// J5c : graphe des commits (capacité `git.v1`, chaînes vides = absent). `GraphInfo.error` importe
+// `worktree.proto` (`Error`, fichier feuille). `GitChanged.kinds` gagne `graph` : graphes de l'emplacement
+// `checkout_id` republiés, `workspace_id` vide. Un flux `git log` par
 // emplacement et par filtre, partagé par les onglets de tous ses espaces, servi par pages, libéré 5 min
 // après le dernier accès (`not_found` « graph expired » : rouvrir). Les requêtes portent `workspace_id`,
 // jamais `checkout_id`.
@@ -274,7 +274,9 @@ message GraphRef {
   uint32 upstream = 5;
 }
 // `ready` : lignes prêtes ; `complete` : flux fini (`error` posé s'il a échoué) ; `slow` : plus de 2 000
-// pointes distantes et tags cochés ; `lanes` : largeur du graphe.
+// pointes distantes et tags cochés ; `lanes` : largeur du graphe ; `flat` : lignes sans couloirs (plus de
+// 512 couloirs ouverts, ou filtre d'auteurs) ; `truncated` : flux arrêté au budget mémoire du démon, les
+// lignes suivantes ne sont pas lues (`complete` posé).
 message GraphInfo {
   string graph_id = 1;
   uint64 generation = 2;
@@ -289,6 +291,7 @@ message GraphInfo {
   bool flat = 11;
   uint32 lanes = 12;
   Error error = 13;
+  bool truncated = 14;
 }
 message GraphRow {
   bytes sha = 1;
@@ -313,6 +316,8 @@ message GraphRows {
   bool complete = 6;
   // Taille de la table quand la page a été servie : au-delà de la table connue, rouvrir (`GitGraphOpen`).
   uint32 refs_len = 7;
+  // Voir `GraphInfo.truncated`. Une page s'arrête aussi avant 4 Mio encodés (une ligne au moins).
+  bool truncated = 8;
 }
 message GraphMatches {
   string graph_id = 1;

@@ -1,5 +1,7 @@
-//! Lecture d'un enregistrement du flux du graphe : `%H%x1f%P%x1f%aN%x1f%aE%x1f%at%x1f%ct%x1f%D%x1f%s`
-//! de `git log -z --decorate=full`.
+//! Lecture d'un enregistrement du flux du graphe : `%H%x00%P%x00%aN%x00%aE%x00%at%x00%ct%x00%D%x00%s`
+//! de `git log -z --decorate=full`. Le contenu vient d'un dépôt étranger : `\x1f` peut être dans un nom,
+//! un courriel ou un sujet, NUL jamais (git les écrit en chaînes C). Huit champs terminés par NUL font un
+//! commit, `-z` terminant le dernier.
 
 use nyris_protocol::v1;
 
@@ -26,14 +28,26 @@ pub(crate) struct Parsed {
     pub subject: String,
 }
 
-/// Huit champs séparés par `\x1f` ; sha de `2 × hash_len` chiffres hexadécimaux. Un UTF-8 invalide est
-/// remplacé par `\u{FFFD}`.
+/// Champs d'un commit.
+pub(crate) const FIELDS: usize = 8;
+/// Octets gardés d'un nom ou d'un sujet : une ligne doit tenir dans une page.
+const TEXT_MAX: usize = 1024;
+
+/// `FIELDS` champs séparés par NUL ; sha de `2 × hash_len` chiffres hexadécimaux. Un UTF-8 invalide est
+/// remplacé par `\u{FFFD}` ; nom et sujet coupés à `TEXT_MAX` octets.
 pub(crate) fn parse_record(rec: &[u8], hash_len: usize) -> Result<Parsed, String> {
-    let fields: Vec<&[u8]> = rec.splitn(8, |&b| b == 0x1f).collect();
+    let fields: Vec<&[u8]> = rec.split(|&b| b == 0).collect();
     let [sha, parents, author, email, at, ct, decorations, subject] = fields[..] else {
         return Err(format!("{} fields", fields.len()));
     };
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let short = |b: &[u8]| {
+        let mut s = text(&b[..b.len().min(TEXT_MAX)]);
+        if b.len() > TEXT_MAX && s.ends_with('\u{FFFD}') {
+            s.pop(); // caractère coupé par la limite
+        }
+        s
+    };
     let hash = |h: &[u8]| -> Result<Vec<u8>, String> {
         let h = std::str::from_utf8(h).map_err(|_| "sha not ASCII".to_owned())?;
         if !is_sha(h) || h.len() != hash_len * 2 {
@@ -60,12 +74,12 @@ pub(crate) fn parse_record(rec: &[u8], hash_len: usize) -> Result<Parsed, String
     Ok(Parsed {
         sha: hash(sha)?,
         parents,
-        author: text(author),
+        author: short(author),
         email: text(email),
         at: time(at)?,
         ct: time(ct)?,
         decorations: parse_decorations(&text(decorations)),
-        subject: text(subject),
+        subject: short(subject),
     })
 }
 
@@ -105,7 +119,7 @@ mod tests {
     const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
     fn record(fields: [&str; 8]) -> Vec<u8> {
-        fields.join("\x1f").into_bytes()
+        fields.join("\0").into_bytes()
     }
 
     #[test]
@@ -128,11 +142,26 @@ mod tests {
         assert_eq!((p.at, p.ct), (10, 20));
         assert_eq!(p.decorations.len(), 1);
         assert_eq!(p.subject, "Fusion de x");
-        // Racine, sujet vide ; le sujet peut contenir le séparateur de champ.
+        // Racine, sujet vide ; `\x1f` dans un nom, un courriel ou un sujet reste dedans.
         let p = parse_record(&record([A, "", "Ann", "a@x", "1", "2", "", ""]), 20).unwrap();
         assert!(p.parents.is_empty() && p.decorations.is_empty() && p.subject.is_empty());
-        let rec = record([A, "", "Ann", "a@x", "1", "2", "", "un\x1fdeux"]);
-        assert_eq!(parse_record(&rec, 20).unwrap().subject, "un\x1fdeux");
+        let rec = record([A, "", "A\x1fnn", "a\x1f@x", "1", "2", "", "un\x1fdeux"]);
+        let p = parse_record(&rec, 20).unwrap();
+        assert_eq!(
+            (p.author.as_str(), p.email.as_str()),
+            ("A\x1fnn", "a\x1f@x")
+        );
+        assert_eq!(p.subject, "un\x1fdeux");
+        // Sujet trop long : coupé à `TEXT_MAX`, sans caractère tronqué.
+        let long = "é".repeat(TEXT_MAX);
+        let p = parse_record(&record([A, "", "x", "y", "1", "1", "", &long]), 20).unwrap();
+        assert_eq!(p.subject, "é".repeat(TEXT_MAX / 2));
+        let p = parse_record(
+            &record([A, "", "x", "y", "1", "1", "", &format!("a{long}")]),
+            20,
+        )
+        .unwrap();
+        assert_eq!(p.subject.len(), TEXT_MAX - 1);
         // SHA-256 : 64 caractères, 32 octets.
         let long = "d".repeat(64);
         let p = parse_record(&record([&long, &long, "x", "y", "1", "1", "", "s"]), 32).unwrap();
@@ -144,6 +173,13 @@ mod tests {
         assert_eq!(parse_record(&rec, 20).unwrap().subject, "s\u{FFFD}");
         // Mal formés.
         assert!(parse_record(b"", 20).is_err());
+        assert!(parse_record(&record([A, "", "x", "y", "1", "1", "", "s"])[1..], 20).is_err());
+        let nine = [
+            record([A, "", "x", "y", "1", "1", "", "s"]),
+            b"\0t".to_vec(),
+        ]
+        .concat();
+        assert!(parse_record(&nine, 20).is_err());
         assert!(parse_record(&record(["zz", "", "x", "y", "1", "1", "", "s"]), 20).is_err());
         assert!(parse_record(&record([A, "", "x", "y", "t", "1", "", "s"]), 20).is_err());
     }
