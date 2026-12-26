@@ -195,6 +195,9 @@ pub(crate) struct Link {
     pub(crate) git_watched: Option<Vec<String>>,
     /// Dernier envoi de `GitWatch` : le suivant l'attend.
     pub(crate) git_watch: Task<()>,
+    /// Git du démon trop ancien (refus `git_too_old` d'un `GitWatch` de cette connexion) : son texte,
+    /// dit une fois en toast et dans les panneaux.
+    pub(crate) git_too_old: Option<String>,
     /// Relevé des ressources (`GetStatus` toutes les 5 s), tant que connecté et « Ressources »
     /// montré (`sync_status_poll`) ; le lâcher annule la requête en vol.
     status_poll: Option<Task<()>>,
@@ -239,6 +242,7 @@ impl Link {
                 scm: HashMap::new(),
                 git_watched: None,
                 git_watch: Task::ready(()),
+                git_too_old: None,
                 status_poll: None,
                 // Sortie de l'app : les écritures retenues partent, attendues dans le délai de gpui.
                 _quit: cx.on_app_quit(Self::flush_all),
@@ -584,6 +588,7 @@ impl Link {
         // Chaque connexion reçoit son `GitWatch`, même vide (sa réponse dit un git trop ancien) ;
         // chaque espace suivi est relu.
         self.git_watched = None;
+        self.git_too_old = None;
         self.sync_git_watch(cx);
         // Leur relecture continue au-delà du délai : seule l'attente s'arrête.
         let projects = self
@@ -726,6 +731,7 @@ impl Link {
         self.conn = None;
         self.ready = false;
         self.git_watched = None;
+        self.git_too_old = None;
         for model in self.scm.values() {
             model.update(cx, |m, cx| m.disconnected(cx));
         }
@@ -1179,6 +1185,8 @@ pub(crate) mod tests {
         pub(crate) held: Arc<Mutex<std::collections::HashSet<String>>>,
         /// Statut git rendu par `GitStatusGet`, par espace (défaut : vide, à son nom).
         pub(crate) statuses: Arc<Mutex<HashMap<String, v1::GitStatus>>>,
+        /// Instantané rendu par `ProjectList` (défaut : `plan::fixture()`).
+        pub(crate) snapshot: Arc<Mutex<Option<v1::ProjectSnapshot>>>,
         pub(crate) _dir: tempfile::TempDir,
     }
 
@@ -1215,11 +1223,13 @@ pub(crate) mod tests {
             let replies = Arc::new(Mutex::new(HashMap::new()));
             let held = Arc::new(Mutex::new(std::collections::HashSet::new()));
             let statuses = Arc::new(Mutex::new(HashMap::new()));
-            let (full, scripted, holding, git) = (
+            let snapshot: Arc<Mutex<Option<v1::ProjectSnapshot>>> = Arc::new(Mutex::new(None));
+            let (full, scripted, holding, git, snap) = (
                 methods.clone(),
                 replies.clone(),
                 held.clone(),
                 statuses.clone(),
+                snapshot.clone(),
             );
             let started = std::sync::atomic::AtomicU32::new(0);
             let (conn, dir) = fake(cx, caps, move |method| {
@@ -1285,9 +1295,12 @@ pub(crate) mod tests {
                         pty_host_alive: true,
                         ..Default::default()
                     }),
-                    Method::ProjectList(_) => {
-                        response::Result::ProjectSnapshot(crate::sidebar::plan::fixture())
-                    }
+                    Method::ProjectList(_) => response::Result::ProjectSnapshot(
+                        snap.lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(crate::sidebar::plan::fixture),
+                    ),
                     Method::LayoutGet(get) => {
                         let (json, version) = stored.get(&get.name).cloned().unwrap_or_default();
                         response::Result::Layout(v1::Layout {
@@ -1333,6 +1346,7 @@ pub(crate) mod tests {
                 replies,
                 held,
                 statuses,
+                snapshot,
                 _dir: dir,
             }
         }

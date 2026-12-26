@@ -5,12 +5,16 @@
 //! Le modèle (`ScModel`) est par espace et tenu par `Link` ; la vue (`ScPanel`) est par fenêtre et
 //! suit l'espace qu'elle montre.
 
+pub(crate) mod banners;
 pub(crate) mod commit_box;
+pub(crate) mod header;
 pub(crate) mod list;
 pub(crate) mod model;
+pub(crate) mod trust_dialog;
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -22,7 +26,6 @@ use gpui::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{InputEvent, TextareaState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::component::{h_flex, v_flex};
@@ -36,6 +39,9 @@ use crate::shell::Shell;
 use crate::sidebar::trust::enter_presses_the_button;
 use crate::sidebar::{call, mask};
 use model::{ScModel, View};
+use trust_dialog::Retry;
+#[cfg(test)]
+pub(crate) use trust_dialog::{commands, shown, trust_lines};
 
 /// Durée du toast « Annuler : <libellé> ».
 pub(crate) const UNDO_TOAST: Duration = Duration::from_secs(8);
@@ -50,7 +56,7 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn toast(note: Notification, text: &str, cx: &mut App) {
+pub(crate) fn toast(note: Notification, text: &str, cx: &mut App) {
     #[cfg(test)]
     TOASTS.with(|t| t.borrow_mut().push(text.to_owned()));
     let _ = text;
@@ -163,14 +169,25 @@ fn reread(space: &str, cx: &mut App) {
         m.update(cx, |m, cx| {
             m.error = None;
             m.trust = false;
+            m.retried = false;
             m.refresh(conn, cx)
         });
     }
 }
 
-/// Refus d'un geste sur `space` : son texte dans le panneau.
-fn refused(space: &str, e: &ClientError, cx: &mut App) {
+/// Refus d'un geste sur `space` : son texte dans le panneau ; `git_trust_required` ouvre aussi la
+/// boîte d'approbation, qui relance `retry` (le geste) une fois le dépôt approuvé. Le geste relancé,
+/// refusé encore, dit seulement son erreur.
+fn refused(space: &str, e: &ClientError, retry: Option<Retry>, cx: &mut App) {
     let (text, trust) = (error_text(e), code(e) == "git_trust_required");
+    let again =
+        model_of(space, cx).is_some_and(|m| m.update(cx, |m, _| std::mem::take(&mut m.retried)));
+    if trust
+        && !again
+        && let Some(retry) = retry
+    {
+        trust_dialog::ask(space, Some(retry), cx);
+    }
     match model_of(space, cx) {
         Some(m) => m.update(cx, |m, cx| {
             m.error = Some(text);
@@ -209,24 +226,53 @@ pub(crate) fn stage(space: &str, paths: Vec<String>, unstage: bool, cx: &mut App
     if paths.is_empty() {
         return;
     }
-    let ws = space.to_owned();
+    let req = v1::GitStage {
+        workspace_id: space.to_owned(),
+        paths,
+        unstage,
+        ..Default::default()
+    };
+    stage_req(req, cx);
+}
+
+/// « Garder l'actuel » / « Garder l'entrant » d'un fichier en conflit (`checkout --ours|--theirs`).
+pub(crate) fn take(space: &str, path: String, side: v1::ConflictSide, cx: &mut App) {
+    let req = v1::GitStage {
+        workspace_id: space.to_owned(),
+        paths: vec![path],
+        take: side as i32,
+        ..Default::default()
+    };
+    stage_req(req, cx);
+}
+
+/// `GitStage` envoyé ; des marqueurs restés (« Marquer résolu ») : un toast qui nomme le fichier.
+fn stage_req(req: v1::GitStage, cx: &mut App) {
+    let (ws, again) = (req.workspace_id.clone(), req.clone());
     send(
-        space,
+        &ws.clone(),
         cx,
-        move |conn, workspace_id| async move {
-            let req = v1::GitStage {
-                workspace_id,
-                paths,
-                unstage,
-                ..Default::default()
-            };
-            conn.git_stage(req).await
-        },
+        move |conn, _| async move { conn.git_stage(req).await },
         move |got, cx| match got {
             Ok(()) => reread(&ws, cx),
-            Err(e) => refused(&ws, &e, cx),
+            Err(e) => match banners::markers_left(&e) {
+                Some(text) => toast(Notification::warning(text.clone()), &text, cx),
+                None => refused(
+                    &ws,
+                    &e,
+                    Some(Rc::new(move |cx| stage_req(again.clone(), cx))),
+                    cx,
+                ),
+            },
         },
     );
+}
+
+/// `run` dans la fenêtre des toasts : relance d'un geste qui demande une fenêtre (abandon, annuler).
+fn in_window(cx: &mut App, run: impl FnOnce(&mut Window, &mut App) + 'static) {
+    if let Some(window) = crate::menus::toast_window(cx) {
+        window.update(cx, |_, window, cx| run(window, cx)).ok();
+    }
 }
 
 /// Abandon de `paths` : confirmé (« on peut annuler ») ; trop gros pour être gardé, confirmé une
@@ -286,7 +332,14 @@ fn discard_sent(
                         "Supprimer définitivement",
                         move |window, cx| discard_sent(&ws, again.clone(), true, window, cx),
                     ),
-                    None => refused(&ws, &e, cx),
+                    None => {
+                        let (s, p) = (ws.clone(), again.clone());
+                        let retry: Retry = Rc::new(move |cx| {
+                            let (s, p) = (s.clone(), p.clone());
+                            in_window(cx, move |w, cx| discard_sent(&s, p, permanent, w, cx))
+                        });
+                        refused(&ws, &e, Some(retry), cx)
+                    }
                 },
             })
             .ok();
@@ -302,10 +355,15 @@ pub(crate) fn commit(space: &str, message: String, amend: bool, then: v1::GitThe
             m.committing = true;
             m.in_flight = None;
             m.sent = message.clone();
+            m.typed = Some(message.clone());
             m.error = None;
             cx.notify();
         });
     }
+    let retry: Retry = {
+        let (space, message) = (space.to_owned(), message.clone());
+        Rc::new(move |cx| commit(&space, message.clone(), amend, then, cx))
+    };
     let ws = space.to_owned();
     send(
         space,
@@ -336,7 +394,7 @@ pub(crate) fn commit(space: &str, message: String, amend: bool, then: v1::GitThe
                             reread(&ws, cx);
                             undo_toast(&ws, cx);
                         }
-                        Err(e) if current => refused(&ws, &e, cx),
+                        Err(e) if current => refused(&ws, &e, Some(retry.clone()), cx),
                         // Issue d'une validation lâchée (connexion perdue) : son erreur, sans
                         // toucher à la validation en cours.
                         Err(e) => {
@@ -350,7 +408,7 @@ pub(crate) fn commit(space: &str, message: String, amend: bool, then: v1::GitThe
                     }
                 })
             }
-            Err(e) => refused(&ws, &e, cx),
+            Err(e) => refused(&ws, &e, Some(retry), cx),
         },
     );
 }
@@ -367,9 +425,10 @@ fn commit_done(space: &str, op_id: &str, ok: bool, cx: &mut App) -> bool {
         if current {
             m.committing = false;
             m.in_flight = None;
-            let unchanged = m.draft.as_ref().is_none_or(|d| *d == m.sent);
+            let unchanged = m.typed.as_ref().is_none_or(|t| *t == m.sent);
             if ok && unchanged {
                 m.draft = None;
+                m.typed = None;
                 m.committed += 1;
             }
         }
@@ -441,7 +500,11 @@ pub(crate) fn remote(
                 cx,
             )
         }
-        _ => refused(&ws, &e, cx),
+        _ => {
+            let s = ws.clone();
+            let retry: Retry = Rc::new(move |cx| remote(&s, kind, force, autostash, next, cx));
+            refused(&ws, &e, Some(retry), cx)
+        }
     };
     let ws = space.to_owned();
     send(
@@ -472,28 +535,36 @@ pub(crate) fn remote(
     );
 }
 
-/// Opération de références (remiser, restaurer le dernier stash) sur `space`.
-pub(crate) fn ref_op(space: &str, kind: v1::GitRefKind, cx: &mut App) {
-    let ws = space.to_owned();
+/// Opération de références de `space` (remiser, créer une branche, continuer, abandonner…) :
+/// `req` sans espace, qui est posé ici.
+pub(crate) fn ref_op(space: &str, req: v1::GitRefOp, cx: &mut App) {
+    let req = v1::GitRefOp {
+        workspace_id: space.to_owned(),
+        ..req
+    };
+    let (ws, again) = (space.to_owned(), req.clone());
+    let retry: Retry = Rc::new(move |cx| ref_op(&again.workspace_id.clone(), again.clone(), cx));
+    let r2 = retry.clone();
     send(
         space,
         cx,
-        move |conn, workspace_id| async move {
-            let req = v1::GitRefOp {
-                workspace_id,
-                kind: kind as i32,
-                ..Default::default()
-            };
-            conn.git_ref_op(req).await
-        },
+        move |conn, _| async move { conn.git_ref_op(req).await },
         move |got, cx| match got {
             Ok(op_id) => claim(&op_id, cx, move |outcome, cx| match outcome {
                 Ok(()) => reread(&ws, cx),
-                Err(e) => refused(&ws, &e, cx),
+                Err(e) => refused(&ws, &e, Some(r2), cx),
             }),
-            Err(e) => refused(&ws, &e, cx),
+            Err(e) => refused(&ws, &e, Some(retry), cx),
         },
     );
+}
+
+/// `GitRefOp` d'une seule sorte (`kind`), sans nom ni cible.
+pub(crate) fn ref_kind(kind: v1::GitRefKind) -> v1::GitRefOp {
+    v1::GitRefOp {
+        kind: kind as i32,
+        ..Default::default()
+    }
 }
 
 /// Toast d'un refus qui propose sa suite (`label`).
@@ -606,6 +677,16 @@ pub(crate) fn undo(space: &str, window: &mut Window, cx: &mut App) {
                         undo_run(&ws, cx)
                     });
                 }
+                Err(e) if code(&e) == "git_trust_required" => {
+                    let s = ws.clone();
+                    let retry: Retry = Rc::new(move |cx| {
+                        in_window(cx, {
+                            let s = s.clone();
+                            move |w, cx| undo(&s, w, cx)
+                        })
+                    });
+                    refused(&ws, &e, Some(retry), cx)
+                }
                 Err(e) => {
                     let text = error_text(&e);
                     toast(Notification::warning(text.clone()), &text, cx);
@@ -642,6 +723,10 @@ fn undo_run(space: &str, cx: &mut App) {
                     );
                     toast(Notification::warning(text.clone()), &text, cx);
                 }
+            }
+            Err(e) if code(&e) == "git_trust_required" => {
+                let s = ws.clone();
+                refused(&ws, &e, Some(Rc::new(move |cx| undo_run(&s, cx))), cx)
             }
             Err(e) => {
                 let text = error_text(&e);
@@ -705,209 +790,6 @@ fn location(space: &str, cx: &App) -> Option<(v1::Workspace, Option<v1::GitTrust
         .find(|c| c.id == ws.checkout_id)
         .and_then(|c| c.git_trust.clone());
     Some((ws, trust))
-}
-
-/// Entrées de la confirmation d'approbation, (clé, valeur) : « Crochet » et son nom, ou la clé de
-/// configuration et sa valeur, montrée entière (`shown`). Seule exception : l'identité d'une valeur
-/// d'une clé d'URL qui est une URL entière, sans caractère du shell (`masked_url`), et c'est dit.
-/// Au-delà de 200 caractères, la longueur suit.
-pub(crate) fn trust_lines(trust: &v1::GitTrust) -> Vec<(String, String)> {
-    let value = |raw: &str, key: &str| {
-        let (text, note) = match masked_url(key, raw) {
-            Some(masked) => (shown(&masked), " (identifiants masqués)"),
-            None => (shown(raw), ""),
-        };
-        let n = raw.chars().count();
-        let length = if n > 200 {
-            format!(" ({n} caractères)")
-        } else {
-            String::new()
-        };
-        format!("{text}{note}{length}")
-    };
-    let hooks = trust
-        .hooks
-        .iter()
-        .map(|h| ("Crochet".to_owned(), value(h, "")));
-    let keys = trust
-        .keys
-        .iter()
-        .map(|k| (shown(&k.key), value(&k.value, &k.key)));
-    hooks.chain(keys).collect()
-}
-
-/// « N commande(s) », au-dessus de la liste : rien ne s'y cache en bas.
-pub(crate) fn commands(n: usize) -> String {
-    if n == 1 {
-        "1 commande".into()
-    } else {
-        format!("{n} commandes")
-    }
-}
-
-/// `raw` à identité masquée, refait de l'URL analysée, si `key` est une clé d'URL (`http.proxy`,
-/// `remote.*.url`, `url.*.insteadOf`) et `raw` une URL entière avec identité, sans blanc, caractère
-/// caché ni caractère du shell ; sinon `None` : montrée entière.
-fn masked_url(key: &str, raw: &str) -> Option<String> {
-    const SHELL: &str = ";|&$`<>()\\'\"*?[]{}!~#";
-    let key = key.to_ascii_lowercase();
-    let url_key = key == "http.proxy"
-        || (key.starts_with("remote.") && key.ends_with(".url"))
-        || (key.starts_with("url.") && key.ends_with(".insteadof"));
-    let plain = !raw.chars().any(|c| {
-        use crate::terminal::hyperlink::{blank, hidden};
-        c.is_whitespace() || SHELL.contains(c) || hidden(c) || blank(c)
-    });
-    let url = url::Url::parse(raw).ok().filter(|_| url_key && plain)?;
-    // Fait de l'URL analysée (jamais d'un découpage au dernier `@`) : l'hôte montré est le sien.
-    (!url.username().is_empty() || url.password().is_some()).then(|| {
-        format!(
-            "{}://***@{}",
-            url.scheme(),
-            &url[url::Position::BeforeHost..]
-        )
-    })
-}
-
-/// Texte montré dans la confirmation : suite de 3 blancs ou plus (espaces, blancs Unicode, U+2800,
-/// remplissages hangul…) en `␠×N`, chaque autre caractère caché échappé (`\u{202e}`) : rien ne
-/// s'étend sur deux lignes, ne se fait passer pour autre chose ni ne pousse la suite hors de vue.
-pub(crate) fn shown(s: &str) -> String {
-    use crate::terminal::hyperlink::display;
-    let blank = |c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '\u{2800}'
-                    | '\u{3164}'
-                    | '\u{115f}'
-                    | '\u{1160}'
-                    | '\u{ffa0}'
-                    | '\u{200b}'
-                    | '\u{feff}'
-            )
-    };
-    let mut out = String::with_capacity(s.len());
-    let mut run = String::new();
-    let flush = |out: &mut String, run: &mut String| {
-        match run.chars().count() {
-            0..3 => out.push_str(&display(run)),
-            n => out.push_str(&format!("␠×{n}")),
-        }
-        run.clear();
-    };
-    for c in s.chars() {
-        if blank(c) {
-            run.push(c);
-            continue;
-        }
-        flush(&mut out, &mut run);
-        out.push_str(&display(&c.to_string()));
-    }
-    flush(&mut out, &mut run);
-    out
-}
-
-/// « Approuver ce dépôt… » : ce que l'emplacement lance (crochets, clés), dans une liste qui
-/// défile sous leur nombre, chaque entrée repliée dans son cadre, confirmé, puis retenu
-/// (`HookTrust` de sorte `git-checkout`). La boîte complète vient avec la tâche 11.
-pub(crate) fn approve(space: &str, window: &mut Window, cx: &mut App) {
-    let Some((ws, Some(trust))) =
-        location(space, cx).filter(|(_, t)| t.as_ref().is_some_and(|t| !t.hash.is_empty()))
-    else {
-        let text = "Configuration du dépôt pas encore lue : réessayez dans un instant".to_owned();
-        toast(Notification::warning(text.clone()), &text, cx);
-        return;
-    };
-    let lines = trust_lines(&trust);
-    let space = space.to_owned();
-    let run = Arc::new(move |cx: &mut App| {
-        let (ws, hash, space) = (ws.clone(), trust.hash.clone(), space.clone());
-        send(
-            &space.clone(),
-            cx,
-            move |conn, _| async move {
-                let req = v1::HookTrust {
-                    project_id: ws.project_id.clone(),
-                    file: ws.checkout_id.clone(),
-                    kind: "git-checkout".into(),
-                    hash,
-                    always: false,
-                };
-                conn.hook_trust(req).await
-            },
-            move |got, cx| match got {
-                Ok(()) => reread(&space, cx),
-                Err(e) => refused(&space, &e, cx),
-            },
-        );
-    });
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let run = run.clone();
-        let theme = cx.theme();
-        let list = v_flex()
-            .id("scm-trust-lines")
-            .debug_selector(|| "scm-trust-lines".into())
-            .max_h(scaled(240., cx))
-            .overflow_y_scroll()
-            .gap(scaled(4., cx))
-            .text_sm()
-            .font_family(theme.mono_font_family.clone())
-            .children(lines.iter().map(|(key, value)| {
-                // Chaque entrée dans son cadre : la clé, puis sa valeur, repliée (mot long compris).
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .px(scaled(6., cx))
-                    .py(scaled(2., cx))
-                    .rounded(scaled(4., cx))
-                    .bg(theme.muted)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
-                            .whitespace_normal()
-                            .child(key.clone()),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .child(value.clone()),
-                    )
-            }));
-        let intro = if lines.is_empty() {
-            "Aucune commande relevée".to_owned()
-        } else {
-            format!("Nyris lancera {} :", commands(lines.len()))
-        };
-        dialog
-            .title("Approuver ce dépôt ?")
-            .keyboard(true)
-            .child(div().text_sm().child(intro))
-            .child(list)
-            .on_ok(enter_presses_the_button)
-            .footer(
-                DialogFooter::new()
-                    .child(
-                        Button::new("scm-trust-cancel")
-                            .label("Annuler")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("scm-trust-ok")
-                            .label("Approuver")
-                            .danger()
-                            .debug_selector(|| "scm-trust-ok".into())
-                            .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
-                                run(cx);
-                            }),
-                    ),
-            )
-    });
 }
 
 /// Geste d'une entrée du menu ⋯.
@@ -1049,14 +931,19 @@ impl ScPanel {
             InputEvent::PressEnter {
                 secondary: true, ..
             } => self.commit(v1::GitThen::None, window, cx),
-            InputEvent::Change if !self.amend => {
-                let text = self.message.read(cx).value().to_string();
+            InputEvent::Change => {
+                let (text, amend) = (self.message.read(cx).value().to_string(), self.amend);
                 if let Some(m) = self.model(cx) {
-                    m.update(cx, |m, _| m.draft = Some(text));
+                    m.update(cx, |m, _| {
+                        // Le brouillon gardé est celui d'un commit nouveau, jamais celui d'une modification.
+                        if !amend {
+                            m.draft = Some(text.clone());
+                        }
+                        m.typed = Some(text);
+                    });
                 }
                 cx.notify();
             }
-            InputEvent::Change => cx.notify(),
             _ => {}
         }
     }
@@ -1133,12 +1020,25 @@ impl Render for ScPanel {
                 cx,
             ));
         };
+        let place = location(&space, cx);
+        if place.as_ref().is_some_and(|(ws, _)| ws.kind == "folder") {
+            return root.child(note("scm-not-repo", banners::NOT_REPO, cx));
+        }
+        if let Some(text) = Link::global(cx).and_then(|l| l.read(cx).git_too_old.clone()) {
+            return root.child(banners::too_old(text, cx));
+        }
         let Some(model) = model_of(&space, cx) else {
             return root.child(note("scm-loading", "Chargement…", cx));
         };
         let m = model.read(cx);
         let Some(status) = m.status.clone() else {
             return match m.load_error.clone() {
+                Some(_) if m.load_code == "not_a_git_repository" => {
+                    root.child(note("scm-not-repo", banners::NOT_REPO, cx))
+                }
+                Some(text) if m.load_code == "git_too_old" => {
+                    root.child(banners::too_old(text, cx))
+                }
                 Some(text) => root.child(
                     v_flex().child(note("scm-error", text, cx)).child(
                         div().px(scaled(12., cx)).child(
@@ -1178,7 +1078,9 @@ impl Render for ScPanel {
                             .label("Approuver ce dépôt…")
                             .small()
                             .debug_selector(|| "scm-approve".into())
-                            .on_click(move |_, window, cx| approve(&space, window, cx)),
+                            .on_click(move |_, window, cx| {
+                                trust_dialog::open(&space, None, window, cx)
+                            }),
                     )
                 })
         });
@@ -1221,18 +1123,28 @@ impl Render for ScPanel {
                     )
                 })
         });
-        let truncated = status.truncated.then(|| {
-            note(
-                "scm-truncated",
-                format!(
-                    "{} fichiers montrés sur {}",
-                    status.entries.len(),
-                    status.total
-                ),
-                cx,
-            )
-        });
-        root.children(busy_line)
+        let truncated = status
+            .truncated
+            .then(|| note("scm-truncated", banners::too_many(status.total), cx));
+        let untrusted = place
+            .as_ref()
+            .and_then(|(_, t)| t.as_ref())
+            .filter(|t| banners::untrusted(t))
+            .map(|_| banners::untrusted_banner(&space, cx));
+        let conflicts = status
+            .entries
+            .iter()
+            .filter(|e| !e.conflict.is_empty())
+            .count();
+        let operation = status
+            .operation
+            .as_ref()
+            .filter(|op| !op.kind.is_empty())
+            .map(|op| banners::operation_banner(&space, op, conflicts, blocked, cx));
+        root.child(self.render_header(&space, &status, blocked, cx))
+            .children(busy_line)
+            .children(untrusted)
+            .children(operation)
             .child(self.render_commit_box(&status, blocked, window, cx))
             .children(error_line)
             .children(truncated)
@@ -1242,7 +1154,7 @@ impl Render for ScPanel {
 }
 
 impl ScPanel {
-    /// Pied : pousser, tirer, arbre ou liste, et le menu ⋯.
+    /// Pied : pousser, tirer, arbre ou liste.
     fn render_footer(
         &self,
         space: &str,
@@ -1251,10 +1163,9 @@ impl ScPanel {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let view = View::read(cx);
-        let (s1, s2, s3) = (space.to_owned(), space.to_owned(), space.to_owned());
+        let (s1, s2) = (space.to_owned(), space.to_owned());
         let push = format!("Pousser ↑{}", status.ahead);
         let pull = format!("Tirer ↓{}", status.behind);
-        let branch = status.branch.clone();
         h_flex()
             .flex_none()
             .px(scaled(8., cx))
@@ -1306,70 +1217,6 @@ impl ScPanel {
                         next.write(cx);
                         cx.notify();
                     })),
-            )
-            .child(
-                Button::new("scm-more")
-                    .icon(gpui_kit::assets::IconName::Ellipsis)
-                    .accessibility_label("Plus d'actions git")
-                    .small()
-                    .ghost()
-                    .disabled(busy)
-                    .debug_selector(|| "scm-more".into())
-                    .dropdown_menu(move |menu, _, _| {
-                        let item = |label: &'static str, run: Box<MenuRun>| {
-                            PopupMenuItem::new(label).on_click(move |_, window, cx| run(window, cx))
-                        };
-                        let s = s3.clone();
-                        let remote_item = move |kind| {
-                            let s = s.clone();
-                            Box::new(move |_: &mut Window, cx: &mut App| {
-                                remote(&s, kind, false, false, None, cx)
-                            }) as Box<MenuRun>
-                        };
-                        let (sf, sb, sr) = (s3.clone(), branch.clone(), s3.clone());
-                        let (ss, sp) = (s3.clone(), s3.clone());
-                        menu.item(item("Récupérer", remote_item(v1::GitRemoteKind::Fetch)))
-                            .item(item(
-                                "Forcer la poussée",
-                                Box::new(move |window, cx| {
-                                    let s = sf.clone();
-                                    confirm(
-                                        window,
-                                        cx,
-                                        format!("Forcer la poussée de {sb} ?"),
-                                        "Les commits du distant absents ici seront perdus".into(),
-                                        "Forcer la poussée",
-                                        move |_, cx| {
-                                            remote(
-                                                &s,
-                                                v1::GitRemoteKind::Push,
-                                                true,
-                                                false,
-                                                None,
-                                                cx,
-                                            )
-                                        },
-                                    )
-                                }),
-                            ))
-                            .item(item("Synchroniser", remote_item(v1::GitRemoteKind::Sync)))
-                            .item(item(
-                                "Publier la branche",
-                                remote_item(v1::GitRemoteKind::Publish),
-                            ))
-                            .item(item(
-                                "Remiser",
-                                Box::new(move |_, cx| ref_op(&ss, v1::GitRefKind::StashPush, cx)),
-                            ))
-                            .item(item(
-                                "Restaurer le dernier stash",
-                                Box::new(move |_, cx| ref_op(&sp, v1::GitRefKind::StashPop, cx)),
-                            ))
-                            .item(item(
-                                "Annuler la dernière action",
-                                Box::new(move |window, cx| undo(&sr, window, cx)),
-                            ))
-                    }),
             )
     }
 }

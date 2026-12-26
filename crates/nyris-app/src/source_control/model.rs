@@ -304,12 +304,15 @@ pub(crate) struct ScModel {
     pub status: Option<v1::GitStatus>,
     /// Lecture en cours.
     pub loading: bool,
-    /// Dernière lecture refusée.
+    /// Dernière lecture refusée, et son code (`not_a_git_repository`, `git_too_old`…).
     pub load_error: Option<String>,
+    pub load_code: String,
     /// Erreur du dernier geste, montrée dans le panneau jusqu'au suivant.
     pub error: Option<String>,
     /// Ce refus demande d'approuver le dépôt (`git_trust_required`).
     pub trust: bool,
+    /// Geste relancé après une approbation : refusé encore, il dit son erreur, sans 2e boîte.
+    pub retried: bool,
     /// Message du commit tapé ici (`None` : jamais touché, le modèle du dépôt le préremplit).
     pub draft: Option<String>,
     /// Validation partie (réponse ou issue attendue).
@@ -318,6 +321,9 @@ pub(crate) struct ScModel {
     /// issue, texte inchangé, vide le champ.
     pub in_flight: Option<String>,
     pub sent: String,
+    /// Texte du champ, tenu à chaque frappe (case « Modifier » cochée ou non) et posé à l'envoi :
+    /// différent de `sent` à l'issue, il a été tapé pendant la validation et reste.
+    pub typed: Option<String>,
     /// Validations faites : les panneaux qui montrent l'espace remettent leur champ.
     pub committed: u64,
     /// Validation partie quand la connexion s'est perdue : son issue ne viendra peut-être jamais.
@@ -332,12 +338,15 @@ impl ScModel {
             status: None,
             loading: false,
             load_error: None,
+            load_code: String::new(),
             error: None,
             trust: false,
+            retried: false,
             draft: None,
             committing: false,
             in_flight: None,
             sent: String::new(),
+            typed: None,
             committed: 0,
             unknown: false,
             fetch: Task::ready(()),
@@ -381,11 +390,15 @@ impl ScModel {
                 match got {
                     Ok(status) => {
                         m.load_error = None;
+                        m.load_code.clear();
                         if newer(m.status.as_ref(), &status) {
                             m.status = Some(status);
                         }
                     }
-                    Err(e) => m.load_error = Some(super::error_text(&e)),
+                    Err(e) => {
+                        m.load_error = Some(super::error_text(&e));
+                        m.load_code = super::code(&e).to_owned();
+                    }
                 }
                 cx.notify();
             })

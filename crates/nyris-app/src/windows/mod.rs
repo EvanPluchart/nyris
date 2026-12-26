@@ -622,12 +622,29 @@ impl Link {
             model.update(cx, |m, cx| m.refresh(conn.clone(), cx));
         }
         let previous = std::mem::replace(&mut self.git_watch, Task::ready(()));
-        self.git_watch = cx.spawn(async move |_, cx| {
+        self.git_watch = cx.spawn(async move |this, cx| {
             previous.await;
             let sent = Tokio::spawn(cx, async move { conn.git_watch(union).await });
             match sent.await {
                 Ok(Ok(())) => {}
-                // Toast de la tâche 11 ; ici, noté.
+                // Git du démon trop ancien : un toast par connexion (la veille repart à chaque
+                // changement de l'union), et l'état des panneaux.
+                Ok(Err(e)) if matches!(&e, ClientError::Daemon(d) if d.code == "git_too_old") => {
+                    this.update(cx, |l, cx| {
+                        if l.git_too_old.is_some() {
+                            return;
+                        }
+                        let text = crate::source_control::error_text(&e);
+                        l.git_too_old = Some(text.clone());
+                        crate::source_control::toast(
+                            gpui_kit::component::notification::Notification::error(text.clone()),
+                            &text,
+                            cx,
+                        );
+                        cx.refresh_windows();
+                    })
+                    .ok();
+                }
                 Ok(Err(e)) => tracing::warn!("veille git refusée : {e}"),
                 Err(e) => tracing::warn!("veille git : {e}"),
             }

@@ -18,7 +18,7 @@ use nyris_ui::zoom::scaled;
 use crate::terminal::hyperlink::display;
 
 use super::model::{Row, Section, Sections, TreeRow, View, a11y_label, sections, status_letter};
-use super::{ScPanel, discard, stage};
+use super::{ScPanel, discard, stage, take};
 
 /// Hauteur d'une ligne, à 100 %.
 pub(crate) const ROW: f32 = 26.;
@@ -281,14 +281,22 @@ impl ScPanel {
         let lines = lines(&all, View::read(cx), &self.collapsed);
         let empty = lines.is_empty();
         let count = lines.len();
-        let selected = self.selected.clone();
         let space = self.space(cx).unwrap_or_default();
+        let sides = status
+            .operation
+            .as_ref()
+            .map(|o| (o.current_label.clone(), o.incoming_label.clone()))
+            .unwrap_or_default();
+        let fetched = super::banners::fetched_text(status.fetched_at, super::banners::now_ms());
         let list = uniform_list(
             "scm-list",
             count,
             cx.processor(move |panel, range: std::ops::Range<usize>, _, cx| {
                 range
-                    .map(|ix| panel.render_line(&lines[ix], ix, &all, &selected, &space, cx))
+                    .map(|ix| {
+                        let line = &lines[ix];
+                        panel.render_line(line, ix, &all, &space, &sides, cx)
+                    })
                     .collect::<Vec<_>>()
             }),
         )
@@ -306,8 +314,21 @@ impl ScPanel {
             .min_h_0()
             .flex()
             .flex_col()
-            .on_action(cx.listener(|p, _: &ToggleStage, _, cx| p.toggle_stage(cx)))
-            .on_action(cx.listener(|p, _: &OpenEntry, _, cx| p.open_entry(cx)))
+            // Espace et Entrée sur un bouton d'une ligne (atteint par Tab) : son clic, pas la ligne.
+            .on_action(cx.listener(|p, _: &ToggleStage, window, cx| {
+                if p.list_focus.is_focused(window) {
+                    p.toggle_stage(cx)
+                } else {
+                    cx.propagate()
+                }
+            }))
+            .on_action(cx.listener(|p, _: &OpenEntry, window, cx| {
+                if p.list_focus.is_focused(window) {
+                    p.open_entry(cx)
+                } else {
+                    cx.propagate()
+                }
+            }))
             .on_action(cx.listener(|p, _: &OpenInSystemEditor, _, cx| {
                 if let Some((Line::File { row, .. }, _)) = p.selected_line(cx) {
                     p.open_in_system(&row, cx);
@@ -332,7 +353,8 @@ impl ScPanel {
             }))
             .map(|el| {
                 if empty {
-                    el.child(super::note("scm-clean", "Aucune modification", cx))
+                    el.child(super::note("scm-clean", super::banners::CLEAN, cx))
+                        .child(super::note("scm-fetched", fetched, cx))
                 } else {
                     el.child(list)
                 }
@@ -344,13 +366,13 @@ impl ScPanel {
         line: &Line,
         ix: usize,
         all: &Sections,
-        selected: &Option<String>,
         space: &str,
+        sides: &(String, String),
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let (focused_bg, hover_bg) = (cx.theme().list_active, cx.theme().secondary_hover);
         let key = line.key();
-        let is_selected = selected.as_deref() == Some(key.as_str());
+        let is_selected = self.selected.as_deref() == Some(key.as_str());
         let group: gpui::SharedString = format!("scm-line-{ix}").into();
         let (depth, role, label, aria) = match line {
             Line::Header { section, count } => (
@@ -411,17 +433,20 @@ impl ScPanel {
             }
         }
         el = el.child(div().flex_1().min_w_0().truncate().child(label));
-        el.child(self.line_buttons(line, all, space, group, cx))
+        el.child(self.line_buttons(line, all, space, sides, group, cx))
             .into_any_element()
     }
 
     /// [+] [−] [↶] [✓] d'une ligne, libellés complets, montrés au survol (au clavier : les touches
-    /// de la liste).
+    /// de la liste). Un fichier en conflit (repli de J5a, avant la vue à 3 volets) : Ouvrir, Marquer
+    /// résolu, Garder l'actuel, Garder l'entrant, toujours montrés, arrêts de tabulation ; côtés
+    /// nommés par `sides` (`current_label`, `incoming_label`) dans l'infobulle et AccessKit.
     fn line_buttons(
         &self,
         line: &Line,
         all: &Sections,
         space: &str,
+        sides: &(String, String),
         group: gpui::SharedString,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -434,17 +459,31 @@ impl ScPanel {
         };
         let key = line.key();
         let button = |id: &str, icon: IconName, label: String| {
-            Button::new(ElementId::Name(format!("{id}:{key}").into()))
+            let selector = format!("{id}:{key}");
+            Button::new(ElementId::Name(selector.clone().into()))
+                .debug_selector(move || selector.clone())
                 .icon(icon)
                 .accessibility_label(label)
                 .xsmall()
                 .ghost()
         };
-        let mut row = h_flex()
-            .flex_none()
-            .gap(scaled(2., cx))
-            .opacity(0.)
-            .group_hover(group, |s| s.opacity(1.));
+        let conflict = match line {
+            Line::File { row, .. } if section == Section::Conflicts => Some(row.clone()),
+            _ => None,
+        };
+        let mut row = h_flex().flex_none().gap(scaled(2., cx));
+        if conflict.is_none() {
+            row = row.opacity(0.).group_hover(group, |s| s.opacity(1.));
+        }
+        if let Some(file) = &conflict {
+            let open = format!("Ouvrir {}", display(&file.entry.path));
+            let shown = file.clone();
+            row = row.child(
+                button("scm-open", IconName::ExternalLink, open.clone())
+                    .tooltip(open)
+                    .on_click(cx.listener(move |p, _, _, cx| p.open_in_system(&shown, cx))),
+            );
+        }
         let (s1, p1) = (space.to_owned(), paths.clone());
         let toggle = toggle_label(section);
         let toggle_text = match (&what, section) {
@@ -471,10 +510,40 @@ impl ScPanel {
                     .on_click(move |_, window, cx| discard(&s2, p2.clone(), window, cx)),
             );
         }
-        row.child(
-            button("scm-toggle", icon, toggle_text)
+        row = row.child(
+            button("scm-toggle", icon, toggle_text.clone())
+                .tooltip(toggle_text)
                 .on_click(move |_, _, cx| stage(&s1, p1.clone(), section == Section::Staged, cx)),
-        )
+        );
+        if let Some(file) = conflict {
+            let path = display(&file.entry.path);
+            let keep = |id: &str, icon, word: &str, side: &str, which: v1::ConflictSide| {
+                let label = match side {
+                    "" => format!("Garder {word} pour {path}"),
+                    side => format!("Garder {word} ({}) pour {path}", display(side)),
+                };
+                let (space, target) = (space.to_owned(), file.entry.path.clone());
+                button(id, icon, label.clone())
+                    .tooltip(label)
+                    .on_click(move |_, _, cx| take(&space, target.clone(), which, cx))
+            };
+            row = row
+                .child(keep(
+                    "scm-take-current",
+                    IconName::ArrowLeft,
+                    "l'actuel",
+                    &sides.0,
+                    v1::ConflictSide::Current,
+                ))
+                .child(keep(
+                    "scm-take-incoming",
+                    IconName::ArrowRight,
+                    "l'entrant",
+                    &sides.1,
+                    v1::ConflictSide::Incoming,
+                ));
+        }
+        row
     }
 }
 

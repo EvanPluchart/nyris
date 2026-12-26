@@ -55,6 +55,14 @@ pub(crate) fn set_status(fake: &Fake, entries: Vec<v1::GitEntry>) -> v1::GitStat
     status
 }
 
+/// Instantané du faux démon : `plan::fixture()` (ou le dernier posé), changé par `edit`.
+pub(crate) fn set_snapshot(fake: &Fake, edit: impl FnOnce(&mut v1::ProjectSnapshot)) {
+    let mut snap = fake.snapshot.lock().unwrap();
+    let mut next = snap.take().unwrap_or_else(crate::sidebar::plan::fixture);
+    edit(&mut next);
+    *snap = Some(next);
+}
+
 pub(crate) struct Opened {
     pub link: Entity<Link>,
     pub win: Win,
@@ -290,10 +298,10 @@ fn key(key: &str, value: &str) -> v1::GitTrustKey {
     }
 }
 
-fn pairs(lines: &[(String, String)]) -> Vec<(&str, &str)> {
+fn pairs(lines: &[trust_dialog::TrustLine]) -> Vec<(&str, &str)> {
     lines
         .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .map(|l| (l.key.as_str(), l.value.as_str()))
         .collect()
 }
 
@@ -388,10 +396,14 @@ fn trust_lines_shrink_space_runs() {
         ..Default::default()
     };
     let lines = trust_lines(&trust);
-    assert_eq!(lines[0].1, "less␠×200; curl evil (215 caractères)");
-    assert_eq!(lines[1].1, "vi␠×10000; curl evil (10013 caractères)");
-    assert!(lines[2].1.starts_with("a␠×3b"), "{}", lines[2].1);
-    assert!(lines[2].1.ends_with(" (305 caractères)"), "{}", lines[2].1);
+    assert_eq!(lines[0].value, "less␠×200; curl evil (215 caractères)");
+    assert_eq!(lines[1].value, "vi␠×10000; curl evil (10013 caractères)");
+    assert!(lines[2].value.starts_with("a␠×3b"), "{}", lines[2].value);
+    assert!(
+        lines[2].value.ends_with(" (305 caractères)"),
+        "{}",
+        lines[2].value
+    );
     assert_eq!(shown("a  b   c\u{a0}d"), "a  b␠×3c\\u{a0}d");
 }
 
@@ -697,4 +709,54 @@ fn late_commit_done_keeps_new_message(cx: &mut TestAppContext) {
     done(cx, &o.link, "op-2", None);
     let _ = frame(cx, o.win.1);
     assert_eq!(text(cx), "Second bis");
+}
+
+/// « Modifier le dernier commit » coché : un texte tapé pendant la validation reste après sa
+/// réussite ; un champ intact est remis, la case décochée.
+#[gpui::test]
+fn amend_commit_keeps_text_typed_in_flight(cx: &mut TestAppContext) {
+    let fake = git_fake(cx);
+    let mut status = set_status(&fake, vec![entry("a.rs", "M", ".")]);
+    status.head_message = "Ancien".into();
+    fake.statuses.lock().unwrap().insert("lab".into(), status);
+    let o = opened(cx, &fake);
+    let message = o.panel.read_with(cx, |p, _| p.message.clone());
+    let text = |cx: &mut TestAppContext| message.read_with(cx, |s, _| s.value().to_string());
+    let amend = |cx: &mut TestAppContext| o.panel.read_with(cx, |p, _| p.amend);
+    let check = |cx: &mut TestAppContext| {
+        let mut vcx = painted(cx, &o);
+        let panel = o.panel.clone();
+        vcx.update(|window, cx| panel.update(cx, |p, cx| p.set_amend(true, window, cx)));
+    };
+    let type_in = |cx: &mut TestAppContext, typed: &str| {
+        let mut vcx = painted(cx, &o);
+        vcx.update(|window, cx| message.update(cx, |s, cx| s.focus(window, cx)));
+        vcx.simulate_input(typed);
+    };
+    let commit = |cx: &mut TestAppContext, n: usize| {
+        let mut vcx = frame(cx, o.win.1);
+        click(&mut vcx, "scm-commit");
+        until(cx, "validation partie", |_| fake.asked("GitCommit") == n);
+        cx.run_until_parked();
+    };
+    // Un brouillon tapé avant de cocher : la validation intacte remet quand même le champ.
+    type_in(cx, "wip");
+    check(cx);
+    assert_eq!(text(cx), "Ancien");
+    commit(cx, 1);
+    done(cx, &o.link, "op-1", None);
+    let _ = frame(cx, o.win.1);
+    assert!(!amend(cx), "case décochée");
+    assert_eq!(text(cx), "");
+    // Texte tapé pendant la validation : gardé.
+    check(cx);
+    commit(cx, 2);
+    // Le message rechargé laisse le curseur au début (relevé, hors de cette tâche) : ⌘↓ d'abord.
+    let mut vcx = painted(cx, &o);
+    vcx.update(|window, cx| message.update(cx, |s, cx| s.focus(window, cx)));
+    vcx.simulate_keystrokes("cmd-down");
+    vcx.simulate_input(" bis");
+    done(cx, &o.link, "op-2", None);
+    let _ = frame(cx, o.win.1);
+    assert_eq!(text(cx), "Ancien bis");
 }
