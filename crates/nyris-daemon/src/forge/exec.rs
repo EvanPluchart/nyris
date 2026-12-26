@@ -307,14 +307,13 @@ fn message_tail(text: &str) -> String {
 fn is_read(args: &[OsString]) -> bool {
     let args: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
     if args.first() == Some(&"api") {
-        let method = args.iter().enumerate().find_map(|(i, a)| {
-            a.strip_prefix("--method=")
-                .or_else(|| a.strip_prefix("-X="))
-                .or_else(|| {
-                    matches!(*a, "--method" | "-X")
-                        .then(|| args.get(i + 1).copied())
-                        .flatten()
-                })
+        // `--method=M`, `--method M`, `-X M`, `-X=M`, `-XM`.
+        let method = args.iter().enumerate().find_map(|(i, a)| match *a {
+            "--method" | "-X" => args.get(i + 1).copied(),
+            _ => a
+                .strip_prefix("--method=")
+                .or_else(|| a.strip_prefix("-X").filter(|m| !m.is_empty()))
+                .map(|m| m.strip_prefix('=').unwrap_or(m)),
         });
         return match method {
             Some(m) => m.eq_ignore_ascii_case("GET"),
@@ -858,14 +857,11 @@ mod tests {
         let gh_login = exe(&login, "gh");
         let glab_daemon = exe(&daemon, "glab");
         let s = |p: &Path| p.to_str().unwrap().to_owned();
-        assert_eq!(
-            locate_in(Cli::Gh, Some(&s(&login)), Some(&s(&daemon))),
-            Some(gh_login)
-        );
-        assert_eq!(
-            locate_in(Cli::Glab, Some(&s(&login)), Some(&s(&daemon))),
-            Some(glab_daemon)
-        );
+        // Sans extension : sous Windows, `find_executable` rend la casse de `PATHEXT` (`gh.EXE`).
+        let found =
+            |cli| locate_in(cli, Some(&s(&login)), Some(&s(&daemon))).map(|p| p.with_extension(""));
+        assert_eq!(found(Cli::Gh), Some(gh_login.with_extension("")));
+        assert_eq!(found(Cli::Glab), Some(glab_daemon.with_extension("")));
         assert_eq!(locate_in(Cli::Glab, None, Some(&s(&empty))), None);
     }
 
@@ -1047,6 +1043,30 @@ mod tests {
         assert!(!args.contains("secret"), "{args}");
     }
 
+    /// Écritures reconnues, sous toutes les formes de `--method` / `-X` : jamais réessayées.
+    #[test]
+    fn writes_detected() {
+        let read = |args: &[&str]| is_read(&args.iter().map(OsString::from).collect::<Vec<_>>());
+        assert!(read(&["api", "repos/o/r/pulls"]));
+        assert!(read(&["api", "--method=GET", "search/issues", "-f", "q=x"]));
+        assert!(read(&["api", "-X", "get", "user"]));
+        assert!(read(&["pr", "list"]) && read(&["run", "view", "1"]));
+        for write in [
+            &["api", "--method=POST", "x"][..],
+            &["api", "--method", "PATCH", "x"],
+            &["api", "-X", "DELETE", "x"],
+            &["api", "-XPOST", "x"],
+            &["api", "-X=PUT", "x"],
+            &["api", "x", "-f", "a=b"],
+            &["api", "x", "--raw-field=a=b"],
+            &["api", "x", "--input", "-"],
+            &["pr", "merge", "1"],
+            &["pr", "comment", "1"],
+        ] {
+            assert!(!read(write), "{write:?}");
+        }
+    }
+
     /// Une lecture en erreur réseau ou 5xx est réessayée deux fois (250 ms puis 1 s) ; une écriture jamais.
     #[tokio::test]
     async fn retries_reads_not_writes() {
@@ -1200,6 +1220,10 @@ mod tests {
         assert!(!e.message.contains(&token), "{}", e.message);
         assert!(!e.message.contains("A1b2C3d4E5"), "{}", e.message);
         let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("appel d'hébergeur en échec"),
+            "abonné muet : {logged}"
+        );
         assert!(!logged.contains("A1b2C3d4E5"), "{logged}");
     }
 
