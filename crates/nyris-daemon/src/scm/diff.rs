@@ -27,6 +27,9 @@ use crate::projects::{bases, err, git};
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// Fichiers listés au plus (`truncated`, `total`).
 const LIST_MAX: usize = 5000;
+/// Octets de chemins (`path` et `old_path`) gardés au plus dans la liste : un nom de git peut faire
+/// 64 Kio (`FIELD_MAX`) ; au-delà, compté sans être gardé (`truncated`).
+const LIST_BYTES_MAX: usize = 8 << 20;
 /// Patch gardé au plus ; au-delà, compté sans être gardé (`too_large`).
 pub(crate) const PATCH_MAX: u64 = 8 << 20;
 /// Lignes d'un côté au plus (Orca `MAX_RENDERED_DIFF_LINES_PER_SIDE`).
@@ -150,8 +153,8 @@ enum Step {
     Skip(u8),
 }
 
-/// Lecture en flux de `diff --raw --numstat -z` : `limit` fichiers gardés au plus, le reste seulement
-/// compté (une sortie géante ne tient jamais en mémoire). Les deux sections sont dans le même ordre ; un
+/// Lecture en flux de `diff --raw --numstat -z` : `limit` fichiers et `LIST_BYTES_MAX` octets de chemins
+/// gardés au plus, le reste seulement compté (une sortie géante ne tient jamais en mémoire). Les deux sections sont dans le même ordre ; un
 /// chemin en conflit sort deux fois de suite (`U`, puis sa modification) : compté une fois, `U` gardé.
 pub(crate) struct RawNumstat {
     limit: usize,
@@ -159,6 +162,8 @@ pub(crate) struct RawNumstat {
     /// Fichiers gardés et le rang de leur enregistrement `--raw`, où se rapporte le `--numstat` de même rang.
     files: Vec<(usize, v1::DiffFileEntry)>,
     total: u32,
+    /// Octets de chemins gardés.
+    bytes: usize,
     raws: usize,
     stats: usize,
     /// Chemin du dernier enregistrement `--raw` et s'il est `U`.
@@ -173,6 +178,7 @@ impl RawNumstat {
             partial: Vec::new(),
             files: Vec::new(),
             total: 0,
+            bytes: 0,
             raws: 0,
             stats: 0,
             last: None,
@@ -268,8 +274,13 @@ impl RawNumstat {
         }
         self.total += 1;
         self.last = Some((e.path.clone(), unmerged));
-        if self.files.len() < self.limit {
+        let size = e.path.len() + e.old_path.len();
+        if self.files.len() < self.limit && self.bytes + size <= LIST_BYTES_MAX {
+            self.bytes += size;
             self.files.push((rank, e));
+        } else {
+            // Liste pleine : plus rien de gardé, pas même un plus petit (la liste reste un début).
+            self.limit = 0;
         }
     }
 }
@@ -722,7 +733,7 @@ pub(crate) async fn list(ctx: &OpCtx, src: v1::DiffSource) -> Result<v1::DiffSum
         "--no-abbrev",
         "--ignore-submodules=dirty",
     ];
-    // En flux : `LIST_MAX` fichiers gardés au plus, le reste compté.
+    // En flux : `LIST_MAX` fichiers et `LIST_BYTES_MAX` octets de chemins gardés au plus, le reste compté.
     let mut parsed = RawNumstat::new(LIST_MAX);
     read_cmd(&r, diff_args(&r, &opts, &sa))
         .run_streamed(|chunk| parsed.feed(chunk))
@@ -731,14 +742,19 @@ pub(crate) async fn list(ctx: &OpCtx, src: v1::DiffSource) -> Result<v1::DiffSum
     let mut untracked = Vec::new();
     if worktree_side(src.kind()) {
         let args = ["ls-files", "--others", "--exclude-standard", "-z"];
-        let room = LIST_MAX.saturating_sub(files.len());
+        let mut room = LIST_MAX.saturating_sub(files.len());
+        let used: usize = files.iter().map(|f| f.path.len() + f.old_path.len()).sum();
+        let mut room_bytes = LIST_BYTES_MAX.saturating_sub(used);
         let mut partial = Vec::new();
         read_cmd(&r, args.iter().map(OsString::from).collect())
             .run_streamed(|chunk| {
                 nul_fields(&mut partial, chunk, |name| {
                     total += 1;
-                    if untracked.len() < room {
+                    if untracked.len() < room && name.len() <= room_bytes {
+                        room_bytes -= name.len();
                         untracked.push(String::from_utf8_lossy(name).into_owned());
+                    } else {
+                        room = 0;
                     }
                 });
             })
@@ -1081,6 +1097,36 @@ mod tests {
         assert_eq!((files.len(), total), (LIST_MAX, N as u32));
         assert_eq!(files[4999].path, "d/f4999");
         assert_eq!(files[4999].additions, 4999 % 7);
+    }
+
+    /// Noms de 60 000 octets (git les accepte) : la liste garde `LIST_BYTES_MAX` octets de chemins au
+    /// plus, le reste est compté.
+    #[test]
+    fn raw_numstat_bounded_in_bytes() {
+        const N: usize = 200;
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let name = |i: usize| format!("{i:03}{}", "x".repeat(60_000));
+        let mut z = Vec::new();
+        for i in 0..N {
+            z.extend_from_slice(format!(":100644 100644 {a} {b} M\0{}\0", name(i)).as_bytes());
+        }
+        for i in 0..N {
+            z.extend_from_slice(format!("1\t1\t{}\0", name(i)).as_bytes());
+        }
+        let mut p = RawNumstat::new(LIST_MAX);
+        for chunk in z.chunks(64 << 10) {
+            p.feed(chunk);
+        }
+        let (files, total) = p.finish();
+        let kept: usize = files.iter().map(|f| f.path.len()).sum();
+        assert!(kept <= LIST_BYTES_MAX, "{kept} octets gardés");
+        assert!(
+            !files.is_empty() && files.len() < N,
+            "{} gardés",
+            files.len()
+        );
+        assert_eq!(total, N as u32);
+        assert_eq!(files.last().unwrap().additions, 1);
     }
 
     const PATCH: &[u8] = b"diff --git a/f b/f\n\
