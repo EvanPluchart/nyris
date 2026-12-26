@@ -788,6 +788,42 @@ fn slow_warning_shown(cx: &mut TestAppContext) {
     });
 }
 
+/// Flux coupé par le démon, commits illisibles : une ligne discrète dans la barre, sans bandeau ; rien
+/// à dire quand le graphe est entier.
+#[gpui::test]
+fn partial_history_noted(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            (
+                "GitGraphOpen",
+                info_with(|i| {
+                    i.truncated = true;
+                    i.skipped = 3;
+                }),
+            ),
+            ("GitGraphRows", rows("g1", 0, 3, 3)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 0);
+    assert!(shown(cx, &g, "graph-partial"));
+    // Dite en entier : ni coupée par le bord de la barre, ni sous un autre bandeau.
+    let mut vcx = painted(cx, &g);
+    let (note, toolbar) = (
+        vcx.debug_bounds("graph-partial").unwrap(),
+        vcx.debug_bounds("graph-toolbar").unwrap(),
+    );
+    assert!(note.right() <= toolbar.right(), "{note:?} {toolbar:?}");
+    assert!(!shown(cx, &g, "graph-slow"));
+    v.update(cx, |v, _| {
+        let i = v.info.as_mut().unwrap();
+        (i.truncated, i.skipped) = (false, 0);
+    });
+    assert!(!shown(cx, &g, "graph-partial"));
+}
+
 /// Commit-graph absent, flux en cours : « Lecture de l'historique… » et « Accélérer le graphe »,
 /// dont le clic envoie `GitRefOp` 22 dans l'espace de la vue.
 #[gpui::test]

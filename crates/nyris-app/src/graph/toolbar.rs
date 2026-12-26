@@ -85,6 +85,22 @@ pub(crate) fn slow_text(info: &v1::GraphInfo, filter: &v1::GraphFilter) -> Strin
     format!("Graphe lent : {} références", grouped(tips))
 }
 
+/// Ce que le graphe ne montre pas en entier : « Historique tronqué », « N commits illisibles ignorés ».
+pub(crate) fn partial_note(info: &v1::GraphInfo) -> Option<String> {
+    let skipped = match info.skipped {
+        0 => None,
+        1 => Some("1 commit illisible ignoré".to_owned()),
+        n => Some(format!("{} commits illisibles ignorés", grouped(n))),
+    };
+    let parts: Vec<String> = info
+        .truncated
+        .then(|| "Historique tronqué".to_owned())
+        .into_iter()
+        .chain(skipped)
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 pub(crate) const FLAT_NOTICE: &str = "Filtré par auteur : liste sans couloirs";
 pub(crate) const READING: &str = "Lecture de l'historique…";
 
@@ -669,7 +685,8 @@ impl GraphView {
         )
     }
 
-    /// Bandeaux sous la barre : filtre d'auteur, graphe lent, commit-graph absent, flux en échec.
+    /// Bandeaux sous la barre : filtre d'auteur, graphe lent, commit-graph absent, historique partiel,
+    /// flux en échec.
     pub(crate) fn render_banners(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let Some(info) = &self.info else {
             return Vec::new();
@@ -723,6 +740,15 @@ impl GraphView {
                     .into_any_element(),
             );
         }
+        // Une ligne à part, discrète : la barre est trop pleine pour qu'elle y tienne.
+        if let Some(note) = partial_note(info) {
+            out.push(
+                line("graph-partial", cx)
+                    .text_color(muted)
+                    .child(note)
+                    .into_any_element(),
+            );
+        }
         if let (Some(e), true) = (&info.error, info.ready > 0) {
             let text = error_text(&ClientError::Daemon(e.clone()));
             out.push(
@@ -767,6 +793,25 @@ mod tests {
         assert_eq!(got, [("ab01".to_owned(), sha), ("cd".to_owned(), sha)]);
         assert!(anchor_after_swap(None, None).is_empty());
         assert_eq!(anchor_after_swap(None, Some(&[1])).len(), 1);
+    }
+
+    #[test]
+    fn partial_note_in_french() {
+        let mut info = v1::GraphInfo::default();
+        assert_eq!(partial_note(&info), None);
+        info.truncated = true;
+        assert_eq!(partial_note(&info).as_deref(), Some("Historique tronqué"));
+        info.skipped = 1;
+        assert_eq!(
+            partial_note(&info).as_deref(),
+            Some("Historique tronqué · 1 commit illisible ignoré")
+        );
+        info.truncated = false;
+        info.skipped = 1_234;
+        assert_eq!(
+            partial_note(&info).as_deref(),
+            Some("1 234 commits illisibles ignorés")
+        );
     }
 
     #[test]
