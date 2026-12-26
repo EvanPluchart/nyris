@@ -1014,13 +1014,20 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             Err(e) => Err(e),
         }
         .map_or_else(Error, response::Result::Blob),
+        Some(Method::GitConflictGet(r)) => match git_ready(&state) {
+            Ok(()) => crate::scm::conflict::get(&state.op_ctx(), &r.workspace_id, &r.path).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, response::Result::Conflict),
+        Some(Method::GitConflictResolve(r)) => match git_ready(&state) {
+            Ok(()) => crate::scm::conflict::resolve(&state.op_ctx(), r).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, response::Result::Conflict),
         // J5b : routés, servis tâche par tâche.
-        Some(
-            Method::ReviewNoteList(_)
-            | Method::ReviewNoteSet(_)
-            | Method::GitConflictGet(_)
-            | Method::GitConflictResolve(_),
-        ) => Error(projects::err("unsupported", "not implemented yet")),
+        Some(Method::ReviewNoteList(_) | Method::ReviewNoteSet(_)) => {
+            Error(projects::err("unsupported", "not implemented yet"))
+        }
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1759,9 +1766,9 @@ mod tests {
         }
     }
 
-    /// Méthodes 61 à 64 de J5b : routées, pas encore servies (`unsupported`) ; `ReviewNoteSet` et
+    /// Méthodes 61 et 62 de J5b : routées, pas encore servies (`unsupported`) ; `ReviewNoteSet` et
     /// `GitConflictResolve` passent par la barrière d'écriture, les lectures non. Les lectures du diff
-    /// (58 à 60) non plus.
+    /// (58 à 60) et `GitConflictGet` non plus.
     #[tokio::test]
     async fn j5b_requests_routed_but_unsupported() {
         let dir = tempfile::tempdir().unwrap();
@@ -1773,11 +1780,13 @@ mod tests {
         ] {
             assert!(!mutates(Some(&read)), "{read:?}");
         }
+        assert!(!mutates(Some(&Method::GitConflictGet(Default::default()))));
+        assert!(mutates(Some(&Method::GitConflictResolve(
+            Default::default()
+        ))));
         let methods = [
             (Method::ReviewNoteList(Default::default()), false),
             (Method::ReviewNoteSet(Default::default()), true),
-            (Method::GitConflictGet(Default::default()), false),
-            (Method::GitConflictResolve(Default::default()), true),
         ];
         for (method, writes) in methods {
             assert_eq!(mutates(Some(&method)), writes, "{method:?}");

@@ -6,6 +6,7 @@ pub(crate) mod blob;
 pub(crate) mod catfile;
 pub(crate) mod commit;
 pub(crate) mod config;
+pub(crate) mod conflict;
 pub(crate) mod diff;
 pub(crate) mod exec;
 pub(crate) mod graph;
@@ -563,22 +564,32 @@ pub(crate) async fn lock_gesture(
     first: &Gesture,
     op: Option<&OpHandle>,
 ) -> Result<(Gesture, OwnedMutexGuard<()>), v1::Error> {
-    let wait = async {
-        tokio::select! {
-            biased;
-            () = ctx.writes.closing() => Err(err("db", "daemon shutting down")),
-            lock = git::write_lock(&first.path) => Ok(lock),
-        }
-    };
-    let lock = match op {
-        Some(op) => op.or_cancelled(wait).await??,
-        None => wait.await?,
-    };
+    let lock = wait_write_lock(ctx, &first.path, op).await?;
     let g = gesture_guard(ctx, workspace_id).await?;
     if path_key(&g.path) != path_key(&first.path) {
         return Err(err("conflict", format!("workspace {workspace_id} moved")));
     }
     Ok((g, lock))
+}
+
+/// `write_lock` de l'espace `path`, attente lâchée dès que l'arrêt commence (`WriteGate::closing`, `db`) ou
+/// que l'opération `op` est annulée (`cancelled`).
+pub(crate) async fn wait_write_lock(
+    ctx: &OpCtx,
+    path: &Path,
+    op: Option<&OpHandle>,
+) -> Result<OwnedMutexGuard<()>, v1::Error> {
+    let wait = async {
+        tokio::select! {
+            biased;
+            () = ctx.writes.closing() => Err(err("db", "daemon shutting down")),
+            lock = git::write_lock(path) => Ok(lock),
+        }
+    };
+    match op {
+        Some(op) => op.or_cancelled(wait).await?,
+        None => wait.await,
+    }
 }
 
 /// Emplacement créé par Nyris (clone, `git init`) : approuvé dès sa création, relevé `c` pris avant. Sous

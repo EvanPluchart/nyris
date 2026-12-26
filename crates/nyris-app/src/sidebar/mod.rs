@@ -212,6 +212,7 @@ fn refusal_text(e: &ClientError) -> String {
         "undo_unsupported" => "Cette annulation ne peut pas être annulée".into(),
         // J5b : diff.
         "stale_diff" => "Le fichier a changé depuis l'affichage du diff".into(),
+        "conflict_stale" => "Le fichier en conflit a changé depuis sa lecture : rechargez-le".into(),
         // J5a : indexer, abandonner, valider.
         "conflicts" if message.starts_with("conflict markers left in ") => {
             let path = message.trim_start_matches("conflict markers left in ");

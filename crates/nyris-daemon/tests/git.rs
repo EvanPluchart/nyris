@@ -4806,3 +4806,525 @@ async fn hunk_discard_include_in_tree() {
     assert_eq!(code(r), "include_in_tree");
     assert_eq!(read(&repo, "a.txt"), changed);
 }
+
+// J5b, tâche 4 : conflits.
+
+/// `name` de `repo` écrit (octets), indexé et validé.
+fn committed_bytes(repo: &Path, name: &str, bytes: &[u8]) {
+    std::fs::write(repo.join(name), bytes).unwrap();
+    common::git(repo, &["add", name]);
+    common::git(repo, &["commit", "-q", "-m", name]);
+}
+
+/// `name` dans `repo` : `base` validé, `branch` y met `incoming`, `main` y met `current` ; `merge` : fusion
+/// de `branch` par git, en conflit.
+fn conflict_on(repo: &Path, name: &str, sides: [&[u8]; 3], branch: &str, merge: bool) {
+    let [base, current, incoming] = sides;
+    committed_bytes(repo, name, base);
+    common::git(repo, &["checkout", "-q", "-b", branch]);
+    committed_bytes(repo, name, incoming);
+    common::git(repo, &["checkout", "-q", "main"]);
+    committed_bytes(repo, name, current);
+    if merge {
+        out(repo, &["merge", branch]);
+        assert!(!out(repo, &["ls-files", "-u"]).is_empty(), "pas de conflit");
+    }
+}
+
+fn resolve_req(ws: &str, path: &str, c: &v1::Conflict) -> v1::GitConflictResolve {
+    v1::GitConflictResolve {
+        workspace_id: ws.into(),
+        path: path.into(),
+        read_hash: c.read_hash.clone(),
+        ..Default::default()
+    }
+}
+
+fn disk(repo: &Path, name: &str) -> Vec<u8> {
+    std::fs::read(repo.join(name)).unwrap()
+}
+
+/// Fusion lancée par `GitRefOp MERGE` : trois étages, résultat à marqueurs diff3, libellés par rôle.
+#[tokio::test]
+async fn conflict_get_stages_and_labels() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let sides: [&[u8]; 3] = [b"base\n", b"actuel\n", b"entrant\n"];
+    conflict_on(&repo, "f", sides, "feature/x", false);
+    committed(&repo, "propre", "x\n");
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let req = v1::GitRefOp {
+        target: "feature/x".into(),
+        ..ref_req(&a.ws, v1::GitRefKind::Merge)
+    };
+    ref_op(&conn, &mut events, req).await.unwrap();
+    let c = conn.git_conflict_get(&a.ws, "f").await.unwrap();
+    assert_eq!((c.path.as_str(), c.kind.as_str()), ("f", "UU"));
+    assert!(c.has_base && c.has_current && c.has_incoming && c.has_result);
+    assert_eq!(
+        (&c.base[..], &c.current[..], &c.incoming[..]),
+        (&b"base\n"[..], &b"actuel\n"[..], &b"entrant\n"[..])
+    );
+    assert_eq!(c.result, disk(&repo, "f"));
+    assert!(String::from_utf8_lossy(&c.result).contains("|||||||"));
+    assert_eq!(c.current_label, "Actuel (HEAD · main)");
+    assert_eq!(c.incoming_label, "Entrant (feature/x)");
+    assert!(c.utf8 && !c.binary && !c.single_pane);
+    assert_eq!(c.read_hash.len(), 64, "{}", c.read_hash);
+    match conn.git_conflict_get(&a.ws, "propre").await {
+        Err(ClientError::Daemon(e)) => {
+            assert_eq!(
+                (e.code.as_str(), e.message.as_str()),
+                ("invalid_argument", "not in conflict")
+            )
+        }
+        other => panic!("invalid_argument attendu : {other:?}"),
+    }
+    assert_eq!(
+        code(conn.git_conflict_get(&a.ws, "../f").await),
+        "invalid_argument"
+    );
+}
+
+/// Même fichier en conflit différent dans l'espace principal et un espace lié : chacun lit son index.
+#[tokio::test]
+async fn linked_worktree_reads_own_stages() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "f", "base\n");
+    let base = out(&repo, &["rev-parse", "HEAD"]);
+    for (b, text) in [("b1", "entrant 1\n"), ("b2", "entrant 2\n")] {
+        common::git(&repo, &["checkout", "-q", "-b", b, &base]);
+        committed(&repo, "f", text);
+    }
+    common::git(&repo, &["checkout", "-q", "main"]);
+    committed(&repo, "f", "principal\n");
+    common::git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "lie", "../lie", &base],
+    );
+    let lie = root.join("lie");
+    committed(&lie, "f", "lié\n");
+    out(&repo, &["merge", "b1"]);
+    out(&lie, &["merge", "b2"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let lie_ws = ws_at(&conn, &lie).await;
+    let main = conn.git_conflict_get(&a.ws, "f").await.unwrap();
+    assert_eq!(
+        (&main.current[..], &main.incoming[..]),
+        (&b"principal\n"[..], &b"entrant 1\n"[..])
+    );
+    let linked = conn.git_conflict_get(&lie_ws, "f").await.unwrap();
+    assert_eq!(
+        (&linked.current[..], &linked.incoming[..]),
+        ("lié\n".as_bytes(), &b"entrant 2\n"[..])
+    );
+    assert_eq!(linked.result, disk(&lie, "f"));
+}
+
+/// Rebase : « Entrant » est le commit de l'utilisateur ; le garder le garde.
+#[tokio::test]
+async fn rebase_take_incoming_keeps_user_commit() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let sides: [&[u8]; 3] = [b"base\n", b"le mien\n", b"amont\n"];
+    conflict_on(&repo, "g", sides, "amont", false);
+    out(&repo, &["rebase", "amont"]);
+    assert!(
+        !out(&repo, &["ls-files", "-u"]).is_empty(),
+        "pas de conflit"
+    );
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "g").await.unwrap();
+    assert_eq!(
+        (&c.current[..], &c.incoming[..]),
+        (&b"amont\n"[..], &b"le mien\n"[..])
+    );
+    assert!(
+        c.current_label.starts_with("Actuel (base du rebase"),
+        "{}",
+        c.current_label
+    );
+    assert!(
+        c.incoming_label.starts_with("Entrant (votre commit"),
+        "{}",
+        c.incoming_label
+    );
+    let req = v1::GitConflictResolve {
+        take: v1::ConflictSide::Incoming as i32,
+        ..resolve_req(&a.ws, "g", &c)
+    };
+    let done = conn.git_conflict_resolve(req).await.unwrap();
+    assert_eq!(read(&repo, "g"), "le mien\n");
+    assert_eq!(out(&repo, &["ls-files", "-u"]), "");
+    assert!(done.has_result);
+    assert_ne!(done.read_hash, c.read_hash);
+    assert_eq!(done.path, "g");
+}
+
+/// Supprimé d'un côté : `UD` gardé (« Garder le fichier »), `DU` supprimé (« Le supprimer », annulable).
+#[tokio::test]
+async fn ud_du_keep_or_delete() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    every_conflict(&repo);
+    out(&repo, &["merge", "leur"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let h = conn.git_conflict_get(&a.ws, "h").await.unwrap();
+    assert_eq!(h.kind, "UD");
+    assert!(h.has_base && h.has_current && !h.has_incoming && h.incoming.is_empty());
+    let g = conn.git_conflict_get(&a.ws, "g").await.unwrap();
+    assert_eq!(g.kind, "DU");
+    assert!(g.has_base && !g.has_current && g.has_incoming);
+    let keep = v1::GitConflictResolve {
+        mark_resolved: true,
+        ..resolve_req(&a.ws, "h", &h)
+    };
+    conn.git_conflict_resolve(keep).await.unwrap();
+    assert_eq!(out(&repo, &["ls-files", "-u", "h"]), "");
+    assert_eq!(out(&repo, &["show", ":h"]), "h nôtre");
+    let delete = v1::GitConflictResolve {
+        delete: true,
+        ..resolve_req(&a.ws, "g", &g)
+    };
+    let done = conn.git_conflict_resolve(delete).await.unwrap();
+    assert!(!done.has_result && done.read_hash.is_empty());
+    assert!(!repo.join("g").exists());
+    assert_eq!(out(&repo, &["ls-files", "--", "g"]), "");
+    conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert_eq!(read(&repo, "g"), "g leur\n");
+    assert_eq!(out(&repo, &["ls-files", "-u", "g"]).lines().count(), 2);
+}
+
+/// Binaire : garder l'actuel, annuler, garder l'entrant.
+#[tokio::test]
+async fn binary_take_sides() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    every_conflict(&repo);
+    out(&repo, &["merge", "leur"]);
+    let bin = |tail: &[u8]| [b"\0\x01binaire\0".as_slice(), tail].concat();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    for (side, tail) in [
+        (v1::ConflictSide::Current, b"notre".as_slice()),
+        (v1::ConflictSide::Incoming, b"leur".as_slice()),
+    ] {
+        let c = conn.git_conflict_get(&a.ws, "bin").await.unwrap();
+        assert!(c.binary, "{side:?}");
+        assert_eq!(c.kind, "UU");
+        let req = v1::GitConflictResolve {
+            take: side as i32,
+            ..resolve_req(&a.ws, "bin", &c)
+        };
+        conn.git_conflict_resolve(req).await.unwrap();
+        assert_eq!(disk(&repo, "bin"), bin(tail), "{side:?}");
+        assert_eq!(out(&repo, &["ls-files", "-u", "bin"]), "");
+        conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    }
+}
+
+/// Ajouté des deux côtés : un texte à deux étages.
+#[tokio::test]
+async fn aa_is_text() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    every_conflict(&repo);
+    out(&repo, &["merge", "leur"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "n").await.unwrap();
+    assert_eq!(c.kind, "AA");
+    assert!(!c.has_base && c.has_current && c.has_incoming);
+    assert!(c.utf8 && !c.binary && !c.single_pane);
+    assert_eq!(
+        (&c.current[..], &c.incoming[..]),
+        ("nôtre\n".as_bytes(), &b"leur\n"[..])
+    );
+}
+
+/// Marqueur restant : `conflicts`, rien écrit ; « Marquer quand même » écrit et indexe ; fichier changé
+/// depuis la lecture : `conflict_stale`, fichier intact.
+#[tokio::test]
+async fn resolve_guards() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    merge_conflict(&repo);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "f").await.unwrap();
+    let before = disk(&repo, "f");
+    let marked = b"a\n=======\nb\n".to_vec();
+    let req = v1::GitConflictResolve {
+        content: Some(marked.clone()),
+        mark_resolved: true,
+        ..resolve_req(&a.ws, "f", &c)
+    };
+    match conn.git_conflict_resolve(req.clone()).await {
+        Err(ClientError::Daemon(e)) => assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            ("conflicts", "conflict markers left in f")
+        ),
+        other => panic!("conflicts attendu : {other:?}"),
+    }
+    assert_eq!(disk(&repo, "f"), before);
+    let forced = v1::GitConflictResolve {
+        allow_markers: true,
+        ..req
+    };
+    conn.git_conflict_resolve(forced).await.unwrap();
+    assert_eq!(disk(&repo, "f"), marked);
+    assert_eq!(out(&repo, &["ls-files", "-u", "f"]), "");
+    assert_eq!(out_bytes(&repo, &["show", ":f"]), marked);
+
+    let h = conn.git_conflict_get(&a.ws, "h").await.unwrap();
+    std::fs::write(repo.join("h"), "changé par un agent\n").unwrap();
+    let req = v1::GitConflictResolve {
+        content: Some(b"le mien\n".to_vec()),
+        mark_resolved: true,
+        ..resolve_req(&a.ws, "h", &h)
+    };
+    match conn.git_conflict_resolve(req).await {
+        Err(ClientError::Daemon(e)) => assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            ("conflict_stale", "file changed on disk since it was read")
+        ),
+        other => panic!("conflict_stale attendu : {other:?}"),
+    }
+    assert_eq!(read(&repo, "h"), "changé par un agent\n");
+    assert!(!out(&repo, &["ls-files", "-u", "h"]).is_empty());
+}
+
+/// ⌘S deux fois sans indexer : la seconde avec l'empreinte rendue par la première ; le chemin reste en conflit.
+#[tokio::test]
+async fn save_twice_without_add() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    merge_conflict(&repo);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "f").await.unwrap();
+    let save = |hash: &str, text: &[u8]| v1::GitConflictResolve {
+        content: Some(text.to_vec()),
+        read_hash: hash.into(),
+        ..resolve_req(&a.ws, "f", &c)
+    };
+    let first = conn
+        .git_conflict_resolve(save(&c.read_hash, b"un\n"))
+        .await
+        .unwrap();
+    assert_eq!(read(&repo, "f"), "un\n");
+    conn.git_conflict_resolve(save(&first.read_hash, b"deux\n"))
+        .await
+        .unwrap();
+    assert_eq!(read(&repo, "f"), "deux\n");
+    assert!(out(&repo, &["ls-files", "-u"]).contains("\tf"));
+    let r = conn
+        .git_conflict_resolve(save(&c.read_hash, b"trois\n"))
+        .await;
+    assert_eq!(code(r), "conflict_stale");
+    assert_eq!(read(&repo, "f"), "deux\n");
+}
+
+/// Résultat CRLF : lu et écrit octet pour octet.
+#[tokio::test]
+async fn crlf_round_trip() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let sides: [&[u8]; 3] = [b"a\r\nb\r\n", b"a\r\nX\r\n", b"a\r\nY\r\n"];
+    conflict_on(&repo, "w.txt", sides, "b", true);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "w.txt").await.unwrap();
+    assert_eq!(c.result, disk(&repo, "w.txt"));
+    assert!(c.result.windows(2).any(|w| w == b"\r\n"));
+    let resolved = b"a\r\nX\r\nY\r\n".to_vec();
+    let req = v1::GitConflictResolve {
+        content: Some(resolved.clone()),
+        mark_resolved: true,
+        ..resolve_req(&a.ws, "w.txt", &c)
+    };
+    conn.git_conflict_resolve(req).await.unwrap();
+    assert_eq!(disk(&repo, "w.txt"), resolved);
+    assert_eq!(out_bytes(&repo, &["show", ":w.txt"]), resolved);
+}
+
+/// `take` par `GitConflictResolve` : le verrou n'est pris qu'une fois, rien n'attend.
+#[tokio::test]
+async fn take_through_resolve_does_not_hang() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    merge_conflict(&repo);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "f").await.unwrap();
+    let req = v1::GitConflictResolve {
+        take: v1::ConflictSide::Current as i32,
+        ..resolve_req(&a.ws, "f", &c)
+    };
+    timeout(WAIT, conn.git_conflict_resolve(req))
+        .await
+        .expect("résolution bloquée")
+        .unwrap();
+    assert_eq!(read(&repo, "f"), "actuel\n");
+    assert_eq!(last_label(&conn, &a.ws).await, "Côté gardé dans 1 fichier");
+}
+
+/// 3 Mio : un seul volet, étages non envoyés, jamais `snapshot_too_large`.
+#[tokio::test]
+async fn big_conflict_single_pane() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let body = "x".repeat(99) + "\n";
+    let big = |first: &str| format!("{first}\n{}", body.repeat(30_000)).into_bytes();
+    let (b, c, i) = (big("base"), big("actuel"), big("entrant"));
+    conflict_on(&repo, "gros.txt", [&b, &c, &i], "b", true);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "gros.txt").await.unwrap();
+    assert!(c.single_pane);
+    assert!(c.base.is_empty() && c.current.is_empty() && c.incoming.is_empty());
+    assert!(c.has_base && c.has_current && c.has_incoming);
+    assert_eq!(c.result, disk(&repo, "gros.txt"));
+}
+
+/// Hors UTF-8 : un seul volet.
+#[tokio::test]
+async fn non_utf8_single_pane() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let sides: [&[u8]; 3] = [b"caf\xe9\n", b"th\xe9\n", b"the\xe9\n"];
+    conflict_on(&repo, "w.txt", sides, "b", true);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "w.txt").await.unwrap();
+    assert!(!c.utf8 && c.single_pane && !c.binary);
+    assert!(c.current.is_empty() && c.incoming.is_empty());
+    assert_eq!(c.result, disk(&repo, "w.txt"));
+}
+
+/// Dépôt d'archive à filtre et `textconv` témoins : `GitConflictGet` et ⌘S ne lancent rien ; « Marquer
+/// résolu » demande l'approbation, rien écrit.
+#[tokio::test]
+async fn conflict_get_never_runs_local_commands() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let source = common::git_repo(&root);
+    merge_conflict(&source);
+    common::git(&source, &["merge", "--abort"]);
+    common::git(&root, &["clone", "-q", "repo", "archive"]);
+    let repo = root.join("archive");
+    common::git(&repo, &["branch", "-q", "b", "origin/b"]);
+    out(&repo, &["merge", "b"]);
+    assert!(
+        !out(&repo, &["ls-files", "-u"]).is_empty(),
+        "pas de conflit"
+    );
+    let witness = |n: &str| root.join(format!("témoin-{n}"));
+    let bin = root.join("bin");
+    script(&bin.join("cl"), &witness("cl"), "cat");
+    script(&bin.join("tc"), &witness("tc"), "cat \"$1\"");
+    let set = |k: &str, v: &Path| common::git(&repo, &["config", k, v.to_str().unwrap()]);
+    set("filter.x.clean", &bin.join("cl"));
+    set("diff.x.textconv", &bin.join("tc"));
+    std::fs::write(repo.join(".git/info/attributes"), "* filter=x diff=x\n").unwrap();
+    let none = |what: &str| {
+        for n in ["cl", "tc"] {
+            assert!(!witness(n).exists(), "{what} : témoin {n} écrit");
+        }
+    };
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "f").await.unwrap();
+    assert_eq!(c.kind, "UU");
+    none("lecture");
+    let before = disk(&repo, "f");
+    for content in [None, Some("résolu\n".into())] {
+        let req = v1::GitConflictResolve {
+            content,
+            mark_resolved: true,
+            ..resolve_req(&a.ws, "f", &c)
+        };
+        assert_eq!(
+            code(conn.git_conflict_resolve(req).await),
+            "git_trust_required"
+        );
+        assert_eq!(disk(&repo, "f"), before);
+    }
+    none("marquer résolu");
+    let save = v1::GitConflictResolve {
+        content: Some("résolu\n".into()),
+        ..resolve_req(&a.ws, "f", &c)
+    };
+    conn.git_conflict_resolve(save).await.unwrap();
+    assert_eq!(read(&repo, "f"), "résolu\n");
+    none("⌘S");
+}
+
+/// Arrêt pendant un push abandonné et un `GitConflictResolve` en attente du verrou : le démon sort sous
+/// `SHUTDOWN_WAIT`, la résolution refusée en `db`, le fichier en conflit intact, le faux `ssh` vivant et
+/// sans signal.
+#[tokio::test]
+async fn shutdown_during_conflict_resolve_returns_within_budget() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    common::git(&repo, &["remote", "add", "origin", "ssh://faux/x"]);
+    let ssh = FakeSsh::new(&root);
+    let (path, command) = ssh.env();
+    let env = [
+        ("PATH", OsStr::new(&path)),
+        ("GIT_SSH_COMMAND", OsStr::new(&command)),
+    ];
+    let conn = home.desktop_git_with(&env).await;
+    let a = added(&conn, &repo).await;
+    conn.git_remote_op(remote_req(&a.ws, v1::GitRemoteKind::Push))
+        .await
+        .unwrap();
+    ssh.started().await;
+    merge_conflict(&repo);
+    let before = disk(&repo, "f");
+    let other = connect(&home.paths, v1::ClientKind::Desktop).await.unwrap();
+    let req = v1::GitConflictResolve {
+        workspace_id: a.ws.clone(),
+        path: "f".into(),
+        content: Some("résolu\n".into()),
+        mark_resolved: true,
+        read_hash: "quelconque".into(),
+        ..Default::default()
+    };
+    let resolve = tokio::spawn(async move { other.git_conflict_resolve(req).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!resolve.is_finished(), "résolu sans attendre le verrou");
+    let at = Instant::now();
+    conn.shutdown().await.unwrap();
+    let daemon = home.daemon.as_mut().unwrap();
+    while daemon.0.try_wait().unwrap().is_none() {
+        assert!(
+            at.elapsed() < Duration::from_secs(4),
+            "démon retenu par le push"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(code(resolve.await.unwrap()), "db");
+    assert_eq!(disk(&repo, "f"), before);
+    assert!(ssh.alive(), "faux ssh tué avec le démon");
+    assert_eq!(ssh.signals(), "", "signal reçu par le faux ssh");
+}

@@ -8,13 +8,14 @@ use std::io::Read;
 use std::path::Path;
 
 use nyris_protocol::v1;
+use tokio::sync::OwnedMutexGuard;
 
 use super::admission::Queue;
 use super::config::Neutral;
 use super::exec::{GitCmd, Kind};
 use super::hunk::{HunkMode, apply_hunk_locked};
 use super::journal::{self, OP_DISCARD};
-use super::snapshot;
+use super::{Gesture, snapshot};
 use crate::projects::err;
 use crate::projects::git::GIT_TIMEOUT;
 use crate::projects::operations::OpCtx;
@@ -53,7 +54,7 @@ fn hunk_path(hunk: bool, paths: &[String]) -> Result<(), v1::Error> {
 
 /// Chemins d'un geste : au moins un, relatifs à l'espace sans `..` ni `.git` (`snapshot::checked`), jamais
 /// une option.
-fn paths_ok(paths: &[String]) -> Result<(), v1::Error> {
+pub(crate) fn paths_ok(paths: &[String]) -> Result<(), v1::Error> {
     if paths.is_empty() {
         return Err(err("invalid_argument", "no paths"));
     }
@@ -73,7 +74,7 @@ pub(crate) fn literal(path: &str) -> String {
 /// `git <args> -- <chemins littéraux>` qui écrit, neutralisé, sans les chemins `excluded`
 /// (`:(exclude,literal)`) ; au-delà de `ARGV_PATHS`, par l'entrée de git (`--pathspec-from-file=-
 /// --pathspec-file-nul`). `paths` jamais vide : des exclusions seules prendraient tout l'arbre.
-async fn write_paths(
+pub(crate) async fn write_paths(
     ws: &Path,
     args: &[&str],
     paths: &[String],
@@ -192,7 +193,7 @@ pub(crate) async fn stage(ctx: &OpCtx, req: v1::GitStage) -> Result<(), v1::Erro
     paths_ok(&req.paths)?;
     let ws_id = req.workspace_id.as_str();
     let first = super::gesture_guard(ctx, ws_id).await?;
-    let (g, _lock) = super::lock_gesture(ctx, ws_id, &first, None).await?;
+    let (g, lock) = super::lock_gesture(ctx, ws_id, &first, None).await?;
     if let Some(h) = &req.hunk {
         let mode = match req.unstage {
             true => HunkMode::Unstage,
@@ -231,87 +232,117 @@ pub(crate) async fn stage(ctx: &OpCtx, req: v1::GitStage) -> Result<(), v1::Erro
             }
         }
     } else {
-        let links = gitlinks(ws, paths, &n).await?;
-        let conflicts = unmerged(ws, paths, &n).await?;
         match take {
-            v1::ConflictSide::None => {
-                let (root, files): (_, Vec<String>) =
-                    (ws.to_path_buf(), conflicts.into_keys().collect());
-                let left = tokio::task::spawn_blocking(move || {
-                    for f in &files {
-                        if markers_left(&root, f)? {
-                            return Ok(Some(f.clone()));
-                        }
-                    }
-                    Ok::<_, v1::Error>(None)
-                })
-                .await
-                .map_err(|e| err("io", format!("marker probe: {e}")))??;
-                if let Some(f) = left {
-                    return Err(err("conflicts", format!("conflict markers left in {f}")));
-                }
-                // Non approuvé : un sous-module n'est jamais indexé (`add` lirait son dépôt).
-                let mut excluded = Vec::new();
-                if !g.approved {
-                    if let Some(p) = paths.iter().find(|p| links.contains(*p)) {
-                        let message = format!("staging submodule {p} needs an approved repository");
-                        return Err(err("git_trust_required", message));
-                    }
-                    excluded = links.into_iter().collect();
-                }
-                write_paths(ws, &["add"], paths, &excluded, &n).await?;
-            }
-            side => {
-                if conflicts.is_empty() {
-                    return Err(err("invalid_argument", "no conflict to resolve"));
-                }
-                if let Some(p) = conflicts.keys().find(|p| links.contains(*p)) {
-                    let message = format!("{p} is a submodule conflict: resolve it in a terminal");
-                    return Err(err("invalid_argument", message));
-                }
-                // Actuel = `--ours` (étape 2), entrant = `--theirs` (étape 3), en fusion comme en rebase.
-                let (flag, wanted) = match side {
-                    v1::ConflictSide::Current => ("--ours", 2),
-                    _ => ("--theirs", 3),
-                };
-                let (present, absent): (Vec<_>, Vec<_>) = conflicts
-                    .into_iter()
-                    .partition(|(_, s)| s.contains(&wanted));
-                let present: Vec<String> = present.into_iter().map(|(p, _)| p).collect();
-                let absent: Vec<String> = absent.into_iter().map(|(p, _)| p).collect();
-                // Écrit l'arbre avec les filtres : modèle du tirer (`remote::tree_moving`, `refs::tree_gate`).
-                let n = super::remote::tree_moving(&g);
-                super::refs::tree_gate(ctx, &g, &n).await?;
-                // Instantané d'abord : une résolution faite à la main dans l'éditeur revient par l'annulation.
-                let all: Vec<String> = present.iter().chain(&absent).cloned().collect();
-                let snap = snapshot::take(ws, &all, &n).await?;
-                let label = match all.len() {
-                    1 => "Côté gardé dans 1 fichier".to_owned(),
-                    count => format!("Côté gardé dans {count} fichiers"),
-                };
-                let pending = journal::begin(ws, ws_id, OP_DISCARD, label, &[], &n).await?;
-                let pending = pending.with_snapshot(snap);
-                let wrote = async {
-                    if !present.is_empty() {
-                        write_paths(ws, &["checkout", flag], &present, &[], &n).await?;
-                        write_paths(ws, &["add"], &present, &[], &n).await?;
-                    }
-                    // Le côté gardé n'a pas le fichier : il est retiré.
-                    if !absent.is_empty() {
-                        write_paths(ws, &["rm", "-q"], &absent, &[], &n).await?;
-                    }
-                    Ok::<_, v1::Error>(())
-                }
-                .await;
-                super::remote::reclassify(ctx, &g).await;
-                let finished = pending.finish(ctx).await;
-                wrote?;
-                finished?;
-            }
+            v1::ConflictSide::None => add_locked(&g, paths, true).await?,
+            side => take_locked(ctx, &g, ws_id, paths, Some(side), &lock).await?,
         }
     }
     ctx.projects.scm.gesture_done(ws_id);
     Ok(())
+}
+
+/// Indexe `paths` pour le geste `g`, `write_lock` tenu par l'appelant : marquer résolu, refusé tant qu'un
+/// fichier en conflit porte un marqueur (`check_markers`, `conflicts`). Non approuvé, un sous-module n'est
+/// jamais indexé (`add` lirait son dépôt).
+pub(crate) async fn add_locked(
+    g: &Gesture,
+    paths: &[String],
+    check_markers: bool,
+) -> Result<(), v1::Error> {
+    let (ws, n) = (g.path.as_path(), g.writes());
+    let links = gitlinks(ws, paths, &n).await?;
+    if check_markers {
+        let conflicts = unmerged(ws, paths, &n).await?;
+        let (root, files): (_, Vec<String>) = (ws.to_path_buf(), conflicts.into_keys().collect());
+        let left = tokio::task::spawn_blocking(move || {
+            for f in &files {
+                if markers_left(&root, f)? {
+                    return Ok(Some(f.clone()));
+                }
+            }
+            Ok::<_, v1::Error>(None)
+        })
+        .await
+        .map_err(|e| err("io", format!("marker probe: {e}")))??;
+        if let Some(f) = left {
+            return Err(err("conflicts", format!("conflict markers left in {f}")));
+        }
+    }
+    let mut excluded = Vec::new();
+    if !g.approved {
+        if let Some(p) = paths.iter().find(|p| links.contains(*p)) {
+            let message = format!("staging submodule {p} needs an approved repository");
+            return Err(err("git_trust_required", message));
+        }
+        excluded = links.into_iter().collect();
+    }
+    write_paths(ws, &["add"], paths, &excluded, &n).await
+}
+
+/// Résout les conflits sous `paths` pour le geste `g`, `write_lock` tenu par l'appelant (`_held`, jamais
+/// repris ici) : garder un côté (`side`), ou supprimer le fichier (`None`). Écrit l'arbre : modèle du tirer
+/// (`tree_moving`, `tree_gate`, `reclassify`), instantané et ligne `discard` au journal, annulable.
+pub(crate) async fn take_locked(
+    ctx: &OpCtx,
+    g: &Gesture,
+    ws_id: &str,
+    paths: &[String],
+    side: Option<v1::ConflictSide>,
+    _held: &OwnedMutexGuard<()>,
+) -> Result<(), v1::Error> {
+    let ws = g.path.as_path();
+    let n = g.writes();
+    let links = gitlinks(ws, paths, &n).await?;
+    let conflicts = unmerged(ws, paths, &n).await?;
+    if conflicts.is_empty() {
+        return Err(err("invalid_argument", "no conflict to resolve"));
+    }
+    if let Some(p) = conflicts.keys().find(|p| links.contains(*p)) {
+        let message = format!("{p} is a submodule conflict: resolve it in a terminal");
+        return Err(err("invalid_argument", message));
+    }
+    // Actuel = `--ours` (étape 2), entrant = `--theirs` (étape 3), en fusion comme en rebase ; supprimer :
+    // aucun côté gardé.
+    let (flag, wanted) = match side {
+        Some(v1::ConflictSide::Current) => ("--ours", 2),
+        Some(_) => ("--theirs", 3),
+        None => ("", 0),
+    };
+    let (present, absent): (Vec<_>, Vec<_>) = conflicts
+        .into_iter()
+        .partition(|(_, s)| s.contains(&wanted));
+    let present: Vec<String> = present.into_iter().map(|(p, _)| p).collect();
+    let absent: Vec<String> = absent.into_iter().map(|(p, _)| p).collect();
+    // Écrit l'arbre avec les filtres : modèle du tirer (`remote::tree_moving`, `refs::tree_gate`).
+    let n = super::remote::tree_moving(g);
+    super::refs::tree_gate(ctx, g, &n).await?;
+    // Instantané d'abord : une résolution faite à la main dans l'éditeur revient par l'annulation.
+    let all: Vec<String> = present.iter().chain(&absent).cloned().collect();
+    let snap = snapshot::take(ws, &all, &n).await?;
+    let label = match (side, all.len()) {
+        (None, 1) => format!("Suppression de {}", all[0]),
+        (None, count) => format!("Suppression de {count} fichiers"),
+        (Some(_), 1) => "Côté gardé dans 1 fichier".to_owned(),
+        (Some(_), count) => format!("Côté gardé dans {count} fichiers"),
+    };
+    let pending = journal::begin(ws, ws_id, OP_DISCARD, label, &[], &n).await?;
+    let pending = pending.with_snapshot(snap);
+    let wrote = async {
+        if !present.is_empty() {
+            write_paths(ws, &["checkout", flag], &present, &[], &n).await?;
+            write_paths(ws, &["add"], &present, &[], &n).await?;
+        }
+        // Le côté gardé n'a pas le fichier : il est retiré.
+        if !absent.is_empty() {
+            write_paths(ws, &["rm", "-q"], &absent, &[], &n).await?;
+        }
+        Ok::<_, v1::Error>(())
+    }
+    .await;
+    super::remote::reclassify(ctx, g).await;
+    let finished = pending.finish(ctx).await;
+    wrote?;
+    finished
 }
 
 /// Taille des non suivis `files` (liens non suivis), comptée jusqu'à dépasser `UNTRACKED_MAX`.
