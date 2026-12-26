@@ -15,7 +15,7 @@ fn migrations_create_tables_and_are_idempotent() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
     for table in [
         "meta",
         "devices",
@@ -27,6 +27,10 @@ fn migrations_create_tables_and_are_idempotent() {
         "workspaces",
         "hook_trust",
         "retired_names",
+        "git_undo",
+        "review_notes",
+        "daemon_settings",
+        "workspace_space",
     ] {
         let n: i64 = conn
             .query_row(
@@ -146,6 +150,100 @@ fn migration_0005_moves_layout_to_main() {
     assert_eq!(old, 1, "table layout gardée");
     let name_null = conn.execute("INSERT INTO layouts (name, tree) VALUES (NULL, 'x')", []);
     assert!(name_null.is_err(), "nom NULL refusé");
+}
+
+/// Base de J4 (migrations 1 à 8) avec un terminal, un projet et un espace : la 9 s'applique, ses quatre
+/// tables sont là et vides, rien d'existant ne bouge ; le journal accepte une ligne de l'espace.
+#[test]
+fn migration_0009_applies_on_0008_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nyris.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")
+        .unwrap();
+    for (version, sql) in [
+        (1, include_str!("../migrations/0001_init.sql")),
+        (2, include_str!("../migrations/0002_terminals.sql")),
+        (3, include_str!("../migrations/0003_terminal_marks.sql")),
+        (4, include_str!("../migrations/0004_layout_version.sql")),
+        (5, include_str!("../migrations/0005_named_layouts.sql")),
+        (6, include_str!("../migrations/0006_projects.sql")),
+        (7, include_str!("../migrations/0007_worktrees.sql")),
+        (8, include_str!("../migrations/0008_tab_hints.sql")),
+    ] {
+        conn.execute_batch(sql).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version) VALUES (?1)",
+            [version],
+        )
+        .unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO terminals (id, cwd, background, created_at, workspace_id, tab_title) \
+         VALUES ('t', '/tmp', 0, 1, 'w', 'Serveur'); \
+         INSERT INTO meta (key, value) VALUES ('active_workspace', 'w');",
+    )
+    .unwrap();
+    drop(conn);
+    {
+        // Lignes de projet écrites par l'API de la version 8 (les colonnes de 0006 et 0007).
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, kind, badge_color, created_at, updated_at) \
+             VALUES ('p', 'P', 'git', 'blue', 1, 1); \
+             INSERT INTO checkouts (id, project_id, host_id, path, setup_method) \
+             VALUES ('c', 'p', 'h', '/r', 'none'); \
+             INSERT INTO workspaces (id, checkout_id, path, kind, instance_id, origin, last_activity_at, \
+             created_at) VALUES ('w', 'c', '/r', 'main', 'w', 'nyris', 1, 1);",
+        )
+        .unwrap();
+    }
+
+    let db = db::open(&path).unwrap();
+    let rows = db.terminals().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (
+            rows[0].workspace_id.as_deref(),
+            rows[0].tab_title.as_deref()
+        ),
+        (Some("w"), Some("Serveur"))
+    );
+    assert_eq!(db.workspaces().unwrap().len(), 1);
+    assert_eq!(
+        db.meta_get("active_workspace").unwrap().as_deref(),
+        Some("w")
+    );
+    assert_eq!(db.undo_last("w").unwrap(), None);
+    let row = db::UndoRow {
+        workspace_id: "w".into(),
+        op: "commit".into(),
+        label: "Commit « x »".into(),
+        created_at: 1,
+        ..Default::default()
+    };
+    db.undo_push(&row).unwrap();
+    assert_eq!(db.undo_last("w").unwrap().unwrap().label, "Commit « x »");
+    drop(db);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    for table in [
+        "git_undo",
+        "review_notes",
+        "daemon_settings",
+        "workspace_space",
+    ] {
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "table {table}");
+    }
+    // Rouvrir ne réapplique rien.
+    drop(conn);
+    drop(db::open(&path).unwrap());
 }
 
 /// Base de J2 (migrations 1 à 5) : la 6 s'applique, terminal et disposition gardés.

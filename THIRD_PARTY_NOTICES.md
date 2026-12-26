@@ -472,6 +472,35 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
     `crates/nyris-app/src/sidebar/menu.rs` ;
   - `src/main/window/window-title-status-coordinator.ts:15-40` : indicateur `● ` en tête du titre de la
     fenêtre, dans `crates/nyris-app/src/windows/title.rs`.
+- Git (J5a), même commit ; valeurs et règles seulement, code écrit pour Nyris :
+  - `src/main/git/command-runner/git-environment/git-process-env.ts` et
+    `src/shared/git/commands/git-credential-prompt-env.ts` : environnement des git lancés par le démon (invites
+    d'identifiants coupées, variables vides traitées comme absentes), dans `crates/nyris-daemon/src/scm/exec.rs` ;
+  - `src/shared/git/admission/git-admission-state.ts` : 3 git réseau à la fois au plus, vieillissement de 15 s
+    d'une demande en attente, dans `crates/nyris-daemon/src/scm/admission.rs` (ramené aux trois files de Nyris) ;
+  - `src/main/git/source-control/diffs/git-cat-file-batch-pool.ts` : un `git cat-file --batch` par emplacement,
+    fermé après inactivité, dans `crates/nyris-daemon/src/scm/catfile.rs` ;
+  - `src/shared/git/status/git-status-limit.ts` (1 000 entrées gardées),
+    `src/main/git/source-control/mutations/git-conflict-operation.ts:34-53` (opération en cours lue dans le
+    dossier git) et `src/main/git/source-control/status/status-index-lock-wait.ts` (attente du verrou de
+    l'index), dans `crates/nyris-daemon/src/scm/status.rs` ;
+  - `src/main/git/source-control/mutations/staging.ts:130,189` et `src/shared/git/paths/git-stage-worktree-scope.ts` :
+    chemins passés à `git add` et `git reset` par `--pathspec-from-file=- --pathspec-file-nul`, dans `crates/nyris-daemon/src/scm/stage.rs` ;
+  - `src/shared/git/remotes/git-remote-error.ts:10-17, 219-237` : classement des refus d'un push, divergence d'un tirer, dans
+    `crates/nyris-daemon/src/scm/remote.rs` ;
+  - `src/renderer/src/components/right-sidebar/source-control/sync/use-worktree-git-status-observation.ts:42-51`
+    et `src/renderer/src/lib/source-control/refresh/coalesced-poll-runner.ts:26` : cadence des relectures du
+    statut, dans `crates/nyris-daemon/src/scm/watch.rs` ;
+  - `src/renderer/src/components/right-sidebar/layout/right-sidebar-width.ts` : barre de droite de 220 px au
+    moins, 320 px laissés à la zone entre les deux barres, bande de 40 px comptée avec la barre de gauche, dans
+    `crates/nyris-app/src/right_bar.rs` ;
+  - `src/renderer/src/components/source-control/DetachedHeadBadge.tsx` et `BaseRefPicker.tsx` : badge
+    « Détachée à <sha> » avec « Créer une branche ici », « Base : <réf> ▾ », dans
+    `crates/nyris-app/src/source_control/header.rs` ;
+  - `src/main/pty/history/terminal-history.ts`, `worktree-history-file-path.ts`, `terminal-history-id.ts` et
+    `fish-history-session.ts` (dossier de données de fish, préfixe de session, ménage des orphelins) :
+    un historique du shell par espace (fichier de zsh et bash, session de fish), dans
+    `crates/nyris-daemon/src/terminals/history.rs` et `crates/nyris-daemon/shell-integration/zsh/.zshrc`.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

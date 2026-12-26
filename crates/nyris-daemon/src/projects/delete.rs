@@ -23,6 +23,8 @@ use super::runner::{ARCHIVE_TIMEOUT, ArchiveError, run_archive};
 use super::trust::Setup;
 use super::{bases, err, path_key, shared_files};
 use crate::db::{CheckoutRow, WorkspaceRow};
+use crate::scm;
+use crate::scm::admission::Queue;
 use crate::server::close_workspaces;
 
 /// Fichiers modifiés listés au plus.
@@ -118,14 +120,27 @@ fn status_paths(out: &str) -> Vec<String> {
     paths
 }
 
+/// Environnement de tout git de la suppression de `t` : `scm::neutral_env` du checkout principal et du
+/// worktree ; `git_config_unknown` et les autres refus du relevé arrêtent tout.
+async fn location_env(
+    ctx: &OpCtx,
+    t: &Target,
+    checkout: &CheckoutRow,
+) -> Result<Vec<(String, String)>, v1::Error> {
+    let paths = [Path::new(&checkout.path), Path::new(&t.ws.path)];
+    scm::neutral_env(&ctx.projects, &paths, &checkout.id, Queue::Interactive).await
+}
+
 /// Changements non commités de `worktree`, sans nos liens partagés (git les voit comme des fichiers non
 /// suivis : `node_modules/` ne désigne qu'un dossier).
 async fn dirty_files(
     worktree: &Path,
     repo: &Path,
     shared: &[String],
+    env: &[(String, String)],
 ) -> Result<Vec<String>, v1::Error> {
-    let out = git::git(worktree, &["status", "--porcelain", "-z"], &[], Mode::Read).await?;
+    let args = git::status_args(&["status", "--porcelain", "-z"], env);
+    let out = git::git_with(worktree, &args, &[], Mode::Read, env).await?;
     let ours = |path: &str| {
         let rel = path.trim_end_matches('/');
         shared.iter().any(|d| d == rel) && shared_files::our_link(repo, worktree, rel) == Some(true)
@@ -154,10 +169,11 @@ pub(crate) async fn check(
     let (Some(checkout), "worktree") = (&t.checkout, t.mode) else {
         return Ok(v1::response::Result::DeleteCheck(c));
     };
+    let env = location_env(ctx, &t, checkout).await?;
     let (entry, _) = listed(&t).await?;
     let repo = Path::new(&checkout.path);
     c.branch = short(&entry).unwrap_or_default().into();
-    let dirty = dirty_files(Path::new(&t.ws.path), repo, &shared(repo, &t.ws)).await?;
+    let dirty = dirty_files(Path::new(&t.ws.path), repo, &shared(repo, &t.ws), &env).await?;
     c.dirty = !dirty.is_empty();
     c.dirty_files = dirty.into_iter().take(MAX_DIRTY).collect();
     // Script du checkout principal, comme Orca : celui du worktree vient d'une branche jamais relue.
@@ -190,8 +206,17 @@ pub(crate) async fn start(
         return Err(err("conflict", "this workspace is already being deleted"));
     }
     let repo = Path::new(&checkout.path);
-    settled(&t, repo).await?;
-    let dirty = dirty_files(Path::new(&t.ws.path), repo, &shared(repo, &t.ws)).await?;
+    // Sous la barrière d'écriture : relevé et lectures lâchés dès que l'arrêt commence.
+    let scan = async {
+        let env = location_env(ctx, &t, &checkout).await?;
+        settled(&t, repo).await?;
+        dirty_files(Path::new(&t.ws.path), repo, &shared(repo, &t.ws), &env).await
+    };
+    let dirty = tokio::select! {
+        biased;
+        () = ctx.writes.closing() => Err(err("db", "daemon shutting down")),
+        dirty = scan => dirty,
+    }?;
     if !dirty.is_empty() && !req.force {
         let message = format!("{} uncommitted change(s) would be lost", dirty.len());
         return Err(err("dirty_worktree", message));
@@ -273,6 +298,7 @@ async fn delete(
         return Err(err("invalid_argument", "not a worktree"));
     };
     let (repo, path) = (Path::new(&checkout.path), Path::new(&ws.path));
+    let env = location_env(ctx, &t, checkout).await?;
     // La branche de l'espace : celle d'avant l'archive, qui a pu en changer.
     let original = settled(&t, repo).await?;
     let mut result = v1::OperationResult {
@@ -296,7 +322,7 @@ async fn delete(
     let name = name.to_string_lossy().into_owned();
     // Avant que git oublie la HEAD du worktree ; sans sauvegarde possible, rien n'est effacé.
     let saved = match entry.detached {
-        true => save_commits(repo, &entry.head, &name).await?,
+        true => save_commits(repo, &entry.head, &name, &env).await?,
         false => None,
     };
     // La sauvegarde reste, même en échec : `git worktree remove` a pu effacer `.git/worktrees/<id>`, et
@@ -307,7 +333,7 @@ async fn delete(
         }
         e
     };
-    remove(req, repo, path, &shared(repo, ws))
+    remove(req, repo, path, &shared(repo, ws), &env)
         .await
         .map_err(saved_on)?;
     let generated = generated(&name, &workspace_settings(&ctx.settings).naming);
@@ -327,7 +353,8 @@ async fn delete(
         }
         (None, Some(branch)) if merged(repo, ws, branch).await => {
             let operands = [OsStr::new(branch)];
-            let deleted = git::git(repo, &["branch", "-D"], &operands, Mode::Write).await;
+            let deleted = git::git_shared(repo, &["branch", "-D"], &operands, &env);
+            let deleted = deleted.await;
             if let Err(e) = deleted {
                 tracing::warn!(branch, "branche gardée : {}", e.message);
                 result.branch_kept = true;
@@ -407,6 +434,7 @@ async fn remove(
     repo: &Path,
     path: &Path,
     shared: &[String],
+    env: &[(String, String)],
 ) -> Result<(), v1::Error> {
     // Nos liens d'abord : git n'a pas à décider s'il les suit (une jonction, sous Windows).
     let unlinked = shared_files::unlink_shared(repo, path, shared);
@@ -420,7 +448,9 @@ async fn remove(
             if req.force {
                 args.push("--force");
             }
-            let removed = git::git(repo, &args, &[path.as_os_str()], Mode::Long).await;
+            // Verrou du worktree aussi, celui que prennent ses gestes git (annuler…) : jamais pendant eux.
+            let _worktree = git::write_lock(path).await;
+            let removed = git::git_with(repo, &args, &[path.as_os_str()], Mode::Long, env).await;
             // Sali depuis la vérification (par l'archive, par exemple).
             removed.map_err(|e| match e.message.contains("--force") && !req.force {
                 true => err("dirty_worktree", e.message),
@@ -453,7 +483,12 @@ async fn close_terminals(ctx: &OpCtx, workspace_id: &str) {
 /// HEAD détachée sur `head` : s'il porte des commits qu'aucune branche (locale ou distante) n'a, branche
 /// `nyris/sauvegarde-<nom>` (`-2`, `-3`… si prise) créée dessus, et rendue. Toute erreur, ou plus aucun
 /// nom libre : `Err`, et la suppression s'arrête.
-async fn save_commits(repo: &Path, head: &str, name: &str) -> Result<Option<String>, v1::Error> {
+async fn save_commits(
+    repo: &Path,
+    head: &str,
+    name: &str,
+    env: &[(String, String)],
+) -> Result<Option<String>, v1::Error> {
     let args = [
         "rev-list",
         "-n",
@@ -489,7 +524,7 @@ async fn save_commits(repo: &Path, head: &str, name: &str) -> Result<Option<Stri
             continue;
         }
         let operands = [OsStr::new(&branch), OsStr::new(head)];
-        git::git(repo, &["branch"], &operands, Mode::Write).await?;
+        git::git_shared(repo, &["branch"], &operands, env).await?;
         return Ok(Some(branch));
     }
     let message = format!("no free name for a backup branch of {head}: nothing deleted");
@@ -599,7 +634,21 @@ pub(crate) async fn branch_delete(
         return Err(err("invalid_argument", message));
     }
     let repo = Path::new(&checkout.path);
-    let lock = git::write_lock(repo).await;
+    // Avant le verrou : le relevé lance git.
+    let env = scm::neutral_env(&ctx.projects, &[repo], &checkout.id, Queue::Interactive).await?;
+    // Sous la barrière d'écriture : l'attente des verrous (qu'un git abandonné peut garder) est lâchée dès
+    // que l'arrêt commence.
+    let locks = async {
+        let lock = git::write_lock(repo).await;
+        // Références partagées : le verrou commun, comme l'annulation d'un worktree lié.
+        let common = git::common_lock(repo, &env).await?;
+        Ok::<_, v1::Error>((lock, common))
+    };
+    let (lock, _common) = tokio::select! {
+        biased;
+        () = ctx.writes.closing() => Err(err("db", "daemon shutting down")),
+        locks = locks => locks,
+    }?;
     let full = format!("refs/heads/{branch}");
     if bases::commit(repo, &full).await?.is_none() {
         return Err(err("not_found", format!("no branch {branch}")));
@@ -610,7 +659,15 @@ pub(crate) async fn branch_delete(
         return Err(err("conflict", message));
     }
     let operands = [OsStr::new(branch)];
-    git::git_locked(Some(lock), repo, &["branch", "-D"], &operands, Mode::Write).await?;
+    git::git_locked(
+        Some(lock),
+        repo,
+        &["branch", "-D"],
+        &operands,
+        Mode::Write,
+        &env,
+    )
+    .await?;
     Ok(v1::response::Result::Ok(v1::Empty {}))
 }
 
@@ -723,6 +780,124 @@ mod tests {
 
     fn row(ctx: &OpCtx, id: &str) -> Option<WorkspaceRow> {
         ctx.projects.db().workspace(id).unwrap()
+    }
+
+    /// Dépôt non approuvé : `status` (relevé, suppression), `branch -D` et `worktree remove` ne lancent ni
+    /// `fsmonitor`, ni filtre `clean`, ni `reference-transaction` ; approuvé, `status` les lance.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_in_unapproved_repo_runs_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture("x", "tester/x");
+        let dir = f._dir.path();
+        std::fs::write(f.path.join(".gitattributes"), "f filter=x\n").unwrap();
+        std::fs::write(f.path.join("f"), "x\n").unwrap();
+        sh_git(&f.path, &["add", "-A"]);
+        sh_git(&f.path, &["commit", "-q", "--no-verify", "-m", "f"]);
+        sh_git(&f.repo, &["branch", "autre"]);
+        let marker = |m: &str| dir.join(m);
+        let touch = |m: &str| format!("touch '{}'", marker(m).display());
+        let hook = f
+            .repo
+            .join(".git")
+            .join("hooks")
+            .join("reference-transaction");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\n{}\n", touch("RT"))).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        sh_git(&f.repo, &["config", "core.fsmonitor", &touch("FSM")]);
+        sh_git(
+            &f.repo,
+            &[
+                "config",
+                "filter.x.clean",
+                &format!("{}; cat", touch("CLEAN")),
+            ],
+        );
+        let fired = || ["RT", "FSM", "CLEAN"].map(|m| marker(m).exists());
+        let stale = || {
+            let at = f.path.join("f");
+            let stamp = std::process::Command::new("touch")
+                .args(["-m", "-t", "202001010000"])
+                .arg(&at)
+                .status();
+            assert!(stamp.unwrap().success());
+        };
+        stale();
+        checked(&f.ctx).await;
+        let req = v1::BranchDelete {
+            project_id: "p".into(),
+            branch: "autre".into(),
+        };
+        branch_delete(&f.ctx, req).await.unwrap();
+        stale();
+        deleted(&f.ctx, super::tests::req(true)).await.unwrap();
+        assert_eq!(fired(), [false; 3], "non approuvé");
+        // Approuvé : les témoins tournent bien pour `status`.
+        let f = fixture("y", "tester/y");
+        let dir = f._dir.path();
+        let touch = |m: &str| format!("touch '{}'", dir.join(m).display());
+        sh_git(&f.repo, &["config", "core.fsmonitor", &touch("FSM")]);
+        let c = crate::scm::config::classify(&f.repo, Queue::Status)
+            .await
+            .unwrap();
+        crate::scm::approve_created(&f.ctx.projects, "c", &c);
+        checked(&f.ctx).await;
+        assert!(dir.join("FSM").exists(), "approuvé : fsmonitor attendu");
+    }
+
+    /// Sous-module à dépôt embarqué (`.git` dans le dossier, jamais relevé) : `status` le parcourrait et
+    /// lancerait sa configuration. Non approuvé, ni son `fsmonitor` ni son filtre `clean` ne tournent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn embedded_submodule_stays_silent_unapproved() {
+        // Dépôt embarqué seul ; `ignore = none` dans `.gitmodules` (suivi) ; `submodule.<n>.ignore=none` local :
+        // les deux derniers passent devant `diff.ignoreSubmodules=all`, pas devant `--ignore-submodules=all`.
+        for variant in ["embarqué", "gitmodules", "local"] {
+            let f = fixture("x", "tester/x");
+            let dir = f._dir.path();
+            let inner = f.path.join("dedans");
+            sh_git(&f.path, &["init", "-q", "dedans"]);
+            std::fs::write(inner.join(".gitattributes"), "g filter=e\n").unwrap();
+            std::fs::write(inner.join("g"), "x\n").unwrap();
+            sh_git(&inner, &["add", "-A"]);
+            sh_git(&inner, &["commit", "-q", "--no-verify", "-m", "g"]);
+            if variant != "embarqué" {
+                let ignore = if variant == "gitmodules" {
+                    "\tignore = none\n"
+                } else {
+                    ""
+                };
+                let modules =
+                    format!("[submodule \"dedans\"]\n\tpath = dedans\n\turl = ./dedans\n{ignore}");
+                std::fs::write(f.path.join(".gitmodules"), modules).unwrap();
+                sh_git(&f.path, &["add", ".gitmodules"]);
+            }
+            if variant == "local" {
+                sh_git(&f.repo, &["config", "submodule.dedans.ignore", "none"]);
+            }
+            sh_git(&f.path, &["add", "dedans"]);
+            let commit = ["commit", "-q", "--no-verify", "-m", "sous-module"];
+            sh_git(&f.path, &commit);
+            let touch = |m: &str| format!("touch '{}'", dir.join(m).display());
+            sh_git(&inner, &["config", "core.fsmonitor", &touch("SFSM")]);
+            let clean = format!("{}; cat", touch("SCLEAN"));
+            sh_git(&inner, &["config", "filter.e.clean", &clean]);
+            let stamp = std::process::Command::new("touch")
+                .args(["-m", "-t", "202001010000"])
+                .arg(inner.join("g"))
+                .status();
+            assert!(stamp.unwrap().success());
+            checked(&f.ctx).await;
+            assert!(
+                !dir.join("SFSM").exists(),
+                "{variant} : fsmonitor du sous-module lancé"
+            );
+            assert!(
+                !dir.join("SCLEAN").exists(),
+                "{variant} : filtre du sous-module lancé"
+            );
+        }
     }
 
     #[test]
@@ -1191,5 +1366,53 @@ mod tests {
             delete(branch).await.unwrap();
             assert_eq!(rev(&f.repo, &format!("refs/heads/{branch}")).await, None);
         }
+    }
+
+    /// n2 : supprimer une branche prend le verrou du dossier git commun, celui des références partagées
+    /// que l'annulation d'un worktree lié prend aussi.
+    #[tokio::test]
+    async fn branch_delete_waits_for_the_common_lock() {
+        let f = fixture("wt", "b");
+        sh_git(&f.repo, &["branch", "libre"]);
+        let common = git::common_dir(&f.repo).await.unwrap();
+        let held = git::write_lock(&common).await;
+        let req = v1::BranchDelete {
+            project_id: "p".into(),
+            branch: "libre".into(),
+        };
+        let ctx = f.ctx.clone();
+        let task = tokio::spawn(async move { branch_delete(&ctx, req).await });
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(!task.is_finished(), "supprimée sans le verrou commun");
+        drop(held);
+        task.await.unwrap().unwrap();
+        assert_eq!(rev(&f.repo, "refs/heads/libre").await, None);
+    }
+
+    /// Un verrou gardé (par un git réseau abandonné) ne retient pas l'arrêt : l'attente sous la barrière
+    /// d'écriture sort en `db` dès que l'arrêt commence, sans rien supprimer.
+    #[tokio::test]
+    async fn branch_delete_lets_shutdown_go() {
+        let f = fixture("wt", "b");
+        sh_git(&f.repo, &["branch", "libre"]);
+        let held = git::write_lock(&f.repo).await;
+        let req = v1::BranchDelete {
+            project_id: "p".into(),
+            branch: "libre".into(),
+        };
+        let ctx = f.ctx.clone();
+        let task = tokio::spawn(async move { branch_delete(&ctx, req).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        f.ctx.writes.close().await;
+        let done = tokio::time::timeout(Duration::from_secs(2), task).await;
+        assert_eq!(
+            done.expect("attente jamais lâchée")
+                .unwrap()
+                .unwrap_err()
+                .code,
+            "db"
+        );
+        drop(held);
+        assert!(rev(&f.repo, "refs/heads/libre").await.is_some());
     }
 }

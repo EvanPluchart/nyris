@@ -135,6 +135,13 @@ impl Daemon {
             _dir: dir,
         };
         daemon.start_daemon().await;
+        // Binaire d'avant J5 (cargo test -p nyris-app ne le reconstruit pas) : un échec clair plutôt
+        // que le toast « git indisponible » sur les boutons.
+        assert!(
+            daemon.connect().await.supports(nyris_protocol::CAP_GIT),
+            "binaire nyris-daemon périmé : il n'annonce pas git.v1, le reconstruire \
+             (nice -n 10 cargo build -j 3 -p nyris-daemon -p nyris-pty-host)"
+        );
         Some(daemon)
     }
 

@@ -137,6 +137,7 @@ fn refusal_text(e: &ClientError) -> String {
         "dubious_ownership" => format!("Git refuse ce dépôt (propriétaire différent) : {message}"),
         "git_missing" => "git est introuvable".into(),
         "git_timeout" => "git ne répond pas".into(),
+        "git_failed" if message == "nothing to commit" => "Rien à valider : indexez d'abord".into(),
         "git_failed" => format!("git a échoué : {message}"),
         "invalid_name" => "Nom invalide".into(),
         "target_not_empty" => "Le dossier existe et n'est pas vide".into(),
@@ -145,6 +146,12 @@ fn refusal_text(e: &ClientError) -> String {
         }
         "unknown_project" | "unknown_workspace" | "unknown_group" => {
             "Introuvable : la liste a changé".into()
+        }
+        "invalid_argument" if message.ends_with("is a nested repository: delete it by hand") => {
+            "Dépôt imbriqué : supprimez-le à la main".into()
+        }
+        "invalid_argument" if message.ends_with("is a submodule conflict: resolve it in a terminal") => {
+            "Conflit de sous-module : résolvez-le dans un terminal".into()
         }
         "invalid_argument" => "Action refusée par le démon".into(),
         "not_gone" => "Cet espace existe encore : seul un espace disparu s'oublie".into(),
@@ -171,6 +178,65 @@ fn refusal_text(e: &ClientError) -> String {
         "invalid_url" => "Adresse de dépôt invalide".into(),
         "transport_not_allowed" => {
             "Protocole refusé : https, http, ssh, git ou file seulement".into()
+        }
+        "protocol_blocked" => {
+            "Transport refusé par Nyris (seuls https, http, ssh, git et file sont permis)".into()
+        }
+        // J5a : le démon dit « Git 2.38 or newer required (found: <v>) ».
+        "git_too_old" => {
+            let found = message.rsplit_once("found: ").map_or("?", |(_, v)| v);
+            format!("Git 2.38 ou plus récent requis (trouvé : {})", found.trim_end_matches(')'))
+        }
+        "git_trust_required" if message.starts_with("staging submodule ") => {
+            "Indexer un sous-module : approuvez d'abord ce dépôt".into()
+        }
+        "git_trust_required" => "Ce dépôt lance des commandes : approuvez-le d'abord".into(),
+        "git_hooks_unreadable" => {
+            "Crochets git illisibles, trop gros ou spéciaux : ce dépôt ne peut pas être approuvé".into()
+        }
+        "git_config_unknown" => {
+            "Ce dépôt règle une commande que Nyris ne sait pas neutraliser : approuvez-le d'abord"
+                .into()
+        }
+        // J5a : annuler.
+        "nothing_to_undo" => "Rien à annuler".into(),
+        "undo_stale" if message.contains("pruned") => {
+            "Instantané effacé par git gc : cette annulation n'est plus possible".into()
+        }
+        "undo_stale" => "L'historique a bougé depuis : commit fait dans le terminal ?".into(),
+        "undo_unsupported" => "Cette annulation ne peut pas être annulée".into(),
+        // J5a : indexer, abandonner, valider.
+        "conflicts" if message.starts_with("conflict markers left in ") => {
+            let path = message.trim_start_matches("conflict markers left in ");
+            format!("Marqueurs de conflit encore présents dans {path}")
+        }
+        "conflicts" if message.contains("git am") => {
+            "Terminez ou abandonnez d'abord le git am en cours".into()
+        }
+        "conflicts" => "Abandonnez d'abord l'opération en cours".into(),
+        "too_large" if message.ends_with("bytes of untracked files") => {
+            "Plus de 100 Mo de fichiers non suivis : suppression définitive, sans annulation".into()
+        }
+        "hook_failed" => format!("Un crochet git a refusé le commit : {message}"),
+        // J5a : pousser, tirer.
+        "rejected_non_fast_forward" => {
+            "Le distant a des commits absents d'ici : tirez d'abord".into()
+        }
+        "pull_include_in_tree" => {
+            "Ce dépôt inclut une configuration suivie dans son arbre : tirez depuis un terminal".into()
+        }
+        "include_in_tree" => {
+            "Ce dépôt inclut une configuration suivie dans son arbre : passez par un terminal".into()
+        }
+        "use_terminal" => "Opération commencée hors de Nyris avec des commandes à exécuter : continuez depuis un terminal".into(),
+        "remote_only_branch" => "Cette branche n'existe que sur le distant".into(),
+        "upstream_name_differs" => {
+            "La branche suivie porte un autre nom ; publiez sous le même nom".into()
+        }
+        "signing_failed" => format!("Signature du commit impossible : {message}"),
+        "stash_not_found" => "Ce stash n'est plus dans la liste : rien n'a été touché".into(),
+        "snapshot_too_large" => {
+            "Fichiers trop gros ou trop nombreux pour être gardés en vue d'une annulation".into()
         }
         "invalid_parent" => "Parent impossible (boucle, ou espace d'un autre projet)".into(),
         "io" => format!("Erreur d'entrée-sortie : {message}"),
@@ -213,6 +279,12 @@ pub fn warning_text(code: &str) -> String {
             "Branche de base locale non avancée : elle a ses propres commits".into()
         }
         "base_refresh_failed" => "Branche de base locale non avancée : git a échoué".into(),
+        "base_refresh_untrusted" => {
+            "Branche de base locale non avancée : dépôt non approuvé".into()
+        }
+        "base_refresh_terminal" => {
+            "Branche de base locale non avancée : sa configuration lance un programme de l'arbre, avancez-la depuis un terminal".into()
+        }
         "checkout_hook_failed" => "Le hook post-checkout a échoué ; l'espace est complet".into(),
         "setup_file_invalid" => {
             "nyris.yaml ou orca.yaml illisible dans le nouvel espace : setup ignoré".into()
@@ -295,6 +367,41 @@ mod tests {
             code: code.into(),
             message: message.into(),
         })
+    }
+
+    /// `conflicts` et `too_large` des gestes git : texte selon le message, pas celui d'un autre refus.
+    #[test]
+    fn git_gesture_texts_follow_the_message() {
+        let text = |c: &str, m: &str| error_text(&refused(c, m));
+        assert_eq!(
+            text("conflicts", "conflict markers left in src/a.rs"),
+            "Marqueurs de conflit encore présents dans src/a.rs"
+        );
+        assert!(text("conflicts", "git am in progress").contains("git am"));
+        assert!(text("too_large", "104857600 bytes of untracked files").contains("100 Mo"));
+        assert_eq!(text("too_large", "frame"), "Réponse du démon trop grosse");
+        assert!(
+            text(
+                "invalid_argument",
+                "sub/ is a nested repository: delete it by hand"
+            )
+            .contains("imbriqué")
+        );
+        assert!(
+            text(
+                "invalid_argument",
+                "s is a submodule conflict: resolve it in a terminal"
+            )
+            .contains("sous-module")
+        );
+        assert!(
+            text(
+                "git_trust_required",
+                "staging submodule s needs an approved repository"
+            )
+            .contains("sous-module")
+        );
+        assert!(text("git_failed", "nothing to commit").starts_with("Rien à valider"));
     }
 
     /// Identifiants d'URL jamais montrés, où qu'ils soient dans le texte ; une adresse scp sans mot
@@ -442,6 +549,7 @@ mod tests {
         for code in [
             "base_fetch_failed",
             "base_refresh_dirty",
+            "base_refresh_untrusted",
             "include_copy_failed",
             "include_not_ignored",
         ] {
@@ -474,6 +582,13 @@ mod tests {
         assert_eq!(
             error_text(&refused("git_identity_missing", "user.name unset")),
             "Identité git absente : renseignez user.name et user.email"
+        );
+        assert_eq!(
+            error_text(&refused(
+                "git_too_old",
+                "Git 2.38 or newer required (found: 2.37.1)"
+            )),
+            "Git 2.38 ou plus récent requis (trouvé : 2.37.1)"
         );
         assert_eq!(
             error_text(&refused("orca_not_found", "no profile")),
@@ -526,6 +641,11 @@ mod tests {
             error_text(&refused("db_new", "shutting down")),
             "shutting down",
             "code inconnu : le message tel quel"
+        );
+        // Report C1 (J5a, tâche 4).
+        assert_eq!(
+            warning_text("base_refresh_untrusted"),
+            "Branche de base locale non avancée : dépôt non approuvé"
         );
     }
 }

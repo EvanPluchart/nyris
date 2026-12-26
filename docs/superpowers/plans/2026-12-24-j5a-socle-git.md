@@ -149,7 +149,7 @@ Repris de la spec (mot pour mot pour ce qui touche J5a) :
   plus une fois par 2 s ; espaces non montrés relus toutes les 2 min (terminal vivant) ou 15 min ; récupération
   périodique 10 min (`git.auto_fetch_min`, 0 = jamais) ; `--pathspec-from-file` au-delà de 50 chemins ; abandon
   définitif au-delà de 100 Mo de non suivis ; journal de 20 lignes par espace ; toast d'annulation 8 s ; barre de
-  droite 320 px, minimum 220 px, maximum = largeur de la fenêtre − 320 px − barre de gauche, bande de 40 px, fermée par
+  droite 320 px, minimum 220 px, maximum = largeur de la fenêtre − 320 px − barre de gauche − bande de 40 px, fermée par
   défaut ; règle discrète à 72 caractères ; historique effacé 30 jours après `gone_at` ou la suppression.
 - **Licences** : valeurs et règles d'Orca créditées dans `THIRD_PARTY_NOTICES.md` (environnement git, files
   d'admission, cadences, plafond de statut, détection des opérations, historique du shell, largeur de la barre) ;
@@ -858,8 +858,9 @@ ci-dessous sont ceux de `j4c-fenetres` (`3038792`), à relire sur `main` après 
     à `None`.
   - `right_bar.rs` (en-tête : Orca `right-sidebar-width.ts`) : `pub(crate) const BAND: f32 = 40.; DEFAULT_WIDTH: f32 =
     320.; MIN_WIDTH: f32 = 220.;` (px à 100 %) ; `pub(crate) fn clamp_width(w: f32, window: f32, left: f32) -> f32`
-    (`max(MIN, min(w, window − 320 − left))`, toutes valeurs à 100 % : l'appelant divise la largeur de la fenêtre et
-    celle de la barre de gauche par `ui_zoom(cx)`) ; `pub(crate) enum Panel { Changes }` (`id()` `"changes"`,
+    (`max(MIN, min(w, window − 320 − left))`, `left` = barre de gauche + `BAND`, soit fenêtre − 320
+    − barre de gauche − bande de 40 px (Orca : `occupiedWidth`) ; toutes valeurs à 100 % : l'appelant divise la largeur de la
+    fenêtre et celle de la barre de gauche par `ui_zoom(cx)`) ; `pub(crate) enum Panel { Changes }` (`id()` `"changes"`,
     `label()` « Modifications ») ; `pub(crate) struct RightBar { open, panel, width, focus }` (entité par fenêtre
     `WinKind::Full`, aucune dans une fenêtre `WinKind::Tabs`) ; `RightBar::{toggle(cx), show(panel, window, cx)}` ;
     rendu : bande verticale (`TabList`, un `Tab` par panneau, icône + libellé AccessKit), zone du panneau (`TabPanel`

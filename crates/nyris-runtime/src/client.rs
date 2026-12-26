@@ -587,6 +587,75 @@ impl Connection {
         }
     }
 
+    /// Requête git : démon sans `CAP_GIT` → `unknown_method`, rien d'envoyé.
+    async fn git_request(&self, method: Method) -> Result<Reply, ClientError> {
+        self.require(nyris_protocol::CAP_GIT)?;
+        self.request(method).await
+    }
+
+    async fn git_ok(&self, method: Method) -> Result<(), ClientError> {
+        match self.git_request(method).await? {
+            Reply::Ok(_) => Ok(()),
+            other => Err(unexpected("Ok", other)),
+        }
+    }
+
+    /// Opération git lancée : son identifiant (son issue arrive par `OperationDone`).
+    async fn git_started(&self, method: Method) -> Result<String, ClientError> {
+        match self.git_request(method).await? {
+            Reply::OperationStarted(started) => Ok(started.op_id),
+            other => Err(unexpected("OperationStarted", other)),
+        }
+    }
+
+    /// Espaces suivis par cette connexion (remplace l'ensemble précédent).
+    pub async fn git_watch(&self, ids: Vec<String>) -> Result<(), ClientError> {
+        let watch = v1::GitWatch {
+            workspace_ids: ids,
+            ..Default::default()
+        };
+        self.git_ok(Method::GitWatch(watch)).await
+    }
+
+    pub async fn git_status_get(&self, ws: &str) -> Result<v1::GitStatus, ClientError> {
+        let get = v1::GitStatusGet {
+            workspace_id: ws.into(),
+        };
+        match self.git_request(Method::GitStatusGet(get)).await? {
+            Reply::GitStatus(status) => Ok(status),
+            other => Err(unexpected("GitStatus", other)),
+        }
+    }
+
+    pub async fn git_stage(&self, req: v1::GitStage) -> Result<(), ClientError> {
+        self.git_ok(Method::GitStage(req)).await
+    }
+
+    pub async fn git_discard(&self, req: v1::GitDiscard) -> Result<(), ClientError> {
+        self.git_ok(Method::GitDiscard(req)).await
+    }
+
+    /// Lance la validation ; rend l'identifiant de l'opération.
+    pub async fn git_commit(&self, req: v1::GitCommit) -> Result<String, ClientError> {
+        self.git_started(Method::GitCommit(req)).await
+    }
+
+    pub async fn git_remote_op(&self, req: v1::GitRemoteOp) -> Result<String, ClientError> {
+        self.git_started(Method::GitRemoteOp(req)).await
+    }
+
+    pub async fn git_ref_op(&self, req: v1::GitRefOp) -> Result<String, ClientError> {
+        self.git_started(Method::GitRefOp(req)).await
+    }
+
+    /// Plan d'annulation de la dernière action (`dry_run`), ou son exécution.
+    pub async fn git_undo(&self, req: v1::GitUndo) -> Result<v1::UndoPlan, ClientError> {
+        match self.git_request(Method::GitUndo(req)).await? {
+            Reply::UndoPlan(plan) => Ok(plan),
+            other => Err(unexpected("UndoPlan", other)),
+        }
+    }
+
     /// Annule une opération en cours. Les méthodes de worktrees qui suivent échouent toutes en
     /// `unknown_method`, sans rien envoyer, face à un démon sans `CAP_WORKTREE`.
     pub async fn operation_cancel(&self, op_id: &str) -> Result<(), ClientError> {
@@ -952,6 +1021,7 @@ async fn handshake(
             nyris_protocol::CAP_LAYOUT_WORKSPACE.into(),
             nyris_protocol::CAP_WORKTREE.into(),
             nyris_protocol::CAP_LAYOUT_TABS.into(),
+            nyris_protocol::CAP_GIT.into(),
         ],
         auth: Some(Auth::LocalToken(token.to_vec())),
     });
@@ -1157,6 +1227,97 @@ mod tests {
         let mut sent = Vec::new();
         daemon.read_to_end(&mut sent).await.unwrap();
         assert!(sent.is_empty(), "{} octets envoyés", sent.len());
+    }
+
+    /// Démon sans `git.v1` : chaque méthode git échoue en `unknown_method` sans rien envoyer ; avec
+    /// elle, `GitStatusGet` (48) part et sa réponse revient.
+    #[test]
+    fn git_methods_need_git_cap() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                git_calls_unsent().await;
+                git_status_sent().await;
+            });
+    }
+
+    fn conn_with(caps: &[&str], ours: tokio::io::DuplexStream) -> Connection {
+        Connection {
+            ack: v1::HelloAck {
+                capabilities: caps.iter().map(|&c| c.into()).collect(),
+                ..Default::default()
+            },
+            mux: Mux::start(ours),
+            next_stream: AtomicU64::new(0),
+        }
+    }
+
+    async fn git_calls_unsent() {
+        use std::task::{Context, Poll, Waker};
+        let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+        let conn = conn_with(
+            &[nyris_protocol::CAP_PROJECT, nyris_protocol::CAP_WORKTREE],
+            ours,
+        );
+        // Un seul tour : la réponse locale est immédiate, une requête envoyée attendrait le démon.
+        let mut cx = Context::from_waker(Waker::noop());
+        fn code<T: std::fmt::Debug>(r: Poll<Result<T, ClientError>>) -> String {
+            match r {
+                Poll::Ready(Err(ClientError::Daemon(e))) => e.code,
+                other => panic!("unknown_method attendu : {other:?}"),
+            }
+        }
+        let codes = [
+            code(std::pin::pin!(conn.git_watch(vec!["w".into()])).poll(&mut cx)),
+            code(std::pin::pin!(conn.git_status_get("w")).poll(&mut cx)),
+            code(std::pin::pin!(conn.git_stage(Default::default())).poll(&mut cx)),
+            code(std::pin::pin!(conn.git_discard(Default::default())).poll(&mut cx)),
+            code(std::pin::pin!(conn.git_commit(Default::default())).poll(&mut cx)),
+            code(std::pin::pin!(conn.git_remote_op(Default::default())).poll(&mut cx)),
+            code(std::pin::pin!(conn.git_ref_op(Default::default())).poll(&mut cx)),
+            code(std::pin::pin!(conn.git_undo(Default::default())).poll(&mut cx)),
+        ];
+        assert!(codes.iter().all(|c| c == "unknown_method"), "{codes:?}");
+        drop(conn);
+        let mut sent = Vec::new();
+        daemon.read_to_end(&mut sent).await.unwrap();
+        assert!(sent.is_empty(), "{} octets envoyés", sent.len());
+    }
+
+    async fn git_status_sent() {
+        let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+        let conn = conn_with(&[nyris_protocol::CAP_GIT], ours);
+        // Faux démon : lit la requête, rend un statut.
+        let fake = tokio::spawn(async move {
+            let request = match read_frame::<_, Envelope>(&mut daemon).await.unwrap() {
+                Some(Envelope {
+                    kind: Some(Kind::Request(request)),
+                }) => request,
+                other => panic!("requête attendue : {other:?}"),
+            };
+            let Some(Method::GitStatusGet(get)) = request.method else {
+                panic!("GitStatusGet attendu : {request:?}");
+            };
+            assert_eq!(get.workspace_id, "w");
+            let status = v1::GitStatus {
+                workspace_id: get.workspace_id,
+                branch: "main".into(),
+                ..Default::default()
+            };
+            let response = Envelope {
+                kind: Some(Kind::Response(v1::Response {
+                    id: request.id,
+                    result: Some(Reply::GitStatus(status)),
+                })),
+            };
+            write_frame(&mut daemon, &response).await.unwrap();
+            daemon
+        });
+        let status = conn.git_status_get("w").await.unwrap();
+        assert_eq!(status.branch, "main");
+        drop(fake.await.unwrap());
     }
 
     /// Démon à worktrees sans `CAP_SETUP_TRUST_ONLY` : `setup_trust` refusé sur place, rien

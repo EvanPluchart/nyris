@@ -1702,6 +1702,7 @@ pub(crate) mod tests {
                 setup_skipped: "setup_trust_mismatch".into(),
                 ..Default::default()
             })),
+            ..Default::default()
         };
         cx.update(|window, cx| {
             let handle = window.window_handle();
@@ -1733,6 +1734,7 @@ pub(crate) mod tests {
                 setup_skipped: skipped.into(),
                 ..Default::default()
             })),
+            ..Default::default()
         };
         cx.update(|window, cx| {
             let handle = window.window_handle();
@@ -2069,6 +2071,7 @@ pub(crate) mod tests {
                 warnings: vec!["archive_untrusted".into(), "node_modules non lié".into()],
                 ..Default::default()
             })),
+            ..Default::default()
         };
         cx.update(|window, cx| {
             let then = finish(
@@ -2110,6 +2113,7 @@ pub(crate) mod tests {
                 workspace_id: "w2".into(),
                 ..Default::default()
             })),
+            ..Default::default()
         };
         cx.update(|window, cx| {
             let handle = window.window_handle();
@@ -2132,6 +2136,7 @@ pub(crate) mod tests {
                 workspace_id: ws.into(),
                 ..Default::default()
             })),
+            ..Default::default()
         };
         let run = |cx: &mut VisualTestContext, ws: &str, from: &str| {
             let (shell, conn, done) = (shell.downgrade(), conn.clone(), done(ws));
@@ -2482,6 +2487,7 @@ pub(crate) mod tests {
                 workspace_id: "w2".into(),
                 ..Default::default()
             })),
+            ..Default::default()
         };
         cx.update(|window, cx| {
             let handle = window.window_handle();
@@ -2739,6 +2745,7 @@ pub(crate) mod tests {
                     workspace_id: "api".into(),
                     ..Default::default()
                 })),
+                ..Default::default()
             })),
         };
         let projects = shell.read_with(cx, |s, _| s.projects.clone());

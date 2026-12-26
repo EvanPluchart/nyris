@@ -28,7 +28,9 @@ gpui_kit::assets::icon_assets!(
         Rocket,
         Wrench,
         Briefcase,
-        Sparkles
+        Sparkles,
+        // Bande de la barre de droite (J5).
+        GitBranch
     ]
 );
 

@@ -25,6 +25,7 @@ use crate::menus::show_toast;
 use crate::shell::Shell;
 use crate::terminal::hyperlink;
 use crate::terminal::quick_commands::Review;
+use nyris_ui::zoom::scaled;
 
 /// Portée de « Toujours » : `is_trusted` du démon ne compare plus rien, de quelque nature que soit
 /// le script.
@@ -192,7 +193,7 @@ fn open(
     tests::RUN_LABEL.with(|c| c.set(Some(run)));
     let script = Script::view(Some(summary), content, cx);
     let on = Rc::new(on);
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, _, cx| {
         let button = |id: &'static str, label: &'static str, choice: TrustChoice| {
             let on = on.clone();
             Button::new(id)
@@ -206,7 +207,7 @@ fn open(
         dialog
             .title(title.clone())
             .keyboard(true)
-            .w(px(640.))
+            .w(scaled(640., cx))
             .child(script.clone())
             .when(local, |d| {
                 d.child(
@@ -369,7 +370,8 @@ impl Script {
             summary,
             text: text.into(),
             hidden,
-            focus: cx.focus_handle(),
+            // Avec `track_focus`, gpui lit l'arrêt de tabulation sur la poignée, pas sur le div.
+            focus: cx.focus_handle().tab_stop(true).tab_index(0),
             scroll: ScrollHandle::new(),
             focus_now: true,
         });
@@ -380,7 +382,8 @@ impl Script {
 
     /// ↑/↓, PgPréc/PgSuiv, Début/Fin.
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let (line, page) = (px(20.), self.scroll.bounds().size.height - px(20.));
+        let step = scaled(20., cx);
+        let (line, page) = (step, self.scroll.bounds().size.height - step);
         let at = self.scroll.offset();
         let bottom = -self.scroll.max_offset().y;
         let to = match e.keystroke.key.as_str() {
@@ -427,11 +430,10 @@ impl Render for Script {
                     .role(Role::Document)
                     .aria_label(self.text.clone())
                     .track_focus(&self.focus)
-                    .tab_index(0)
                     .on_key_down(cx.listener(Self::key))
                     .track_scroll(&self.scroll)
                     .overflow_y_scroll()
-                    .max_h(px(320.))
+                    .max_h(scaled(320., cx))
                     .w_full()
                     .p_2()
                     .rounded(theme.radius)
@@ -798,6 +800,30 @@ pub(crate) mod tests {
         cx.simulate_keystrokes("home");
         frame(cx);
         view.read_with(cx, |v, _| assert_eq!(v.scroll.offset().y, px(0.)));
+        // Pas d'une ligne à l'échelle de l'interface : 40 px à 200 %.
+        cx.update(|_, cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
+        frame(cx);
+        cx.simulate_keystrokes("down");
+        frame(cx);
+        view.read_with(cx, |v, _| assert_eq!(v.scroll.offset().y, px(-40.)));
+    }
+
+    /// Le script est un arrêt de tabulation : quitté par Tab, il revient dans le cycle.
+    #[gpui::test]
+    fn script_is_reachable_by_tab(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        prompted(cx, "setup", "make");
+        let on_script = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| shown().read(cx).focus.is_focused(window))
+        };
+        assert!(on_script(cx), "le script a le focus à l'ouverture");
+        press(cx, "tab");
+        assert!(!on_script(cx), "Tab quitte le script");
+        let back = (0..8).any(|_| {
+            press(cx, "tab");
+            on_script(cx)
+        });
+        assert!(back, "le script, atteint par Tab");
     }
 
     /// Une ligne très longue passe à la ligne : rien hors du cadre.

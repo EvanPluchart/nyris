@@ -16,12 +16,13 @@ use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::OwnedMutexGuard;
 
 use super::{err, path_key};
+use crate::scm::admission::Permit;
 
 /// Délai de tout appel git.
 pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Laissé à un `Mode::Fetch` abandonné pour retirer ses verrous et ses fichiers temporaires, avant
-/// `SIGKILL`.
+/// Laissé à un git long abandonné sans `write_lock` pour retirer ses verrous et ses fichiers temporaires,
+/// avant `SIGKILL`.
 #[cfg(unix)]
 const TERM_GRACE: Duration = Duration::from_secs(2);
 /// Attente de la fin des sorties d'un git long déjà fini : un crochet laissé en arrière-plan les garde
@@ -29,46 +30,83 @@ const TERM_GRACE: Duration = Duration::from_secs(2);
 const PIPE_GRACE: Duration = Duration::from_secs(1);
 
 /// `Read` n'écrit rien (`GIT_OPTIONAL_LOCKS=0`) ; `Write` prend d'abord `write_lock`. `Long` : écriture
-/// sans délai ; sa sortie n'est là que pour un message (voir `PIPE_GRACE`). `Fetch` : `Long` sans
-/// `write_lock`, git verrouille lui-même chaque référence ; un distant muet ne bloque pas le checkout.
+/// sans délai ; sa sortie n'est là que pour un message (voir `PIPE_GRACE`). `Net` : réseau, sans délai et
+/// jamais tué (`run_net`), seulement par `GitCmd` (`git` le refuse), sans `write_lock` : git verrouille
+/// lui-même chaque référence, et un distant muet ne bloque pas le checkout.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Mode {
     Read,
     Write,
     Long,
-    Fetch,
+    Net,
 }
 
 /// `git <args> [-- <operands>]` dans `cwd` ; stdout si git réussit. `operands` : chemins ou URL
 /// venus de l'utilisateur, jamais lus comme options. Annuler = lâcher le futur (git est tué ; en
-/// `Long`, avec ses crochets, et `write_lock` n'est rendu qu'à sa mort).
+/// `Long`, avec ses crochets, et `write_lock` n'est rendu qu'à sa mort ; en `Net`, il finit seul).
 pub(crate) async fn git(
     cwd: &Path,
     args: &[&str],
     operands: &[&OsStr],
     mode: Mode,
 ) -> Result<String, v1::Error> {
-    let lock = match mode {
-        Mode::Write | Mode::Long => Some(write_lock(cwd).await),
-        Mode::Read | Mode::Fetch => None,
-    };
-    git_locked(lock, cwd, args, operands, mode).await
+    git_with(cwd, args, operands, mode, &[]).await
 }
 
-/// `git`, sous le `write_lock` de `cwd` déjà pris : l'attente du verrou s'annule alors à part.
+/// Lecture de J3 : aucun transport, aucune récupération à la demande d'un clone partiel (elle lancerait
+/// l'`uploadpack` local), sur toute version de git. Jamais dans `command` : une lecture de J5 approuvée
+/// (`GitCmd`) peut récupérer les objets d'un clone partiel.
+fn offline(cmd: &mut Command, mode: Mode) {
+    if mode == Mode::Read {
+        cmd.env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "");
+    }
+}
+
+/// Arguments d'un `status` ou d'une commande de la famille diff : `--ignore-submodules=all` en plus pour un
+/// emplacement non approuvé (`env` non vide). Un `ignore = none` de `.gitmodules` (suivi) ou de
+/// `submodule.<n>.ignore` passe devant `diff.ignoreSubmodules=all`, pas devant l'option : sans elle, `status`
+/// lancerait la configuration du sous-module, jamais relevée.
+pub(crate) fn status_args<'a>(base: &[&'a str], env: &[(String, String)]) -> Vec<&'a str> {
+    let mut args = base.to_vec();
+    if !env.is_empty() {
+        args.push("--ignore-submodules=all");
+    }
+    args
+}
+
+/// `git`, `env` en plus (`Neutral::env` d'un emplacement non approuvé).
+pub(crate) async fn git_with(
+    cwd: &Path,
+    args: &[&str],
+    operands: &[&OsStr],
+    mode: Mode,
+    env: &[(String, String)],
+) -> Result<String, v1::Error> {
+    let lock = match mode {
+        Mode::Write | Mode::Long => Some(write_lock(cwd).await),
+        Mode::Read | Mode::Net => None,
+    };
+    git_locked(lock, cwd, args, operands, mode, env).await
+}
+
+/// `git_with`, sous le `write_lock` de `cwd` déjà pris : l'attente du verrou s'annule alors à part.
 pub(crate) async fn git_locked(
     lock: Option<OwnedMutexGuard<()>>,
     cwd: &Path,
     args: &[&str],
     operands: &[&OsStr],
     mode: Mode,
+    env: &[(String, String)],
 ) -> Result<String, v1::Error> {
-    let cmd = command(cwd, args, operands, mode);
+    let mut cmd = command(cwd, args, operands, mode);
+    offline(&mut cmd, mode);
+    cmd.envs(env.iter().cloned());
     exec(lock, cwd, cmd, mode, |_| {}).await
 }
 
 /// Lance `cmd`, git préparé par `command` pour `cwd` et `mode` ; stdout si git réussit. `on_line` : chaque
-/// ligne de stderr d'un git long (`Long`, `Fetch`).
+/// ligne de stderr d'un git long (`Long`).
 async fn exec(
     lock: Option<OwnedMutexGuard<()>>,
     cwd: &Path,
@@ -84,9 +122,15 @@ async fn exec(
         ));
     }
     let out = match mode {
-        Mode::Long | Mode::Fetch => run_lines(cmd, lock, on_line).await?,
+        Mode::Long => run_lines(cmd, &mut { lock }, None, on_line).await?,
+        // Tout git réseau passe par `GitCmd` (`Kind::Net`), seul à le neutraliser : `--upload-pack`, aides
+        // d'identifiants et mandataire locaux, `no_net`.
+        Mode::Net => {
+            let message = "network git goes through GitCmd";
+            return Err(err("invalid_argument", message));
+        }
         // `lock` tenu jusqu'à la fin.
-        Mode::Read | Mode::Write => run(cmd, GIT_TIMEOUT).await?,
+        Mode::Read | Mode::Write => run(cmd, GIT_TIMEOUT, None).await?,
     };
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
@@ -97,8 +141,13 @@ async fn exec(
 
 /// `git <args>` dans l'arbre de l'utilisateur `cwd`, jamais coupé : lâcher le futur, ou arrêter le démon,
 /// laisse git finir seul. Donc sans `write_lock`, et sans sorties (plus personne ne les lirait).
-pub(crate) async fn detached(cwd: &Path, args: &[&str]) -> Result<(), v1::Error> {
+pub(crate) async fn detached(
+    cwd: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+) -> Result<(), v1::Error> {
     let mut cmd = command(cwd, args, &[], Mode::Write);
+    cmd.envs(env.iter().cloned());
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -129,7 +178,13 @@ const LOCATION_VARS: &[&str] = &[
     "GIT_ICASE_PATHSPECS",
 ];
 
-fn command(cwd: &Path, args: &[&str], operands: &[&OsStr], mode: Mode) -> Command {
+/// `git <args> [-- <operands>]` dans `cwd`, environnement de J3 (sous test : celui de `set_env`).
+pub(crate) fn command(
+    cwd: &Path,
+    args: &[impl AsRef<OsStr>],
+    operands: &[&OsStr],
+    mode: Mode,
+) -> Command {
     let mut cmd = Command::new("git");
     // Messages anglais pour `failure_code`, sans toucher la locale des crochets : `LANGUAGE` passe
     // avant `LC_ALL` dès que la locale n'est pas `C` (et en `C`, git parle déjà anglais).
@@ -140,6 +195,9 @@ fn command(cwd: &Path, args: &[&str], operands: &[&OsStr], mode: Mode) -> Comman
     if mode == Mode::Read {
         cmd.env("GIT_OPTIONAL_LOCKS", "0");
     }
+    // Tout mode : une récupération à la demande d'un clone partiel suivrait l'URL du dépôt (`ext::`). Un
+    // appelant plus strict pose la sienne ensuite.
+    cmd.env("GIT_ALLOW_PROTOCOL", TRANSPORTS);
     #[cfg(test)]
     {
         for var in super::test_git::IDENTITY_VARS {
@@ -171,7 +229,9 @@ pub(crate) async fn git_stdin(
             format!("{} is not a directory", cwd.display()),
         ));
     }
-    let mut child = command(cwd, args, &[], Mode::Read)
+    let mut cmd = command(cwd, args, &[], Mode::Read);
+    offline(&mut cmd, Mode::Read);
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -210,17 +270,17 @@ pub(crate) async fn git_stdin(
     }
 }
 
-fn launch_error(e: std::io::Error) -> v1::Error {
+pub(crate) fn launch_error(e: std::io::Error) -> v1::Error {
     match e.kind() {
         std::io::ErrorKind::NotFound => err("git_missing", format!("git not found: {e}")),
         _ => err("git_failed", format!("cannot run git: {e}")),
     }
 }
 
-/// Lance `cmd`, stdin nul et sorties en tube.
-fn spawn(mut cmd: Command) -> Result<(Child, ChildStdout, ChildStderr), v1::Error> {
+/// Lance `cmd`, sorties en tube.
+fn spawn(mut cmd: Command, stdin: Stdio) -> Result<(Child, ChildStdout, ChildStderr), v1::Error> {
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -231,12 +291,32 @@ fn spawn(mut cmd: Command) -> Result<(Child, ChildStdout, ChildStderr), v1::Erro
     Ok((child, stdout, stderr))
 }
 
-/// Lance `cmd` et attend sa sortie au plus `limit` ; au-delà, il est tué et ramassé.
-async fn run(cmd: Command, limit: Duration) -> Result<Output, v1::Error> {
-    let (mut child, mut stdout, mut stderr) = spawn(cmd)?;
+/// Lance `cmd`, `input` sur son entrée s'il y en a une, et attend sa sortie au plus `limit` ; au-delà, il
+/// est tué et ramassé.
+pub(crate) async fn run(
+    cmd: Command,
+    limit: Duration,
+    input: Option<Vec<u8>>,
+) -> Result<Output, v1::Error> {
+    let stdin = match input {
+        Some(_) => Stdio::piped(),
+        None => Stdio::null(),
+    };
+    let (mut child, mut stdout, mut stderr) = spawn(cmd, stdin)?;
+    let stdin = child.stdin.take();
     let waited = tokio::time::timeout(limit, async {
+        // Écrite pendant la lecture des sorties : une longue entrée ne bloque pas sur un tube plein. Git qui ne
+        // la lit pas jusqu'au bout n'est pas une erreur ici : son code de sortie le dira.
+        let feed = async move {
+            if let (Some(mut stdin), Some(input)) = (stdin, input) {
+                let _ = stdin.write_all(&input).await;
+                let _ = stdin.shutdown().await;
+            }
+            Ok(())
+        };
         let (mut out, mut errs) = (Vec::new(), Vec::new());
-        let (status, ..) = tokio::try_join!(
+        let ((), status, ..) = tokio::try_join!(
+            feed,
             child.wait(),
             stdout.read_to_end(&mut out),
             stderr.read_to_end(&mut errs),
@@ -387,22 +467,36 @@ fn exited(pid: i32) -> bool {
     }
 }
 
-/// `run` sans délai, `lock` tenu jusqu'à la mort de git (voir `Running`).
-async fn run_lines(
+/// `run` sans délai, `lock` tenu jusqu'à la mort de git (voir `Running`) ; `input` sur son entrée s'il y en
+/// a une (le message d'un commit, `-F -`).
+pub(crate) async fn run_lines(
     #[cfg_attr(not(unix), allow(unused_mut))] mut cmd: Command,
-    lock: Option<OwnedMutexGuard<()>>,
+    lock: &mut Option<OwnedMutexGuard<()>>,
+    input: Option<Vec<u8>>,
     on_line: impl FnMut(&str),
 ) -> Result<Output, v1::Error> {
     #[cfg(unix)]
     cmd.process_group(0);
-    let (child, mut stdout, mut stderr) = spawn(cmd)?;
+    let piped = match input {
+        Some(_) => Stdio::piped(),
+        None => Stdio::null(),
+    };
+    let (mut child, mut stdout, mut stderr) = spawn(cmd, piped)?;
+    let stdin = child.stdin.take();
+    // Écrite pendant la lecture des sorties (un long message ne bloque pas sur un tube plein), puis fermée.
+    let feed = async move {
+        if let (Some(mut stdin), Some(input)) = (stdin, input) {
+            let _ = stdin.write_all(&input).await;
+            let _ = stdin.shutdown().await;
+        }
+    };
     // ponytail: mis dans le job juste après son lancement, pas suspendu : un enfant lancé par git dans ce
     // court instant y échapperait. Lancer suspendu (`CREATE_SUSPENDED` + `ResumeThread`) si ça se voit.
     #[cfg(windows)]
     let job = child.raw_handle().and_then(job::contain);
     let mut running = Running {
         child: Some(child),
-        lock,
+        lock: lock.take(),
         #[cfg(windows)]
         job,
     };
@@ -417,7 +511,7 @@ async fn run_lines(
         },
         async {
             tokio::select! {
-                _ = async { tokio::join!(stdout.read_to_end(&mut out), read_lines(&mut stderr, &mut errs, on_line)) } => {}
+                _ = async { tokio::join!(feed, stdout.read_to_end(&mut out), read_lines(&mut stderr, &mut errs, on_line)) } => {}
                 () = async {
                     let _ = ended.await;
                     tokio::time::sleep(PIPE_GRACE).await;
@@ -427,6 +521,8 @@ async fn run_lines(
     );
     let status = status.map_err(|e| err("git_failed", format!("git: {e}")))?;
     running.child = None;
+    // Git sorti : le verrou revient à l'appelant (lâché, ce futur l'aurait gardé jusqu'à la mort de git).
+    *lock = running.lock.take();
     Ok(Output {
         status,
         stdout: out,
@@ -434,12 +530,278 @@ async fn run_lines(
     })
 }
 
+/// Relecture du fichier de sortie d'un git réseau qui vit encore.
+const NET_POLL: Duration = Duration::from_millis(100);
+/// Taille du fichier de sortie d'un git réseau au-delà de laquelle il est vidé.
+// ponytail: 8 Mio (la moitié d'une trame) ; plus long, le début du journal est perdu, seule sa fin sert à
+// un message. Borner par un fichier tournant si une tâche a besoin de tout.
+const NET_LOG_MAX: u64 = 8 * 1024 * 1024;
+/// Marque ajoutée à la sortie d'un git réseau dont le fichier a été vidé.
+const NET_TRUNCATED: &str = "nyris: network output truncated";
+
+/// Dossier des sorties des git réseau, posé au démarrage du démon (`init_net_dir`).
+static NET_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Pose `<données>/git/net` et efface les sorties qu'un démon précédent y a laissées : leur git a fini, ou
+/// écrit dans un fichier qu'il garde ouvert (sous Windows, l'effacement échoue alors, et attend le suivant).
+pub(crate) fn init_net_dir(data_dir: &Path) {
+    let dir = data_dir.join("git").join("net");
+    clear_net_logs(&dir);
+    *NET_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+}
+
+/// Sorties laissées dans `dir` par un démon précédent (`<pid>-<uuid>.log`) : effacées si leur git est mort ;
+/// sinon vidées par une poignée d'écriture, jamais effacées (un git qui y écrit encore garde un fichier
+/// visible ; effacé, il remplirait sans fin un fichier invisible).
+// ponytail: un git encore vivant est borné une fois par démarrage, son fichier vide part au démarrage
+// suivant ; sous Windows, toujours vidé (pas de sonde du PID).
+fn clear_net_logs(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if log_owner_dead(&path) && std::fs::remove_file(&path).is_ok() {
+            continue;
+        }
+        let emptied = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_len(0));
+        if let Err(e) = emptied {
+            tracing::warn!(path = %path.display(), error = %e, "sortie git réseau d'avant non vidée");
+        }
+    }
+}
+
+/// Le git de la sortie `path` (`<pid>-<uuid>.log`) est mort : `kill(pid, 0)` rend `ESRCH`. Un PID réutilisé
+/// depuis garde seulement le fichier vidé.
+fn log_owner_dead(path: &Path) -> bool {
+    let pid = path
+        .file_name()
+        .and_then(|n| n.to_str()?.split_once('-')?.0.parse::<i32>().ok());
+    #[cfg(unix)]
+    let dead = |pid: i32| {
+        // SAFETY: `kill(2)` avec le signal 0 n'envoie rien et n'a pas de précondition mémoire.
+        pid > 0
+            && unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    };
+    #[cfg(not(unix))]
+    let dead = |_: i32| false;
+    pid.is_some_and(dead)
+}
+
+/// Dossier de crochets vide de Nyris (`<données>/git/nyris-no-hooks`, jamais créé : absent, git n'y trouve
+/// aucun crochet, et aucun dépôt n'écrit dans les données du démon). `core.hooksPath` d'un git qui ne doit
+/// lancer aucun crochet.
+pub(crate) fn no_hooks_dir() -> PathBuf {
+    net_dir().with_file_name("nyris-no-hooks")
+}
+
+fn net_dir() -> PathBuf {
+    let dir = NET_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // Hors du démon (tests) : le dossier temporaire.
+    dir.unwrap_or_else(|| std::env::temp_dir().join("nyris-git-net"))
+}
+
+/// Git réseau (fetch, pull, push), **jamais tué** : ni `SIGTERM`, ni `SIGKILL`, ni `TerminateProcess`, ni
+/// job `KILL_ON_JOB_CLOSE`. Coupé au milieu d'un push, il laisserait un distant à moitié écrit. Groupe de
+/// processus à part sous Unix (le `Ctrl+C` d'un terminal ne l'atteint pas), entrée nulle, stdout et stderr
+/// dans un même fichier `<données>/git/net/<pid>-<uuid>.log` (0600), relu toutes les `NET_POLL` pour `on_line` :
+/// aucun tube, donc ni `SIGPIPE` quand plus personne ne lit, ni quand le démon s'arrête. Rendu : stdout vide,
+/// les deux sorties mêlées dans `stderr` (`KEEP_STDERR` derniers octets).
+///
+/// Lâché avant sa fin : une tâche détachée (hors de `Operations.launches`) attend sa vraie fin, puis rend
+/// `lock` et `permit` et efface le fichier. Démon arrêté avant : git finit seul, le fichier part au démarrage
+/// suivant.
+pub(crate) async fn run_net(
+    #[cfg_attr(not(unix), allow(unused_mut))] mut cmd: Command,
+    lock: Option<OwnedMutexGuard<()>>,
+    permit: Permit,
+    mut on_line: impl FnMut(&str),
+) -> Result<Output, v1::Error> {
+    let dir = net_dir();
+    let path = dir.join(format!("{}.log", uuid::Uuid::now_v7()));
+    let io = |e: std::io::Error| err("git_failed", format!("git output file: {e}"));
+    std::fs::create_dir_all(&dir).map_err(io)?;
+    let opened = open_log(&path).and_then(|(out, log)| {
+        // Une seule description de fichier pour les deux sorties : une même position, rien d'écrasé.
+        Ok((out.try_clone()?, out, log, std::fs::File::open(&path)?))
+    });
+    let (stdout, out, log, mut reader) = match opened {
+        Ok(opened) => opened,
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(io(e));
+        }
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(out)
+        .kill_on_drop(false);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let spawned = cmd.spawn();
+    // Les poignées du fichier que garde `cmd` : seul git écrit.
+    drop(cmd);
+    let child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(launch_error(e));
+        }
+    };
+    // `<pid>-<uuid>.log` : le démarrage suivant efface la sortie d'un git mort (`clear_net_logs`). Les poignées
+    // ouvertes suivent le fichier renommé.
+    let path = match child.id() {
+        Some(pid) => {
+            let named = path.with_file_name(format!(
+                "{pid}-{}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            if std::fs::rename(&path, &named).is_ok() {
+                named
+            } else {
+                path
+            }
+        }
+        None => path,
+    };
+    let mut net = Net {
+        child: Some(child),
+        lock,
+        permit: Some(permit),
+        log: Some(log),
+        path,
+    };
+    let (mut all, mut start, mut truncated) = (Vec::new(), 0, false);
+    let status = loop {
+        let child = net.child.as_mut().expect("git lancé");
+        let ended = tokio::select! {
+            status = child.wait() => Some(status),
+            () = tokio::time::sleep(NET_POLL) => None,
+        };
+        // Lu après la fin : rien d'écrit par git n'est perdu.
+        drain(&mut reader, &mut all, &mut start, &mut on_line);
+        if net.log.as_ref().is_some_and(bound_log) {
+            truncated = true;
+            let _ = std::io::Seek::rewind(&mut reader);
+        }
+        if let Some(status) = ended {
+            break status;
+        }
+    };
+    net.child = None;
+    last_line(&all, start, &mut on_line);
+    if truncated {
+        all.extend_from_slice(format!("\n{NET_TRUNCATED}\n").as_bytes());
+        on_line(NET_TRUNCATED);
+    }
+    let status = status.map_err(|e| err("git_failed", format!("git: {e}")))?;
+    Ok(Output {
+        status,
+        stdout: Vec::new(),
+        stderr: all,
+    })
+}
+
+/// Ce que git a ajouté à `reader`, donné à `on_line` ligne à ligne (voir `split_lines`).
+fn drain(
+    reader: &mut std::fs::File,
+    all: &mut Vec<u8>,
+    start: &mut usize,
+    on_line: &mut impl FnMut(&str),
+) {
+    use std::io::Read;
+    // Par morceaux, chacun coupé en lignes puis rogné : la mémoire reste bornée quoi que git écrive.
+    loop {
+        let read = (&mut *reader).take(64 * 1024).read_to_end(all);
+        split_lines(all, start, on_line);
+        if !matches!(read, Ok(n) if n > 0) {
+            break;
+        }
+    }
+}
+
+/// Crée `path` (0600) : la poignée de git, en ajout, et celle qui le vide (`bound_log`).
+fn open_log(path: &Path) -> std::io::Result<(std::fs::File, std::fs::File)> {
+    let mut options = std::fs::OpenOptions::new();
+    // En ajout : vidé par `bound_log`, le fichier repart de zéro au lieu d'un trou.
+    options.append(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let out = options.open(path)?;
+    // À part, sans ajout : une poignée en ajout ne peut pas raccourcir le fichier sous Windows.
+    let log = std::fs::OpenOptions::new().write(true).open(path)?;
+    Ok((out, log))
+}
+
+/// Vide `log` s'il dépasse `NET_LOG_MAX` ; git, en ajout (`O_APPEND`), y écrit alors depuis le début. Vrai
+/// s'il l'a été.
+fn bound_log(log: &std::fs::File) -> bool {
+    if !log.metadata().is_ok_and(|m| m.len() > NET_LOG_MAX) {
+        return false;
+    }
+    match log.set_len(0) {
+        Ok(()) => {
+            tracing::warn!("sortie d'un git réseau au-delà de {NET_LOG_MAX} octets : vidée");
+            true
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "sortie d'un git réseau trop grosse, impossible à vider");
+            false
+        }
+    }
+}
+
+/// Git réseau en cours (`run_net`) ; lâché avant sa fin, il n'est jamais tué.
+struct Net {
+    child: Option<Child>,
+    lock: Option<OwnedMutexGuard<()>>,
+    permit: Option<Permit>,
+    /// Le fichier de sortie, pour `bound_log`.
+    log: Option<std::fs::File>,
+    path: PathBuf,
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        let path = std::mem::take(&mut self.path);
+        let Some(mut child) = self.child.take() else {
+            let _ = std::fs::remove_file(&path);
+            return;
+        };
+        let (lock, permit, log) = (self.lock.take(), self.permit.take(), self.log.take());
+        // Sans runtime (démon qui s'arrête) : `kill_on_drop(false)`, git continue seul.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        // `Child::wait`, jamais `spawn_blocking` : l'arrêt du runtime attendrait la fin de git.
+        runtime.spawn(async move {
+            // Personne ne lit plus : seul le fichier est borné.
+            loop {
+                tokio::select! {
+                    _ = child.wait() => break,
+                    () = tokio::time::sleep(NET_POLL) => {}
+                }
+                if let Some(log) = &log {
+                    bound_log(log);
+                }
+            }
+            drop(lock);
+            drop(permit);
+            let _ = std::fs::remove_file(&path);
+        });
+    }
+}
+
 /// Code d'erreur d'un échec de git, d'après son stderr.
-fn failure_code(stderr: &str) -> &'static str {
+pub(crate) fn failure_code(stderr: &str) -> &'static str {
     if stderr.contains("dubious ownership") {
         "dubious_ownership"
     } else if stderr.contains("not a git repository") {
         "not_a_git_repository"
+    } else if stderr.contains("transport '") && stderr.contains("' not allowed") {
+        // `GIT_ALLOW_PROTOCOL` : « fatal: transport 'ext' not allowed ».
+        "protocol_blocked"
     } else {
         "git_failed"
     }
@@ -471,7 +833,7 @@ const KEEP_STDERR: usize = 64 * 1024;
 
 /// Lit `from` jusqu'à sa fin, en donnant chaque ligne non vide à `on_line` ; `all` en garde les
 /// `KEEP_STDERR` derniers octets.
-async fn read_lines(
+pub(crate) async fn read_lines(
     from: &mut (impl AsyncRead + Unpin),
     all: &mut Vec<u8>,
     mut on_line: impl FnMut(&str),
@@ -480,21 +842,35 @@ async fn read_lines(
     loop {
         all.reserve(4096);
         let more = matches!(from.read_buf(all).await, Ok(n) if n > 0);
-        while let Some(len) = all[start..].iter().position(|b| matches!(b, b'\r' | b'\n')) {
-            if len > 0 {
-                on_line(&String::from_utf8_lossy(&all[start..start + len]));
-            }
-            start += len + 1;
-        }
-        if all.len() > KEEP_STDERR {
-            let cut = all.len() - KEEP_STDERR;
-            all.drain(..cut);
-            start = start.saturating_sub(cut);
-        }
+        split_lines(all, &mut start, &mut on_line);
         if !more {
             break;
         }
     }
+    last_line(all, start, &mut on_line);
+}
+
+/// Donne à `on_line` chaque ligne finie de `all` depuis `start` (coupée sur `\r` ou `\n`, vides sautées),
+/// puis n'en garde que les `KEEP_STDERR` derniers octets.
+fn split_lines(all: &mut Vec<u8>, start: &mut usize, on_line: &mut impl FnMut(&str)) {
+    while let Some(len) = all[*start..]
+        .iter()
+        .position(|b| matches!(b, b'\r' | b'\n'))
+    {
+        if len > 0 {
+            on_line(&String::from_utf8_lossy(&all[*start..*start + len]));
+        }
+        *start += len + 1;
+    }
+    if all.len() > KEEP_STDERR {
+        let cut = all.len() - KEEP_STDERR;
+        all.drain(..cut);
+        *start = start.saturating_sub(cut);
+    }
+}
+
+/// La dernière ligne, sans fin de ligne.
+fn last_line(all: &[u8], start: usize, on_line: &mut impl FnMut(&str)) {
     if start < all.len() {
         on_line(&String::from_utf8_lossy(&all[start..]));
     }
@@ -515,6 +891,32 @@ fn lock_of(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
 /// blocage.
 pub(crate) async fn write_lock(checkout: &Path) -> OwnedMutexGuard<()> {
     lock_of(checkout).lock_owned().await
+}
+
+/// Verrou des références partagées par tous les worktrees d'un dépôt (branches, tags, `refs/stash`) : le
+/// `write_lock` de son dossier git commun, résolu par git (jamais `<dépôt>/.git` deviné : `path_key` le
+/// comparerait mal). Toujours pris en dernier : worktree, puis dépôt, puis dossier commun. Pris par tout
+/// écrivain d'une référence partagée, sauf le commit sur la branche extraite ici : une branche extraite ne
+/// l'est nulle part ailleurs, et le `.lock` de git arbitre avec un renommage annulé d'un autre worktree.
+pub(crate) async fn common_lock(
+    path: &Path,
+    env: &[(String, String)],
+) -> Result<OwnedMutexGuard<()>, v1::Error> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let dir = line(git_with(path, &args, &[], Mode::Read, env).await?)?;
+    Ok(write_lock(&dir).await)
+}
+
+/// `git_with` en `Mode::Write` d'une écriture de branche : `write_lock(repo)`, puis `common_lock`.
+pub(crate) async fn git_shared(
+    repo: &Path,
+    args: &[&str],
+    operands: &[&OsStr],
+    env: &[(String, String)],
+) -> Result<String, v1::Error> {
+    let lock = write_lock(repo).await;
+    let _common = common_lock(repo, env).await?;
+    git_locked(Some(lock), repo, args, operands, Mode::Write, env).await
 }
 
 /// Fiche de `git worktree list --porcelain -z`.
@@ -615,7 +1017,7 @@ pub(crate) async fn common_dir(path: &Path) -> Result<PathBuf, v1::Error> {
 
 /// Chemin d'une sortie d'une ligne : seul le saut de ligne final est retiré (un chemin peut finir
 /// par une espace).
-pub(super) fn line(out: String) -> Result<PathBuf, v1::Error> {
+pub(crate) fn line(out: String) -> Result<PathBuf, v1::Error> {
     let path = out.strip_suffix('\n').unwrap_or(&out);
     Ok(path.strip_suffix('\r').unwrap_or(path).into())
 }
@@ -631,6 +1033,18 @@ pub(crate) fn set_env(vars: Vec<(String, String)>) {
     TEST_ENV.with(|e| *e.borrow_mut() = vars);
 }
 
+/// Valeur de `key` posée par `set_env` sur ce fil.
+#[cfg(test)]
+pub(crate) fn test_env(key: &str) -> Option<String> {
+    TEST_ENV.with(|e| {
+        e.borrow()
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
@@ -638,6 +1052,7 @@ mod tests {
     use super::*;
     use crate::projects::path_key;
     use crate::projects::test_git::{IDENTITY_VARS, isolated_env, repo, sh_git};
+    use crate::scm::admission::Queue;
 
     /// Lignes coupées sur `\r` et `\n` ; seule la fin reste en mémoire.
     #[tokio::test]
@@ -767,7 +1182,7 @@ mod tests {
             .arg(r#"echo $$ > "$0"; exec sleep 30"#)
             .arg(&pid_file);
         let start = std::time::Instant::now();
-        let e = run(cmd, Duration::from_millis(50)).await.unwrap_err();
+        let e = run(cmd, Duration::from_millis(50), None).await.unwrap_err();
         assert_eq!(e.code, "git_timeout");
         assert!(
             start.elapsed() < Duration::from_secs(5),
@@ -809,17 +1224,70 @@ mod tests {
         }
     }
 
-    /// Futur abandonné : git et l'enfant qu'il a lancé meurent. `Long` : tout de suite, puis seulement le
-    /// verrou est rendu. `Fetch` : git a le temps de finir proprement, pas de s'obstiner.
+    /// Futur `Long` abandonné : git et l'enfant qu'il a lancé meurent tout de suite (`SIGKILL`, sans
+    /// `TERM` qui le ferait nettoyer), puis seulement le verrou est rendu.
     #[cfg(unix)]
     #[tokio::test]
     async fn long_mode_dropped_kills_git() {
-        let clean = "trap 'touch propre; exit' TERM";
-        for (mode, prelude) in [
-            (Mode::Long, clean),
-            (Mode::Fetch, clean),
-            (Mode::Fetch, "trap '' TERM"),
-        ] {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let pids = slow_git(&bin, "trap 'touch propre; exit' TERM");
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        set_env(vec![("PATH".into(), path)]);
+        {
+            let fetch = git(dir.path(), &["fetch"], &[], Mode::Long);
+            let started = until("git lancé", || pids.exists());
+            tokio::select! {
+                r = fetch => panic!("{r:?}"),
+                () = started => {}
+            }
+        }
+        assert!(
+            lock_of(dir.path()).try_lock().is_err(),
+            "verrou rendu trop tôt"
+        );
+        let pids = read_pids(&pids);
+        tokio::time::timeout(Duration::from_secs(5), write_lock(dir.path()))
+            .await
+            .expect("verrou jamais rendu");
+        // Verrou rendu : git est mort.
+        assert!(!alive(pids[0]), "git vivant");
+        until("enfant vivant", || !alive(pids[1])).await;
+        assert!(!dir.path().join("propre").exists());
+    }
+
+    /// PID notés par un faux programme (`"$$ $!"`).
+    #[cfg(unix)]
+    fn read_pids(file: &Path) -> Vec<i32> {
+        std::fs::read_to_string(file)
+            .unwrap()
+            .split_whitespace()
+            .map(|p| p.parse().unwrap())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn alive(pid: i32) -> bool {
+        // SAFETY: `kill(pid, 0)` ne fait que tester l'existence d'un processus lancé par ce test.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// Fin d'un processus lancé par ce test (`SIGKILL` : aucun `trap` ne l'attrape).
+    #[cfg(unix)]
+    fn kill(pid: i32) {
+        // SAFETY: `kill(2)` sur un processus lancé par ce test.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+
+    /// `Net` abandonné par `GitCmd::run` : aucun signal, ni à git ni à son enfant, qu'il sache nettoyer ou non.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn net_is_never_signalled() {
+        // `config` : le relevé de `core.sshCommand`, qui précède le fetch.
+        let config = "[ \"$1\" = config ] && exit 1";
+        for trap in ["trap 'touch propre; exit' TERM", "trap '' TERM"] {
+            let prelude = &format!("{config}\n{trap}");
             let dir = tempfile::tempdir().unwrap();
             let bin = dir.path().join("bin");
             std::fs::create_dir(&bin).unwrap();
@@ -827,36 +1295,255 @@ mod tests {
             let path = format!("{}:/usr/bin:/bin", bin.display());
             set_env(vec![("PATH".into(), path)]);
             {
-                let args = ["fetch"];
-                let fetch = git(dir.path(), &args, &[], mode);
+                let cmd = crate::scm::exec::GitCmd::new(
+                    dir.path(),
+                    Queue::Interactive,
+                    crate::scm::exec::Kind::Net,
+                    &["fetch"],
+                );
+                let fetch = cmd.run(None, |_| {});
                 let started = until("git lancé", || pids.exists());
                 tokio::select! {
                     r = fetch => panic!("{r:?}"),
                     () = started => {}
                 }
             }
-            let long = mode == Mode::Long;
-            let held = lock_of(dir.path()).try_lock().is_err();
-            assert_eq!(held, long, "verrou rendu trop tôt");
-            let pids: Vec<i32> = std::fs::read_to_string(&pids)
-                .unwrap()
-                .split_whitespace()
-                .map(|p| p.parse().unwrap())
-                .collect();
-            // SAFETY: `kill(pid, 0)` ne fait que tester l'existence de processus lancés par ce test.
-            let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
-            if long {
-                // Verrou rendu : git est mort.
-                tokio::time::timeout(Duration::from_secs(5), write_lock(dir.path()))
-                    .await
-                    .expect("verrou jamais rendu");
-                assert!(!alive(pids[0]), "git vivant");
-            }
-            until("git vivant", || !alive(pids[0])).await;
-            until("enfant vivant", || !alive(pids[1])).await;
-            let proper = dir.path().join("propre").exists();
-            assert_eq!(proper, mode == Mode::Fetch && prelude == clean, "{mode:?}");
+            let pids = read_pids(&pids);
+            // Plus que `TERM_GRACE` de J3.
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            assert!(alive(pids[0]) && alive(pids[1]), "{prelude}");
+            assert!(!dir.path().join("propre").exists(), "{prelude}");
+            pids.iter().copied().for_each(kill);
+            until("git ramassé", || !alive(pids[0])).await;
         }
+    }
+
+    /// Sous `dir` : faux `ssh` pour `GIT_SSH_COMMAND`. Il note `"$$ $!"` dans `dir/pids` (lui et un
+    /// `sleep 60`), écrit `dir/témoin` s'il reçoit `TERM`, `INT` ou `HUP`, puis joue `body`.
+    #[cfg(unix)]
+    fn fake_ssh(dir: &Path, body: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let (pids, witness) = (dir.join("pids"), dir.join("témoin"));
+        let text = format!(
+            "#!/bin/sh\ntrap 'echo signal > \"{1}\"' TERM INT HUP\nsleep 60 &\n\
+             echo \"$$ $!\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\n{body}\n",
+            pids.display(),
+            witness.display(),
+        );
+        let ssh = dir.join("ssh");
+        std::fs::write(&ssh, text).unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (ssh, pids)
+    }
+
+    /// `git ls-remote ssh://faux/x` par `run_net`, le faux `ssh` de `fake_ssh(dir, body)` ; lâché dès que
+    /// `ssh` a noté ses PID, rendus avec l'admission locale.
+    #[cfg(unix)]
+    async fn abandoned_ls_remote(
+        dir: &Path,
+        body: &str,
+        lock: Option<OwnedMutexGuard<()>>,
+    ) -> (Vec<i32>, crate::scm::admission::Admission) {
+        let (ssh, pids) = fake_ssh(dir, body);
+        let mut env = isolated_env(dir);
+        env.push(("GIT_SSH_COMMAND".into(), ssh.to_string_lossy().into_owned()));
+        set_env(env);
+        let admission = crate::scm::admission::Admission::default();
+        let permit = admission.acquire(Queue::Background, true).await;
+        let cmd = command(dir, &["ls-remote", "ssh://faux/x"], &[], Mode::Net);
+        let start = std::time::Instant::now();
+        {
+            let net = run_net(cmd, lock, permit, |_| {});
+            tokio::select! {
+                r = net => panic!("{r:?}"),
+                () = until("ssh lancé", || pids.exists()) => {}
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "retour immédiat");
+        (read_pids(&pids), admission)
+    }
+
+    /// Abandonné, git réseau vit : `ssh` ne reçoit aucun signal, le créneau réseau reste pris jusqu'à la
+    /// vraie fin, puis il est rendu.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn abandoned_net_is_never_signalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pids, admission) = abandoned_ls_remote(dir.path(), "wait", None).await;
+        assert_eq!(admission.net_free(), 2, "créneau réseau gardé");
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(alive(pids[0]), "ssh vivant");
+        assert_eq!(admission.net_free(), 2);
+        assert!(!dir.path().join("témoin").exists(), "ssh signalé");
+        pids.iter().copied().for_each(kill);
+        until("créneau rendu", || admission.net_free() == 3).await;
+        assert!(!dir.path().join("témoin").exists());
+    }
+
+    /// Abandonné, git réseau garde `write_lock` jusqu'à sa vraie fin.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn net_holds_lock_until_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = write_lock(dir.path()).await;
+        let (pids, admission) = abandoned_ls_remote(dir.path(), "wait", Some(lock)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(lock_of(dir.path()).try_lock().is_err(), "verrou rendu");
+        pids.iter().copied().for_each(kill);
+        tokio::time::timeout(Duration::from_secs(5), write_lock(dir.path()))
+            .await
+            .expect("verrou jamais rendu");
+        until("créneau rendu", || admission.net_free() == 3).await;
+    }
+
+    /// Aucun tube vers le démon : après l'abandon, `ssh` écrit 1 Mio sur stderr et sort en 0, sans
+    /// `SIGPIPE` ni attente.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn net_output_goes_to_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "until [ -e suite ]; do sleep 0.05; done\n\
+                    head -c 1048576 /dev/zero | tr '\\0' x >&2\ntouch fini\nexit 0";
+        let (pids, admission) = abandoned_ls_remote(dir.path(), body, None).await;
+        std::fs::write(dir.path().join("suite"), "").unwrap();
+        until("ssh fini", || dir.path().join("fini").exists()).await;
+        kill(pids[1]);
+        until("créneau rendu", || admission.net_free() == 3).await;
+        assert!(!dir.path().join("témoin").exists());
+    }
+
+    /// `git()` en `Net` (`fetch_base`) : environnement réglé, pour que git sorte de lui-même d'un distant muet.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn net_fetch_gets_controlled_env() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let seen = dir.path().join("env.txt");
+        let text = format!(
+            "#!/bin/sh\n[ \"$1\" = config ] && exit 1\nenv > '{}'\n",
+            seen.display()
+        );
+        std::fs::write(bin.join("git"), text).unwrap();
+        std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        set_env(vec![("PATH".into(), path)]);
+        let cmd = crate::scm::exec::GitCmd::new(
+            dir.path(),
+            Queue::Interactive,
+            crate::scm::exec::Kind::Net,
+            &["fetch"],
+        );
+        cmd.run(None, |_| {}).await.unwrap();
+        let env = std::fs::read_to_string(&seen).unwrap();
+        for var in [
+            "GCM_INTERACTIVE=never",
+            "GIT_HTTP_LOW_SPEED_LIMIT=1",
+            "GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=30",
+        ] {
+            assert!(env.contains(var), "{var} absent");
+        }
+    }
+
+    /// Au démarrage, une sortie restée d'un démon précédent dont le git vit encore est vidée, jamais effacée :
+    /// il garde un fichier visible, borné une fois de plus. Celle d'un git mort est effacée.
+    #[test]
+    fn leftover_logs_truncated_not_unlinked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{}-reste.log", std::process::id()));
+        let (mut git, _) = open_log(&path).unwrap();
+        let big = vec![b'x'; usize::try_from(NET_LOG_MAX).unwrap() + 1];
+        std::io::Write::write_all(&mut git, &big).unwrap();
+        clear_net_logs(dir.path());
+        assert_eq!(std::fs::metadata(&path).expect("effacé").len(), 0);
+        std::io::Write::write_all(&mut git, b"suite").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"suite", "même fichier");
+        #[cfg(unix)]
+        {
+            let mut dead = std::process::Command::new("true").spawn().unwrap();
+            let pid = dead.id();
+            dead.wait().unwrap();
+            let gone = dir.path().join(format!("{pid}-fini.log"));
+            std::fs::write(&gone, "").unwrap();
+            clear_net_logs(dir.path());
+            assert!(!gone.exists(), "sortie d'un git mort gardée");
+            assert!(path.exists());
+        }
+    }
+
+    /// Une sortie énorme ne passe jamais en entier par la mémoire du démon.
+    #[test]
+    fn net_reads_in_bounded_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        std::fs::write(&path, "x\n".repeat(2 * 1024 * 1024)).unwrap();
+        let mut reader = std::fs::File::open(&path).unwrap();
+        let (mut all, mut start, mut lines) = (Vec::new(), 0, 0);
+        drain(&mut reader, &mut all, &mut start, &mut |_| lines += 1);
+        assert_eq!(lines, 2 * 1024 * 1024);
+        assert!(all.capacity() < 1024 * 1024, "{}", all.capacity());
+    }
+
+    /// Un `core.sshCommand` local (dépôt non approuvé) ne tourne jamais pour un git réseau.
+    #[tokio::test]
+    async fn local_ssh_command_never_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let marker = dir.path().join("lance");
+        let command = format!("touch '{}'; false", marker.display());
+        sh_git(&repo, &["config", "core.sshCommand", &command]);
+        let mut cmd = crate::scm::exec::GitCmd::new(
+            &repo,
+            Queue::Interactive,
+            crate::scm::exec::Kind::Net,
+            &["ls-remote", "ssh://faux.invalid/x"],
+        );
+        cmd.env.clear();
+        let _ = cmd.run(None, |_| {}).await;
+        assert!(!marker.exists(), "core.sshCommand local lancé");
+    }
+
+    /// Les poignées de `open_log` : le fichier se vide par `bound_log` (sous Windows aussi, où une poignée
+    /// en ajout ne peut pas le raccourcir), et git y écrit ensuite depuis le début.
+    #[test]
+    fn net_log_handles_truncate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.log");
+        let (mut out, log) = open_log(&path).unwrap();
+        let big = vec![b'x'; usize::try_from(NET_LOG_MAX).unwrap() + 1];
+        std::io::Write::write_all(&mut out, &big).unwrap();
+        assert!(bound_log(&log), "vidé");
+        std::io::Write::write_all(&mut out, b"ok").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"ok");
+        // Poignée qui ne peut pas raccourcir : refus dit, rien de marqué.
+        std::io::Write::write_all(&mut out, &big).unwrap();
+        let read_only = std::fs::File::open(&path).unwrap();
+        assert!(!bound_log(&read_only));
+    }
+
+    /// Plus de `NET_LOG_MAX` écrits : le fichier est vidé en route, et la sortie le dit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn net_log_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = 2 * NET_LOG_MAX + 1;
+        let body = format!("head -c {size} /dev/zero | tr '\\0' x >&2\nsleep 0.5\nkill $!\nexit 0");
+        let (ssh, _) = fake_ssh(dir.path(), &body);
+        let mut env = isolated_env(dir.path());
+        env.push(("GIT_SSH_COMMAND".into(), ssh.to_string_lossy().into_owned()));
+        set_env(env);
+        let admission = crate::scm::admission::Admission::default();
+        let permit = admission.acquire(Queue::Background, true).await;
+        let cmd = command(dir.path(), &["ls-remote", "ssh://faux/x"], &[], Mode::Net);
+        let out = run_net(cmd, None, permit, |_| {}).await.unwrap();
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            text.contains(NET_TRUNCATED),
+            "{}",
+            &text[text.len().saturating_sub(200)..]
+        );
     }
 
     /// Futur abandonné : git continue, l'arbre de l'utilisateur n'est jamais laissé à moitié avancé.
@@ -872,7 +1559,7 @@ mod tests {
         set_env(vec![("PATH".into(), path)]);
         let file = |name: &str| dir.path().join(name);
         tokio::select! {
-            r = detached(dir.path(), &["merge"]) => panic!("{r:?}"),
+            r = detached(dir.path(), &["merge"], &[]) => panic!("{r:?}"),
             () = until("git lancé", || file("lance").exists()) => {}
         }
         std::fs::write(file("suite"), "").unwrap();
@@ -886,7 +1573,7 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("sleep 20 & echo fait; exit 3");
         let start = std::time::Instant::now();
-        let out = run_lines(cmd, None, |_| {}).await.unwrap();
+        let out = run_lines(cmd, &mut None, None, |_| {}).await.unwrap();
         assert!(start.elapsed() < Duration::from_secs(10));
         assert_eq!(
             (out.status.code(), out.stdout),
@@ -930,7 +1617,32 @@ mod tests {
                 &operand
             ]
         );
+        // Tout mode : la liste de protocoles ; une lecture de J3 (`offline`), aucun transport.
+        assert_eq!(
+            env(&read, "GIT_ALLOW_PROTOCOL"),
+            Some(Some(TRANSPORTS.into()))
+        );
+        let mut offline_read = command(Path::new("."), &["status"], &[], Mode::Read);
+        offline(&mut offline_read, Mode::Read);
+        assert_eq!(
+            env(&offline_read, "GIT_ALLOW_PROTOCOL"),
+            Some(Some("".into()))
+        );
+        assert_eq!(
+            env(&offline_read, "GIT_NO_LAZY_FETCH"),
+            Some(Some("1".into()))
+        );
         let write = command(Path::new("."), &["status"], &[], Mode::Write);
+        let mut online = command(Path::new("."), &["status"], &[], Mode::Long);
+        offline(&mut online, Mode::Long);
+        assert_eq!(
+            env(&online, "GIT_ALLOW_PROTOCOL"),
+            Some(Some(TRANSPORTS.into()))
+        );
+        assert_eq!(
+            env(&write, "GIT_ALLOW_PROTOCOL"),
+            Some(Some(TRANSPORTS.into()))
+        );
         assert_eq!(env(&write, "GIT_TERMINAL_PROMPT"), Some(Some("0".into())));
         assert_eq!(env(&write, "GIT_OPTIONAL_LOCKS"), None);
         assert_eq!(

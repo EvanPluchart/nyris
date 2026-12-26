@@ -50,6 +50,7 @@ const CAPABILITIES: &[&str] = &[
     nyris_protocol::CAP_WORKTREE,
     nyris_protocol::CAP_LAYOUT_TABS,
     nyris_protocol::CAP_SETUP_TRUST_ONLY,
+    nyris_protocol::CAP_GIT,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -130,6 +131,8 @@ pub(crate) async fn run_with(
         source,
     })?;
     let host_id = db.host_id();
+    // Sorties des git réseau d'un démon précédent.
+    crate::projects::git::init_net_dir(&paths.data_dir);
     if let Err(e) = db.setups_settle_exited() {
         tracing::error!(error = %e, "base : setups finis avant l'arrêt");
     }
@@ -140,8 +143,37 @@ pub(crate) async fn run_with(
     let (terminals, supervisor) =
         terminals::start(paths.clone(), pty_host_bin, alive, db.clone(), hold);
     let projects = Projects::new(db.clone(), terminals.event_sender());
+    // Lue une fois : toute requête J5 la vérifie.
+    projects.scm.git_version();
     // Veille git (relecture de tout au lancement) et activité des espaces, jusqu'à l'étape 4.
     let watch = discovery::spawn_watch(projects.clone());
+    // Statut git vivant : cadence, veille des arbres, récupération périodique.
+    let git_status = crate::scm::watch::spawn(
+        projects.clone(),
+        terminals.clone(),
+        terminals.settings_path().to_path_buf(),
+    );
+    // Historiques du shell des espaces oubliés ou disparus depuis 30 jours : au démarrage, puis toutes
+    // les 24 h, hors du runtime.
+    let history = {
+        let (db, root) = (db.clone(), paths.data_dir.join(terminals::history::DIR));
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(terminals::history::PRUNE_EVERY);
+            loop {
+                every.tick().await;
+                let (db, root) = (db.clone(), root.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    // Base verrouillée le temps de la lecture seulement, pas des effacements.
+                    let rows = lock_db(&db).workspaces();
+                    match rows {
+                        Ok(rows) => terminals::history::prune(&root, &rows, crate::db::now_ms()),
+                        Err(e) => tracing::warn!(error = %e, "history cleanup skipped: database unreadable"),
+                    }
+                })
+                .await;
+            }
+        })
+    };
     let activity = {
         let terminals = terminals.clone();
         tokio::spawn(activity::run(
@@ -214,7 +246,7 @@ pub(crate) async fn run_with(
     state.writes.close().await;
     operations::abandon_launches(&ctx).await;
     state.terminals.wait_restored().await;
-    for task in [supervisor, watch, activity, setups] {
+    for task in [supervisor, watch, git_status, history, activity, setups] {
         task.abort();
         let _ = task.await;
     }
@@ -271,6 +303,7 @@ pub(crate) struct ClientCaps {
     pub(crate) project: bool,
     pub(crate) worktree: bool,
     pub(crate) layout_tabs: bool,
+    pub(crate) git: bool,
 }
 
 impl ClientCaps {
@@ -282,6 +315,7 @@ impl ClientCaps {
             project: has(nyris_protocol::CAP_PROJECT),
             worktree: has(nyris_protocol::CAP_WORKTREE),
             layout_tabs: has(nyris_protocol::CAP_LAYOUT_TABS),
+            git: has(nyris_protocol::CAP_GIT),
         }
     }
 
@@ -299,6 +333,7 @@ impl ClientCaps {
             Some(v1::event::Kind::OperationProgress(_) | v1::event::Kind::OperationDone(_)) => {
                 self.worktree
             }
+            Some(v1::event::Kind::GitChanged(_)) => self.git,
             Some(v1::event::Kind::LayoutChanged(l)) => {
                 // ponytail: une lecture JSON par événement et par connexion, à mettre en cache par
                 // version si les dispositions grossissent.
@@ -670,7 +705,7 @@ async fn handle(
     permit.send(response(request.id, result));
 }
 
-/// Requête qui écrit la base ou le disque (projets, groupes, espaces, import d'Orca).
+/// Requête qui écrit la base ou le disque (projets, groupes, espaces, import d'Orca, git).
 fn mutates(method: Option<&Method>) -> bool {
     matches!(
         method,
@@ -693,6 +728,12 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::HookTrust(_)
                 | Method::SetupRun(_)
                 | Method::RankUpdate(_)
+                | Method::GitStage(_)
+                | Method::GitDiscard(_)
+                | Method::GitCommit(_)
+                | Method::GitRemoteOp(_)
+                | Method::GitRefOp(_)
+                | Method::GitUndo(_)
         )
     )
 }
@@ -880,6 +921,47 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         Some(Method::ScanFolder(r)) => scan::scan_folder(&state.op_ctx(), r)
             .await
             .map_or_else(Error, response::Result::FolderScan),
+        // `git.v1` : servi tâche par tâche ; git trop ancien, refusé d'abord.
+        Some(Method::GitWatch(r)) => ok(crate::scm::version::require_git(
+            state.projects.scm.git_version(),
+        )
+        .map(|()| {
+            state.projects.scm.watch(conn.id, r.workspace_ids);
+        })),
+        Some(Method::GitStatusGet(r)) => {
+            let ctx = state.op_ctx();
+            match ctx.projects.scm.status(&ctx, &r.workspace_id).await {
+                Ok(s) => response::Result::GitStatus(s),
+                Err(e) => Error(e),
+            }
+        }
+        Some(Method::GitUndo(r)) => {
+            let ran = match crate::scm::version::require_git(state.projects.scm.git_version()) {
+                Ok(()) => crate::scm::undo::undo(&state.op_ctx(), r).await,
+                Err(e) => Err(e),
+            };
+            ran.map_or_else(Error, response::Result::UndoPlan)
+        }
+        Some(Method::GitStage(r)) => ok(match git_ready(&state) {
+            Ok(()) => crate::scm::stage::stage(&state.op_ctx(), r).await,
+            Err(e) => Err(e),
+        }),
+        Some(Method::GitDiscard(r)) => ok(match git_ready(&state) {
+            Ok(()) => crate::scm::stage::discard(&state.op_ctx(), r).await,
+            Err(e) => Err(e),
+        }),
+        Some(Method::GitCommit(r)) => op(match git_ready(&state) {
+            Ok(()) => crate::scm::commit::commit(&state.op_ctx(), r).await,
+            Err(e) => Err(e),
+        }),
+        Some(Method::GitRemoteOp(r)) => op(match git_ready(&state) {
+            Ok(()) => crate::scm::remote::remote_op(&state.op_ctx(), r).await,
+            Err(e) => Err(e),
+        }),
+        Some(Method::GitRefOp(r)) => op(match git_ready(&state) {
+            Ok(()) => crate::scm::refs::ref_op(&state.op_ctx(), r).await,
+            Err(e) => Err(e),
+        }),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -983,13 +1065,36 @@ async fn import_orca(
     Ok(report)
 }
 
+/// Requêtes de `git.v1` : git trop ancien, refusées d'abord.
+fn git_ready(state: &State) -> Result<(), v1::Error> {
+    crate::scm::version::require_git(state.projects.scm.git_version())
+}
+
 /// Mutations en cours (`mutates`) et écritures des opérations : chacune tient une lecture ; l'arrêt
 /// prend l'écriture, qui attend celles en cours, et ferme. Les entrées suivantes, et celles qui
 /// attendaient derrière, sont refusées.
 #[derive(Default, Clone)]
-pub(crate) struct WriteGate(Arc<tokio::sync::RwLock<bool>>);
+pub(crate) struct WriteGate(Arc<tokio::sync::RwLock<bool>>, Arc<Closing>);
+
+/// `true` dès que `close` commence (`WriteGate::closing`).
+struct Closing(tokio::sync::watch::Sender<bool>);
+
+impl Default for Closing {
+    fn default() -> Self {
+        Closing(tokio::sync::watch::Sender::new(false))
+    }
+}
 
 impl WriteGate {
+    /// Prêt dès que l'arrêt commence à fermer la barrière, avant même que les entrées en cours finissent :
+    /// une requête qui la tient et attend un verrou (qu'un git abandonné peut garder) s'arrête là (`db`).
+    pub(crate) fn closing(&self) -> impl Future<Output = ()> + use<> {
+        let mut closing = self.1.0.subscribe();
+        async move {
+            let _ = closing.wait_for(|c| *c).await;
+        }
+    }
+
     /// Entre : la barrière est tenue tant que la garde vit. Arrêt commencé : `db` (le démon lâche sa
     /// base ; aucun code stable ne nomme l'arrêt).
     pub(crate) async fn enter(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<bool>, v1::Error> {
@@ -1022,7 +1127,8 @@ impl WriteGate {
     }
 
     /// Attend les mutations en cours, puis ferme.
-    async fn close(&self) {
+    pub(crate) async fn close(&self) {
+        self.1.0.send_replace(true);
         *self.0.write().await = true;
     }
 }
@@ -1113,6 +1219,7 @@ mod tests {
             project: true,
             worktree: true,
             layout_tabs: true,
+            git: true,
         };
         let none = ClientCaps::default();
         for event in [
@@ -1166,6 +1273,25 @@ mod tests {
             assert!(!all.forwards(&tree(name, r#"{"v":3,"tabs":[]}"#)));
         }
         assert_eq!((all.layout_level(), j3.layout_level()), (2, 1));
+    }
+
+    /// `closing()` est prêt dès que `close` commence, alors qu'une entrée tient encore la barrière.
+    #[tokio::test]
+    async fn closing_ready_while_an_entry_holds_the_gate() {
+        let gate = WriteGate::default();
+        let held = gate.enter().await.unwrap();
+        let closing = gate.closing();
+        let close = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.close().await }
+        });
+        timeout(Duration::from_secs(5), closing).await.unwrap();
+        assert!(!close.is_finished());
+        drop(held);
+        close.await.unwrap();
+        timeout(Duration::from_secs(1), gate.closing())
+            .await
+            .unwrap();
     }
 
     /// Une mutation en cours retient l'arrêt ; une entrée qui arrive pendant l'attente, ou après, est
@@ -1404,6 +1530,137 @@ mod tests {
         }
         let rows = state.projects.db().projects().unwrap();
         assert_eq!(rows[0].group_rank, None);
+    }
+
+    /// `GitChanged` ne part qu'aux clients `git.v1`.
+    #[test]
+    fn git_changed_only_to_git_clients() {
+        let changed = v1::Event {
+            kind: Some(v1::event::Kind::GitChanged(v1::GitChanged::default())),
+        };
+        let git = ClientCaps {
+            git: true,
+            ..ClientCaps::default()
+        };
+        assert!(git.forwards(&changed));
+        let others = ClientCaps {
+            layout_named: true,
+            layout_workspace: true,
+            project: true,
+            worktree: true,
+            layout_tabs: true,
+            git: false,
+        };
+        assert!(!others.forwards(&changed));
+        assert!(ClientCaps::from_hello(&[nyris_protocol::CAP_GIT.into()]).git);
+    }
+
+    /// `GitWatch` et `GitStatusGet` sont servis, hors de la barrière d'écriture : un ensemble suivi
+    /// accepté, un espace inconnu refusé.
+    #[tokio::test]
+    async fn git_watch_and_status_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        for (method, code) in [
+            (Method::GitWatch(Default::default()), None),
+            (
+                Method::GitStatusGet(Default::default()),
+                Some("unknown_workspace"),
+            ),
+        ] {
+            assert!(!mutates(Some(&method)), "{method:?}");
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            match (reply(rx.recv().await.unwrap()), code) {
+                (response::Result::Ok(_), None) => {}
+                (response::Result::Error(e), Some(code)) => assert_eq!(e.code, code),
+                (other, _) => panic!("{code:?} attendu : {other:?}"),
+            }
+        }
+    }
+
+    /// `GitUndo` est servi sous la barrière d'écriture : journal vide, `nothing_to_undo`.
+    #[tokio::test]
+    async fn git_undo_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let method = Method::GitUndo(Default::default());
+        assert!(mutates(Some(&method)));
+        let (request, mut rx) = request_of(&state, method).await;
+        request.await;
+        assert_eq!(
+            error_code(reply(rx.recv().await.unwrap())),
+            "nothing_to_undo"
+        );
+    }
+
+    /// `GitStage`, `GitDiscard` et `GitCommit` sont servis sous la barrière d'écriture : un espace inconnu
+    /// est refusé (`unknown_workspace`), un bloc pas encore (`unsupported`, J5b).
+    #[tokio::test]
+    async fn git_stage_discard_commit_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let paths = vec!["f".to_owned()];
+        let hunk = Some(v1::HunkRef::default());
+        let methods = [
+            (
+                Method::GitStage(v1::GitStage {
+                    paths: paths.clone(),
+                    ..Default::default()
+                }),
+                "unknown_workspace",
+            ),
+            (
+                Method::GitDiscard(v1::GitDiscard {
+                    paths: paths.clone(),
+                    ..Default::default()
+                }),
+                "unknown_workspace",
+            ),
+            (
+                Method::GitCommit(v1::GitCommit {
+                    message: "m".into(),
+                    ..Default::default()
+                }),
+                "unknown_workspace",
+            ),
+            (
+                Method::GitStage(v1::GitStage {
+                    paths,
+                    hunk,
+                    ..Default::default()
+                }),
+                "unsupported",
+            ),
+        ];
+        for (method, code) in methods {
+            assert!(mutates(Some(&method)), "{method:?}");
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            assert_eq!(error_code(reply(rx.recv().await.unwrap())), code);
+        }
+    }
+
+    /// Méthodes 52 (`GitRemoteOp`) et 53 (`GitRefOp`) de `git.v1` : servies, par la barrière d'écriture.
+    #[tokio::test]
+    async fn git_requests_routed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let fetch = v1::GitRemoteOp {
+            kind: v1::GitRemoteKind::Fetch.into(),
+            ..Default::default()
+        };
+        let methods = [
+            (Method::GitRemoteOp(Default::default()), "invalid_argument"),
+            (Method::GitRemoteOp(fetch), "unknown_workspace"),
+            (Method::GitRefOp(Default::default()), "invalid_argument"),
+        ];
+        for (method, code) in methods {
+            assert!(mutates(Some(&method)), "{method:?}");
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            assert_eq!(error_code(reply(rx.recv().await.unwrap())), code);
+        }
     }
 
     /// `ScanFolder` de `root`, en groupe.
@@ -1899,6 +2156,21 @@ mod tests {
             ack.capabilities
                 .iter()
                 .any(|c| c == nyris_protocol::CAP_LAYOUT_TABS),
+            "{:?}",
+            ack.capabilities
+        );
+    }
+
+    /// `git.v1` est annoncé, le statut étant servi (tâche 4).
+    #[tokio::test]
+    async fn hello_announces_git_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (_client, ack, _phase) = accepted(&state, &[]).await;
+        assert!(
+            ack.capabilities
+                .iter()
+                .any(|c| c == nyris_protocol::CAP_GIT),
             "{:?}",
             ack.capabilities
         );

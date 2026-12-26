@@ -4,16 +4,16 @@ use gpui::{Action, NoAction};
 
 use crate::commands::{
     AddProject, ClosePane, CloseTab, CloseWindow, DeleteWorkspace, FocusNextPane, FocusNextRegion,
-    FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, GoToTab1,
-    GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7, GoToTab8, GoToTab9, GoToWorkspace1,
-    GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6, GoToWorkspace7,
-    GoToWorkspace8, GoToWorkspace9, MinimizeWindow, MoveTabLeft, MoveTabRight, NewTerminal,
-    NewWindow, NewWorkspace, NextTab, NextTabSameKind, NextWorkspace, OpenJumpPalette,
+    FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, GitUndo,
+    GoToTab1, GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7, GoToTab8, GoToTab9,
+    GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6,
+    GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, MinimizeWindow, MoveTabLeft, MoveTabRight,
+    NewTerminal, NewWindow, NewWorkspace, NextTab, NextTabSameKind, NextWorkspace, OpenJumpPalette,
     OpenKeybindings, OpenPalette, OpenSettings, PrevTab, PrevTabSameKind, PrevWorkspace, Quit,
-    RecentTab, RenameTab, RenameWorkspace, SplitDown, SplitRight, TerminalCopy, TerminalFind,
-    TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll, TerminalSelectMode,
-    ToggleAllProjects, ToggleFloatingTerminal, ToggleFullScreen, ToggleSidebar, ToggleZoomPane,
-    ZoomIn, ZoomOut, ZoomReset,
+    RecentTab, RenameTab, RenameWorkspace, ShowSourceControl, SplitDown, SplitRight, TerminalCopy,
+    TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll,
+    TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal, ToggleFullScreen,
+    ToggleRightSidebar, ToggleSidebar, ToggleZoomPane, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::jump::{NextFilter, PrevFilter, SelectNext as JumpNext, SelectPrev as JumpPrev};
 use crate::sidebar::nav::{
@@ -407,6 +407,43 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         Box::new(TerminalPaste),
         Some("Terminal"),
     ));
+    // Barre de droite et panneau « Modifications » (J5a, spec J5 §5.19) : Ctrl+Maj hors macOS (Ctrl-L
+    // nu efface l'écran du shell) ; dans le champ de recherche du terminal, ⌘⇧G reste « précédent ».
+    bindings.push((
+        pick("cmd-l", "ctrl-shift-l"),
+        Box::new(ToggleRightSidebar),
+        None,
+    ));
+    bindings.push((
+        pick("cmd-shift-g", "ctrl-shift-g"),
+        Box::new(ShowSourceControl),
+        None,
+    ));
+    // Annuler la dernière opération git : dans le panneau seulement (exception Ctrl+lettre, aucun
+    // terminal n'y vit) ; dans le message, l'`Input`, plus profond, annule le texte.
+    bindings.push((
+        pick("cmd-z", "ctrl-z"),
+        Box::new(GitUndo),
+        Some("SourceControl"),
+    ));
+    // Liste du panneau « Modifications » (J5a) : touches nues, jamais atteintes depuis le message.
+    bindings.extend(crate::source_control::list::bindings(mac));
+    // Champ du message, frère de la liste : ses touches n'y vont pas (comme `SidebarEdit`).
+    for keys in [
+        "space",
+        "enter",
+        "alt-enter",
+        "delete",
+        "backspace",
+        "up",
+        "down",
+        "pageup",
+        "pagedown",
+        "home",
+        "end",
+    ] {
+        bindings.push((keys, Box::new(NoAction), Some("CommitMessage")));
+    }
     bindings
 }
 
@@ -1247,6 +1284,187 @@ mod tests {
             "zed::NoAction",
             Some("SidebarMenu"),
         ),
+        // Liste du panneau « Modifications » (J5a).
+        (
+            "space",
+            "space",
+            "space",
+            "source_control::ToggleStage",
+            Some("SourceControlList"),
+        ),
+        (
+            "enter",
+            "enter",
+            "enter",
+            "source_control::OpenEntry",
+            Some("SourceControlList"),
+        ),
+        (
+            "alt-enter",
+            "alt-enter",
+            "alt-enter",
+            "source_control::OpenInSystemEditor",
+            Some("SourceControlList"),
+        ),
+        (
+            "delete",
+            "delete",
+            "delete",
+            "source_control::DiscardEntry",
+            Some("SourceControlList"),
+        ),
+        (
+            "down",
+            "down",
+            "down",
+            "source_control::SelectNext",
+            Some("SourceControlList"),
+        ),
+        (
+            "up",
+            "up",
+            "up",
+            "source_control::SelectPrev",
+            Some("SourceControlList"),
+        ),
+        (
+            "pagedown",
+            "pagedown",
+            "pagedown",
+            "source_control::SelectPageDown",
+            Some("SourceControlList"),
+        ),
+        (
+            "pageup",
+            "pageup",
+            "pageup",
+            "source_control::SelectPageUp",
+            Some("SourceControlList"),
+        ),
+        (
+            "home",
+            "home",
+            "home",
+            "source_control::SelectFirst",
+            Some("SourceControlList"),
+        ),
+        (
+            "end",
+            "end",
+            "end",
+            "source_control::SelectLast",
+            Some("SourceControlList"),
+        ),
+        (
+            "backspace",
+            "",
+            "",
+            "source_control::DiscardEntry",
+            Some("SourceControlList"),
+        ),
+        // J5a (spec J5 §5.19) : barre de droite, Modifications ; ⌘Z (Ctrl-Z hors macOS) dans le
+        // panneau seulement, jamais dans le message (l'`Input` l'annule) ; menu de la ligne.
+        (
+            "cmd-l",
+            "ctrl-shift-l",
+            "ctrl-shift-l",
+            "nyris::ToggleRightSidebar",
+            None,
+        ),
+        (
+            "cmd-shift-g",
+            "ctrl-shift-g",
+            "ctrl-shift-g",
+            "nyris::ShowSourceControl",
+            None,
+        ),
+        (
+            "cmd-z",
+            "ctrl-z",
+            "ctrl-z",
+            "nyris::GitUndo",
+            Some("SourceControl"),
+        ),
+        (
+            "shift-f10",
+            "shift-f10",
+            "shift-f10",
+            "source_control::OpenEntryMenu",
+            Some("SourceControlList"),
+        ),
+        (
+            "menu",
+            "menu",
+            "menu",
+            "source_control::OpenEntryMenu",
+            Some("SourceControlList"),
+        ),
+        // Champ du message (contexte `CommitMessage`, frère de la liste) : ses touches n'y vont pas.
+        (
+            "space",
+            "space",
+            "space",
+            "zed::NoAction",
+            Some("CommitMessage"),
+        ),
+        (
+            "enter",
+            "enter",
+            "enter",
+            "zed::NoAction",
+            Some("CommitMessage"),
+        ),
+        (
+            "alt-enter",
+            "alt-enter",
+            "alt-enter",
+            "zed::NoAction",
+            Some("CommitMessage"),
+        ),
+        (
+            "delete",
+            "delete",
+            "delete",
+            "zed::NoAction",
+            Some("CommitMessage"),
+        ),
+        (
+            "backspace",
+            "backspace",
+            "backspace",
+            "zed::NoAction",
+            Some("CommitMessage"),
+        ),
+        ("up", "up", "up", "zed::NoAction", Some("CommitMessage")),
+        (
+            "down",
+            "down",
+            "down",
+            "zed::NoAction",
+            Some("CommitMessage"),
+        ),
+        (
+            "pageup",
+            "pageup",
+            "pageup",
+            "zed::NoAction",
+            Some("CommitMessage"),
+        ),
+        (
+            "pagedown",
+            "pagedown",
+            "pagedown",
+            "zed::NoAction",
+            Some("CommitMessage"),
+        ),
+        (
+            "home",
+            "home",
+            "home",
+            "zed::NoAction",
+            Some("CommitMessage"),
+        ),
+        ("end", "end", "end", "zed::NoAction", Some("CommitMessage")),
     ];
 
     #[test]
@@ -1265,6 +1483,69 @@ mod tests {
                 .collect();
             actual.sort();
             assert_eq!(actual, expected, "{os:?}");
+        }
+    }
+
+    /// Liaisons de J5 (commandes « Git », actions `source_control::`) : hors macOS, jamais de
+    /// Ctrl+lettre nu en global ni dans `Terminal` ; `ctrl-z` seulement dans `SourceControl` (spec
+    /// J5 §5.19, exception Ctrl+lettre).
+    #[test]
+    fn no_j5_ctrl_letter_global_or_terminal() {
+        let git: Vec<&str> = crate::commands::commands()
+            .into_iter()
+            .filter(|c| c.category == "Git")
+            .map(|c| c.action.name())
+            .collect();
+        for os in [Os::Linux, Os::Windows] {
+            for (keys, action, context) in default_bindings(os) {
+                let name = action.name();
+                if !(git.contains(&name) || name.starts_with("source_control::")) {
+                    continue;
+                }
+                let stroke = Keystroke::parse(keys).unwrap();
+                let m = stroke.modifiers;
+                let ctrl_letter = m.control
+                    && !(m.shift || m.alt || m.platform)
+                    && stroke.key.len() == 1
+                    && stroke.key.chars().all(|c| c.is_ascii_alphabetic());
+                if ctrl_letter {
+                    assert!(
+                        !matches!(context, None | Some("Terminal")),
+                        "{os:?} : {keys} → {name} en {context:?}"
+                    );
+                }
+                if keys == "ctrl-z" {
+                    assert_eq!(context, Some("SourceControl"), "{os:?} : {name}");
+                }
+            }
+        }
+    }
+
+    /// Espace et Entrée indexent et ouvrent dans la liste (`SourceControlList`) ; jamais dans
+    /// `SourceControl`, qui contient aussi le message ; inertes dans `CommitMessage`.
+    #[test]
+    fn list_keys_only_in_list() {
+        for os in ALL {
+            let bindings = default_bindings(os);
+            let names = |keys: &str, context: &str| -> Vec<&str> {
+                bindings
+                    .iter()
+                    .filter(|(k, _, c)| *k == keys && *c == Some(context))
+                    .map(|(_, a, _)| a.name())
+                    .collect()
+            };
+            assert_eq!(
+                names("space", "SourceControlList"),
+                ["source_control::ToggleStage"]
+            );
+            assert_eq!(
+                names("enter", "SourceControlList"),
+                ["source_control::OpenEntry"]
+            );
+            for keys in ["space", "enter"] {
+                assert!(names(keys, "SourceControl").is_empty(), "{os:?} : {keys}");
+                assert_eq!(names(keys, "CommitMessage"), ["zed::NoAction"]);
+            }
         }
     }
 

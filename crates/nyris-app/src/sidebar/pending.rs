@@ -58,10 +58,11 @@ pub enum PendingAction {
     Nothing,
 }
 
-/// Lignes des opérations montrées, dans l'ordre du démon (profondeur 0).
+/// Lignes des opérations montrées, dans l'ordre du démon (profondeur 0). Ni suppression (sa carte
+/// la montre), ni opération git (`git-*` : le panneau « Modifications » la montre).
 pub fn pending_rows(ops: &[v1::Operation]) -> Vec<Row> {
     ops.iter()
-        .filter(|op| op.kind != "delete")
+        .filter(|op| op.kind != "delete" && !op.kind.starts_with("git-"))
         .map(|op| Row::Pending {
             op_id: op.op_id.clone(),
             kind: op.kind.clone(),
@@ -521,6 +522,23 @@ mod tests {
         });
         assert_eq!(p.rows[0], Row::OutOfProject);
         assert_eq!(p.rows[1].key(), "op:op-1");
+    }
+
+    /// Les opérations git (`git-*`), en cours ou en échec, ne font aucune ligne : le panneau
+    /// « Modifications » les montre ; une création reste.
+    #[test]
+    fn pending_rows_skip_git_ops() {
+        let mut failed_commit = op("op-5", "git-commit", "p-api", "Commit « x »");
+        failed_commit.error = Some(failed("hook_failed"));
+        let ops = [
+            op("op-1", "create", "p-api", "crabe"),
+            op("op-2", "git-push", "p-api", "Pousser"),
+            failed_commit,
+            op("op-6", "git-undo", "p-api", "Annulation"),
+        ];
+        let rows = pending_rows(&ops);
+        let keys: Vec<_> = rows.iter().map(Row::key).collect();
+        assert_eq!(keys, ["op:op-1"]);
     }
 
     #[test]

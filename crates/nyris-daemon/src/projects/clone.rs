@@ -10,18 +10,18 @@
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf, is_separator};
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use nyris_protocol::v1;
-use regex::Regex;
 
 use super::add::{announce, declare, inspect, known};
 use super::discovery::db_err;
 use super::git::{self, Mode};
 use super::naming::{cut, sanitize};
 use super::operations::{self, OpCtx, OpHandle};
+use super::redact::redact;
 use super::{Projects, err, path_key};
+use crate::scm;
 
 /// Dossier où git clone, à côté de la cible : son nom unique prouve qu'il est à nous.
 const STAGING: &str = ".nyris-clone-";
@@ -85,7 +85,7 @@ pub(crate) async fn start(
     tokio::spawn(async move {
         let outcome = match place {
             Place::Known(id, _) => Ok(id),
-            Place::Cloned(target) => adopt(&ctx, &target).await,
+            Place::Cloned(target) => adopt(&ctx, &target, false).await,
             Place::Free(target) => clone(&ctx, &op, &asked, &target).await,
         };
         if let Err(e) = &outcome {
@@ -175,7 +175,7 @@ fn check_url(url: &str) -> Result<(), v1::Error> {
 }
 
 /// Dépôt sur ce disque : pas d'hôte, et un `@` n'y sépare rien.
-fn local(url: &str) -> bool {
+pub(super) fn local(url: &str) -> bool {
     url.starts_with("file://") || Path::new(url).is_absolute()
 }
 
@@ -346,7 +346,7 @@ async fn settle(
         let target = match place(&ctx.projects, &asked.url, &asked.parent, &asked.name).await? {
             Place::Known(id, _) => return Ok(id),
             // Un clonage concurrent l'a mis là : le nôtre, provisoire, est retiré.
-            Place::Cloned(target) => return adopt(ctx, &target).await,
+            Place::Cloned(target) => return adopt(ctx, &target, false).await,
             Place::Free(target) => target,
         };
         match move_dir(staging, &target, cfg!(windows)) {
@@ -362,20 +362,32 @@ async fn settle(
             }
         }
     };
-    adopt(ctx, &target).await
+    adopt(ctx, &target, true).await
 }
 
 /// Déclare le clone `target` : `inspect` hors de la barrière d'écriture, la transaction sous elle. Déjà
-/// déclaré entre-temps (clonage concurrent) : ce projet.
-async fn adopt(ctx: &OpCtx, target: &Path) -> Result<String, v1::Error> {
+/// déclaré entre-temps (clonage concurrent) : ce projet. `ours` : cloné par cette opération, donc approuvé
+/// dès sa déclaration (spec §5.2) ; relevé hors de la barrière, lui aussi.
+async fn adopt(ctx: &OpCtx, target: &Path, ours: bool) -> Result<String, v1::Error> {
     let not_added = |e: v1::Error| {
         let message = format!("cloned into {}, not added: {}", target.display(), e.message);
         err(&e.code, message)
     };
     let found = inspect(target, false).await.map_err(not_added)?;
+    let classified = if ours {
+        let c = scm::config::classify(target, crate::scm::admission::Queue::Interactive).await;
+        c.inspect_err(|e| tracing::warn!(code = %e.code, "clone not approved: {}", e.message))
+            .ok()
+    } else {
+        None
+    };
     let written = {
         let _gate = ctx.writes.enter().await.map_err(not_added)?;
-        declare(&ctx.projects, &found, "cloned").map_err(not_added)?
+        let written = declare(&ctx.projects, &found, "cloned").map_err(not_added)?;
+        if let (Some(checkout_id), Some(c)) = (&written.1, &classified) {
+            scm::approve_created(&ctx.projects, checkout_id, c);
+        }
+        written
     };
     Ok(announce(&ctx.projects, written).await.id)
 }
@@ -475,118 +487,7 @@ fn message(text: &str, url: &str) -> String {
     let lines = lines.filter(|line| {
         !line.is_empty() && !line.starts_with("Cloning into ") && parse_progress(line).is_none()
     });
-    redact(&lines.collect::<Vec<_>>().join("\n"), url)
-}
-
-/// `text` sans les identifiants ni les paramètres de `url`, ni ceux d'une autre adresse (réécrite par
-/// `insteadOf`). Motifs et secrets sont cherchés dans `text` tel quel, puis leur union masquée d'un coup :
-/// l'un ne peut pas cacher l'autre.
-fn redact(text: &str, url: &str) -> String {
-    // Le groupe `s` est masqué.
-    static RULES: LazyLock<[Regex; 3]> = LazyLock::new(|| {
-        let re = |pattern| Regex::new(pattern).expect("motif constant");
-        [
-            // Un nom seul peut être un jeton.
-            re(r#"https?://(?<s>[^\s'"]*)@"#),
-            // `nom:secret@`, avec ou sans schéma ; pas `git@hôte:`.
-            re(r#"(?<s>[^\s'"/:]+:[^\s'"/][^\s'"]*)@"#),
-            re(r#"https?://[^\s'"?]*\?(?<s>[^\s'"]*)"#),
-        ]
-    });
-    let mut spans: Vec<(usize, usize)> = RULES
-        .iter()
-        .flat_map(|rule| rule.captures_iter(text))
-        .filter_map(|c| c.name("s").map(|s| (s.start(), s.end())))
-        .collect();
-    let mut find = |needle: &str, after: &str| {
-        let found = text
-            .match_indices(needle)
-            .map(|(at, _)| (at, at + needle.len()));
-        let found = found.filter(|&(_, end)| text[end..].starts_with(after));
-        spans.extend(found);
-    };
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let credentials = rest.rsplit_once('@').filter(|_| !local(url));
-    // Paramètres et fragment de l'adresse donnée, même là où un motif s'arrête trop tôt (`'` dans le mot de
-    // passe). Comptés aussi depuis le début : un `@` dans les paramètres trompe `rsplit_once` ; trop masquer
-    // ne coûte rien.
-    if !local(url) {
-        let address = credentials.map_or(rest, |(_, address)| address);
-        for (part, mark) in [address, rest]
-            .into_iter()
-            .flat_map(|part| [(part, '?'), (part, '#')])
-        {
-            if let Some((_, tail)) = part.split_once(mark).filter(|(_, tail)| !tail.is_empty()) {
-                find(tail, "");
-            }
-        }
-    }
-    if let Some((userinfo, _)) = credentials {
-        let (user, password) = match userinfo.split_once(':') {
-            Some((user, password)) => (user, Some(password)),
-            None => (userinfo, None),
-        };
-        let http = url.starts_with("http");
-        // Tel que donné, devant `@` : un secret mal encodé peut porter ce qui borne les motifs.
-        if password.is_some() || http {
-            find(userinfo, "@");
-            if let Some(password) = password {
-                find(password, "@");
-            }
-        }
-        // Répétés seuls, tels quels ou décodés : le mot de passe, et le nom d'une adresse http(s) (un jeton,
-        // même suivi d'un mot de passe factice). ponytail: moins de 4 octets n'est pas masqué seul, cela
-        // effacerait n'importe quelles lettres du message.
-        let secrets = [password, http.then_some(user)].into_iter().flatten();
-        for secret in secrets.flat_map(|secret| [secret.to_owned(), percent_decode(secret)]) {
-            if secret.len() >= 4 {
-                find(&secret, "");
-            }
-        }
-    }
-    spans.retain(|(start, end)| start < end);
-    spans.sort_unstable();
-    let mut union: Vec<(usize, usize)> = Vec::new();
-    for (start, end) in spans {
-        match union.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => union.push((start, end)),
-        }
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    for (start, end) in union {
-        out.push_str(&text[at..start]);
-        out.push_str("***");
-        at = end;
-    }
-    out.push_str(&text[at..]);
-    out
-}
-
-/// `%XX` décodés ; le reste tel quel.
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        // `from_str_radix` accepterait un `+` en tête.
-        let hex = bytes
-            .get(at + 1..at + 3)
-            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
-            .and_then(|h| std::str::from_utf8(h).ok());
-        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-            Some(byte) if bytes[at] == b'%' => {
-                out.push(byte);
-                at += 3;
-            }
-            _ => {
-                out.push(bytes[at]);
-                at += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    redact(&lines.collect::<Vec<_>>().join("\n"), Some(url))
 }
 
 /// Fin de `text`, `MAX_MESSAGE` octets au plus, coupée entre deux mots : jamais dans une URL.
@@ -856,127 +757,6 @@ mod tests {
             "file:///org/repo",
         ] {
             assert!(origin_key(other) != origin_key(same[0]), "{other}");
-        }
-    }
-
-    #[test]
-    fn percent_decoding() {
-        assert_eq!(percent_decode("p%40w%2Fx%+1%4%zz%"), "p@w/x%+1%4%zz%");
-        assert_eq!(percent_decode("%C3%A9"), "é");
-    }
-
-    #[test]
-    fn redacts_credentials() {
-        let none = "https://h/r";
-        for (url, text, want) in [
-            (
-                "https://user:s3cret@h/r",
-                "fatal: unable to access 'https://user:s3cret@h/r/': 403",
-                "fatal: unable to access 'https://***@h/r/': 403",
-            ),
-            (
-                "https://TOKEN@h/r",
-                "could not read Password for 'https://TOKEN@h': no",
-                "could not read Password for 'https://***@h': no",
-            ),
-            // Répété seul par le serveur.
-            (
-                "https://user:s3cret@h/r",
-                "remote: mot de passe s3cret refusé",
-                "remote: mot de passe *** refusé",
-            ),
-            // Encodé dans l'URL, répété décodé.
-            (
-                "https://user:p%40ssw0rd@h/r",
-                "remote: p@ssw0rd refusé",
-                "remote: *** refusé",
-            ),
-            // Jeton donné comme nom seul, répété seul.
-            (
-                "https://ghp_T0KEN@h/r",
-                "remote: jeton ghp_T0KEN révoqué",
-                "remote: jeton *** révoqué",
-            ),
-            // Mot de passe qui est un mot des motifs : masqué après eux, il ne les empêche pas de jouer.
-            (
-                "https://u:https@h/r?token=x",
-                "'https://u:https@h/r?token=x/'",
-                "'***://***@h/r?***'",
-            ),
-            // `'` dans le mot de passe : le motif des paramètres s'arrête avant eux.
-            (
-                "https://u:p/a'ss@h/r?access_token=X",
-                "fatal: unable to access 'https://u:p/a'ss@h/r?access_token=X/': 403",
-                "fatal: unable to access 'https://***@h/r?***/': 403",
-            ),
-            // `@` dans le fragment ou les paramètres : pris à tort pour la fin des identifiants.
-            (
-                "https://h/r#a@SECRET",
-                "fatal: unable to access 'https://h/r#a@SECRET/': 403",
-                "fatal: unable to access 'https://***/': 403",
-            ),
-            (
-                "https://u:p@h/r?email=o'x@corp.com&access_token=SECRET",
-                "fatal: unable to access 'https://u:p@h/r?email=o'x@corp.com&access_token=SECRET/': 403",
-                "fatal: unable to access 'https://***/': 403",
-            ),
-            // Jeton en nom, avec un mot de passe factice ou vide.
-            (
-                "https://ghp_T0KEN:x-oauth-basic@h/r",
-                "remote: ghp_T0KEN refusé, 'https://ghp_T0KEN:x-oauth-basic@h/r/'",
-                "remote: *** refusé, 'https://***@h/r/'",
-            ),
-            (
-                "https://ghp_T0KEN:@h/r",
-                "remote: ghp_T0KEN refusé, 'https://ghp_T0KEN:@h/r/'",
-                "remote: *** refusé, 'https://***@h/r/'",
-            ),
-            // `:` et `@` dans le mot de passe, répété seul : un motif n'en masque pas qu'une partie.
-            (
-                "https://u:pa:ss@w0rd@h/r",
-                "remote: pa:ss@w0rd refusé",
-                "remote: *** refusé",
-            ),
-            // Git ajoute un `/` à l'URL.
-            (
-                "http://h/r?access_token=X",
-                "unable to access 'http://h/r?access_token=X/': no",
-                "unable to access 'http://h/r?***': no",
-            ),
-            // Mal encodé, coupé par git ou par `ssh`.
-            (
-                "https://u:p a'ss@h/r",
-                "'https://u:p a'ss@h/r'",
-                "'https://***@h/r'",
-            ),
-            (
-                "u:p/w@h/r",
-                "fatal: 'p/w@h/r' does not appear",
-                "fatal: '***@h/r' does not appear",
-            ),
-            (
-                "ssh://u:p%40w@h/r",
-                "u:p@w@h: Permission denied",
-                "***@h: Permission denied",
-            ),
-            // Ajoutés par la configuration (`insteadOf`).
-            (
-                none,
-                "a https://T@h/r?k=v\nssh://u:p@h/r b",
-                "a https://***@h/r?***\nssh://***@h/r b",
-            ),
-            (
-                "git@h:o/r",
-                "git@h: Permission denied (publickey).",
-                "git@h: Permission denied (publickey).",
-            ),
-            (
-                "file:///a@b/r",
-                "fatal: '/a@b/r' does not exist",
-                "fatal: '/a@b/r' does not exist",
-            ),
-        ] {
-            assert_eq!(redact(text, url), want, "{url}");
         }
     }
 

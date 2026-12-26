@@ -235,7 +235,9 @@ impl TabArea {
             // Une fois par document et par connexion, puis à chaque geste refusé. Démon trop
             // ancien : celui de la liaison (« Redémarrer le démon »), qui remplace le sien.
             // Illisible : « Réinitialiser… » vise ce document, flottant compris (C13).
-            DocEvent::ReadOnly(ReadOnly::OldDaemon) => crate::daemon_link::old_daemon_toast(cx),
+            DocEvent::ReadOnly(ReadOnly::OldDaemon) => {
+                crate::daemon_link::old_daemon_toast(ReadOnly::OldDaemon.text(), cx)
+            }
             DocEvent::ReadOnly(kind) => {
                 struct ReadOnlyToast;
                 #[cfg(test)]
@@ -6048,7 +6050,7 @@ mod bar_tests {
         let in_bar = |h: &mut Harness| {
             h.cx.update(|w, _| w.context_stack().iter().any(|c| c.contains("BarTab")))
         };
-        for _ in 0..4 {
+        for _ in 0..crate::regions::Region::ALL.len() {
             if in_bar(&mut h) {
                 break;
             }
@@ -6109,7 +6111,7 @@ mod bar_tests {
         let in_bar = |h: &mut Harness| {
             h.cx.update(|w, _| w.context_stack().iter().any(|c| c.contains("BarTab")))
         };
-        for _ in 0..4 {
+        for _ in 0..crate::regions::Region::ALL.len() {
             if in_bar(&mut h) {
                 break;
             }

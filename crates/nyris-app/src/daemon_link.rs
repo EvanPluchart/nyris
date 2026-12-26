@@ -27,6 +27,7 @@ use crate::gpui_tokio::Tokio;
 use crate::menus::show_toast;
 use crate::parking::{Policy, TabKey};
 use crate::sidebar::model::{self, ProjectsModel};
+use crate::source_control::model::ScModel;
 use crate::space_doc::SpaceDoc;
 use crate::status_bar::{Item, STATUS_POLL, StatusPrefs};
 use crate::windows::WindowSet;
@@ -50,6 +51,8 @@ pub(crate) fn next_delay(prev: Option<Duration>) -> Duration {
 }
 
 /// Ce que la boucle de la connexion relaie.
+// Un à la fois, aussitôt consommé : une boîte ajouterait une allocation par événement pour rien.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq)]
 pub(crate) enum Pumped {
     Event(v1::Event),
@@ -91,12 +94,24 @@ fn serves(conn: &Connection, name: &str) -> bool {
     }
 }
 
-/// Toast « Démon trop ancien », avec « Redémarrer le démon » : à chaque connexion à un démon sans
-/// `layout.tabs.v1`, et à chaque geste qu'il fait refuser. Un seul à la fois (même identifiant).
-pub(crate) fn old_daemon_toast(cx: &mut App) {
+/// Texte du toast « Démon trop ancien » d'un démon sans `git.v1` (barre de droite absente).
+pub(crate) const NO_GIT: &str = "Démon trop ancien : git indisponible";
+
+#[cfg(test)]
+thread_local! {
+    /// Textes des toasts « Démon trop ancien » montrés.
+    pub(crate) static OLD_DAEMON_TOASTS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Toast « Démon trop ancien » (`text`), avec « Redémarrer le démon » : à chaque connexion à un
+/// démon sans `layout.tabs.v1` ou sans `git.v1`, et à chaque geste qu'il fait refuser. Un seul à la
+/// fois (même identifiant).
+pub(crate) fn old_daemon_toast(text: &str, cx: &mut App) {
     struct OldDaemon;
-    let text = crate::space_doc::ReadOnly::OldDaemon.text();
-    let toast = Notification::warning(text)
+    #[cfg(test)]
+    OLD_DAEMON_TOASTS.with(|t| t.borrow_mut().push(text.to_owned()));
+    let toast = Notification::warning(text.to_owned())
         .id::<OldDaemon>()
         .action(|_, _, cx| {
             let note = cx.entity().downgrade();
@@ -122,6 +137,8 @@ pub(crate) struct LinkHandle(Entity<Link>);
 impl Global for LinkHandle {}
 
 /// Ce que la liaison annonce aux vues.
+// Comme `Pumped` : émis un à la fois, jamais gardé.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum LinkEvent {
     /// Connexion faite, projets relus (ou leur délai passé) : la coquille branche l'espace à montrer
     /// (`Link::offered`), puis les autres documents se connectent. `focus` : son panneau actif prend
@@ -175,6 +192,16 @@ pub(crate) struct Link {
     /// Onglets cachés de chaque fenêtre, et depuis quand (`Shell::hidden_tabs`), avec sa coquille
     /// (suivie ou non : toute coquille stationne).
     pub(crate) hidden: HashMap<String, HiddenTabs>,
+    /// Statut git de chaque espace montré par un panneau « Modifications » ouvert (gardé ensuite :
+    /// son brouillon de message reste).
+    pub(crate) scm: HashMap<String, Entity<ScModel>>,
+    /// Union envoyée par le dernier `GitWatch` de cette connexion ; `None` : rien encore envoyé.
+    pub(crate) git_watched: Option<Vec<String>>,
+    /// Dernier envoi de `GitWatch` : le suivant l'attend.
+    pub(crate) git_watch: Task<()>,
+    /// Git du démon trop ancien (refus `git_too_old` d'un `GitWatch` de cette connexion) : son texte,
+    /// dit une fois en toast et dans les panneaux.
+    pub(crate) git_too_old: Option<String>,
     /// Relevé des ressources (`GetStatus` toutes les 5 s), tant que connecté et « Ressources »
     /// montré (`sync_status_poll`) ; le lâcher annule la requête en vol.
     status_poll: Option<Task<()>>,
@@ -216,6 +243,10 @@ impl Link {
                 park_timer: Task::ready(()),
                 park_at: None,
                 hidden: HashMap::new(),
+                scm: HashMap::new(),
+                git_watched: None,
+                git_watch: Task::ready(()),
+                git_too_old: None,
                 status_poll: None,
                 // Sortie de l'app : les écritures retenues partent, attendues dans le délai de gpui.
                 _quit: cx.on_app_quit(Self::flush_all),
@@ -538,7 +569,8 @@ impl Link {
 
     /// Connexion faite : projets relus d'abord (5 s au plus), pour que la coquille sache quel espace
     /// brancher (`LinkEvent::Connected`) ; puis les autres documents s'y rattachent. Démon sans
-    /// `layout.tabs.v1` : le toast « Démon trop ancien ». Rend les chargements, que la boucle attend.
+    /// `layout.tabs.v1` : le toast « Démon trop ancien » de J4 ; sinon, sans `git.v1` : celui de git.
+    /// Rend les chargements, que la boucle attend.
     pub(crate) fn connected(
         &mut self,
         conn: Arc<Connection>,
@@ -550,8 +582,18 @@ impl Link {
         self.restarting = false;
         self.sync_status_poll(cx);
         if !conn.supports(nyris_protocol::CAP_LAYOUT_TABS) {
-            old_daemon_toast(cx);
+            old_daemon_toast(crate::space_doc::ReadOnly::OldDaemon.text(), cx);
+        } else if !conn.supports(nyris_protocol::CAP_GIT) {
+            old_daemon_toast(NO_GIT, cx);
         }
+        for model in self.scm.values() {
+            model.update(cx, |m, cx| m.reconnected(cx));
+        }
+        // Chaque connexion reçoit son `GitWatch`, même vide (sa réponse dit un git trop ancien) ;
+        // chaque espace suivi est relu.
+        self.git_watched = None;
+        self.git_too_old = None;
+        self.sync_git_watch(cx);
         // Leur relecture continue au-delà du délai : seule l'attente s'arrête.
         let projects = self
             .projects
@@ -623,6 +665,7 @@ impl Link {
                 Vec::new()
             }
             Pumped::Event(event) => {
+                self.git_changed(&event, conn, cx);
                 let mut loads: Vec<Task<()>> = docs
                     .iter()
                     .filter_map(|doc| doc.update(cx, |doc, cx| doc.on_event(&event, cx)))
@@ -659,11 +702,43 @@ impl Link {
         }
     }
 
+    /// `GitChanged { status | refs }` d'un espace suivi : son statut relu.
+    pub(crate) fn git_changed(
+        &mut self,
+        event: &v1::Event,
+        conn: &Arc<Connection>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v1::event::Kind::GitChanged(changed)) = &event.kind else {
+            return;
+        };
+        let watched = self
+            .git_watched
+            .as_ref()
+            .is_some_and(|w| w.contains(&changed.workspace_id));
+        if !watched || !changed.kinds.iter().any(|k| k == "status" || k == "refs") {
+            return;
+        }
+        if let Some(model) = self.scm.get(&changed.workspace_id) {
+            model.update(cx, |m, cx| m.refresh(conn.clone(), cx));
+        }
+    }
+
     /// Connexion fermée : documents et projets hors ligne (écrans gardés) ; nouvel essai, sauf après
     /// un arrêt annoncé (hors « Redémarrer le démon »).
-    fn closed(&mut self, reconnect: bool, error: Option<String>, cx: &mut Context<Self>) {
+    pub(crate) fn closed(
+        &mut self,
+        reconnect: bool,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.conn = None;
         self.ready = false;
+        self.git_watched = None;
+        self.git_too_old = None;
+        for model in self.scm.values() {
+            model.update(cx, |m, cx| m.disconnected(cx));
+        }
         self.sync_status_poll(cx);
         self.pending.clear();
         for doc in self.docs.values() {
@@ -781,6 +856,10 @@ pub(crate) mod tests {
             assert!(Instant::now() < deadline, "jamais : {what}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    pub(crate) fn connected(link: &Entity<Link>, cx: &mut TestAppContext) -> bool {
+        link.read_with(cx, |l, _| matches!(l.daemon, DaemonState::Connected(_)))
     }
 
     fn same(a: &Option<Arc<Connection>>, b: &Arc<Connection>) -> bool {
@@ -976,6 +1055,16 @@ pub(crate) mod tests {
             cx.update(|window, cx| window.notifications(cx).len())
         };
         assert_eq!(toasts(cx), 1, "un seul toast à la connexion");
+        // Sans `layout.tabs.v1` ni `git.v1` : le texte de J4, prioritaire (celui des documents refusés
+        // aussi, sous le même identifiant).
+        OLD_DAEMON_TOASTS.with(|t| {
+            let texts = t.borrow();
+            assert!(!texts.is_empty());
+            assert!(
+                texts.iter().all(|t| t == ReadOnly::OldDaemon.text()),
+                "{texts:?}"
+            );
+        });
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
         assert!(
@@ -1062,12 +1151,21 @@ pub(crate) mod tests {
         assert!(cx.debug_bounds("restart-daemon").is_some());
     }
 
-    /// Capacités d'un démon J4.
+    /// Capacités d'un démon J4 (sans `git.v1`).
     pub(crate) const J4: [&str; 4] = [
         nyris_protocol::CAP_PROJECT,
         nyris_protocol::CAP_LAYOUT_NAMED,
         nyris_protocol::CAP_LAYOUT_WORKSPACE,
         nyris_protocol::CAP_LAYOUT_TABS,
+    ];
+
+    /// Capacités d'un démon J5 : `J4` et `git.v1`.
+    pub(crate) const J5: [&str; 5] = [
+        nyris_protocol::CAP_PROJECT,
+        nyris_protocol::CAP_LAYOUT_NAMED,
+        nyris_protocol::CAP_LAYOUT_WORKSPACE,
+        nyris_protocol::CAP_LAYOUT_TABS,
+        nyris_protocol::CAP_GIT,
     ];
 
     /// `Fake::windows_get` : `LayoutGet` d'`ui.windows` répondu tout de suite, retenu jusqu'au
@@ -1076,7 +1174,7 @@ pub(crate) mod tests {
     pub(crate) const HOLD: u8 = 1;
     pub(crate) const NEVER: u8 = 2;
 
-    /// Faux démon J4 qui garde ses dispositions (version comprise, `conflict` sur une version
+    /// Faux démon J5 qui garde ses dispositions (version comprise, `conflict` sur une version
     /// périmée) et ses terminaux, et note chaque requête : `LayoutGet:<nom>`, `LayoutSet:<nom>`, ou
     /// le nom de la méthode. Instantané : `plan::fixture()`. Il répond aussi aux connexions que la
     /// liaison ouvre par `paths()`.
@@ -1086,6 +1184,17 @@ pub(crate) mod tests {
         pub(crate) docs: Arc<Mutex<HashMap<String, (String, u64)>>>,
         pub(crate) terminals: Arc<Mutex<Vec<v1::TerminalInfo>>>,
         pub(crate) windows_get: Arc<std::sync::atomic::AtomicU8>,
+        /// Chaque requête reçue, entière.
+        pub(crate) methods: Arc<Mutex<Vec<Method>>>,
+        /// Réponses à donner, par méthode (`GitCommit`…), dans l'ordre, avant celles par défaut.
+        pub(crate) replies:
+            Arc<Mutex<HashMap<String, std::collections::VecDeque<response::Result>>>>,
+        /// Méthodes retenues : leur réponse attend qu'on les retire.
+        pub(crate) held: Arc<Mutex<std::collections::HashSet<String>>>,
+        /// Statut git rendu par `GitStatusGet`, par espace (défaut : vide, à son nom).
+        pub(crate) statuses: Arc<Mutex<HashMap<String, v1::GitStatus>>>,
+        /// Instantané rendu par `ProjectList` (défaut : `plan::fixture()`).
+        pub(crate) snapshot: Arc<Mutex<Option<v1::ProjectSnapshot>>>,
         pub(crate) _dir: tempfile::TempDir,
     }
 
@@ -1095,7 +1204,7 @@ pub(crate) mod tests {
             docs: &[(&str, &str)],
             terminals: Vec<v1::TerminalInfo>,
         ) -> Self {
-            Self::with(cx, &J4, docs, terminals)
+            Self::with(cx, &J5, docs, terminals)
         }
 
         /// `new`, capacités `caps`.
@@ -1118,6 +1227,19 @@ pub(crate) mod tests {
             let windows_get = Arc::new(std::sync::atomic::AtomicU8::new(ANSWER));
             let (log, stored, alive) = (asked.clone(), docs.clone(), terminals.clone());
             let gate = windows_get.clone();
+            let methods = Arc::new(Mutex::new(Vec::new()));
+            let replies = Arc::new(Mutex::new(HashMap::new()));
+            let held = Arc::new(Mutex::new(std::collections::HashSet::new()));
+            let statuses = Arc::new(Mutex::new(HashMap::new()));
+            let snapshot: Arc<Mutex<Option<v1::ProjectSnapshot>>> = Arc::new(Mutex::new(None));
+            let (full, scripted, holding, git, snap) = (
+                methods.clone(),
+                replies.clone(),
+                held.clone(),
+                statuses.clone(),
+                snapshot.clone(),
+            );
+            let started = std::sync::atomic::AtomicU32::new(0);
             let (conn, dir) = fake(cx, caps, move |method| {
                 let Some(method) = method else {
                     return response::Result::Ok(v1::Empty {});
@@ -1131,7 +1253,38 @@ pub(crate) mod tests {
                         .unwrap_or_default()
                         .to_owned(),
                 };
-                log.lock().unwrap().push(noted);
+                log.lock().unwrap().push(noted.clone());
+                full.lock().unwrap().push(method.clone());
+                while holding.lock().unwrap().contains(&noted) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let reply = scripted
+                    .lock()
+                    .unwrap()
+                    .get_mut(&noted)
+                    .and_then(|q: &mut std::collections::VecDeque<_>| q.pop_front());
+                if let Some(reply) = reply {
+                    return reply;
+                }
+                match method {
+                    Method::GitStatusGet(get) => {
+                        let known = git.lock().unwrap().get(&get.workspace_id).cloned();
+                        return response::Result::GitStatus(known.unwrap_or(v1::GitStatus {
+                            workspace_id: get.workspace_id.clone(),
+                            ..Default::default()
+                        }));
+                    }
+                    Method::GitCommit(_) | Method::GitRemoteOp(_) | Method::GitRefOp(_) => {
+                        let n = started.fetch_add(1, SeqCst) + 1;
+                        return response::Result::OperationStarted(v1::OperationStarted {
+                            op_id: format!("op-{n}"),
+                        });
+                    }
+                    Method::GitUndo(_) => {
+                        return response::Result::UndoPlan(v1::UndoPlan::default());
+                    }
+                    _ => {}
+                }
                 if matches!(method, Method::LayoutGet(get) if get.name == layout::WINDOWS) {
                     while gate.load(SeqCst) == HOLD {
                         std::thread::sleep(Duration::from_millis(5));
@@ -1150,9 +1303,12 @@ pub(crate) mod tests {
                         pty_host_alive: true,
                         ..Default::default()
                     }),
-                    Method::ProjectList(_) => {
-                        response::Result::ProjectSnapshot(crate::sidebar::plan::fixture())
-                    }
+                    Method::ProjectList(_) => response::Result::ProjectSnapshot(
+                        snap.lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(crate::sidebar::plan::fixture),
+                    ),
                     Method::LayoutGet(get) => {
                         let (json, version) = stored.get(&get.name).cloned().unwrap_or_default();
                         response::Result::Layout(v1::Layout {
@@ -1194,6 +1350,11 @@ pub(crate) mod tests {
                 docs,
                 terminals,
                 windows_get,
+                methods,
+                replies,
+                held,
+                statuses,
+                snapshot,
                 _dir: dir,
             }
         }
@@ -1201,6 +1362,25 @@ pub(crate) mod tests {
         /// Dossiers du faux démon : la liaison s'y connecte.
         pub(crate) fn paths(&self) -> Paths {
             Paths::from_home(self._dir.path().join("home")).unwrap()
+        }
+
+        /// `reply` à la prochaine requête `method` (nom de la méthode).
+        pub(crate) fn reply(&self, method: &str, reply: response::Result) {
+            let mut replies = self.replies.lock().unwrap();
+            replies
+                .entry(method.to_owned())
+                .or_default()
+                .push_back(reply);
+        }
+
+        /// Requêtes reçues retenues par `keep`.
+        pub(crate) fn sent<T>(&self, keep: impl Fn(&Method) -> Option<T>) -> Vec<T> {
+            self.methods
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(keep)
+                .collect()
         }
 
         pub(crate) fn asked(&self, what: &str) -> usize {
@@ -1258,7 +1438,7 @@ pub(crate) mod tests {
     }
 
     /// Faux démon qui compte `GetStatus` : sa `n`-ième réponse dit `n` terminaux vivants ; sans
-    /// `reply`, il ne répond jamais. Capacités `caps` (`J4` d'ordinaire). Projets et dispositions
+    /// `reply`, il ne répond jamais. Capacités `caps` (`J5` d'ordinaire). Projets et dispositions
     /// vides.
     pub(crate) fn status_fake(
         cx: &mut TestAppContext,
@@ -1350,7 +1530,7 @@ pub(crate) mod tests {
         use std::sync::atomic::Ordering::SeqCst;
 
         use crate::status_bar::{Prefs, STATUS_POLL, StatusPrefs};
-        let (conn, dir, asked) = status_fake(cx, &J4, true);
+        let (conn, dir, asked) = status_fake(cx, &J5, true);
         let link = polled_link(cx, &conn, &dir);
         until(cx, "premier relevé posé", |cx| live(&link, cx) == Some(1));
         for n in 2..=3 {
@@ -1395,7 +1575,7 @@ pub(crate) mod tests {
         use std::sync::atomic::Ordering::SeqCst;
 
         use crate::status_bar::STATUS_POLL;
-        let (conn, dir, asked) = status_fake(cx, &J4, false);
+        let (conn, dir, asked) = status_fake(cx, &J5, false);
         let _link = polled_link(cx, &conn, &dir);
         until(cx, "premier relevé demandé", |_| asked.load(SeqCst) == 1);
         let settle = |cx: &mut TestAppContext| {
@@ -1570,6 +1750,7 @@ pub(crate) mod daemon_tests {
     use gpui::TestAppContext;
     use nyris_runtime::layout;
 
+    use super::tests::connected;
     use super::*;
     use crate::gpui_tokio::Tokio;
     use crate::test_support::init;
@@ -1588,10 +1769,6 @@ pub(crate) mod daemon_tests {
             assert!(Instant::now() < deadline, "jamais : {what}");
             std::thread::sleep(Duration::from_millis(20));
         }
-    }
-
-    pub(crate) fn connected(link: &Entity<Link>, cx: &mut TestAppContext) -> bool {
-        link.read_with(cx, |l, _| matches!(l.daemon, DaemonState::Connected(_)))
     }
 
     pub(crate) fn retrying(link: &Entity<Link>, cx: &mut TestAppContext) -> bool {

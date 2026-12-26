@@ -67,6 +67,8 @@ pub(crate) fn sh_git(dir: &Path, args: &[&str]) {
     let out = cmd
         .envs(env_of(&config))
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("HOME", config.parent().unwrap())
+        .env_remove("XDG_CONFIG_HOME")
         .current_dir(dir)
         .args(args)
         .output()

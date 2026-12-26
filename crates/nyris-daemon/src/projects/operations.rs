@@ -1,5 +1,5 @@
-//! Registre des opérations longues (création, suppression, clonage d'espaces) et contexte commun des
-//! requêtes de worktrees.
+//! Registre des opérations longues (création, suppression, clonage d'espaces, `git-*` d'un espace) et
+//! contexte commun des requêtes de worktrees.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -29,6 +29,9 @@ pub(crate) struct OpCtx {
     pub settings: PathBuf,
 }
 
+/// Phase d'une opération annulée dont le git réseau finit seul (`OpHandle::abandon`) : l'app affiche
+/// « abandonnée, en cours de fin ».
+pub(crate) const ABANDONING: &str = "abandoning";
 /// Attente, à l'arrêt, des opérations annulées et de leur nettoyage.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 /// Deux progressions qui ne changent ni la phase ni le pourcentage sont espacées d'autant.
@@ -57,6 +60,10 @@ pub(crate) struct Operations {
     /// (`create::approve_and_start`).
     #[cfg(test)]
     pub(crate) before_setup: Mutex<Option<Arc<Notify>>>,
+    /// Tests : une écriture journalisée, verrou rendu, signale le premier `Notify` puis attend le second
+    /// avant d'ajouter sa ligne (`journal::push`) ; une fois.
+    #[cfg(test)]
+    pub(crate) before_journal: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 #[derive(Default)]
@@ -72,6 +79,8 @@ struct Entry {
     cancel: watch::Sender<bool>,
     /// Dernière progression envoyée.
     sent: Option<Instant>,
+    /// Annulée pendant un git réseau qui finit seul (`OpHandle::abandon`) : ne retient plus l'arrêt.
+    abandoned: bool,
 }
 
 /// Opération en cours, tenue par sa tâche. Perdue sans `done` (panique) : finie en erreur.
@@ -80,11 +89,25 @@ pub(crate) struct OpHandle {
     projects: Arc<Projects>,
     cancel: watch::Receiver<bool>,
     open: bool,
+    /// `OperationDone.committed` (`committed`).
+    committed: bool,
+}
+
+/// Opération git d'un espace (`git-commit`, `git-push`…) : les `git-*` d'un même espace se laissent passer
+/// (le `write_lock` les sérialise) ; finie en erreur, elle n'est pas gardée.
+fn is_git(kind: &str) -> bool {
+    kind.starts_with("git-")
 }
 
 /// Inscrit une opération et l'annonce. `op` : `kind`, `project_id`, `workspace_id`, `label` et `retry` ;
-/// `op_id` est posé ici. Arrêt commencé : `db` ; une autre en cours sur le même espace : `conflict`.
+/// `op_id` est posé ici. Arrêt commencé : `db` ; une autre en cours sur le même espace : `conflict`, sauf
+/// entre deux `git-*` (une création, un clonage ou une suppression restent en conflit avec un `git-*`,
+/// dans les deux sens) ; un `git-*` sans espace : `invalid_argument`.
 pub(crate) fn start(projects: &Arc<Projects>, op: v1::Operation) -> Result<OpHandle, v1::Error> {
+    if is_git(&op.kind) && op.workspace_id.is_empty() {
+        let message = format!("{} needs a workspace", op.kind);
+        return Err(err("invalid_argument", message));
+    }
     let op_id = uuid::Uuid::now_v7().to_string();
     let (cancel, cancelled) = watch::channel(false);
     {
@@ -93,8 +116,13 @@ pub(crate) fn start(projects: &Arc<Projects>, op: v1::Operation) -> Result<OpHan
         if ops.closing {
             return Err(err("db", "daemon shutting down"));
         }
-        // Une seule en cours par espace (suppression) : vérifié et inscrit sous le même verrou.
-        let running = |e: &Entry| e.op.workspace_id == op.workspace_id && e.op.error.is_none();
+        // Une seule en cours par espace (suppression), `git-*` entre eux exceptés : vérifié et inscrit sous
+        // le même verrou. Une opération abandonnée reste en cours jusqu'à sa vraie fin.
+        let running = |e: &Entry| {
+            e.op.workspace_id == op.workspace_id
+                && e.op.error.is_none()
+                && !(is_git(&e.op.kind) && is_git(&op.kind))
+        };
         if !op.workspace_id.is_empty() && ops.list.iter().any(running) {
             let message = format!("workspace {} is already being changed", op.workspace_id);
             return Err(err("conflict", message));
@@ -107,6 +135,7 @@ pub(crate) fn start(projects: &Arc<Projects>, op: v1::Operation) -> Result<OpHan
             op,
             cancel,
             sent: None,
+            abandoned: false,
         });
     }
     projects.changed();
@@ -115,6 +144,7 @@ pub(crate) fn start(projects: &Arc<Projects>, op: v1::Operation) -> Result<OpHan
         projects: projects.clone(),
         cancel: cancelled,
         open: true,
+        committed: false,
     })
 }
 
@@ -127,9 +157,13 @@ impl OpHandle {
     }
 
     /// Avancement : dans les instantanés suivants, et en `OperationProgress`, sauf s'il ne change que le
-    /// message moins de `PROGRESS_EVERY` après le précédent.
+    /// message moins de `PROGRESS_EVERY` après le précédent. Abandonnée : plus rien (la phase reste
+    /// `ABANDONING`).
     pub(crate) fn progress(&self, phase: &str, percent: Option<u32>, message: &str) {
         let send = self.with(|e| {
+            if e.abandoned {
+                return false;
+            }
             let moved = e.op.phase != phase || e.op.percent != percent;
             e.op.phase = phase.into();
             e.op.percent = percent;
@@ -150,6 +184,19 @@ impl OpHandle {
             self.projects
                 .publish(v1::event::Kind::OperationProgress(progress));
         }
+    }
+
+    /// Annulée pendant un git réseau, jamais tué : phase `ABANDONING` ; l'entrée reste en cours (sans
+    /// erreur) jusqu'à la vraie fin de git, mais ne retient plus l'arrêt (`shutdown`).
+    pub(crate) fn abandon(&self) {
+        self.progress(ABANDONING, None, "");
+        self.with(|e| e.abandoned = true);
+        self.projects.operations.ended.notify_waiters();
+    }
+
+    /// Annulation demandée, pour un git qui ne doit plus se lancer (`GitCmd::abort`).
+    pub(crate) fn cancel_watch(&self) -> watch::Receiver<bool> {
+        self.cancel.clone()
     }
 
     /// Nom montré, connu en cours de route.
@@ -187,9 +234,15 @@ impl OpHandle {
         }
     }
 
-    /// Fin : retirée de la liste, ou gardée avec son erreur jusqu'à `cancel`.
+    /// Fin : retirée de la liste, ou gardée avec son erreur jusqu'à `cancel` (jamais un `git-*` : son
+    /// `OperationDone` suffit au panneau).
     pub(crate) fn done(mut self, outcome: Result<v1::OperationResult, v1::Error>) {
         self.finish(outcome);
+    }
+
+    /// Le commit d'un `git-commit` est fait : dit par `OperationDone.committed`, même si la suite échoue.
+    pub(crate) fn committed(&mut self) {
+        self.committed = true;
     }
 
     fn finish(&mut self, outcome: Result<v1::OperationResult, v1::Error>) {
@@ -205,13 +258,20 @@ impl OpHandle {
             Err(mut e) => {
                 let cut = e.message.len().saturating_sub(MAX_MESSAGE);
                 e.message.drain(..e.message.ceil_char_boundary(cut));
-                self.with(|entry| entry.op.error = Some(e.clone()));
+                let mut ops = lock(&operations.ops);
+                let at = ops.list.iter().position(|e| e.op.op_id == self.op_id);
+                match at {
+                    Some(at) if is_git(&ops.list[at].op.kind) => drop(ops.list.remove(at)),
+                    Some(at) => ops.list[at].op.error = Some(e.clone()),
+                    None => {}
+                }
                 v1::operation_done::Outcome::Error(e)
             }
         };
         let done = v1::OperationDone {
             op_id: self.op_id.clone(),
             outcome: Some(outcome),
+            committed: self.committed,
         };
         self.projects.publish(v1::event::Kind::OperationDone(done));
         self.projects.changed();
@@ -296,7 +356,12 @@ pub(crate) async fn shutdown(ctx: &OpCtx) {
         loop {
             // Inscrit avant de lire la liste : aucune fin ne passe entre les deux.
             let ended = operations.ended.notified();
-            if operations.list().iter().all(|op| op.error.is_some()) {
+            // Sous le verrou : `list` perd `abandoned`. Un git réseau abandonné finit seul, sans l'arrêt.
+            let settled = lock(&operations.ops)
+                .list
+                .iter()
+                .all(|e| e.op.error.is_some() || e.abandoned);
+            if settled {
                 return;
             }
             ended.await;
@@ -437,6 +502,115 @@ mod tests {
         first.done(Err(err("archive_hook_failed", "boom")));
         let again = start(&projects, delete("w")).unwrap();
         drop((other, again, a, b));
+    }
+
+    fn on(kind: &str, ws: &str) -> v1::Operation {
+        v1::Operation {
+            kind: kind.into(),
+            workspace_id: ws.into(),
+            ..op("x")
+        }
+    }
+
+    /// Règle des opérations git : un `git-*` ignore les autres `git-*` du même espace (le `write_lock`
+    /// les sérialise).
+    #[test]
+    fn git_ops_ignore_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = projects_in(dir.path());
+        let push = start(&projects, on("git-push", "w")).unwrap();
+        let commit = start(&projects, on("git-commit", "w")).unwrap();
+        drop((push, commit));
+    }
+
+    /// … mais une suppression reste refusée tant qu'un git vit sur l'espace.
+    #[test]
+    fn delete_refused_while_git_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = projects_in(dir.path());
+        let fetch = start(&projects, on("git-fetch", "w")).unwrap();
+        let e = start(&projects, on("delete", "w")).err().unwrap();
+        assert_eq!(e.code, "conflict");
+        drop(fetch);
+    }
+
+    /// … et un git est refusé tant qu'une suppression est en cours.
+    #[test]
+    fn git_refused_while_delete_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = projects_in(dir.path());
+        let delete = start(&projects, on("delete", "w")).unwrap();
+        let e = start(&projects, on("git-commit", "w")).err().unwrap();
+        assert_eq!(e.code, "conflict");
+        drop(delete);
+    }
+
+    /// Jamais de `git-*` sans espace : `start` ne vérifierait plus rien.
+    #[test]
+    fn git_op_needs_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = projects_in(dir.path());
+        let e = start(&projects, on("git-commit", "")).err().unwrap();
+        assert_eq!(e.code, "invalid_argument");
+        assert!(projects.operations.list().is_empty());
+    }
+
+    /// Un `git-*` fini en erreur n'est pas gardé (son `OperationDone` part quand même) ; une création l'est.
+    #[test]
+    fn failed_git_op_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = projects_in(dir.path());
+        let push = start(&projects, on("git-push", "w")).unwrap();
+        let mut events = projects.events();
+        push.done(Err(err("git_failed", "rejected")));
+        assert!(projects.operations.list().is_empty());
+        assert_eq!(count(&mut events), [0, 1, 1]);
+        let create = start(&projects, op("a")).unwrap();
+        create.done(Err(err("git_failed", "boom")));
+        assert_eq!(projects.operations.list().len(), 1);
+    }
+
+    /// Un git réseau abandonné à l'annulation (il finit seul) ne retient pas l'arrêt : `shutdown` rend
+    /// avant `SHUTDOWN_WAIT`, donc sans l'avertissement « opérations encore en cours ».
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_op_does_not_hold_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(&projects_in(dir.path()), dir.path());
+        let push = start(&ctx.projects, on("git-push", "w")).unwrap();
+        let work = tokio::spawn(async move {
+            push.cancelled().await;
+            push.abandon();
+            // git vit encore : la tâche ne finit jamais ici.
+            std::future::pending::<()>().await;
+            drop(push);
+        });
+        let at = tokio::time::Instant::now();
+        shutdown(&ctx).await;
+        assert!(at.elapsed() < SHUTDOWN_WAIT, "{:?}", at.elapsed());
+        let list = ctx.projects.operations.list();
+        assert_eq!((list.len(), list[0].error.is_none()), (1, true));
+        work.abort();
+    }
+
+    /// `abandon` publie la phase `abandoning` ; l'entrée reste, sans erreur, et une progression de git qui
+    /// suit ne la remplace pas.
+    #[test]
+    fn abandon_publishes_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = projects_in(dir.path());
+        let push = start(&projects, on("git-push", "w")).unwrap();
+        let mut events = projects.events();
+        push.abandon();
+        match events.try_recv().unwrap().kind {
+            Some(v1::event::Kind::OperationProgress(p)) => assert_eq!(p.phase, ABANDONING),
+            other => panic!("{other:?}"),
+        }
+        push.progress("Envoi", None, "Writing objects");
+        assert_eq!(count(&mut events), [0, 0, 0]);
+        let list = projects.operations.list();
+        assert_eq!(list[0].phase, "abandoning");
+        assert!(list[0].error.is_none());
+        drop(push);
     }
 
     /// Arrêt : opération annulée et attendue, les suivantes refusées.

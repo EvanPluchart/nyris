@@ -15,10 +15,11 @@ use gpui_kit::component::{Root, WindowExt as _};
 use nyris_ui::ThemeChoice;
 
 use crate::commands::{
-    BringAllToFront, CloseTab, CloseWindow, MinimizeWindow, MoveSpaceToNewWindow,
-    MoveTabToNewWindow, NewTerminal, NewWindow, OpenJumpPalette, OpenKeybindings,
-    OpenKeybindingsFile, OpenSettings, Quit, ReturnTabToMainWindow, ThemeDark, ThemeLight,
-    ThemeSystem, ToggleFullScreen, ToggleStatusBar, ZoomIn, ZoomOut, ZoomReset, ZoomWindow,
+    BringAllToFront, CloseTab, CloseWindow, GitCommit, GitFetch, GitPull, GitPush, MinimizeWindow,
+    MoveSpaceToNewWindow, MoveTabToNewWindow, NewTerminal, NewWindow, OpenJumpPalette,
+    OpenKeybindings, OpenKeybindingsFile, OpenSettings, Quit, ReturnTabToMainWindow,
+    ShowSourceControl, ThemeDark, ThemeLight, ThemeSystem, ToggleFullScreen, ToggleRightSidebar,
+    ToggleStatusBar, ZoomIn, ZoomOut, ZoomReset, ZoomWindow,
 };
 use crate::settings::{self, Loaded, Settings};
 use crate::settings_window::{Section, open_keymap_file, open_settings};
@@ -197,7 +198,7 @@ fn build_menus(cx: &mut App) {
         "Tout ramener au premier plan",
         BringAllToFront,
     ));
-    cx.set_menus([
+    let mut menus = vec![
         Menu::new("Nyris").items([
             MenuItem::action("Réglages…", OpenSettings),
             MenuItem::action("Raccourcis clavier…", OpenKeybindings),
@@ -217,6 +218,8 @@ fn build_menus(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Plein écran", ToggleFullScreen),
             MenuItem::action("Afficher la barre d'état", ToggleStatusBar).checked(bar),
+            MenuItem::action("Barre de droite", ToggleRightSidebar),
+            MenuItem::action("Modifications", ShowSourceControl),
             MenuItem::action("Palette de saut", OpenJumpPalette),
             MenuItem::separator(),
             MenuItem::submenu(Menu::new("Thème").items([
@@ -225,8 +228,23 @@ fn build_menus(cx: &mut App) {
                 MenuItem::action("Sombre", ThemeDark).checked(choice == ThemeChoice::Dark),
             ])),
         ]),
-        Menu::new("Fenêtre").items(window_menu),
-    ]);
+    ];
+    // « Git » (J5a), macOS seulement : ailleurs, la palette et les raccourcis.
+    if cfg!(target_os = "macos") {
+        menus.push(Menu::new("Git").items([
+            MenuItem::action("Récupérer", GitFetch),
+            MenuItem::action("Tirer", GitPull),
+            MenuItem::action("Pousser", GitPush),
+            MenuItem::action("Valider", GitCommit),
+            MenuItem::separator(),
+            MenuItem::action(
+                "Annuler la dernière opération git",
+                crate::source_control::UndoFromMenu,
+            ),
+        ]));
+    }
+    menus.push(Menu::new("Fenêtre").items(window_menu));
+    cx.set_menus(menus);
 }
 
 /// `window` a-t-elle une `Root` ? Sans elle, un toast y panique.
@@ -508,7 +526,7 @@ mod tests {
         assert_ne!(window, "✓ ");
         let expected = |bar: &str| {
             let owned = |items: &[&str]| items.iter().map(|i| i.to_string()).collect::<Vec<_>>();
-            vec![
+            let mut menus = vec![
                 (
                     "Nyris".to_owned(),
                     owned(&["Réglages…", "Raccourcis clavier…", "—", "Quitter"]),
@@ -531,32 +549,74 @@ mod tests {
                         "—",
                         "Plein écran",
                         bar,
+                        "Barre de droite",
+                        "Modifications",
                         "Palette de saut",
                         "—",
                         "Thème ›",
                     ]),
                 ),
-                (
-                    "Fenêtre".to_owned(),
+            ];
+            // Menu « Git » : macOS seulement (ailleurs, la palette et les raccourcis).
+            if cfg!(target_os = "macos") {
+                menus.push((
+                    "Git".to_owned(),
                     owned(&[
-                        "Réduire",
-                        "Zoom",
+                        "Récupérer",
+                        "Tirer",
+                        "Pousser",
+                        "Valider",
                         "—",
-                        "Déplacer l'espace vers une nouvelle fenêtre",
-                        "Déplacer l'onglet vers une nouvelle fenêtre",
-                        "Revenir à la fenêtre principale",
-                        "—",
-                        &window,
-                        "—",
-                        "Tout ramener au premier plan",
+                        "Annuler la dernière opération git",
                     ]),
-                ),
-            ]
+                ));
+            }
+            menus.push((
+                "Fenêtre".to_owned(),
+                owned(&[
+                    "Réduire",
+                    "Zoom",
+                    "—",
+                    "Déplacer l'espace vers une nouvelle fenêtre",
+                    "Déplacer l'onglet vers une nouvelle fenêtre",
+                    "Revenir à la fenêtre principale",
+                    "—",
+                    &window,
+                    "—",
+                    "Tout ramener au premier plan",
+                ]),
+            ));
+            menus
         };
         assert_eq!(menu_tree(cx), expected("✓ Afficher la barre d'état"));
         cx.update(|cx| cx.dispatch_action(&ToggleStatusBar));
         cx.run_until_parked();
         assert_eq!(menu_tree(cx), expected("Afficher la barre d'état"));
+    }
+
+    /// « Annuler la dernière opération git » du menu Git : une action sans liaison, donc sans
+    /// équivalent clavier ; sinon macOS ferait de ⌘Z, non traité ailleurs (terminal), une annulation
+    /// git hors du panneau.
+    #[gpui::test]
+    fn git_menu_undo_has_no_key_equivalent(cx: &mut TestAppContext) {
+        use gpui::OwnedMenuItem;
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let (_fake, _link, _a) = one_window(cx);
+        let menus = cx.update(|cx| cx.get_menus()).expect("barre de menus");
+        let git = menus.iter().find(|m| m.name == "Git").expect("menu Git");
+        let Some(OwnedMenuItem::Action { name, action, .. }) = git.items.last() else {
+            panic!("dernière entrée");
+        };
+        assert_eq!(name, "Annuler la dernière opération git");
+        let bound = cx.update(|cx| {
+            cx.key_bindings()
+                .borrow()
+                .bindings_for_action(action.as_ref())
+                .count()
+        });
+        assert_eq!(bound, 0, "{}", action.name());
     }
 
     /// Sans fenêtre au registre, ni liste ni séparateur en double.

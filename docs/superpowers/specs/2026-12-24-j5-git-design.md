@@ -325,6 +325,50 @@ d'arrière-plan avec `-c core.fsmonitor=`, valeur vide) :
       le statut des gros dépôts en dépend (Orca vide la clé partout, mais Orca ne classe pas la configuration) ;
     - filtres : `-c filter.<n>.clean= -c filter.<n>.smudge= -c filter.<n>.process= -c filter.<n>.required=false` ;
     - les autres clés : `-c <clé>=`.
+    - **Erratum (J5a, tâche 3, vérifié sur git 2.54) : ni `-c` ni la liste du dessus ne suffisent.**
+      - **Surcharges.** Elles passent par `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`,
+        numérotées après un compte hérité, jamais en `-c` : `-c k=v` coupe au premier `=`, et une clé peut en
+        contenir (`filter.a=b.clean`).
+      - **Première valeur gardée.** Pour `remote.<n>.uploadpack`, `remote.<n>.receivepack` et `core.gitProxy`,
+        git garde la première valeur lue, et la configuration locale passe avant toute surcharge. D'où
+        `--upload-pack=git-upload-pack` (fetch, pull, ls-remote) et `--receive-pack=git-receive-pack` (push) sur la
+        ligne de commande, et `GIT_PROXY_COMMAND=` vide dès qu'un `core.gitProxy` local est vu (il coupe aussi un
+        `core.gitProxy` global).
+      - **Toujours, pour un emplacement non approuvé :** `core.hooksPath=<dossier vide de Nyris>` ;
+        `submodule.recurse=false`, `fetch.recurseSubmodules=false`, `push.recurseSubmodules=no` (`--upload-pack`
+        n'atteint pas un sous-module) ; `gc.auto=0`, `maintenance.auto=false` ; `diff.ignoreSubmodules=all` (`status`
+        parcourt un dépôt embarqué, jamais relevé, et lance sa configuration), et
+        `--ignore-submodules=all` sur la ligne de commande de tout `status` ou diff (un `ignore = none` de
+        `.gitmodules` ou de `submodule.<n>.ignore` passe devant la configuration) ; `GIT_NO_LAZY_FETCH=1` (une
+        récupération à la demande d'un clone partiel lance l'`uploadpack` local). `GIT_ALLOW_PROTOCOL` est posé sur
+        tout git, approuvé ou non ; une lecture de J3 n'a aucun transport (`GIT_ALLOW_PROTOCOL` vide et
+        `GIT_NO_LAZY_FETCH=1`, sur toute version de git).
+      - **Aides d'identifiants.** `credential.<url>.helper=` vide toute la liste, aides générales de confiance
+        comprises : donc une seule remise à zéro `credential.helper=` d'abord, puis chaque aide de confiance,
+        générale ou par URL, dans son ordre.
+      - **Clés ajoutées à la liste :** `hook.<n>.command` (neutralisé par `hook.<n>.enabled=false` et une commande
+        vide ; `core.hooksPath` ne l'arrête pas), `gc.recentObjectsHook`, `gpg.<f>.defaultKeyCommand`,
+        `lfs.extension.<x>.clean|smudge`, `lfs.customtransfer.<t>.path|args`, `lfs.standaloneTransferAgent`.
+        Une clé `lfs.*` non de confiance hors d'une courte liste inoffensive retire au filtre `lfs` son exemption.
+      - **Refus (fail closed), emplacement non approuvé.** Le code est `git_config_unknown` pour :
+        - une clé locale dont le dernier mot finit par `command`, `cmd`, `hook`, `program`, `helper` ou `driver`,
+          hors liste ;
+        - `include.path` et `includeIf.<condition>.path` (une condition inactive au relevé s'active dans un nouvel
+          espace ou sur une branche ; une cible suivie change pendant l'opération) ;
+        - un `core.worktree` local ;
+        - sur un git qui ignore `GIT_NO_LAZY_FETCH` (avant 2.39.4, 2.40.2, 2.41.1, 2.42.2, 2.43.4, et 2.44.0) : un
+          clone partiel à `uploadpack` local.
+
+        Le relevé est refusé (`git_failed`) pour une clé ou une valeur hors UTF-8. Il l'est aussi
+        (`git_hooks_unreadable`) pour un crochet qui n'est pas un fichier ordinaire, trop gros ou trop lent à
+        lire. Un push vers un dépôt local (il lance les crochets de réception du dépôt distant) rend
+        `git_trust_required`.
+      - **Empreinte approuvée.** Elle couvre, avec les clés, les noms et le contenu des crochets du dossier git,
+        chaque `core.hooksPath` (dossier résolu par git) et la cible de chaque inclusion, en champs préfixés de
+        leur longueur. **Erratum (J5a, tâche 8)** : le contenu d'un `core.hooksPath` résolu dans l'arbre de
+        travail, hors de tout dossier git (`.husky/`, suivi ou ignoré ; ni composant `.git`, ni dossier git de
+        sous-module), n'est pas haché, seul son chemin, relatif au haut de l'arbre, l'est ; une de ses entrées
+        qui est un lien est hachée par contenu, quelle que soit sa cible.
   - **Aperçu de fusion** (`merge-tree`, §5.11) : il lance `merge.<n>.driver` et les filtres. Décision : traité comme
     `core.fsmonitor` — pourquoi : c'est une lecture sans geste d'écriture. Avec un pilote ou un filtre non approuvé,
     l'aperçu dit « Aperçu indisponible : configuration locale non approuvée » au lieu de le neutraliser (un pilote
@@ -340,9 +384,11 @@ d'arrière-plan avec `-c core.fsmonitor=`, valeur vide) :
     commandes » liste les crochets présents (noms, et `core.hooksPath` avec sa valeur) et chaque clé exécutable avec
     sa valeur exacte et son fichier d'origine. « Approuver » ou « Annuler le geste ».
   - Un emplacement créé par Nyris (clone, `git init`, J3) est approuvé dès sa création.
-  - L'approbation retient l'empreinte SHA-256 des couples clé=valeur exécutables, **pas** celle des crochets :
-    changer un crochet ou un fichier `.husky/` ne redemande rien ; une clé exécutable ajoutée ou modifiée (par un
-    agent, par exemple) redemande.
+  - L'approbation retient l'empreinte SHA-256 des couples clé=valeur exécutables, **pas** celle des crochets
+    de l'arbre : changer un fichier `.husky/` ne redemande rien ; une clé exécutable ajoutée ou modifiée (par un
+    agent, par exemple) redemande. **Erratum (J5a, tâche 8)** : un crochet du dossier git (`.git/hooks`), non
+    suivi, invisible dans un diff et à la portée d'un agent, est haché : le changer redemande ; un fichier d'un
+    `core.hooksPath` dans l'arbre (`.husky/`) ne redemande rien.
   - Une fois approuvé, les gestes lancent les crochets comme le terminal (pas de `--no-verify`, comme Orca) et la
     configuration n'est plus neutralisée en arrière-plan, sauf le `core.hooksPath` vide de la récupération.
   - Stockage : `HookTrust` de J3c avec `kind = "git-checkout"`, `file = <checkout_id>` et `always = false` (table
@@ -471,9 +517,9 @@ contenu ; les opérations longues rendent `OperationStarted` (réponse 16).
   clic droit, comme les éléments de la barre d'état de J4.
 - **Panneaux absents.** Décision : aucune entrée pour l'explorateur (J9), le coffre de sessions (J6) ou les plugins
   (J8) — pourquoi : pas de bouton mort (J4).
-- **Taille.** Fermée par défaut. Largeur 320 px, minimum 220 px. Le maximum est la largeur de la fenêtre moins 320 px
-  et moins la barre de gauche (Orca : 280 par défaut, 350 à l'hydratation ; 320 tient l'arbre et les boutons du
-  commit à notre densité de 13 px).
+- **Taille.** Fermée par défaut. Largeur 320 px, minimum 220 px. Le maximum est la largeur de la fenêtre moins 320 px,
+  moins la barre de gauche et moins la bande de 40 px (Orca : `occupiedWidth`, barre de gauche et bande ; 280 par
+  défaut, 350 à l'hydratation ; 320 tient l'arbre et les boutons du commit à notre densité de 13 px).
 - **Persistance.** Ouverture, panneau et largeur vont dans l'entrée de la fenêtre d'`ui.windows` (J4c), clé
   `right: {open, panel, width}`.
 - **Région F6** ajoutée : Barre de gauche → Onglets → Zone → **Barre de droite** → Barre d'état.
@@ -547,6 +593,16 @@ contenu ; les opérations longues rendent `OperationStarted` (réponse 16).
     propriétaire) et un worktree sale, git refuse de tirer ; sur ce refus précis, le toast d'erreur offre « Remiser et
     tirer » (`pull --autostash`), comme `git.autoStash` de VS Code, mais Nyris ne l'active jamais seul, car un
     `stash pop` qui conflictue à la fin laisse un état que l'utilisateur doit voir venir.
+    **Erratum J5a final** : « Remiser et tirer » n'est pas `pull --autostash` (le démon tire toujours avec
+    `--no-autostash` : le `stash apply` de git relirait la configuration apportée par le tirer). Le bouton
+    enchaîne trois gestes du démon, chacun passé par sa barrière : remiser (`StashPush`), tirer, puis
+    restaurer le stash (`StashPop`). Le remisage rend le sha du stash créé (`OperationResult.stash`, vide si
+    rien n'était à remiser : alors aucune restauration) ; la restauration porte ce sha (`GitRefOp.target`) et
+    le démon retire cette entrée-là sous le verrou du dossier commun, quel que soit son rang (`refs/stash` est
+    partagé par les worktrees : `stash@{0}` peut être celui d'un agent), ou refuse sans rien toucher
+    (`stash_not_found`). Un tirer refusé arrête là, les changements restent dans le stash, et le toast le
+    dit ; une restauration en conflit garde le stash (le démon la journalise comme une application) et le
+    toast le dit aussi. `GitRemoteOp.autostash` est ignoré.
 - **Badges et base** :
   - **HEAD détachée** (Orca : `DetachedHeadBadge.tsx`) : badge « Détachée à a1b2c3d », avec l'action « Créer une
     branche ici ».
@@ -826,7 +882,11 @@ contenu ; les opérations longues rendent `OperationStarted` (réponse 16).
   cherry-pick, revert, stash (remiser, appliquer, restaurer, supprimer), tag créé ou supprimé, abandon, tirer (sa
   partie locale).
 - **Annuler** (⌘Z dans Modifications et le graphe, bouton « Annuler : <libellé> » dans un toast de 8 s après chaque
-  opération, commande de palette). `GitUndo { dry_run }` montre d'abord ce qui sera fait :
+  opération, commande de palette). **Erratum J5a final** : en J5a, le toast suit un commit, une modification du
+  dernier commit ou un abandon ; les autres opérations s'annulent par ⌘Z, le menu « Git » ou la palette, et leur
+  toast vient en J5c. Pourquoi : un tirer déjà à jour ou un remisage sans rien à remiser n'écrit aucune ligne au
+  journal, et le toast lit la dernière ligne : il proposerait d'annuler le commit d'avant.
+  `GitUndo { dry_run }` montre d'abord ce qui sera fait :
 
   | Opération | Annulation |
   |---|---|
@@ -1361,7 +1421,9 @@ J5 n'a pas de condition de reprise propre ; il tient celle de J4 :
   - **réseau jamais tué** : un faux `git-remote-https` qui dort 60 s ; « Annuler » rend la main tout de suite, le
     processus finit seul (aucun signal reçu, vérifié par un témoin), et son créneau réseau reste pris jusqu'à sa fin ;
   - **tirer avec `pull.rebase=true` et un worktree sale** : le refus propose « Remiser et tirer » ; `--autostash`
-    n'est passé qu'après ce geste ;
+    n'est passé qu'après ce geste ; **Erratum J5a final** : `--autostash` n'est jamais passé, le geste
+    remise, tire puis restaure le stash ; un clic suffit, tiré et changements revenus ; tirer refusé, aucune
+    restauration et le stash gardé ;
   - **git trop ancien** : un faux `git --version` à 2.37 donne `git_too_old` sur toute requête J5 et laisse J3 ouvert ;
   - **conflits** : fusion, rebase, cherry-pick et revert ; UD, DU, AA et binaire ; « Marquer résolu » refusé avec un
     marqueur restant ; `conflict_stale` quand le fichier a changé depuis sa lecture ; ⌘S écrit sans `add` ; dans un
@@ -1370,7 +1432,8 @@ J5 n'a pas de condition de reprise propre ; il tient celle de J4 :
   - **repli J5a** : « Marquer résolu » (= `GitStage`) refusé tant qu'un marqueur reste ;
   - **crochets et approbation** : sur un dépôt d'archive (`.git` copié, pas cloné) avec un `pre-commit` témoin, le
     premier commit rend `git_trust_required` et le témoin n'existe pas ; après approbation, il tourne ; modifier le
-    crochet ne redemande rien ; ajouter une clé exécutable redemande ; un clone fait par Nyris ne demande rien ;
+    crochet de `.git/hooks` redemande, modifier `.husky/pre-commit` ne redemande rien (erratum J5a, tâche 8) ;
+    ajouter une clé exécutable redemande ; un clone fait par Nyris ne demande rien ;
     « Toujours pour ce projet » de J3c n'approuve pas l'emplacement ; un `reference-transaction` témoin ne tourne
     **pas** pendant la récupération d'arrière-plan ;
   - **configuration non sûre** : `core.fsmonitor` (commande), `diff.x.textconv` et `filter.x.clean` locaux, dont la

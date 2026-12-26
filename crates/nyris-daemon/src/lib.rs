@@ -7,6 +7,7 @@ mod memory;
 mod private;
 mod projects;
 pub mod pty_host;
+mod scm;
 mod server;
 mod terminals;
 

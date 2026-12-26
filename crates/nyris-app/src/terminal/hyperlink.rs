@@ -318,13 +318,21 @@ impl TerminalView {
 pub fn open(uri: &str, cx: &App) {
     match target(uri) {
         Some(Target::Url(url)) => cx.open_url(&url),
-        // La plateforme de test de gpui n'implémente pas `reveal_path`.
-        #[cfg(test)]
-        Some(Target::Reveal(path)) => tests::REVEALED.with(|r| *r.borrow_mut() = Some(path)),
-        #[cfg(not(test))]
-        Some(Target::Reveal(path)) => cx.reveal_path(&path),
+        Some(Target::Reveal(path)) => reveal(path, cx),
         None => {}
     }
+}
+
+/// `path` montré dans le gestionnaire de fichiers, jamais lancé (aussi le panneau
+/// « Modifications » pour un exécutable).
+pub(crate) fn reveal(path: PathBuf, cx: &App) {
+    // La plateforme de test de gpui n'implémente pas `reveal_path`.
+    #[cfg(test)]
+    tests::REVEALED.with(|r| *r.borrow_mut() = Some(path));
+    #[cfg(not(test))]
+    cx.reveal_path(&path);
+    #[cfg(test)]
+    let _ = cx;
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -485,20 +493,32 @@ fn url_end(line: &str, body: usize) -> usize {
     end
 }
 
-/// Caractère qui ferait mentir une cible affichée : contrôle, contrôle de direction (Bidi_Control),
-/// format invisible (espaces sans chasse, jointures, U+FEFF).
+/// Caractère qui ferait mentir une cible et la fait refuser : contrôle, format (Cf : direction,
+/// jointures, U+FEFF, étiquettes U+E0000…) ou ignorable par défaut (U+00AD, U+034F, U+115F, U+3164,
+/// sélecteurs de variante…). Les blancs Unicode (`blank`) ne sont qu'échappés à l'affichage.
 pub(crate) fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(c,
-            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-            | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{0600}'..='\u{0605}' | '\u{06dd}' | '\u{070f}'
+            | '\u{0890}' | '\u{0891}' | '\u{08e2}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+            | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}')
 }
 
-/// Cible telle qu'affichée ou copiée : caractères cachés échappés (`\u{202e}`), jamais bruts.
+/// Blanc Unicode (U+00A0, U+202F avant AM/PM des captures macOS, U+2000 à U+200A, U+2028, U+3000…)
+/// et blanc d'aspect (U+2800) : échappé à l'affichage, jamais une raison de refuser.
+pub(crate) fn blank(c: char) -> bool {
+    (!c.is_ascii() && c.is_whitespace()) || c == '\u{2800}'
+}
+
+/// Cible telle qu'affichée ou copiée : caractères cachés et blancs Unicode échappés (`\u{202e}`), jamais bruts.
 pub fn display(uri: &str) -> String {
     let mut out = String::with_capacity(uri.len());
     for c in uri.chars() {
-        if hidden(c) {
+        if hidden(c) || blank(c) {
             out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
         } else {
             out.push(c);
@@ -654,6 +674,12 @@ pub(crate) mod tests {
     #[cfg(not(windows))]
     pub(crate) const LOCAL: (&str, &str) = ("file:///tmp/x.command", "/tmp/x.command");
 
+    /// Racine absolue de la plateforme : préfixe d'URL `file` et de chemin.
+    #[cfg(windows)]
+    const ROOT: (&str, &str) = ("file:///C:/", "C:/");
+    #[cfg(not(windows))]
+    const ROOT: (&str, &str) = ("file:///", "/");
+
     /// Décodage, hôte ignoré ; partages réseau (`//hôte`, encodés ou non) et caractères cachés
     /// (après décodage) refusés, sur toutes les plateformes.
     #[test]
@@ -664,12 +690,15 @@ pub(crate) mod tests {
             "file:////host/share/x",
             "file://///host/share/x",
             "file:///%2Fhost/share/x",
-            "file:///tmp/%E2%80%AEtxt.exe",
-            "file:///tmp/a%00b",
-            "file:///tmp/%EF%BB%BFx",
         ] {
             assert_eq!(file_path(unc), None, "{unc}");
         }
+        // Sous une racine valable de la plateforme : seul le caractère caché fait refuser.
+        let (root, _) = ROOT;
+        for hidden in ["tmp/%E2%80%AEtxt.exe", "tmp/a%00b", "tmp/%EF%BB%BFx"] {
+            assert_eq!(file_path(&format!("{root}{hidden}")), None, "{hidden}");
+        }
+        assert!(file_path(&format!("{root}tmp/x")).is_some());
     }
 
     #[cfg(not(windows))]
@@ -803,6 +832,46 @@ pub(crate) mod tests {
     #[test]
     fn display_escapes_hidden_characters() {
         assert_eq!(display("https://a.b/c"), "https://a.b/c");
+        // Blancs non ASCII, formats, ignorables par défaut, étiquettes : tous échappés.
+        for c in [
+            '\u{a0}',
+            '\u{2000}',
+            '\u{200a}',
+            '\u{3000}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{ffa0}',
+            '\u{ad}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{e0041}',
+            '\u{e007f}',
+            '\u{180e}',
+            '\u{34f}',
+            '\u{fe0f}',
+            '\u{206a}',
+        ] {
+            assert!(hidden(c) || blank(c), "U+{:04X}", u32::from(c));
+            assert_eq!(
+                display(&c.to_string()),
+                format!("\\u{{{:x}}}", u32::from(c))
+            );
+        }
+        assert!(!hidden('é') && !hidden(' ') && !hidden('→'));
+        // Blancs Unicode : échappés, jamais refusés (noms de captures macOS, U+202F avant PM).
+        for c in ['\u{a0}', '\u{202f}', '\u{2003}', '\u{3000}', '\u{2800}'] {
+            assert!(!hidden(c) && blank(c), "U+{:04X}", u32::from(c));
+        }
+        let (url, path) = ROOT;
+        let shot = format!("{url}tmp/Screenshot%202026-12-26%20at%203.00.00\u{202f}PM.png");
+        assert_eq!(
+            target(&shot),
+            Some(Target::Reveal(PathBuf::from(format!(
+                "{path}tmp/Screenshot 2026-12-26 at 3.00.00\u{202f}PM.png"
+            ))))
+        );
         assert_eq!(
             display("https://e.fr/\u{202e}gpj.exe\u{200b}\u{7}"),
             "https://e.fr/\\u{202e}gpj.exe\\u{200b}\\u{7}"

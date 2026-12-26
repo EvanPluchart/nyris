@@ -21,6 +21,7 @@ pub(crate) mod mutate;
 pub(crate) mod naming;
 pub(crate) mod operations;
 pub(crate) mod orca_import;
+pub(crate) mod redact;
 pub(crate) mod runner;
 pub(crate) mod scan;
 pub(crate) mod shared_files;
@@ -74,6 +75,8 @@ pub(crate) struct Projects {
     pub(crate) active: Mutex<HashMap<u64, String>>,
     /// Opérations longues (worktrees).
     pub(crate) operations: operations::Operations,
+    /// Git de J5 : relevés des emplacements, version.
+    pub(crate) scm: crate::scm::Scm,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -90,6 +93,7 @@ impl Projects {
             git: Mutex::default(),
             active: Mutex::default(),
             operations: operations::Operations::default(),
+            scm: crate::scm::Scm::default(),
         })
     }
 
@@ -117,9 +121,10 @@ impl Projects {
         self.events.subscribe()
     }
 
-    /// La connexion `conn` est partie : elle n'a plus d'espace actif.
+    /// La connexion `conn` est partie : elle n'a plus d'espace actif, ni d'espaces montrés (`GitWatch`).
     pub(crate) fn disconnected(&self, conn: u64) {
         lock(&self.active).remove(&conn);
+        self.scm.unwatch(conn);
     }
 
     /// Instantané complet. `live` : terminaux vivants par espace.
@@ -194,6 +199,7 @@ impl Projects {
                     live_terminals: live.get(&w.id).copied().unwrap_or(0),
                     setup_state: w.setup_state.clone(),
                     setup_terminal_id: w.setup_terminal_id.clone().unwrap_or_default(),
+                    git: self.scm.summary(&w.id),
                 }
             })
             .collect();
@@ -227,6 +233,7 @@ impl Projects {
                         shown_external_paths: json_list(&c.shown_external_paths_json),
                         missing: !Path::new(&c.path).is_dir(),
                         always_trusted: c.always_trusted_at.is_some(),
+                        git_trust: self.scm.trust_of(&c.id),
                     })
                     .collect(),
             })

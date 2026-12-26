@@ -4,7 +4,6 @@
 //! écrit pour Nyris.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -14,12 +13,16 @@ use nyris_protocol::v1;
 use super::config::checkout_kind;
 use super::git::{self, Mode};
 use super::operations::OpCtx;
-use super::{err, lock};
+use super::{Projects, err, lock};
+use crate::scm;
+use crate::scm::admission::Queue;
+use crate::scm::config::Neutral;
+use crate::scm::exec::{GitCmd, Kind};
 
 /// Durée de vie d'une base détectée.
 const DETECT_TTL: Duration = Duration::from_secs(5 * 60);
 /// Attente de l'avance d'un arbre extrait : un crochet peut ne jamais finir.
-const MERGE_WAIT: Duration = Duration::from_secs(60);
+const MERGE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 /// Résultats rendus par `search`.
 const MAX_RESULTS: usize = 25;
 
@@ -289,19 +292,19 @@ pub(crate) async fn pin(root: &Path, base: &str) -> Result<Base, v1::Error> {
 }
 
 /// Récupère la branche distante de `base` ; rien si elle n'en est pas une. Sans délai (spec §5.3) : lâcher
-/// le futur l'annule ; sans `write_lock` (`Mode::Fetch`). Échec : le message de git, `base` reste ce qu'elle
+/// le futur laisse git finir seul ; sans `write_lock` (`Kind::Net`). Échec : le message de git, `base` reste ce qu'elle
 /// était.
-pub(crate) async fn fetch_base(root: &Path, base: &Base) -> Result<(), String> {
+pub(crate) async fn fetch_base(root: &Path, base: &Base, neutral: &Neutral) -> Result<(), String> {
     let Some((remote, branch)) = &base.remote else {
         return Ok(());
     };
     // Nom complet : une étiquette du distant porte peut-être le même nom.
     let branch = format!("refs/heads/{branch}");
-    let operands = [OsStr::new(remote), OsStr::new(&branch)];
-    git::git(root, &["fetch", "--quiet"], &operands, Mode::Fetch)
-        .await
-        .map(drop)
-        .map_err(|e| e.message)
+    // Configuration exécutable de l'emplacement neutralisée s'il n'est pas approuvé (`scm::read_location`).
+    let mut cmd = GitCmd::new(root, Queue::Interactive, Kind::Net, &["fetch", "--quiet"]);
+    cmd.operands = vec![remote.into(), branch.into()];
+    neutral.apply(&mut cmd);
+    cmd.run(None, |_| {}).await.map(drop).map_err(|e| e.message)
 }
 
 /// Sort de la branche locale d'une base distante.
@@ -311,22 +314,46 @@ pub(crate) enum Refresh {
     SkippedDirtyWorktree,
     SkippedNotFastForward,
     SkippedError,
+    /// Emplacement non approuvé dont la configuration lance des commandes : rien n'est avancé.
+    SkippedUntrusted,
+    /// Approuvé, mais une inclusion de sa configuration est dans un arbre (`remote::includes_in_tree`) :
+    /// l'avance passe par un terminal.
+    SkippedTerminal,
+    /// `merge` encore en cours après `MERGE_WAIT` : il change peut-être encore l'arbre.
+    MergeStillRunning,
 }
 
 /// Avance la branche locale `<b>` jusqu'à la base `<distant>/<b>`, en avance rapide seulement ; `None` :
 /// rien à avancer (base locale, pas de branche `<b>`, déjà à jour). Extraite quelque part, elle avance
 /// avec son arbre, s'il n'a pas de fichier suivi modifié. Attend l'arbre `MERGE_WAIT` au plus ; ensuite, ou
-/// si ce futur est lâché, git finit seul (`git::detached`).
-pub(crate) async fn refresh(root: &Path, base: &Base) -> Option<Refresh> {
+/// si ce futur est lâché, git finit seul (`git::detached`). Écriture d'arrière-plan : crochets coupés
+/// (`config::hooks_off`), configuration de `root` neutralisée s'il n'est pas approuvé, et rien d'avancé
+/// (`SkippedUntrusted`) s'il lance des commandes sans l'être.
+pub(crate) async fn refresh(
+    projects: &Projects,
+    checkout_id: &str,
+    root: &Path,
+    base: &Base,
+) -> Option<Refresh> {
     let (_, branch) = base.remote.as_ref()?;
-    let result = advance(root, &format!("refs/heads/{branch}"), &base.rev).await;
+    let local = format!("refs/heads/{branch}");
+    let result = advance(projects, checkout_id, root, &local, &base.rev).await;
     result.unwrap_or_else(|e| {
         tracing::warn!(branch, code = %e.code, "branche locale non avancée : {}", e.message);
         Some(Refresh::SkippedError)
     })
 }
 
-async fn advance(root: &Path, local: &str, to: &str) -> Result<Option<Refresh>, v1::Error> {
+/// Chaque git qui peut lancer un crochet, un filtre ou `fsmonitor` reçoit `Neutral::env` de `root` non
+/// approuvé. Branche extraite dans un worktree lié : celui de `scm::neutral_env` de `root` et de cet arbre,
+/// qui a sa configuration de portée `worktree`.
+async fn advance(
+    projects: &Projects,
+    checkout_id: &str,
+    root: &Path,
+    local: &str,
+    to: &str,
+) -> Result<Option<Refresh>, v1::Error> {
     let Some(old) = commit(root, local).await? else {
         return Ok(None);
     };
@@ -341,24 +368,89 @@ async fn advance(root: &Path, local: &str, to: &str) -> Result<Option<Refresh>, 
         Err(e) if e.code == "git_failed" => return Ok(Some(Refresh::SkippedNotFastForward)),
         Err(e) => return Err(e),
     }
+    let location = scm::read_location(
+        projects,
+        root.to_path_buf(),
+        checkout_id.into(),
+        Queue::Interactive,
+    )
+    .await?;
+    if !location.approved && !location.classified.is_empty() {
+        return Ok(Some(Refresh::SkippedUntrusted));
+    }
+    let neutral = (!location.approved).then_some(location.neutral);
+    // Écriture sans geste : crochets coupés, approuvé ou non.
+    let writing = |neutral: &Option<Neutral>| {
+        let mut n = neutral.clone().unwrap_or_default();
+        n.config
+            .extend(scm::config::hooks_off(&location.classified));
+        n.config.extend(scm::remote::tree_set());
+        n.env()
+    };
     let list = git::worktrees(root).await?;
     let Some(owner) = list.iter().find(|w| w.branch.as_deref() == Some(local)) else {
-        // `old` : une branche avancée entre-temps n'est pas écrasée.
+        // `old` : une branche avancée entre-temps n'est pas écrasée. Branche partagée par les worktrees :
+        // verrou du dépôt, puis du dossier commun.
         let args = ["update-ref", local, &new, &old];
-        git::git(root, &args, &[], Mode::Write).await?;
+        git::git_shared(root, &args, &[], &writing(&neutral)).await?;
         return Ok(Some(Refresh::Updated));
     };
-    let args = ["status", "--porcelain", "--untracked-files=no"];
-    let status = git::git(&owner.path, &args, &[], Mode::Read).await?;
+    // Le premier de la liste est le checkout principal. Un worktree lié a sa configuration de portée
+    // `worktree` : neutralisé tant que lui et le principal ne sont pas tous deux approuvés.
+    let linked = list.first().is_some_and(|main| main.path != owner.path);
+    let neutral = match linked {
+        true => {
+            scm::neutral_of(
+                projects,
+                &[root, &owner.path],
+                checkout_id,
+                Queue::Interactive,
+            )
+            .await?
+        }
+        false => neutral,
+    };
+    let env = neutral.as_ref().map(Neutral::env).unwrap_or_default();
+    let args = git::status_args(&["status", "--porcelain", "--untracked-files=no"], &env);
+    let status = git::git_with(&owner.path, &args, &[], Mode::Read, &env).await?;
     if !status.is_empty() {
         return Ok(Some(Refresh::SkippedDirtyWorktree));
     }
+    // Modèle du tirer : une inclusion de configuration dans un arbre changerait la configuration en vigueur
+    // pendant l'avance ; rien n'avance, le panneau renvoie au terminal.
+    let at = scm::read_location(
+        projects,
+        owner.path.clone(),
+        checkout_id.into(),
+        Queue::Interactive,
+    )
+    .await?;
+    let reads = neutral.clone().unwrap_or_default();
+    let gate = scm::remote::includes_in_tree(&owner.path, Some(root), &at.classified, &reads);
+    if let Err(e) = gate.await {
+        tracing::info!(code = %e.code, "avance de la base refusée : {}", e.message);
+        return Ok(Some(Refresh::SkippedTerminal));
+    }
     // Jamais tué : à mi-chemin, il laisserait l'arbre à moitié avancé.
     let args = ["merge", "--ff-only", "--quiet", &new];
-    let merge = git::detached(&owner.path, &args);
-    let merged = tokio::time::timeout(MERGE_WAIT, merge).await;
-    merged.unwrap_or_else(|_| Err(err("git_timeout", "git merge still running")))?;
-    Ok(Some(Refresh::Updated))
+    // Crochets de l'arbre qui avance aussi : un `hook.<n>.command` de portée `worktree` n'est pas vu de la
+    // racine (RR8).
+    let mut write_env = writing(&neutral);
+    let more = scm::exec::config_env(&write_env, &scm::config::hooks_off(&at.classified));
+    write_env.extend(more);
+    let merge = git::detached(&owner.path, &args, &write_env);
+    let merged = match tokio::time::timeout(MERGE_WAIT, merge).await {
+        Ok(merged) => merged.map(|_| Some(Refresh::Updated)),
+        Err(_) => Ok(Some(Refresh::MergeStillRunning)),
+    };
+    // Relevé refait : l'avance a pu changer crochets suivis et cibles d'inclusion.
+    for path in [owner.path.clone(), root.to_path_buf()] {
+        let read = scm::read_location(projects, path, checkout_id.into(), Queue::Interactive);
+        if let Err(e) = read.await {
+            tracing::debug!(code = %e.code, "relevé après l'avance : {}", e.message);
+        }
+    }
+    merged
 }
 
 /// Branche existante choisie pour un espace.
@@ -743,6 +835,158 @@ mod tests {
         assert_eq!(resolve(&repo, "", None).await.unwrap(), "master");
     }
 
+    /// L'arbre qui porte la branche de base est un worktree lié, à configuration de portée `worktree` : il
+    /// avance neutralisé tant que le checkout principal et lui ne sont pas tous deux approuvés (racine
+    /// approuvée, clé hostile ajoutée ensuite à l'arbre lié comprise).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linked_owner_advances_neutralized() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        let clone = clone(dir.path(), "clone");
+        sh_git(&clone, &["checkout", "-q", "-b", "autre"]);
+        let owner = dir.path().join("porteur");
+        sh_git(
+            &clone,
+            &["worktree", "add", "-q", owner.to_str().unwrap(), "main"],
+        );
+        sh_git(&clone, &["config", "extensions.worktreeConfig", "true"]);
+        let projects = project(dir.path(), "git", &clone);
+        let approve = async |at: &Path| {
+            let c = crate::scm::config::classify(at, Queue::Status)
+                .await
+                .unwrap();
+            crate::scm::approve_created(&projects, "c", &c);
+        };
+        // Racine approuvée telle quelle, avant la clé de l'arbre lié.
+        approve(&clone).await;
+        let marker = dir.path().join("FSM");
+        let touch = format!("touch '{}'", marker.display());
+        sh_git(&owner, &["config", "--worktree", "core.fsmonitor", &touch]);
+        let base = pin(&clone, "origin/main").await.unwrap();
+        for (both, ran) in [(false, false), (true, true)] {
+            if both {
+                approve(&owner).await;
+            }
+            sh_git(&origin, &["commit", "-q", "--allow-empty", "-m", "amont"]);
+            let _ = std::fs::remove_file(&marker);
+            fetch_base(&clone, &base, &Neutral::default())
+                .await
+                .unwrap();
+            let base = pin(&clone, "origin/main").await.unwrap();
+            let got = refresh(&projects, "c", &clone, &base).await;
+            assert_eq!(got, Some(Refresh::Updated), "approuvés : {both}");
+            assert_eq!(marker.exists(), ran, "approuvés : {both}");
+        }
+    }
+
+    /// Avance automatique (écriture sans geste), arbre lié et principal approuvés : aucun crochet ne tourne,
+    /// ni `.git/hooks/post-merge` ou `post-checkout`, ni un `hook.<n>.command` de portée `worktree` de
+    /// l'arbre qui avance (RR8 : invisible depuis la racine).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn advance_runs_no_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        let clone = clone(dir.path(), "clone");
+        sh_git(&clone, &["checkout", "-q", "-b", "autre"]);
+        let owner = dir.path().join("porteur");
+        sh_git(
+            &clone,
+            &["worktree", "add", "-q", owner.to_str().unwrap(), "main"],
+        );
+        sh_git(&clone, &["config", "extensions.worktreeConfig", "true"]);
+        let witness = |n: &str| dir.path().join(format!("témoin-{n}"));
+        let script = |path: &Path, n: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let body = format!("#!/bin/sh\ntouch '{}'\n", witness(n).display());
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        for hook in ["post-merge", "post-checkout"] {
+            script(&clone.join(".git/hooks").join(hook), hook);
+        }
+        let command = dir.path().join("bin/wt");
+        script(&command, "wt");
+        sh_git(
+            &owner,
+            &["config", "--worktree", "hook.p.event", "post-merge"],
+        );
+        let command = command.to_str().unwrap();
+        sh_git(&owner, &["config", "--worktree", "hook.p.command", command]);
+        let projects = project(dir.path(), "git", &clone);
+        for at in [&clone, &owner] {
+            let c = crate::scm::config::classify(at, Queue::Status)
+                .await
+                .unwrap();
+            crate::scm::approve_created(&projects, "c", &c);
+        }
+        let base = pin(&clone, "origin/main").await.unwrap();
+        sh_git(&origin, &["commit", "-q", "--allow-empty", "-m", "amont"]);
+        fetch_base(&clone, &base, &Neutral::default())
+            .await
+            .unwrap();
+        let base = pin(&clone, "origin/main").await.unwrap();
+        let got = refresh(&projects, "c", &clone, &base).await;
+        assert_eq!(got, Some(Refresh::Updated));
+        for n in ["post-merge", "post-checkout", "wt"] {
+            assert!(!witness(n).exists(), "{n} lancé par l'avance");
+        }
+    }
+
+    /// Clone partiel sans ses objets, `uploadpack` local : les lectures de J3 (recherche de références, aperçu
+    /// de création, `commit`, `branches`) ne récupèrent rien à la demande.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reads_never_lazy_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        std::fs::write(origin.join("f"), "x").unwrap();
+        sh_git(&origin, &["add", "f"]);
+        sh_git(&origin, &["commit", "-q", "-m", "f"]);
+        sh_git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        let url = format!("file://{}", origin.display());
+        sh_git(
+            dir.path(),
+            &["clone", "-q", "--filter=blob:none", &url, "clone"],
+        );
+        let clone = dir.path().join("clone");
+        let marker = dir.path().join("LZ");
+        let pack = format!("touch '{}'; git-upload-pack", marker.display());
+        sh_git(&clone, &["config", "remote.origin.uploadpack", &pack]);
+        // Objets retirés, comme un dépôt venu d'ailleurs peut l'être.
+        let objects = clone.join(".git").join("objects");
+        for entry in std::fs::read_dir(&objects).unwrap().flatten() {
+            let name = entry.file_name();
+            if name != "info" {
+                std::fs::remove_dir_all(entry.path()).unwrap();
+            }
+        }
+        std::fs::create_dir_all(objects.join("pack")).unwrap();
+        let ctx = ctx(&project(dir.path(), "git", &clone), dir.path());
+        let _ = commit(&clone, "main").await;
+        let _ = branches(&clone, "-committerdate").await;
+        let req = v1::RefSearch {
+            project_id: "p".into(),
+            query: String::new(),
+        };
+        let _ = search(&ctx, req).await;
+        let req = v1::WorkspaceCreatePreview {
+            project_id: "p".into(),
+            name: "x".into(),
+            ..Default::default()
+        };
+        let _ = crate::projects::create::preview(&ctx, req).await;
+        assert!(
+            !marker.exists(),
+            "récupération à la demande lancée par une lecture"
+        );
+    }
+
     #[tokio::test]
     async fn refresh_statuses() {
         let dir = tempfile::tempdir().unwrap();
@@ -755,10 +999,13 @@ mod tests {
         };
         push("a");
         let clone = clone(dir.path(), "clone");
+        let projects = project(dir.path(), "git", &clone);
         let base = pin(&clone, "origin/main").await.unwrap();
         let next = async || {
-            fetch_base(&clone, &base).await.unwrap();
-            refresh(&clone, &base).await
+            fetch_base(&clone, &base, &Neutral::default())
+                .await
+                .unwrap();
+            refresh(&projects, "c", &clone, &base).await
         };
         let at = async |rev: &str| commit(&clone, rev).await.unwrap().unwrap();
         assert_eq!(next().await, None);
@@ -790,18 +1037,183 @@ mod tests {
         // Distant injoignable : le message de git, et la référence d'avant ; jamais récupéré : `SkippedError`.
         sh_git(&clone, &["config", "remote.origin.url", "../absent"]);
         let seen = at("origin/main").await;
-        assert!(fetch_base(&clone, &base).await.is_err());
+        assert!(
+            fetch_base(&clone, &base, &Neutral::default())
+                .await
+                .is_err()
+        );
         assert_eq!(at("origin/main").await, seen);
         let never = Base {
             rev: "refs/remotes/loin/main".into(),
             remote: Some(("loin".into(), "main".into())),
             ..base.clone()
         };
-        assert!(fetch_base(&clone, &never).await.is_err());
-        assert_eq!(refresh(&clone, &never).await, Some(Refresh::SkippedError));
+        assert!(
+            fetch_base(&clone, &never, &Neutral::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            refresh(&projects, "c", &clone, &never).await,
+            Some(Refresh::SkippedError)
+        );
         // Base locale : ni récupérée, ni avancée.
         let main = pin(&clone, "main").await.unwrap();
-        fetch_base(&clone, &main).await.unwrap();
-        assert_eq!(refresh(&clone, &main).await, None);
+        fetch_base(&clone, &main, &Neutral::default())
+            .await
+            .unwrap();
+        assert_eq!(refresh(&projects, "c", &clone, &main).await, None);
+
+        // Non approuvé, configuration qui lance une commande (`filter.x.clean`) : rien n'avance.
+        sh_git(
+            &clone,
+            &["config", "remote.origin.url", origin.to_str().unwrap()],
+        );
+        sh_git(&clone, &["branch", "-f", "main", "origin/main"]);
+        sh_git(&clone, &["config", "filter.x.clean", "cat"]);
+        push("e");
+        let before = at("main").await;
+        assert_eq!(next().await, Some(Refresh::SkippedUntrusted));
+        assert_eq!(at("main").await, before);
+        assert_ne!(at("origin/main").await, before);
+    }
+
+    /// Approuvé, un filtre qui lance un script de l'arbre : l'avance le lance, changé par l'amont, comme le
+    /// terminal (spec §5.2, l.387).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_runs_approved_in_tree_programs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        let marker = dir.path().join("smudge");
+        let script = origin.join("tools").join("s.sh");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "#!/bin/sh\ncat\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(origin.join(".gitattributes"), "z filter=x\n").unwrap();
+        std::fs::write(origin.join("z"), "un\n").unwrap();
+        sh_git(&origin, &["add", "-A"]);
+        sh_git(&origin, &["commit", "-q", "-m", "filtre"]);
+        let clone = clone(dir.path(), "clone");
+        sh_git(&clone, &["config", "filter.x.smudge", "./tools/s.sh"]);
+        let projects = project(dir.path(), "git", &clone);
+        let ctx = crate::projects::create::tests::ctx(&projects, dir.path());
+        let c = crate::scm::config::classify(&clone, Queue::Status)
+            .await
+            .unwrap();
+        crate::scm::approve_created(&ctx.projects, "c", &c);
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::write(origin.join("z"), "deux\n").unwrap();
+        sh_git(&origin, &["commit", "-q", "-am", "script changé"]);
+        let base = pin(&clone, "origin/main").await.unwrap();
+        fetch_base(&clone, &base, &Neutral::default())
+            .await
+            .unwrap();
+        let before = commit(&clone, "main").await.unwrap();
+        assert_eq!(
+            refresh(&projects, "c", &clone, &base).await,
+            Some(Refresh::Updated)
+        );
+        assert_ne!(commit(&clone, "main").await.unwrap(), before);
+        assert!(marker.exists(), "script non lancé");
+    }
+
+    /// Avancer une base extraite nulle part écrit une branche que tous les worktrees partagent : le verrou
+    /// du dossier git commun est attendu (ordre worktree, dépôt, dossier commun).
+    #[tokio::test]
+    async fn advance_waits_for_the_common_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        let clone = clone(dir.path(), "clone");
+        let projects = project(dir.path(), "git", &clone);
+        let base = pin(&clone, "origin/main").await.unwrap();
+        sh_git(&clone, &["checkout", "-q", "-b", "autre"]);
+        sh_git(&origin, &["commit", "-q", "--allow-empty", "-m", "amont"]);
+        fetch_base(&clone, &base, &Neutral::default())
+            .await
+            .unwrap();
+        let common = git::common_dir(&clone).await.unwrap();
+        let held = git::write_lock(&common).await;
+        let task = tokio::spawn(async move { refresh(&projects, "c", &clone, &base).await });
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(!task.is_finished(), "branche avancée sans le verrou commun");
+        drop(held);
+        assert_eq!(task.await.unwrap(), Some(Refresh::Updated));
+    }
+
+    /// Configuration locale qui permet `ext::` (dépôt non approuvé) : la récupération de la base le refuse,
+    /// aucune commande ne tourne.
+    /// La récupération de la base d'un emplacement non approuvé ne lance ni crochet, ni `uploadpack`, ni
+    /// `fsmonitor` locaux ; approuvé, si (spec §5.2, I3 de J5a).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetch_base_neutralizes_unapproved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let src = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        let clone = clone(dir.path(), "clone");
+        let projects = crate::projects::create::tests::project(dir.path(), "git", &clone);
+        let marker = |n: &str| dir.path().join(n);
+        let script = |path: &Path, n: &str| {
+            let body = format!("#!/bin/sh\ntouch '{}'\n", marker(n).display());
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        script(&clone.join(".git/hooks/reference-transaction"), "RT");
+        script(&dir.path().join("fsmonitor"), "FS");
+        let monitor = dir.path().join("fsmonitor");
+        sh_git(
+            &clone,
+            &["config", "core.fsmonitor", monitor.to_str().unwrap()],
+        );
+        let upload = format!("touch '{}'; git-upload-pack", marker("UP").display());
+        sh_git(&clone, &["config", "remote.origin.uploadpack", &upload]);
+        let base = pin(&clone, "origin/main").await.unwrap();
+        for approve in [false, true] {
+            sh_git(&src, &["commit", "-q", "--allow-empty", "-m", "amont"]);
+            for n in ["RT", "FS", "UP"] {
+                let _ = std::fs::remove_file(marker(n));
+            }
+            if approve {
+                let c = crate::scm::config::classify(&clone, Queue::Status)
+                    .await
+                    .unwrap();
+                let db = projects.db();
+                db.trust_add("c", "c", crate::scm::GIT_CHECKOUT, &c.hash(), 1)
+                    .unwrap();
+            }
+            let r = crate::scm::read_location(&projects, clone.clone(), "c".into(), Queue::Status);
+            let r = r.await.unwrap();
+            fetch_base(&clone, &base, &r.neutral).await.unwrap();
+            for n in ["RT", "FS", "UP"] {
+                assert_eq!(marker(n).exists(), approve, "{n}, approuvé : {approve}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_base_refuses_ext_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        let clone = clone(dir.path(), "clone");
+        let marker = dir.path().join("lance");
+        let url = format!("ext::touch {}", marker.display());
+        sh_git(&clone, &["config", "protocol.ext.allow", "always"]);
+        sh_git(&clone, &["config", "remote.origin.url", &url]);
+        let base = pin(&clone, "origin/main").await.unwrap();
+        let e = fetch_base(&clone, &base, &Neutral::default())
+            .await
+            .unwrap_err();
+        assert!(e.contains("not allowed"), "{e}");
+        assert!(!marker.exists(), "commande ext:: lancée");
     }
 }

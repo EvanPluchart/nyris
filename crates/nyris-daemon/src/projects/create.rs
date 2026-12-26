@@ -25,6 +25,8 @@ use super::trust::Setup;
 use super::{GitFacts, Projects, err, lock, path_key};
 use super::{default_tabs, shared_files};
 use crate::db::{CheckoutRow, Db, WorkspaceRow, now_ms};
+use crate::scm;
+use crate::scm::admission::Queue;
 use crate::terminals::home_dir;
 
 pub(crate) async fn preview(
@@ -383,6 +385,8 @@ struct Made {
     known: HashSet<String>,
     /// Dossiers partagés, peut-être liés dans le worktree : déliés avant que git ne l'efface.
     shared: Vec<String>,
+    /// `Neutral::env` de l'emplacement non approuvé (vide : approuvé), pour la défaite aussi.
+    env: Vec<(String, String)>,
 }
 
 impl Made {
@@ -409,6 +413,23 @@ async fn create_worktree(
     let repo = Path::new(&checkout.path);
     let mut warnings: Vec<String> = Vec::new();
 
+    // Avant tout git du dépôt : configuration exécutable neutralisée tant que l'emplacement n'est pas
+    // approuvé ; illisible, ou une clé que Nyris ne sait pas neutraliser : refus, aucun git ne tourne.
+    let location = scm::read_location(
+        &ctx.projects,
+        repo.to_path_buf(),
+        checkout.id.clone(),
+        Queue::Interactive,
+    );
+    let location = op.or_cancelled(location).await??;
+    let env_of = |l: &scm::Reader| {
+        if l.approved {
+            Vec::new()
+        } else {
+            l.neutral.env()
+        }
+    };
+    let mut env = env_of(&location);
     let origin = op.or_cancelled(origin(repo, req, checkout)).await??;
     let (home, asked) = (home_dir(), asked(req));
     let first = plan(&ctx.projects, &ctx.settings, Path::new(&home), &asked);
@@ -423,21 +444,62 @@ async fn create_worktree(
 
     op.progress("Récupération de la base", None, "");
     if let Some(from) = &origin.from {
-        if let Err(message) = op.or_cancelled(bases::fetch_base(repo, from)).await? {
+        // Récupération sans geste : crochets coupés, approuvé ou non.
+        let mut neutral = location.neutral.clone();
+        neutral
+            .config
+            .extend(scm::config::hooks_off(&location.classified));
+        let fetched = op.or_cancelled(bases::fetch_base(repo, from, &neutral));
+        if let Err(message) = fetched.await? {
             tracing::warn!(base = %from.name, "base non récupérée : {message}");
             warnings.push("base_fetch_failed".into());
         }
         if existing.is_none() && workspace_settings(&ctx.settings).refresh_base_on_create {
             // Dans sa propre tâche : annulée, l'opération finit, et git n'est coupé nulle part.
             let (root, base) = (repo.to_path_buf(), from.clone());
-            let refresh = tokio::spawn(async move { bases::refresh(&root, &base).await });
+            let (projects, id) = (ctx.projects.clone(), checkout.id.clone());
+            let refresh =
+                tokio::spawn(async move { bases::refresh(&projects, &id, &root, &base).await });
+            // Tâche perdue : peut-être au milieu du `merge`, comme un `merge` encore en cours.
             let refreshed = op.or_cancelled(refresh).await?;
-            warnings.extend(match refreshed.unwrap_or(Some(Refresh::SkippedError)) {
+            let refreshed = refreshed.unwrap_or(Some(Refresh::MergeStillRunning));
+            warnings.extend(match refreshed {
                 None | Some(Refresh::Updated) => None,
                 Some(Refresh::SkippedDirtyWorktree) => Some("base_refresh_dirty".into()),
                 Some(Refresh::SkippedNotFastForward) => Some("base_refresh_diverged".into()),
-                Some(Refresh::SkippedError) => Some("base_refresh_failed".into()),
+                Some(Refresh::SkippedError | Refresh::MergeStillRunning) => {
+                    Some("base_refresh_failed".into())
+                }
+                // L'espace part de la dernière base locale.
+                Some(Refresh::SkippedUntrusted) => Some("base_refresh_untrusted".into()),
+                Some(Refresh::SkippedTerminal) => Some("base_refresh_terminal".into()),
             });
+            // L'avance a pu changer l'arbre (crochets suivis, cibles d'inclusion) : l'approbation prise
+            // avant ne vaut peut-être plus. Relue ; un refus arrête la création.
+            let again = scm::read_location(
+                &ctx.projects,
+                repo.to_path_buf(),
+                checkout.id.clone(),
+                Queue::Interactive,
+            );
+            let again = op.or_cancelled(again).await??;
+            env = if refreshed == Some(Refresh::MergeStillRunning) {
+                // Une inclusion, ou une clé que Nyris ne sait pas neutraliser, peut changer avec l'arbre :
+                // refus, avant tout dossier.
+                if let Some(e) = again.classified.unknown() {
+                    let message = format!(
+                        "base still updating and repository sets {}: try again once it finishes",
+                        e.key
+                    );
+                    return Err(err("git_config_unknown", message));
+                }
+                // L'arbre change peut-être encore : neutralisé, approuvé ou non.
+                let mut n = scm::config::neutralize(&again.classified);
+                n.config.extend(scm::config::hooks_off(&again.classified));
+                n.env()
+            } else {
+                env_of(&again)
+            };
         }
     }
 
@@ -451,12 +513,14 @@ async fn create_worktree(
         created: None,
         known: rows.into_iter().map(|w| w.id).collect(),
         shared: Vec::new(),
+        env: env.clone(),
     });
     op.set_label(&p.display);
     if let Some(from) = &origin.from {
-        create_branch(op, repo, from, existing.is_some(), made).await?;
+        create_branch(op, repo, from, existing.is_some(), made, &env).await?;
     }
-    let entry = add(op, repo, made, &mut warnings).await?;
+    let env = tree_env(ctx, op, repo, checkout, env).await?;
+    let entry = add(op, repo, made, &mut warnings, &env).await?;
     if existing.is_none()
         && let Some(base) = &origin.base
     {
@@ -620,8 +684,11 @@ async fn create_branch(
     from: &Base,
     track: bool,
     made: &mut Made,
+    env: &[(String, String)],
 ) -> Result<(), v1::Error> {
     let lock = op.or_cancelled(git::write_lock(repo)).await?;
+    // Références partagées : le verrou commun, comme l'annulation et la suppression d'une branche.
+    let _common = op.or_cancelled(git::common_lock(repo, env)).await??;
     let start = bases::commit(repo, &from.rev).await?;
     let start = start.ok_or_else(|| err("invalid_argument", format!("{} is gone", from.name)))?;
     let (track, rev) = match track {
@@ -630,7 +697,7 @@ async fn create_branch(
     };
     let operands = [OsStr::new(&made.branch), OsStr::new(rev)];
     let args = ["branch", "--quiet", track];
-    match git::git_locked(Some(lock), repo, &args, &operands, Mode::Write).await {
+    match git::git_locked(Some(lock), repo, &args, &operands, Mode::Write, env).await {
         Ok(_) => {
             made.created = Some(start);
             Ok(())
@@ -640,6 +707,32 @@ async fn create_branch(
     }
 }
 
+/// Environnement de `worktree add`, qui lance filtres et `post-checkout` : relevé refait juste avant.
+/// Approuvé, `env` tel quel (crochets et configuration tournent, comme au terminal) ; sinon, la
+/// neutralisation de ce relevé-là, crochets coupés (`hook.<n>.command` compris) : l'emplacement a pu cesser
+/// d'être approuvé depuis le premier relevé.
+async fn tree_env(
+    ctx: &OpCtx,
+    op: &OpHandle,
+    repo: &Path,
+    checkout: &CheckoutRow,
+    env: Vec<(String, String)>,
+) -> Result<Vec<(String, String)>, v1::Error> {
+    let at = scm::read_location(
+        &ctx.projects,
+        repo.to_path_buf(),
+        checkout.id.clone(),
+        Queue::Interactive,
+    );
+    let at = op.or_cancelled(at).await??;
+    if at.approved {
+        return Ok(env);
+    }
+    let mut n = at.neutral.clone();
+    n.config.extend(scm::config::hooks_off(&at.classified));
+    Ok(n.env())
+}
+
 /// `git worktree add` dans le dossier réservé ; rend notre worktree tel que git le liste, jamais celui qu'un
 /// autre aurait mis là.
 async fn add(
@@ -647,10 +740,11 @@ async fn add(
     repo: &Path,
     made: &Made,
     warnings: &mut Vec<String>,
+    env: &[(String, String)],
 ) -> Result<WorktreeEntry, v1::Error> {
     // Nom court : d'un nom complet, git détacherait la tête.
     let operands = [made.path.as_os_str(), OsStr::new(&made.branch)];
-    let added = git::git(repo, &["worktree", "add"], &operands, Mode::Long);
+    let added = git::git_with(repo, &["worktree", "add"], &operands, Mode::Long, env);
     let added = op.or_cancelled(added).await?;
     let listed = op.or_cancelled(made.listed(repo)).await??;
     match (added, listed.filter(|e| !e.locked && made.ours(e))) {
@@ -876,7 +970,7 @@ async fn undo(ctx: &OpCtx, checkout: &CheckoutRow, made: Made) {
         } else {
             // `--force` deux fois : interrompu, `add` laisse un worktree verrouillé.
             let args = ["worktree", "remove", "--force", "--force"];
-            git::git(repo, &args, &[made.path.as_os_str()], Mode::Long).await
+            git::git_with(repo, &args, &[made.path.as_os_str()], Mode::Long, &made.env).await
         };
         if let Err(e) = removed {
             // Le dossier ne mène pas à notre inscription : mis là par un autre, ou entamé sans `.git`.
@@ -898,8 +992,8 @@ async fn undo(ctx: &OpCtx, checkout: &CheckoutRow, made: Made) {
         // Ailleurs que là où nous l'avons créée : quelqu'un d'autre s'en sert. Extraite ailleurs : git refuse.
         if tip.is_ok_and(|tip| tip.as_ref() == Some(start)) {
             let operands = [OsStr::new(&made.branch)];
-            let deleted = git::git(repo, &["branch", "-D"], &operands, Mode::Write).await;
-            if let Err(e) = deleted {
+            let deleted = git::git_shared(repo, &["branch", "-D"], &operands, &made.env);
+            if let Err(e) = deleted.await {
                 tracing::warn!(made.branch, "branche non retirée : {}", e.message);
             }
         }
@@ -1862,6 +1956,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// Script `<dir>/bin/<name>` (hors de tout arbre) qui exécute `body`. Rend son chemin.
+    #[cfg(unix)]
+    fn script_outside(dir: &Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("bin").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    }
+
     /// Attend que la création ait réservé `path`.
     async fn reserved(path: &Path) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -1984,6 +2089,7 @@ pub(crate) mod tests {
                 created: bases::commit(&repo, "HEAD").await.unwrap(),
                 known: HashSet::new(),
                 shared: Vec::new(),
+                env: Vec::new(),
             };
             undo(&ctx, &checkout, made).await;
             assert!(path.join("moi").exists(), "{relative}");
@@ -2016,6 +2122,7 @@ pub(crate) mod tests {
             created: None,
             known: HashSet::new(),
             shared: shared.clone(),
+            env: Vec::new(),
         };
         let add = ["worktree", "add", "-q", "-b", "tester/x"];
         sh_git(&repo, &[&add[..], &[path.to_str().unwrap()]].concat());
@@ -2078,6 +2185,7 @@ pub(crate) mod tests {
             created: None,
             known: HashSet::new(),
             shared: Vec::new(),
+            env: Vec::new(),
         };
         undo(&ctx, &checkout, made).await;
         let gone = !path.exists();
@@ -2233,29 +2341,32 @@ pub(crate) mod tests {
         assert_eq!(shared_files::remembered(&ws.extra_json), ["node_modules"]);
     }
 
-    /// Crochet `post-merge` qui ne finit pas : l'annulation rend la main, git n'est pas coupé, et la
-    /// création suivante passe.
+    /// Filtre `smudge` qui ne finit pas (l'avance coupe les crochets, pas la configuration approuvée) :
+    /// l'annulation rend la main, git n'est pas coupé, et la création suivante passe.
     #[cfg(unix)]
     #[tokio::test]
     async fn cancel_during_refresh_lets_the_merge_finish() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let origin = repo(dir.path());
         git::set_env(isolated_env(dir.path()));
         sh_git(dir.path(), &["clone", "-q", "repo", "clone"]);
         let clone = dir.path().join("clone");
-        sh_git(&origin, &["commit", "-q", "--allow-empty", "-m", "deux"]);
-        let hook = clone.join(".git").join("hooks").join("post-merge");
-        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(origin.join(".gitattributes"), "lent filter=lent\n").unwrap();
+        std::fs::write(origin.join("lent"), "x").unwrap();
+        sh_git(&origin, &["add", "."]);
+        sh_git(&origin, &["commit", "-q", "-m", "deux"]);
         let pid = dir.path().join("pid");
-        let text = format!(
-            "#!/bin/sh\necho $$ > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nexec sleep 60\n",
+        // Lent la première fois seulement : l'espace suivant extrait le même fichier.
+        let slow = format!(
+            "if [ -e '{0}' ]; then exec cat; fi; echo $$ > '{0}.tmp'; mv '{0}.tmp' '{0}'; exec sleep 60",
             pid.display()
         );
-        std::fs::write(&hook, text).unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let slow = script_outside(dir.path(), "lent", &slow);
+        sh_git(&clone, &["config", "filter.lent.smudge", &slow]);
         let ctx = ctx(&project(dir.path(), "git", &clone), dir.path());
         workspaces(&ctx, dir.path(), r#"{"refresh_base_on_create":true}"#);
+        // Non approuvé, le filtre ne tournerait pas.
+        approve(&ctx, &clone).await;
         let mut events = ctx.projects.events();
         let op = begin(&ctx, request("x")).await.unwrap();
         reserved(&pid).await;
@@ -2271,6 +2382,385 @@ pub(crate) mod tests {
         assert_eq!(unsafe { libc::kill(hook, libc::SIGTERM) }, 0, "git coupé");
     }
 
+    /// Approuve l'emplacement de `repo` tel qu'il est.
+    #[cfg(unix)]
+    async fn approve(ctx: &OpCtx, repo: &Path) {
+        let c = crate::scm::config::classify(repo, Queue::Status)
+            .await
+            .unwrap();
+        let checkouts = ctx.projects.db().checkouts().unwrap();
+        let ck = checkouts
+            .iter()
+            .find(|c| path_key(Path::new(&c.path)) == path_key(repo));
+        crate::scm::approve_created(&ctx.projects, &ck.unwrap().id, &c);
+    }
+
+    /// Dépôt non approuvé : `branch`, `worktree add` et l'avance de la base ne lancent ni crochet ni filtre
+    /// local ; approuvé, si. Une clé que Nyris ne sait pas neutraliser : refus avant tout git, avec son code.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_in_unapproved_repo_runs_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        workspaces(&ctx, dir.path(), r#"{"refresh_base_on_create":true}"#);
+        let marker = |name: &str| dir.path().join(name);
+        let hooks = repo.join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        for hook in ["post-checkout", "reference-transaction"] {
+            let path = hooks.join(hook);
+            let script = format!("#!/bin/sh\ntouch '{}'\n", marker(hook).display());
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let smudge = dir.path().join("bin").join("smudge");
+        std::fs::create_dir_all(smudge.parent().unwrap()).unwrap();
+        let body = format!("#!/bin/sh\ntouch '{}'\ncat\n", marker("smudge").display());
+        std::fs::write(&smudge, body).unwrap();
+        std::fs::set_permissions(&smudge, std::fs::Permissions::from_mode(0o755)).unwrap();
+        sh_git(
+            &repo,
+            &["config", "filter.x.smudge", smudge.to_str().unwrap()],
+        );
+        std::fs::write(repo.join(".gitattributes"), "f filter=x\n").unwrap();
+        std::fs::write(repo.join("f"), "x\n").unwrap();
+        sh_git(&repo, &["add", "-A"]);
+        sh_git(&repo, &["commit", "-q", "--no-verify", "-m", "f"]);
+        let fired =
+            || ["post-checkout", "reference-transaction", "smudge"].map(|m| marker(m).exists());
+        let clear = || {
+            for m in ["post-checkout", "reference-transaction", "smudge"] {
+                let _ = std::fs::remove_file(marker(m));
+            }
+        };
+        clear();
+        made(&ctx, request("a")).await.unwrap();
+        assert_eq!(fired(), [false; 3], "non approuvé");
+        approve(&ctx, &repo).await;
+        made(&ctx, request("b")).await.unwrap();
+        assert_eq!(fired(), [true; 3], "approuvé");
+        clear();
+        sh_git(
+            &repo,
+            &[
+                "config",
+                "trailer.t.cmd",
+                &format!("touch '{}'", marker("t").display()),
+            ],
+        );
+        let e = made(&ctx, request("c")).await.unwrap_err();
+        assert_eq!(e.code, "git_config_unknown", "{}", e.message);
+        assert_eq!(fired(), [false; 3]);
+        assert!(!dir.path().join("wt/repo/c").exists());
+    }
+
+    /// Approuvé, un filtre qui lance un script de l'arbre et un `post-checkout` : `worktree add` les lance,
+    /// comme le terminal (spec §5.2, l.387).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn approved_worktree_add_runs_tree_programs_and_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let marker = |name: &str| dir.path().join(name);
+        let script = repo.join("tools").join("s.sh");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker("smudge").display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // `z` après `tools/` : écrit, donc filtré, une fois le script là.
+        std::fs::write(repo.join(".gitattributes"), "z filter=x\n").unwrap();
+        std::fs::write(repo.join("z"), "x\n").unwrap();
+        sh_git(&repo, &["add", "-A"]);
+        sh_git(&repo, &["commit", "-q", "--no-verify", "-m", "f"]);
+        sh_git(&repo, &["config", "filter.x.smudge", "./tools/s.sh"]);
+        script_outside(
+            dir.path(),
+            "pc",
+            &format!("touch '{}'", marker("pc").display()),
+        );
+        let hook = repo.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::copy(dir.path().join("bin/pc"), &hook).unwrap();
+        approve(&ctx, &repo).await;
+        made(&ctx, request("a")).await.unwrap();
+        assert!(marker("smudge").exists(), "filtre de l'arbre non lancé");
+        assert!(marker("pc").exists(), "post-checkout non lancé");
+        assert!(dir.path().join("wt/repo/a/z").exists());
+    }
+
+    /// #2 : approuvé au premier relevé, puis une clé `hook.w.command` ajoutée pendant la création (par le
+    /// `reference-transaction` de `git branch`) : relu avant `worktree add`, l'emplacement n'est plus
+    /// approuvé, et son `post-checkout` par configuration ne tourne pas.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_add_rereads_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let witness = dir.path().join("hook-w");
+        let w = script_outside(dir.path(), "w", &format!("touch '{}'", witness.display()));
+        let once = dir.path().join("posé");
+        let body = format!(
+            "[ -e '{once}' ] && exit 0\ntouch '{once}'\ngit config hook.w.command '{w}'\ngit config hook.w.event post-checkout",
+            once = once.display()
+        );
+        script_outside(dir.path(), "rt", &body);
+        let hook = repo.join(".git/hooks/reference-transaction");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::copy(dir.path().join("bin/rt"), &hook).unwrap();
+        approve(&ctx, &repo).await;
+        made(&ctx, request("a")).await.unwrap();
+        assert!(once.exists(), "reference-transaction non lancé");
+        assert!(!witness.exists(), "hook.w.command lancé sans approbation");
+    }
+
+    /// L'avance de la base change un crochet haché (`.git/hooks/post-checkout`, lien vers un script suivi) :
+    /// l'approbation, prise avant, ne vaut plus. Relu après l'avance, l'emplacement n'est plus approuvé, et
+    /// `worktree add` tourne neutralisé : le nouveau `post-checkout` ne tourne pas.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_revalidates_approval() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        let script = origin.join("scripts").join("pc");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        sh_git(&origin, &["add", "-A"]);
+        sh_git(&origin, &["commit", "-q", "--no-verify", "-m", "script"]);
+        sh_git(dir.path(), &["clone", "-q", "repo", "clone"]);
+        let clone = dir.path().join("clone");
+        let hooks = clone.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let link = hooks.join("post-checkout");
+        std::os::unix::fs::symlink(clone.join("scripts/pc"), &link).unwrap();
+        let ctx = ctx(&project(dir.path(), "git", &clone), dir.path());
+        workspaces(&ctx, dir.path(), r#"{"refresh_base_on_create":true}"#);
+        approve(&ctx, &clone).await;
+        let marker = dir.path().join("pc");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        sh_git(&origin, &["commit", "-q", "--no-verify", "-am", "crochet"]);
+        let (ws, _) = made(&ctx, request("a")).await.unwrap();
+        assert!(
+            std::fs::read_to_string(clone.join("scripts/pc"))
+                .unwrap()
+                .contains("touch"),
+            "base pas avancée"
+        );
+        assert!(Path::new(&ws.path).is_dir());
+        assert!(!marker.exists(), "crochet apporté par l'avance lancé");
+    }
+
+    /// L'avance de la base dépasse `MERGE_WAIT` (filtre lent) et git continue seul : l'arbre change peut-être
+    /// encore, la création finit neutralisée. Le `post-checkout` approuvé ne tourne pas.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn merge_still_running_neutralizes_creation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        sh_git(dir.path(), &["clone", "-q", "repo", "clone"]);
+        let clone = dir.path().join("clone");
+        let (started, release) = (dir.path().join("parti"), dir.path().join("libre"));
+        let slow = format!(
+            "if [ -e '{0}' ]; then exec cat; fi; touch '{0}'; while [ ! -e '{1}' ]; do sleep 0.1; done; exec cat",
+            started.display(),
+            release.display()
+        );
+        let slow = script_outside(dir.path(), "lent", &slow);
+        sh_git(&clone, &["config", "filter.lent.smudge", &slow]);
+        let marker = dir.path().join("pc");
+        let hook = clone.join(".git/hooks/post-checkout");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(origin.join(".gitattributes"), "lent filter=lent\n").unwrap();
+        std::fs::write(origin.join("lent"), "x\n").unwrap();
+        sh_git(&origin, &["add", "-A"]);
+        sh_git(&origin, &["commit", "-q", "--no-verify", "-m", "lent"]);
+        let ctx = ctx(&project(dir.path(), "git", &clone), dir.path());
+        workspaces(&ctx, dir.path(), r#"{"refresh_base_on_create":true}"#);
+        approve(&ctx, &clone).await;
+        let made = made(&ctx, request("a")).await;
+        std::fs::write(&release, "").unwrap();
+        let (_, result) = made.unwrap();
+        assert!(started.exists(), "avance jamais lancée");
+        assert_eq!(result.warnings, ["base_refresh_failed"]);
+        assert!(!marker.exists(), "création non neutralisée");
+    }
+
+    /// Même avance trop longue, dans un dépôt approuvé à inclusion (`include.path` vers un fichier suivi que
+    /// le `merge` peut encore réécrire) : l'inclusion ne se neutralise pas, la création est refusée
+    /// (`git_config_unknown`) avant tout dossier, et aucun crochet ne tourne.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn merge_still_running_refuses_unknown_keys() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        // Hors de l'arbre : une inclusion dans l'arbre refuserait l'avance elle-même (`SkippedTerminal`).
+        let included = dir.path().join("inclus.cfg");
+        std::fs::write(&included, "[x]\n\ty = 1\n").unwrap();
+        sh_git(dir.path(), &["clone", "-q", "repo", "clone"]);
+        let clone = dir.path().join("clone");
+        sh_git(
+            &clone,
+            &["config", "include.path", included.to_str().unwrap()],
+        );
+        let (started, release) = (dir.path().join("parti"), dir.path().join("libre"));
+        let slow = format!(
+            "if [ -e '{0}' ]; then exec cat; fi; touch '{0}'; while [ ! -e '{1}' ]; do sleep 0.1; done; exec cat",
+            started.display(),
+            release.display()
+        );
+        let slow = script_outside(dir.path(), "lent", &slow);
+        sh_git(&clone, &["config", "filter.lent.smudge", &slow]);
+        let marker = dir.path().join("pc");
+        let hook = clone.join(".git/hooks/post-checkout");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(origin.join(".gitattributes"), "lent filter=lent\n").unwrap();
+        std::fs::write(origin.join("lent"), "x\n").unwrap();
+        sh_git(&origin, &["add", "-A"]);
+        sh_git(&origin, &["commit", "-q", "--no-verify", "-m", "lent"]);
+        let ctx = ctx(&project(dir.path(), "git", &clone), dir.path());
+        workspaces(&ctx, dir.path(), r#"{"refresh_base_on_create":true}"#);
+        approve(&ctx, &clone).await;
+        let made = made(&ctx, request("a")).await;
+        std::fs::write(&release, "").unwrap();
+        assert!(started.exists(), "avance jamais lancée");
+        assert_eq!(made.unwrap_err().code, "git_config_unknown");
+        assert!(!marker.exists(), "crochet lancé");
+        assert!(!dir.path().join("wt/clone/a").exists(), "dossier créé");
+    }
+
+    /// `includeIf "gitdir:**/worktrees/**"` : inactif au relevé (fait dans le checkout principal), actif dans
+    /// le nouvel espace. Non approuvé : refusé avant tout git, et le relevé le montre.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn conditional_include_refuses_unapproved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let marker = dir.path().join("smudge");
+        let included = dir.path().join("inclus");
+        let text = format!(
+            "[filter \"x\"]\n\tsmudge = touch '{}'; cat\n",
+            marker.display()
+        );
+        std::fs::write(&included, text).unwrap();
+        let key = "includeIf.gitdir:**/worktrees/**.path";
+        sh_git(&repo, &["config", key, included.to_str().unwrap()]);
+        std::fs::write(repo.join(".gitattributes"), "f filter=x\n").unwrap();
+        std::fs::write(repo.join("f"), "x\n").unwrap();
+        sh_git(&repo, &["add", "-A"]);
+        sh_git(&repo, &["commit", "-q", "--no-verify", "-m", "f"]);
+        let keys = crate::scm::config::classify(&repo, Queue::Status)
+            .await
+            .unwrap()
+            .keys;
+        assert!(
+            keys.iter().any(|e| e.key.starts_with("includeif.")),
+            "relevé muet : {keys:?}"
+        );
+        let e = made(&ctx, request("a")).await.unwrap_err();
+        assert_eq!(e.code, "git_config_unknown", "{}", e.message);
+        assert!(!marker.exists(), "filtre de l'inclusion lancé");
+    }
+
+    /// Clone partiel : `worktree add` récupère à la demande les objets manquants. Non approuvé, ni un distant
+    /// `ext::` ni un `uploadpack` local ne tournent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lazy_fetch_never_runs_unapproved() {
+        for variant in ["ext", "uploadpack"] {
+            let dir = tempfile::tempdir().unwrap();
+            let origin = repo(dir.path());
+            git::set_env(isolated_env(dir.path()));
+            sh_git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+            let url = format!("file://{}", origin.display());
+            let args = ["clone", "-q", "--filter=blob:none", &url, "clone"];
+            sh_git(dir.path(), &args);
+            let clone = dir.path().join("clone");
+            std::fs::write(origin.join("lourd"), "contenu").unwrap();
+            sh_git(&origin, &["add", "lourd"]);
+            sh_git(&origin, &["commit", "-q", "-m", "lourd"]);
+            sh_git(&clone, &["fetch", "-q", "origin"]);
+            let marker = dir.path().join("paresseux");
+            let touch = format!("touch '{}'", marker.display());
+            match variant {
+                "ext" => {
+                    sh_git(&clone, &["config", "protocol.ext.allow", "always"]);
+                    let ext = format!("ext::touch {}", marker.display());
+                    sh_git(&clone, &["config", "remote.origin.url", &ext]);
+                }
+                _ => {
+                    let pack = format!("{touch}; git-upload-pack");
+                    sh_git(&clone, &["config", "remote.origin.uploadpack", &pack]);
+                }
+            }
+            let ctx = ctx(&project(dir.path(), "git", &clone), dir.path());
+            workspaces(&ctx, dir.path(), "{}");
+            let _ = made(&ctx, request("a")).await;
+            assert!(
+                !marker.exists(),
+                "{variant} : récupération paresseuse lancée"
+            );
+            // Jumeau approuvé : la création récupère bien à la demande, par l'`uploadpack` local (r2).
+            if variant == "uploadpack" {
+                approve(&ctx, &clone).await;
+                made(&ctx, request("b")).await.unwrap();
+                assert!(marker.exists(), "approuvé : rien récupéré à la demande");
+            }
+        }
+    }
+
+    /// Création annulée : la défaite (`worktree remove`, `branch -D`) reste neutralisée.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_create_undoes_neutralized() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let marker = dir.path().join("rt");
+        let hook = repo
+            .join(".git")
+            .join("hooks")
+            .join("reference-transaction");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let script = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+        std::fs::write(&hook, script).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = dir.path().join("bin");
+        let path = crate::projects::test_git::stuck_worktree_add(&bin);
+        let mut env = isolated_env(dir.path());
+        env.push(("PATH".into(), path));
+        git::set_env(env);
+        let mut events = ctx.projects.events();
+        let op = begin(&ctx, request("x")).await.unwrap();
+        let pid = bin.join("pid");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !pid.exists() {
+            assert!(std::time::Instant::now() < deadline, "git jamais lancé");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        operations::cancel(&ctx.projects, &op).unwrap();
+        assert_eq!(ended(&mut events).await.1.unwrap_err().code, "cancelled");
+        assert!(
+            !marker.exists(),
+            "reference-transaction lancé par la défaite"
+        );
+    }
+
     /// `post-checkout` en échec : git sort en erreur, le worktree est complet ; gardé, avec un avertissement.
     #[cfg(unix)]
     #[tokio::test]
@@ -2283,6 +2773,8 @@ pub(crate) mod tests {
         let hook = hooks.join("post-checkout");
         std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Non approuvé, le crochet ne tournerait pas.
+        approve(&ctx, &repo).await;
         let (ws, result) = made(&ctx, request("x")).await.unwrap();
         assert_eq!(result.warnings, ["checkout_hook_failed"]);
         assert!(Path::new(&ws.path).join(".git").exists());

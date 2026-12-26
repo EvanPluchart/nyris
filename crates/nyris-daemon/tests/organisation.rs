@@ -4,85 +4,13 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 use nyris_daemon::db::{self, Db, GroupRow, WorkspaceRow};
-use nyris_protocol::v1::{self, ClientKind, request::Method, response};
+use nyris_protocol::v1::{self, request::Method, response};
 use nyris_runtime::Paths;
-use nyris_runtime::client::{ClientError, Connection, connect};
+use nyris_runtime::client::{ClientError, Connection};
 
-/// Dossier temporaire, pty-host lancé par le test et démon (copié de `tests/projects.rs`, C11) ;
-/// démon arrêté, puis pty-host tué par son PID, à la destruction.
-struct Home {
-    daemon: Option<common::Proc>,
-    paths: Paths,
-    _host: common::Proc,
-    _dir: tempfile::TempDir,
-}
-
-impl Home {
-    async fn new() -> Home {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::from_home(dir.path().to_path_buf()).unwrap();
-        let host = common::launch_host(&paths).await;
-        Home {
-            daemon: None,
-            paths,
-            _host: host,
-            _dir: dir,
-        }
-    }
-
-    /// Démon lancé par le test : git isolé (`<dossier du test>/gitconfig`, sans identité héritée),
-    /// `HOME` et `USERPROFILE` au dossier du test, sans `XDG_CONFIG_HOME` (C11).
-    async fn desktop_git(&mut self) -> Connection {
-        // Réveillé à chaque changement du dossier du démon (jeton, socket), pas à intervalle fixe.
-        let (tx, mut changed) = tokio::sync::mpsc::unbounded_channel();
-        let mut watcher = notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
-            let _ = tx.send(());
-        })
-        .unwrap();
-        notify::Watcher::watch(
-            &mut watcher,
-            &self.paths.runtime_dir,
-            notify::RecursiveMode::NonRecursive,
-        )
-        .unwrap();
-        let mut cmd = Command::new(common::daemon_bin());
-        for var in common::test_git::IDENTITY_VARS {
-            cmd.env_remove(var);
-        }
-        let child = cmd
-            .envs(common::test_git::isolated_env(self._dir.path()))
-            .env("NYRIS_HOME", &self.paths.data_dir)
-            .env("HOME", self._dir.path())
-            .env("USERPROFILE", self._dir.path())
-            .env_remove("XDG_CONFIG_HOME")
-            .current_dir(&self.paths.data_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        self.daemon = Some(common::Proc(child));
-        let deadline = Instant::now() + common::GUARD;
-        loop {
-            if let Ok(conn) = connect(&self.paths, ClientKind::Desktop).await {
-                return conn;
-            }
-            assert!(Instant::now() < deadline, "démon pas prêt");
-            // Garde : l'écoute peut suivre le dernier changement vu.
-            let _ = tokio::time::timeout(Duration::from_millis(500), changed.recv()).await;
-        }
-    }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        common::stop_daemons(&self.paths);
-    }
-}
+use common::Home;
 
 /// Écrit dans la base de `paths` avant le lancement du démon.
 fn seed(paths: &Paths, f: impl FnOnce(&Db)) {

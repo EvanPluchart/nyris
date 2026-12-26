@@ -1,6 +1,7 @@
 syntax = "proto3";
 package nyris.v1;
 
+import "nyris/v1/git.proto";
 import "nyris/v1/worktree.proto";
 
 // Projets, groupes et espaces de travail du démon (capacité `project.v1`). Chaînes vides : absent.
@@ -59,6 +60,8 @@ message Checkout {
   bool missing = 10;
   // Scripts du fichier de ce dépôt toujours approuvés (« Toujours pour ce projet »).
   bool always_trusted = 11;
+  // Configuration exécutable de l'emplacement et son approbation (`git.v1`).
+  GitTrust git_trust = 12;
 }
 enum WorkspaceVisibility {
   WORKSPACE_VISIBILITY_UNSPECIFIED = 0;
@@ -102,6 +105,8 @@ message Workspace {
   // Setup de cet espace : `""`, `running`, `succeeded` ou `failed` ; son terminal.
   string setup_state = 32;
   string setup_terminal_id = 33;
+  // Résumé git de l'espace (`git.v1`) ; absent hors dépôt ou avant la première lecture.
+  GitSummary git = 34;
 }
 message StringList { repeated string items = 1; }
 
@@ -143,6 +148,8 @@ message WorkspaceUpdate {
   optional double manual_order = 8;
   optional string parent_id = 9;
   StringList links = 10;
+  // Base de l'espace, rognée ; `""` : retour à la base du projet.
+  optional string base_ref = 11;
 }
 message WorkspaceForget { string workspace_id = 1; }
 // `workspace_id` vide : hors projet (`main`).

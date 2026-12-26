@@ -16,7 +16,7 @@ use crate::db::{WorkspaceRow, now_ms};
 /// Anti-rebond des événements de fichiers : relecture 300 ms après le dernier.
 pub(crate) const DEBOUNCE: Duration = Duration::from_millis(300);
 
-pub(super) fn db_err(e: rusqlite::Error) -> v1::Error {
+pub(crate) fn db_err(e: rusqlite::Error) -> v1::Error {
     err("db", e.to_string())
 }
 
@@ -233,8 +233,9 @@ impl Debounce {
 }
 
 /// Veille git : `refresh_all`, puis relecture d'un emplacement `DEBOUNCE` après un changement de
-/// `<common-dir>/worktrees/` ou d'un `HEAD`. L'ensemble surveillé est recalculé à chaque
-/// `ProjectsChanged`.
+/// `<common-dir>/worktrees/` ou d'un `HEAD` ; `GitChanged{refs}` (et relecture du statut de ses espaces)
+/// `DEBOUNCE` après un changement de références ; relecture du statut d'un espace dont l'index, `HEAD` ou
+/// l'opération en cours change (`Change`). L'ensemble surveillé est recalculé à chaque `ProjectsChanged`.
 pub(crate) fn spawn_watch(projects: Arc<Projects>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut events = projects.events();
@@ -251,18 +252,31 @@ pub(crate) fn spawn_watch(projects: Arc<Projects>) -> JoinHandle<()> {
         };
         let mut watch = Watch::default();
         let mut debounce = Debounce::default();
+        let mut refs = Debounce::default();
         // Armée avant la première relecture : rien ne se perd entre les deux.
         watch.commons(&projects).await;
         watch.arm(&mut watcher);
         refresh_all(&projects).await;
         loop {
-            let deadline = debounce.next_deadline();
+            let deadline = debounce
+                .next_deadline()
+                .into_iter()
+                .chain(refs.next_deadline())
+                .min();
             // Un chemin nouvellement armé est relu : ce qui s'y est passé avant compte.
             let armed = tokio::select! {
                 Some(event) = fs_events.recv() => match event {
                     Ok(event) => {
-                        for id in watch.concerned(&event) {
-                            debounce.push(id, Instant::now());
+                        for (id, change) in watch.concerned(&event) {
+                            match change {
+                                Change::Worktrees => debounce.push(id, Instant::now()),
+                                Change::Refs => refs.push(id, Instant::now()),
+                                Change::Status(name) => {
+                                    if let Some(ws) = watch.space_of(&projects, &id, &name).await {
+                                        projects.scm.poke(&ws);
+                                    }
+                                }
+                            }
                         }
                         // `worktrees/` vient peut-être d'apparaître.
                         watch.arm(&mut watcher)
@@ -282,6 +296,9 @@ pub(crate) fn spawn_watch(projects: Arc<Projects>) -> JoinHandle<()> {
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
                 () = sleep_until(deadline), if deadline.is_some() => {
+                    for id in refs.due(Instant::now()) {
+                        crate::scm::refs_changed(&projects, &id);
+                    }
                     for id in debounce.due(Instant::now()) {
                         if let Err(e) = refresh_checkout(&projects, &id).await {
                             tracing::warn!("relecture de l'emplacement {id} : {} {}", e.code, e.message);
@@ -300,6 +317,50 @@ pub(crate) fn spawn_watch(projects: Arc<Projects>) -> JoinHandle<()> {
 async fn sleep_until(deadline: Option<Instant>) {
     if let Some(d) = deadline {
         tokio::time::sleep_until(d.into()).await;
+    }
+}
+
+/// Ce qu'un événement de `.git` change, pour son emplacement.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Change {
+    /// `worktrees/` ou l'une de ses entrées, un `HEAD` : liste des worktrees relue (J3).
+    Worktrees,
+    /// `refs/**`, `packed-refs`, `FETCH_HEAD` : `GitChanged{refs}` et statut de ses espaces relu.
+    Refs,
+    /// Index, `HEAD`, `*_HEAD` ou `rebase-merge/`, `rebase-apply/` d'un espace : son statut relu. Nom du
+    /// worktree lié (`worktrees/<nom>/`), vide pour le checkout principal.
+    Status(String),
+}
+
+/// Fichiers d'un dossier git dont le changement change le statut de son espace.
+const STATUS_FILES: [&str; 6] = [
+    "index",
+    "HEAD",
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "REBASE_HEAD",
+];
+/// Dossiers d'une opération en cours, surveillés récursivement tant qu'ils existent.
+const OPERATION_DIRS: [&str; 2] = ["rebase-merge", "rebase-apply"];
+
+/// Ce que change `rel`, chemin relatif à un dossier git (`name` : son worktree lié, vide pour le principal).
+fn classify_git_path(rel: &Path, name: &str, out: &mut Vec<Change>) {
+    let mut parts = rel.components().map(|c| c.as_os_str());
+    let Some(first) = parts.next() else {
+        return;
+    };
+    let single = parts.next().is_none();
+    let status = || Change::Status(name.to_owned());
+    if OPERATION_DIRS.iter().any(|d| first == *d) {
+        out.push(status());
+    } else if single && (first == "packed-refs" || first == "FETCH_HEAD") {
+        out.push(Change::Refs);
+    } else if single && STATUS_FILES.iter().any(|f| first == *f) {
+        if first == "HEAD" {
+            out.push(Change::Worktrees);
+        }
+        out.push(status());
     }
 }
 
@@ -348,14 +409,17 @@ impl Watch {
         }
     }
 
-    /// Surveille `<common>` (non récursif) et `<common>/worktrees` (récursif, dès qu'il existe) ;
-    /// rend les emplacements dont un chemin vient d'être armé.
+    /// Surveille `<common>` (non récursif), et récursivement `<common>/refs`, `<common>/worktrees`,
+    /// `<common>/rebase-merge` et `<common>/rebase-apply` tant qu'ils existent (armés quand `<common>` voit
+    /// leur création) ; rend les emplacements dont un chemin vient d'être armé.
     fn arm(&mut self, watcher: &mut impl notify::Watcher) -> Vec<String> {
         let mut wanted = HashMap::new();
         for (_, common) in self.commons.values() {
-            let worktrees = common.join("worktrees");
-            if worktrees.is_dir() {
-                wanted.insert(worktrees, true);
+            for dir in ["worktrees", "refs"].iter().chain(&OPERATION_DIRS) {
+                let dir = common.join(dir);
+                if dir.is_dir() {
+                    wanted.insert(dir, true);
+                }
             }
             wanted.insert(common.clone(), false);
         }
@@ -392,31 +456,75 @@ impl Watch {
         armed
     }
 
-    /// Emplacements à relire après `event` : un fichier `HEAD`, `worktrees/` lui-même ou l'une de
-    /// ses entrées directes ; tous après un débordement (`need_rescan`).
-    fn concerned(&self, event: &notify::Event) -> Vec<String> {
+    /// Ce que `event` change, par emplacement (`Change`) : `worktrees/` lui-même ou l'une de ses entrées
+    /// directes, un `HEAD` → `Worktrees` ; `refs/**`, `packed-refs`, `FETCH_HEAD` → `Refs` ; l'index, un
+    /// `*_HEAD` ou une opération en cours du dossier git d'un espace → `Status`. Tout, après un débordement
+    /// (`need_rescan`).
+    fn concerned(&self, event: &notify::Event) -> Vec<(String, Change)> {
         if event.need_rescan() {
-            return self.commons.keys().cloned().collect();
+            let all = self.commons.keys();
+            return all
+                .flat_map(|id| [(id.clone(), Change::Worktrees), (id.clone(), Change::Refs)])
+                .collect();
         }
         if matches!(event.kind, notify::EventKind::Access(_)) {
             return Vec::new();
         }
         let worktrees = Path::new("worktrees");
-        let mut ids = Vec::new();
+        let mut out = Vec::new();
         for path in &event.paths {
             for (id, (_, common)) in &self.commons {
                 let Ok(rel) = path.strip_prefix(common) else {
                     continue;
                 };
-                if rel.file_name().is_some_and(|n| n == "HEAD")
-                    || rel == worktrees
-                    || rel.parent() == Some(worktrees)
-                {
-                    ids.push(id.clone());
+                let mut changes = Vec::new();
+                if rel == worktrees || rel.parent() == Some(worktrees) {
+                    changes.push(Change::Worktrees);
+                } else if rel.starts_with("refs") {
+                    changes.push(Change::Refs);
+                } else if let Ok(inner) = rel.strip_prefix(worktrees) {
+                    let mut parts = inner.components();
+                    if let Some(name) = parts.next() {
+                        let name = name.as_os_str().to_string_lossy();
+                        classify_git_path(parts.as_path(), &name, &mut changes);
+                    }
+                } else {
+                    classify_git_path(rel, "", &mut changes);
+                }
+                for change in changes {
+                    let pair = (id.clone(), change);
+                    if !out.contains(&pair) {
+                        out.push(pair);
+                    }
                 }
             }
         }
-        ids
+        out
+    }
+
+    /// Espace vivant du worktree `name` (vide : checkout principal) de l'emplacement `checkout_id` : son
+    /// arbre est le dossier qui porte le `.git` que nomme `<common>/worktrees/<nom>/gitdir`.
+    /// `gitdir` lu borné, sans bloquer (FIFO), hors de la boucle de veille.
+    async fn space_of(&self, projects: &Projects, checkout_id: &str, name: &str) -> Option<String> {
+        let (path, common) = self.commons.get(checkout_id)?;
+        let tree = if name.is_empty() {
+            PathBuf::from(path)
+        } else {
+            let file = common.join("worktrees").join(name).join("gitdir");
+            let read = move || crate::scm::status::read_small(&file, 4096);
+            let gitdir = tokio::task::spawn_blocking(read).await.ok()??;
+            let gitdir = String::from_utf8_lossy(&gitdir);
+            PathBuf::from(gitdir.lines().next()?.trim())
+                .parent()?
+                .to_path_buf()
+        };
+        let key = path_key(&tree);
+        let workspaces = projects.db().workspaces().ok()?;
+        workspaces
+            .into_iter()
+            .filter(|w| w.gone_at.is_none() && w.checkout_id.as_deref() == Some(checkout_id))
+            .find(|w| path_key(Path::new(&w.path)) == key)
+            .map(|w| w.id)
     }
 }
 
@@ -770,6 +878,70 @@ mod tests {
         assert!(!refresh_checkout(&projects, "c").await.unwrap());
         assert!(no_event(&mut events));
         assert_eq!(projects.revision(), 1);
+    }
+
+    /// `worktrees/<n>/gitdir` en FIFO (planté par un dépôt ou un agent) : la veille ne s'y bloque pas.
+    #[cfg(unix)]
+    #[test]
+    fn fifo_gitdir_never_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let common = dir.path().join(".git");
+        let fifo = common.join("worktrees").join("a").join("gitdir");
+        std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let projects = seeded(dir.path(), dir.path());
+        let watch = Watch {
+            commons: HashMap::from([("c".to_owned(), ("/r".to_owned(), common))]),
+            watched: HashMap::new(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = tx.send(rt.block_on(watch.space_of(&projects, "c", "a")));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(got.expect("veille bloquée sur une FIFO"), None);
+    }
+
+    #[test]
+    fn concerned_classifies_paths() {
+        let common = PathBuf::from("/r/.git");
+        let watch = Watch {
+            commons: HashMap::from([("c".to_owned(), ("/r".to_owned(), common.clone()))]),
+            watched: HashMap::new(),
+        };
+        let of = |rel: &str| {
+            let event =
+                notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))
+                    .add_path(common.join(rel));
+            watch.concerned(&event)
+        };
+        let one = |change: Change| vec![("c".to_owned(), change)];
+        let status = |name: &str| Change::Status(name.into());
+        assert_eq!(of("refs/heads/x"), one(Change::Refs));
+        assert_eq!(of("packed-refs"), one(Change::Refs));
+        assert_eq!(of("FETCH_HEAD"), one(Change::Refs));
+        assert_eq!(of("worktrees/a/FETCH_HEAD"), one(Change::Refs));
+        assert_eq!(of("index"), one(status("")));
+        assert_eq!(of("worktrees/a/index"), one(status("a")));
+        assert_eq!(of("rebase-merge/msgnum"), one(status("")));
+        assert_eq!(of("worktrees/a/rebase-apply"), one(status("a")));
+        assert_eq!(of("worktrees/a"), one(Change::Worktrees));
+        assert_eq!(of("worktrees"), one(Change::Worktrees));
+        assert_eq!(
+            of("HEAD"),
+            vec![
+                ("c".to_owned(), Change::Worktrees),
+                ("c".to_owned(), status(""))
+            ]
+        );
+        assert!(of("index.lock").is_empty());
+        assert!(of("objects/ab/cdef").is_empty());
+        assert!(of("config").is_empty());
     }
 
     #[test]
