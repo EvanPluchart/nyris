@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task, Window, div,
+    IntoElement, ParentElement, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled, Subscription, Task, Window, div,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
@@ -93,27 +94,50 @@ fn text_of(bytes: &[u8]) -> String {
     text.strip_prefix(BOM).unwrap_or(&text).to_owned()
 }
 
-/// Lignes (0-based) qui portent un marqueur de conflit.
-fn marker_rows(text: &str) -> Vec<usize> {
-    let markers = ["<<<<<<<", "|||||||", "=======", ">>>>>>>"];
+/// Partie que marque une ligne de marqueur : `<<<<<<<` l'actuel, `>>>>>>>` l'entrant, `|||||||` et
+/// `=======` la base (ou la séparation).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Marker {
+    Current,
+    Incoming,
+    Base,
+}
+
+/// Lignes (0-based) qui portent un marqueur de conflit, et leur partie.
+fn marker_rows(text: &str) -> Vec<(usize, Marker)> {
+    let markers = [
+        ("<<<<<<<", Marker::Current),
+        ("|||||||", Marker::Base),
+        ("=======", Marker::Base),
+        (">>>>>>>", Marker::Incoming),
+    ];
     text.lines()
         .enumerate()
-        .filter(|(_, l)| markers.iter().any(|m| l.starts_with(m)))
-        .map(|(at, _)| at)
+        .filter_map(|(at, l)| {
+            let (_, kind) = markers.iter().find(|(m, _)| l.starts_with(m))?;
+            Some((at, *kind))
+        })
         .collect()
 }
 
-/// Fond des lignes de marqueur du résultat (jamais l'ambre : réservé au focus).
-struct Markers(Rc<RefCell<Vec<usize>>>);
+/// Fond des lignes de marqueur du résultat : jetons `conflict.*` (jamais l'ambre : réservé au focus).
+struct Markers(Rc<RefCell<Vec<(usize, Marker)>>>);
 
 impl LineDecorationProvider for Markers {
     fn line_decorations(&self, rows: Range<usize>, cx: &App) -> Vec<LineDecoration> {
-        let color = cx.theme().danger.opacity(0.18);
+        let t = nyris_ui::tokens(cx);
         self.0
             .borrow()
             .iter()
-            .filter(|r| rows.contains(r))
-            .map(|&r| LineDecoration::new(r).with_background(color))
+            .filter(|(r, _)| rows.contains(r))
+            .map(|&(r, kind)| {
+                let tint = match kind {
+                    Marker::Current => t.conflict_current,
+                    Marker::Incoming => t.conflict_incoming,
+                    Marker::Base => t.conflict_base,
+                };
+                LineDecoration::new(r).with_background(tint.opacity(nyris_ui::MARKER_ALPHA))
+            })
             .collect()
     }
 }
@@ -141,7 +165,7 @@ pub(crate) struct ConflictTab {
     /// Bloc courant (F7), et le nombre de blocs du résultat.
     pub(crate) ix: usize,
     pub(crate) count: usize,
-    markers: Rc<RefCell<Vec<usize>>>,
+    markers: Rc<RefCell<Vec<(usize, Marker)>>>,
     pub(crate) saving: bool,
     pub(crate) reading: bool,
     /// Le démon a refusé de lire le conflit (`too_large`) : la note offre l'éditeur du système.
@@ -183,7 +207,7 @@ impl ConflictTab {
         let (workspace, path) = (field("workspace"), field("path"));
         let mut editor = || cx.new(|cx| EditorState::new(window, cx));
         let (current, incoming, result) = (editor(), editor(), editor());
-        let markers: Rc<RefCell<Vec<usize>>> = Rc::default();
+        let markers: Rc<RefCell<Vec<(usize, Marker)>>> = Rc::default();
         let provider = Rc::new(Markers(markers.clone()));
         let decorations = result.update(cx, |s, cx| {
             s.create_line_decorations_collection(provider, cx)
@@ -277,6 +301,21 @@ impl ConflictTab {
             role("Actuel", &c.current_label),
             role("Entrant", &c.incoming_label),
             format!("Résultat ({}){blocks}", display(&self.path)),
+        ]
+    }
+
+    /// Noms des trois volets pour le lecteur d'écran : « Actuel : HEAD · main », « Entrant :
+    /// feature/x », « Résultat : src/app.rs ».
+    fn regions(&self) -> [String; 3] {
+        let c = self.conflict.clone().unwrap_or_default();
+        let named = |word: &str, label: &str| match label {
+            "" => word.to_owned(),
+            l => format!("{word} : {}", display(l)),
+        };
+        [
+            named("Actuel", &c.current_label),
+            named("Entrant", &c.incoming_label),
+            named("Résultat", &self.path),
         ]
     }
 
@@ -748,11 +787,12 @@ impl ConflictTab {
             .border_color(cx.theme().border)
     }
 
-    /// Un volet : son en-tête (`conflict-head-<quoi>`) puis l'éditeur.
+    /// Un volet, région nommée `region` (« Actuel : HEAD · main ») : son en-tête
+    /// (`conflict-head-<quoi>`) puis l'éditeur.
     fn pane(
         &self,
         what: &str,
-        title: String,
+        (title, region): (String, String),
         state: &Entity<EditorState>,
         readonly: bool,
         cx: &App,
@@ -760,6 +800,8 @@ impl ConflictTab {
         let (pane, head) = (self.selector(what), self.selector(&format!("head-{what}")));
         v_flex()
             .id(SharedString::from(pane.clone()))
+            .role(Role::Region)
+            .aria_label(region)
             .debug_selector(move || pane)
             .flex_1()
             .min_w_0()
@@ -785,18 +827,23 @@ impl ConflictTab {
     fn block_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut bar = self.bar(cx);
         if self.count > 0 {
-            for (what, label, take) in [
-                ("take-current", "Actuel", Take::Current),
-                ("take-incoming", "Entrant", Take::Incoming),
-                ("take-both", "Les deux", Take::Both),
+            // Libellé complet pour le lecteur d'écran : le geste et la position du bloc.
+            let full = |what: &str| format!("Garder {what} pour le conflit {}", self.ix + 1);
+            for (what, label, take, said) in [
+                ("take-current", "Actuel", Take::Current, "l'actuel"),
+                ("take-incoming", "Entrant", Take::Incoming, "l'entrant"),
+                ("take-both", "Les deux", Take::Both, "les deux"),
             ] {
                 bar = bar.child(
                     button(self.selector(what), label)
                         .ghost()
+                        .accessibility_label(full(said))
                         .on_click(cx.listener(move |t, _, w, cx| t.take_part(take, w, cx))),
                 );
             }
-            let base = button(self.selector("take-base"), "Base").ghost();
+            let base = button(self.selector("take-base"), "Base")
+                .ghost()
+                .accessibility_label(full("la base"));
             bar = bar.child(match self.has_base(cx) {
                 true => base.on_click(cx.listener(|t, _, w, cx| t.take_part(Take::Base, w, cx))),
                 false => base
@@ -833,6 +880,7 @@ impl ConflictTab {
     /// Le résultat seul, ou les trois volets.
     fn panes(&self, three: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
         let [current, incoming, result] = self.titles();
+        let [r_current, r_incoming, r_result] = self.regions();
         let hidden = hidden_text(self.hidden)
             .map(|text| self.bar(cx).child(text).child(self.open_system(cx).ghost()));
         let top = three.then(|| {
@@ -841,8 +889,8 @@ impl ConflictTab {
                 .flex_shrink_0()
                 .border_b_1()
                 .border_color(cx.theme().border)
-                .child(self.pane("current", current, &self.current, true, cx))
-                .child(self.pane("incoming", incoming, &self.incoming, true, cx))
+                .child(self.pane("current", (current, r_current), &self.current, true, cx))
+                .child(self.pane("incoming", (incoming, r_incoming), &self.incoming, true, cx))
         });
         let bar = self.block_bar(cx);
         v_flex()
@@ -851,7 +899,13 @@ impl ConflictTab {
             .children(top)
             .child(bar)
             .children(hidden)
-            .child(self.pane("result", result, &self.result, self.hidden > 0, cx))
+            .child(self.pane(
+                "result",
+                (result, r_result),
+                &self.result,
+                self.hidden > 0,
+                cx,
+            ))
             .into_any_element()
     }
 

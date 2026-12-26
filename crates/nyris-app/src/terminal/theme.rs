@@ -706,43 +706,7 @@ pub fn min_contrast_auto(bg: Rgb) -> f32 {
     }
 }
 
-/// Éclaircit ou assombrit `fg` (mélange vers le blanc ou le noir) juste assez pour atteindre le rapport
-/// `min` sur `bg`. Sens tenté d'abord : celui qui éloigne `fg` de `bg` ; s'il ne suffit pas, l'autre ;
-/// si aucun ne suffit, l'extrême le plus contrasté. `min <= 1` (ou déjà atteint) : `fg` inchangé.
-pub fn ensure_contrast(fg: Rgb, bg: Rgb, min: f32) -> Rgb {
-    if min <= 1.0 || contrast::ratio(fg, bg) >= min {
-        return fg;
-    }
-    const WHITE: Rgb = [0xff; 3];
-    const BLACK: Rgb = [0; 3];
-    let lighter_first = contrast::luminance(fg) >= contrast::luminance(bg);
-    let order = if lighter_first {
-        [WHITE, BLACK]
-    } else {
-        [BLACK, WHITE]
-    };
-    for target in order {
-        if contrast::ratio(target, bg) < min {
-            continue;
-        }
-        // Plus petite part de `target` qui atteint le rapport (recherche dichotomique sur 0–255).
-        let (mut lo, mut hi) = (0u8, 255u8);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if contrast::ratio(contrast::blend((target, mid), fg), bg) >= min {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        return contrast::blend((target, lo), fg);
-    }
-    if contrast::ratio(WHITE, bg) >= contrast::ratio(BLACK, bg) {
-        WHITE
-    } else {
-        BLACK
-    }
-}
+pub use contrast::ensure_contrast;
 
 /// Curseur affiché : la forme et le clignotement posés par le programme (DECSCUSR, `set` : bit
 /// `cursor_style_set` du démon) l'emportent, sinon ceux des réglages. Formes du démon : 0 bloc,

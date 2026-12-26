@@ -268,6 +268,17 @@ fn quoted(prefix: &str, path: &str) -> String {
     out
 }
 
+/// Nom d'un fichier du diff pour le lecteur d'écran : « src/app.rs, 12 ajouts, 3 suppressions »
+/// (singulier à 0 et 1).
+pub(crate) fn file_label(path: &str, adds: usize, dels: usize) -> String {
+    let n = |k: usize, one: &str, many: &str| format!("{k} {}", if k > 1 { many } else { one });
+    format!(
+        "{path}, {}, {}",
+        n(adds, "ajout", "ajouts"),
+        n(dels, "suppression", "suppressions")
+    )
+}
+
 /// « Copier la commande git diff » : `git diff`, les arguments de la source (ceux du démon,
 /// `scm::diff::source_args`), `-w` si le patch montré a été lu sans les espaces, `--`, l'ancien
 /// chemin d'un renommage puis le chemin. Non suivi : `git diff --no-index -- /dev/null <chemin>`.

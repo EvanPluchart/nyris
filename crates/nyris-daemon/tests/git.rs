@@ -5428,3 +5428,146 @@ async fn resolve_into_tracked_include_refused() {
     assert_eq!(disk(&repo, "partage.cfg"), before);
     assert!(!out(&repo, &["ls-files", "-u", "partage.cfg"]).is_empty());
 }
+
+// J5b, tâche 12 : bout en bout (démon réel, vrai git).
+
+/// Le geste du diff de bout en bout : liste, patch du fichier, « Indexer le bloc » du second bloc, puis
+/// commit ; seul ce bloc est validé, l'autre reste dans l'arbre et dans le diff.
+#[tokio::test]
+async fn diff_then_stage_hunk_then_commit() {
+    use v1::DiffSourceKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    two_hunks(&repo);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let list = conn
+        .git_diff_list(source(&a.ws, K::DiffSourceUnstaged, "", ""))
+        .await
+        .unwrap();
+    assert_eq!(listed(&list), [("a.txt", "M", false)]);
+    let p = patch_of(&conn, &a.ws, K::DiffSourceUnstaged, "a.txt").await;
+    assert_eq!(p.hunks.len(), 2);
+    conn.git_stage(hunk_stage(&a.ws, "a.txt", hunk_of(&p, 1), false))
+        .await
+        .unwrap();
+    let staged = patch_of(&conn, &a.ws, K::DiffSourceStaged, "a.txt").await;
+    assert!(text_of(&staged).contains("+dix-huit"), "{staged:?}");
+    commit(&conn, &mut events, commit_req(&a.ws, "un bloc", false))
+        .await
+        .unwrap();
+    let head = out(&repo, &["show", "HEAD:a.txt"]);
+    assert!(
+        head.contains("dix-huit") && !head.contains("deux"),
+        "{head}"
+    );
+    assert_eq!(out(&repo, &["log", "-1", "--format=%s"]), "un bloc");
+    let left = patch_of(&conn, &a.ws, K::DiffSourceUnstaged, "a.txt").await;
+    assert_eq!(left.hunks.len(), 1);
+    assert!(text_of(&left).contains("+deux"), "{left:?}");
+    assert_eq!(out(&repo, &["diff", "--cached"]), "");
+}
+
+/// Fusion en conflit : le diff renvoie à la vue de conflit, `GitConflictGet` lit les trois étages,
+/// `GitConflictResolve` écrit le résultat et l'indexe, puis « Continuer » (J5a) finit la fusion.
+#[tokio::test]
+async fn conflicted_merge_resolved_in_view() {
+    use v1::DiffSourceKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let sides: [&[u8]; 3] = [b"base\n", b"actuel\n", b"entrant\n"];
+    conflict_on(&repo, "f", sides, "feature/x", false);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let merge = v1::GitRefOp {
+        target: "feature/x".into(),
+        ..ref_req(&a.ws, v1::GitRefKind::Merge)
+    };
+    ref_op(&conn, &mut events, merge).await.unwrap();
+    let src = source(&a.ws, K::DiffSourceUnstaged, "", "");
+    match conn.git_diff_file(diff_req(src, "f")).await {
+        Err(ClientError::Daemon(e)) => assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            ("conflicts", "open the conflict view")
+        ),
+        other => panic!("conflicts attendu : {other:?}"),
+    }
+    let c = conn.git_conflict_get(&a.ws, "f").await.unwrap();
+    assert_eq!(
+        (&c.current[..], &c.incoming[..]),
+        (&b"actuel\n"[..], &b"entrant\n"[..])
+    );
+    let req = v1::GitConflictResolve {
+        content: Some(b"actuel et entrant\n".to_vec()),
+        mark_resolved: true,
+        ..resolve_req(&a.ws, "f", &c)
+    };
+    conn.git_conflict_resolve(req).await.unwrap();
+    assert_eq!(read(&repo, "f"), "actuel et entrant\n");
+    assert_eq!(out(&repo, &["ls-files", "-u"]), "");
+    ref_op(&conn, &mut events, ref_req(&a.ws, v1::GitRefKind::Continue))
+        .await
+        .unwrap();
+    let s = conn.git_status_get(&a.ws).await.unwrap();
+    assert!(s.operation.is_none(), "{s:?}");
+    assert_eq!(
+        out(&repo, &["rev-parse", "HEAD^2"]),
+        out(&repo, &["rev-parse", "feature/x"])
+    );
+    assert_eq!(out(&repo, &["show", "HEAD:f"]), "actuel et entrant");
+}
+
+/// Note posée sur une ligne d'un diff réel, démon arrêté puis relancé : la note (et son état) revient, et
+/// sa ligne est toujours celle d'un bloc du diff relu.
+#[tokio::test]
+async fn notes_survive_daemon_restart() {
+    use v1::DiffSourceKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    two_hunks(&repo);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let p = patch_of(&conn, &a.ws, K::DiffSourceUnstaged, "a.txt").await;
+    let line = p.hunks[1].new_start;
+    let set = v1::ReviewNoteSet {
+        workspace_id: a.ws.clone(),
+        note: Some(v1::ReviewNote {
+            path: "a.txt".into(),
+            side: "new".into(),
+            line_start: line,
+            line_end: line,
+            body: "pourquoi dix-huit ?".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let id = conn.review_note_set(set).await.unwrap().notes[0].id.clone();
+    let sent = v1::ReviewNoteSet {
+        workspace_id: a.ws.clone(),
+        ids: vec![id.clone()],
+        state: "sent".into(),
+        ..Default::default()
+    };
+    conn.review_note_set(sent).await.unwrap();
+    conn.shutdown().await.unwrap();
+    let conn = home.desktop_git().await;
+    let notes = conn.review_note_list(&a.ws).await.unwrap().notes;
+    assert_eq!(notes.len(), 1);
+    let n = &notes[0];
+    assert_eq!(
+        (
+            n.id.as_str(),
+            n.path.as_str(),
+            n.body.as_str(),
+            n.state.as_str()
+        ),
+        (id.as_str(), "a.txt", "pourquoi dix-huit ?", "sent")
+    );
+    let p = patch_of(&conn, &a.ws, K::DiffSourceUnstaged, "a.txt").await;
+    assert!(p.hunks.iter().any(|h| h.new_start == n.line_start), "{p:?}");
+}

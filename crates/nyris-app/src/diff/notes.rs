@@ -12,7 +12,8 @@ use std::rc::Rc;
 
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, Focusable as _, IntoElement,
-    ParentElement, SharedString, Styled, Subscription, Task, WeakEntity, Window, div, prelude::*,
+    ParentElement, Role, SharedString, Styled, Subscription, Task, WeakEntity, Window, div,
+    prelude::*,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{
@@ -208,6 +209,18 @@ fn side_name(side: DiffSide) -> &'static str {
 }
 
 /// « Fichier », « Ligne 40 » ou « Lignes 40–52 ».
+/// Nom d'une note pour le lecteur d'écran : « Note ligne 48 : <début du corps> », corps déjà
+/// échappé (`shown_body`), sa première ligne, 80 caractères au plus.
+fn note_name(label: &str, body: &str) -> String {
+    const START: usize = 80;
+    let first = body.lines().next().unwrap_or_default();
+    let mut start: String = first.chars().take(START).collect();
+    if first.chars().count() > START {
+        start.push('…');
+    }
+    format!("Note {} : {start}", label.to_lowercase())
+}
+
 fn lines_label(start: u32, end: u32) -> String {
     match (start, end) {
         (_, 0) => "Fichier".into(),
@@ -675,6 +688,7 @@ fn card_element(
             sent,
         } => {
             let muted = theme.muted_foreground;
+            let name = note_name(label, body);
             let (edit, resolve, delete) = (this.clone(), this.clone(), this);
             let (e, r, d) = (id.clone(), id.clone(), id.clone());
             let head = h_flex()
@@ -684,6 +698,9 @@ fn card_element(
                 .child(label.clone())
                 .when(*sent, |h| h.child("envoyée"));
             shell
+                .id(SharedString::from(format!("diff-note-{id}-{leaf}")))
+                .role(Role::Comment)
+                .aria_label(name)
                 .debug_selector({
                     let s = format!("diff-note-{id}-{leaf}");
                     move || s
@@ -920,6 +937,26 @@ mod tests {
             t.read_with(cx, |t, cx| t.shelf_text(cx)).as_deref(),
             Some("3 notes ouvertes")
         );
+    }
+
+    /// Chaque note est une annotation nommée « Note ligne 48 : <début du corps> » (corps échappé,
+    /// première ligne, coupé à 80 caractères).
+    #[gpui::test]
+    fn notes_are_named_annotations(cx: &mut TestAppContext) {
+        let mut n2 = note("n2", "src/app.rs", "old", (47, 49), "open");
+        n2.body = format!("{}\nsuite\u{202e}", "x".repeat(100));
+        let (d, _t) = opened(
+            cx,
+            vec![note("n1", "src/app.rs", "new", (48, 48), "open"), n2],
+        );
+        let nodes = crate::diff::tests::a11y_nodes(cx, &d);
+        let named = crate::diff::tests::aria(&nodes, Some("Comment"), "label");
+        assert!(
+            named.iter().any(|n| n == "Note ligne 48 : corps n1"),
+            "{named:?}"
+        );
+        let long = format!("Note lignes 47–49 : {}…", "x".repeat(80));
+        assert!(named.contains(&long), "{named:?}");
     }
 
     /// Corps d'une note sur sa carte : les insécables d'un texte français restent tels quels

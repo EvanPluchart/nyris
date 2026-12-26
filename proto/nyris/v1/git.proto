@@ -375,8 +375,10 @@ message MergePreview {
 
 // J5b : diff, blobs, notes de revue, conflits.
 
-// Source d'un diff. `COMMIT` : `a` = sha, `parent` = numéro de parent (0 = premier) ; `RANGE` : `a..b`,
-// ou `a...b` si `symmetric` ; `REVIEW` : J5d.
+// Source d'un diff. `UNSTAGED` : index → worktree ; `STAGED` : HEAD → index ; `HEAD` : HEAD → worktree ;
+// `BRANCH` : merge-base de la base de l'espace et de HEAD → worktree (ces quatre ignorent `a`, `b`,
+// `symmetric` et `parent`). `COMMIT` : `a` = sha, `parent` = numéro de parent (0 = premier) ; `RANGE` :
+// `a..b`, ou `a...b` si `symmetric` ; `REVIEW` : J5d (`unsupported`).
 enum DiffSourceKind {
   DIFF_SOURCE_UNSPECIFIED = 0;
   DIFF_SOURCE_UNSTAGED = 1;
@@ -415,6 +417,9 @@ message GitBlobGet {
   uint64 max_bytes = 4;
 }
 message ReviewNoteList { string workspace_id = 1; }
+// Une requête, un geste : `note` + `delete` supprime la note `note.id` ; sinon `ids` non vide passe ces
+// notes à `state` (`open` | `sent` | `resolved`) en lot, `note` ignoré ; sinon `note` est créée (`id` vide)
+// ou réécrite. Rend toujours la liste de l'espace.
 message ReviewNoteSet {
   string workspace_id = 1;
   ReviewNote note = 2;
@@ -426,6 +431,12 @@ message GitConflictGet {
   string workspace_id = 1;
   string path = 2;
 }
+// `read_hash` : empreinte rendue par la dernière lecture (sinon `conflict_stale`) ; la réponse porte la
+// nouvelle. Dans l'ordre : `take` garde un côté (chemin de J5a) ; `delete` supprime (« Le supprimer ») ;
+// `content` écrit le résultat (⌘S, sans git) puis l'indexe si `mark_resolved` (marqueur restant refusé
+// sauf `allow_markers`) ; `content` absent avec `mark_resolved` : indexe le fichier tel qu'il est
+// (« Garder le fichier »). `take` et `delete` sont journalisés (annulables, comme en J5a) ; l'écriture de
+// `content` et l'indexation seule ne le sont pas.
 message GitConflictResolve {
   string workspace_id = 1;
   string path = 2;

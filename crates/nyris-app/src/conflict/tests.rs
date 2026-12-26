@@ -632,3 +632,37 @@ fn not_in_conflict_says_so(cx: &mut TestAppContext) {
     click(cx, &d, "conflict-close-v-1");
     until(cx, "fermée", |cx| gone(cx, &d));
 }
+
+/// Les trois volets sont des régions nommées « Actuel : HEAD · main » ; les boutons de bloc disent
+/// leur geste et la position du bloc (« Garder l'entrant pour le conflit 2 »).
+#[gpui::test]
+fn panes_named(cx: &mut TestAppContext) {
+    use crate::diff::tests::{a11y_nodes, aria};
+    let (d, t) = opened(cx, uu());
+    let nodes = a11y_nodes(cx, &d);
+    let regions = aria(&nodes, Some("Region"), "label");
+    for want in [
+        "Actuel : HEAD · main",
+        "Entrant : feature/x",
+        "Résultat : src/app.rs",
+    ] {
+        assert!(regions.iter().any(|r| r == want), "{want} : {regions:?}");
+    }
+    let buttons = aria(&nodes, Some("Button"), "label");
+    for want in [
+        "Garder l'actuel pour le conflit 1",
+        "Garder l'entrant pour le conflit 1",
+        "Garder les deux pour le conflit 1",
+        "Garder la base pour le conflit 1",
+    ] {
+        assert!(buttons.iter().any(|b| b == want), "{want} : {buttons:?}");
+    }
+    act(cx, &d, &t, crate::diff::DiffNextHunk);
+    let buttons = aria(&a11y_nodes(cx, &d), Some("Button"), "label");
+    assert!(
+        buttons
+            .iter()
+            .any(|b| b == "Garder l'entrant pour le conflit 2"),
+        "{buttons:?}"
+    );
+}

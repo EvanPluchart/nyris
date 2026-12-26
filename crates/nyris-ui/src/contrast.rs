@@ -52,6 +52,44 @@ pub fn luminance([r, g, b]: [u8; 3]) -> f32 {
     0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
 }
 
+/// Éclaircit ou assombrit `fg` (mélange vers le blanc ou le noir) juste assez pour atteindre le rapport
+/// `min` sur `bg`. Sens tenté d'abord : celui qui éloigne `fg` de `bg` ; s'il ne suffit pas, l'autre ;
+/// si aucun ne suffit, l'extrême le plus contrasté. `min <= 1` (ou déjà atteint) : `fg` inchangé.
+pub fn ensure_contrast(fg: [u8; 3], bg: [u8; 3], min: f32) -> [u8; 3] {
+    if min <= 1.0 || ratio(fg, bg) >= min {
+        return fg;
+    }
+    const WHITE: [u8; 3] = [0xff; 3];
+    const BLACK: [u8; 3] = [0; 3];
+    let lighter_first = luminance(fg) >= luminance(bg);
+    let order = if lighter_first {
+        [WHITE, BLACK]
+    } else {
+        [BLACK, WHITE]
+    };
+    for target in order {
+        if ratio(target, bg) < min {
+            continue;
+        }
+        // Plus petite part de `target` qui atteint le rapport (recherche dichotomique sur 0–255).
+        let (mut lo, mut hi) = (0u8, 255u8);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if ratio(blend((target, mid), fg), bg) >= min {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        return blend((target, lo), fg);
+    }
+    if ratio(WHITE, bg) >= ratio(BLACK, bg) {
+        WHITE
+    } else {
+        BLACK
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

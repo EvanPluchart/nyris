@@ -13,6 +13,12 @@ toléré pour des crates non modifiées (`option-ext`, `dwrote`, `cbindgen`, par
 exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
 `nyris.yaml`/`orca.yaml` du démon (J3c), est sous MIT ou Apache-2.0 au choix.
 `objc2` 0.6.5, liaison au runtime Objective-C de l'app sous macOS (J4d), est sous MIT.
+Coloration du diff (J5b) : les features `tree-sitter*` de `gpui-kit` tirent `tree-sitter` 0.27.2,
+`tree-sitter-language` 0.1.9 et les grammaires `tree-sitter-bash` 0.23.3, `tree-sitter-css` 0.23.2,
+`tree-sitter-go` 0.23.4, `tree-sitter-html` 0.23.2, `tree-sitter-javascript` 0.23.1, `tree-sitter-json`
+0.24.8, `tree-sitter-md` 0.5.4, `tree-sitter-python` 0.23.6, `tree-sitter-rust` 0.24.2,
+`tree-sitter-toml-ng` 0.7.0, `tree-sitter-typescript` 0.23.2 et `tree-sitter-yaml` 0.7.2, toutes sous MIT,
+plus `streaming-iterator` 0.1.9 (MIT ou Apache-2.0).
 
 ## `alacritty_terminal` et `vte` (vendus et modifiés)
 
@@ -509,6 +515,21 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
   - `src/shared/git/objects/git-object-quarantine.ts` : `git merge-tree --write-tree` de l'aperçu de fusion
     écrit ses objets dans un dossier jetable (`GIT_OBJECT_DIRECTORY`), le vrai magasin lu en alternatif
     (`GIT_ALTERNATE_OBJECT_DIRECTORIES`), dans `crates/nyris-daemon/src/scm/graph/preview.rs`.
+- Diff et revue (J5b), même commit ; valeurs et règles seulement, code écrit pour Nyris :
+  - `src/shared/source-control/diff/large-diff-render-limit.ts` (120 000 lignes d'un côté, 6 M caractères au
+    rendu) et `src/main/git/source-control/git-show-max-bytes.ts` (10 Mio par côté lu), dans
+    `crates/nyris-daemon/src/scm/diff.rs` et `crates/nyris-daemon/src/scm/blob.rs` ;
+  - `src/renderer/src/components/editor/combined-diff/load-sections/combined-diff-on-demand-load.ts` :
+    chargement à la demande du diff combiné (premiers fichiers, surbalayage, requêtes en vol, délai, gros
+    fichier sur un clic), dans `crates/nyris-app/src/diff/load.rs` ;
+  - `src/renderer/src/components/editor/diff/large-files/ImageDiffViewer.tsx` : images « Avant » / « Après »
+    côte à côte ou empilées, avec leur libellé, dans `crates/nyris-app/src/diff/image.rs` ;
+  - `src/shared/file-review/diff-comments-format.ts:8-40` : format des notes de revue collées à un agent
+    (`File:`, `Scope: file`, `Lines:` / `Line:`, `User comment:` et son échappement), dans
+    `crates/nyris-runtime/src/review.rs`, et la convention « lignes 0 : fichier entier » reprise par la
+    colonne `line_end` de `crates/nyris-daemon/migrations/0009_git.sql` ;
+  - `src/shared/shell/launch/shell-path-quoting.ts` (déjà cité plus haut) : citation du chemin de « Copier la
+    commande git diff », dans `crates/nyris-app/src/diff/model.rs`.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

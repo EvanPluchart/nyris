@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use gpui::{
     Action, App, AppContext as _, ClipboardItem, Context, Entity, Focusable as _, IntoElement,
-    ParentElement, Render, SharedString, Styled, Subscription, Task, Window, div, prelude::*,
+    ParentElement, Render, Role, SharedString, Styled, Subscription, Task, Window, div, prelude::*,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -1077,11 +1077,14 @@ impl DiffTab {
             .as_ref()
             .map(|f| f.highlights.clone())
             .unwrap_or_default();
-        let suffixes: Rc<HashMap<SharedString, (usize, Option<Suffix>)>> = Rc::new(
+        let suffixes: Rc<HashMap<SharedString, Header>> = Rc::new(
             self.files
                 .iter()
                 .enumerate()
-                .map(|(ix, f)| (f.path().clone(), (ix, self.suffix(ix))))
+                .map(|(ix, f)| {
+                    let label = self.file_label(ix, f).into();
+                    (f.path().clone(), (ix, self.suffix(ix), label))
+                })
                 .collect(),
         );
         let (load, suffix_leaf) = (cx.entity().downgrade(), self.leaf.clone());
@@ -1135,16 +1138,19 @@ impl DiffTab {
                     })
                     .ok();
             });
-        if !combined {
-            return diff;
-        }
+        // Chaque fichier : une région nommée « chemin, N ajouts, M suppressions » (lecteur d'écran),
+        // posée dans l'en-tête, seul point d'accroche du kit par fichier.
         diff.render_header_suffix(move |file, _, cx| {
-            let Some((ix, suffix)) = suffixes.get(file.path()).cloned() else {
+            let Some((ix, suffix, label)) = suffixes.get(file.path()).cloned() else {
                 return div().into_any_element();
             };
             painted.set(Some(painted.get().map_or(ix, |m| m.min(ix))));
+            let region = div()
+                .id(SharedString::from(format!("diff-region-{ix}")))
+                .role(Role::Region)
+                .aria_label(label);
             let Some(suffix) = suffix else {
-                return div().into_any_element();
+                return region.into_any_element();
             };
             let muted = cx.theme().muted_foreground;
             let button = |what: &str, label: String| {
@@ -1164,16 +1170,18 @@ impl DiffTab {
                     })
                     .into_any_element()
             };
-            match suffix {
-                Suffix::Manual(text) => button("load", text),
-                Suffix::Failed(text) => button("retry", text),
-                Suffix::Conflict(text) => button("conflict", text),
-                Suffix::Text(text) => div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(text)
-                    .into_any_element(),
-            }
+            region
+                .child(match suffix {
+                    Suffix::Manual(text) => button("load", text),
+                    Suffix::Failed(text) => button("retry", text),
+                    Suffix::Conflict(text) => button("conflict", text),
+                    Suffix::Text(text) => div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(text)
+                        .into_any_element(),
+                })
+                .into_any_element()
         })
     }
 
@@ -1228,6 +1236,9 @@ impl DiffTab {
             }))
     }
 }
+
+/// En-tête d'un fichier : son rang, son bouton éventuel et le nom de sa région.
+type Header = (usize, Option<Suffix>, SharedString);
 
 /// Texte de l'en-tête d'un fichier du diff combiné, après ses statistiques.
 #[derive(Clone, Debug, PartialEq)]
@@ -1396,6 +1407,16 @@ impl DiffTab {
                 .map(Suffix::Text),
             Load::Pending => None,
         }
+    }
+
+    /// Nom de la région du fichier `ix` : son chemin montré, ses ajouts et suppressions (ceux de la
+    /// liste dans le diff combiné, comptés même avant le chargement ; sinon ceux du patch lu).
+    fn file_label(&self, ix: usize, f: &DiffFile) -> String {
+        let (adds, dels) = match self.combined.as_ref().and_then(|c| c.summary.files.get(ix)) {
+            Some(e) => (e.additions as usize, e.deletions as usize),
+            None => (f.additions(), f.deletions()),
+        };
+        model::file_label(f.path(), adds, dels)
     }
 
     /// « Ouvrir la vue de conflit » sur le fichier `ix` du diff combiné.
@@ -3754,6 +3775,253 @@ pub(crate) mod tests {
                     .any(|v| v.clone().downcast::<crate::conflict::ConflictTab>().is_ok())
             })
         });
+    }
+
+    /// Arbre d'accessibilité de la fenêtre de `d`, lecteur d'écran branché.
+    pub(crate) fn a11y_nodes(cx: &mut TestAppContext, d: &D) -> serde_json::Map<String, Value> {
+        let mut vcx = painted(cx, d);
+        vcx.simulate_accessibility_activation();
+        vcx.run_until_parked();
+        painted(cx, d);
+        let mut vcx = painted(cx, d);
+        crate::test_support::a11y_tree(&mut vcx).0
+    }
+
+    /// `aria.<key>` de chaque nœud de rôle `role` (tous les rôles : `None`).
+    pub(crate) fn aria(
+        nodes: &serde_json::Map<String, Value>,
+        role: Option<&str>,
+        key: &str,
+    ) -> Vec<String> {
+        nodes
+            .values()
+            .map(|n| &n["aria"])
+            .filter(|a| role.is_none_or(|r| a["role"] == r))
+            .filter_map(|a| a[key].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// Chaque fichier du diff combiné est une région « chemin, N ajouts, M suppressions » (singulier
+    /// à 0 et 1) ; les lignes ajoutées et supprimées se lisent « ajoutée » / « supprimée ».
+    #[gpui::test]
+    fn file_regions_named(cx: &mut TestAppContext) {
+        let d = combined_fake(
+            cx,
+            2,
+            |s| {
+                s.files[1].additions = 12;
+                s.files[1].deletions = 3;
+            },
+            |_, _| None,
+        );
+        let t = tab(cx, &d);
+        settled(cx, &t, 2);
+        let nodes = a11y_nodes(cx, &d);
+        let regions = aria(&nodes, Some("Region"), "label");
+        for want in [
+            "f000.rs, 1 ajout, 1 suppression",
+            "f001.rs, 12 ajouts, 3 suppressions",
+        ] {
+            assert!(regions.iter().any(|r| r == want), "{want} : {regions:?}");
+        }
+        let lines = aria(&nodes, Some("Label"), "description");
+        assert!(lines.iter().any(|l| l.ends_with(", ajoutée")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.ends_with(", supprimée")),
+            "{lines:?}"
+        );
+    }
+
+    /// Un seul fichier : sa région aussi, comptée sur le patch lu.
+    #[gpui::test]
+    fn single_file_region_named(cx: &mut TestAppContext) {
+        let d = diff_fake(cx, LEAF, vec![response::Result::DiffPatch(text_patch())]);
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        let regions = aria(&a11y_nodes(cx, &d), Some("Region"), "label");
+        assert!(
+            regions
+                .iter()
+                .any(|r| r == "src/app.rs, 2 ajouts, 1 suppression"),
+            "{regions:?}"
+        );
+    }
+
+    /// F7 : la région vivante dit « <fichier> : bloc 1 sur 2, lignes 1 à 2 » au lecteur d'écran.
+    #[gpui::test]
+    fn f7_announces(cx: &mut TestAppContext) {
+        let d = diff_fake(cx, LEAF, vec![response::Result::DiffPatch(text_patch())]);
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        t.update(cx, |t, cx| t.step_hunk(true, cx));
+        let nodes = a11y_nodes(cx, &d);
+        let said: Vec<String> = ["label", "value"]
+            .iter()
+            .flat_map(|k| aria(&nodes, None, k))
+            .collect();
+        assert!(
+            said.iter()
+                .any(|s| s == "src/app.rs : bloc 1 sur 2, lignes 1 à 2"),
+            "{said:?}"
+        );
+    }
+
+    /// Temps d'une image de la fenêtre de `d`, redessinée en entier.
+    fn draw_time(cx: &mut TestAppContext, d: &D) -> Duration {
+        let mut vcx = frame(cx, d.win.1);
+        vcx.update(|window, cx| {
+            window.refresh();
+            let start = std::time::Instant::now();
+            window.draw(cx).clear(cx);
+            start.elapsed()
+        })
+    }
+
+    /// Nouveau fichier `path` de `n` lignes de code, un bloc.
+    fn big_patch(path: &str, n: usize) -> v1::DiffPatch {
+        use std::fmt::Write as _;
+        let mut text = format!(
+            "diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..2222222\n\
+             --- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{n} @@\n"
+        );
+        for i in 0..n {
+            let _ = writeln!(
+                text,
+                "+    let v{i} = f(v{}, \"{i}\"); // ligne {i}",
+                i.max(1) - 1
+            );
+        }
+        v1::DiffPatch {
+            path: path.into(),
+            body: Some(v1::diff_patch::Body::Text(text)),
+            hunks: vec![v1::HunkInfo {
+                new_start: 1,
+                new_lines: n as u32,
+                line: 5,
+                ..Default::default()
+            }],
+            new_blob: "2".repeat(40),
+            old_rev: ":0".into(),
+            ..Default::default()
+        }
+    }
+
+    /// Première image d'un diff de 120 000 lignes ouvert sur un onglet vide : analyse et
+    /// `DiffState` (`loaded`), puis le premier rendu ; la lecture (IPC) n'est pas comptée. `.txt` :
+    /// sans coloration ; `.rs` : avec. L'onglet est vidé (refus) avant chaque mesure.
+    fn diff_120k(cx: &mut TestAppContext) {
+        let d = diff_fake(cx, LEAF, vec![refused("not_found", "gone")]);
+        let t = tab(cx, &d);
+        until(cx, "refus", |cx| {
+            t.read_with(cx, |t, _| t.note.is_some() && !t.reading)
+        });
+        for (what, path) in [
+            ("sans coloration", "big.txt"),
+            ("avec coloration", "big.rs"),
+        ] {
+            let gone = Err(ClientError::Daemon(v1::Error {
+                code: "not_found".into(),
+                ..Default::default()
+            }));
+            t.update(cx, |t, cx| t.loaded(gone, cx));
+            draw_time(cx, &d);
+            let patch = big_patch(path, 120_000);
+            let start = std::time::Instant::now();
+            t.update(cx, |t, cx| t.loaded(Ok(patch), cx));
+            let parsed = start.elapsed();
+            assert!(t.read_with(cx, |t, _| t.state.is_some()), "diff montré");
+            let drawn = draw_time(cx, &d);
+            eprintln!(
+                "BANC diff 120 000 lignes {what} : analyse + DiffState {parsed:?}, premier rendu \
+                 {drawn:?}, première image {:?} (cible ≤ 300 ms)",
+                parsed + drawn
+            );
+        }
+    }
+
+    /// Banc (spec §5.21) : diff de 120 000 lignes, première image sans puis avec coloration ; cible
+    /// ≤ 300 ms. Chiffres au rapport, sans échec. `NoopTextSystem` ici, CoreText dans `_coretext`.
+    #[gpui::test]
+    #[ignore = "banc : chiffres au rapport, jamais en CI"]
+    fn bench_diff_120k_lines(cx: &mut TestAppContext) {
+        diff_120k(cx);
+    }
+
+    /// `bench_diff_120k_lines`, texte mis en forme par CoreText (macOS).
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "banc : chiffres au rapport, jamais en CI"]
+    fn bench_diff_120k_lines_coretext() {
+        crate::test_support::with_platform_text(diff_120k);
+    }
+
+    /// Diff combiné de 300 fichiers : liste posée (`list_loaded`), les 6 premiers fichiers chargés
+    /// (`file_loaded`), puis le premier rendu ; lectures (IPC) non comptées.
+    fn combined_300(cx: &mut TestAppContext) {
+        let d = diff_fake_setup(cx, COMBINED, |fake| {
+            *fake.answer.lock().unwrap() = Some(Box::new(|m| match m {
+                Method::GitDiffList(_) => Some(refused("not_found", "gone")),
+                Method::GitDiffFile(_) => Some(no_reply()),
+                _ => None,
+            }));
+        });
+        let t = tab(cx, &d);
+        until(cx, "refus", |cx| {
+            t.read_with(cx, |t, _| t.note.is_some() && !t.reading)
+        });
+        let summary = v1::DiffSummary {
+            files: (0..300)
+                .map(|i| v1::DiffFileEntry {
+                    path: name(i),
+                    status: "M".into(),
+                    additions: 2,
+                    deletions: 1,
+                    ..Default::default()
+                })
+                .collect(),
+            total: 300,
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        t.update(cx, |t, cx| t.list_loaded(Ok(summary), cx));
+        let generation = t.read_with(cx, |t, _| t.combined.as_ref().unwrap().generation);
+        for ix in 0..6 {
+            let patch = file_patch(&name(ix));
+            t.update(cx, |t, cx| {
+                t.file_loaded(generation, ix, false, Ok(patch), cx)
+            });
+        }
+        let loaded = start.elapsed();
+        let drawn = draw_time(cx, &d);
+        let shown = t.read_with(cx, |t, _| {
+            let c = t.combined.as_ref().unwrap();
+            c.loader
+                .states
+                .iter()
+                .filter(|s| **s == Load::Loaded)
+                .count()
+        });
+        assert_eq!(shown, 6);
+        eprintln!(
+            "BANC diff combiné 300 fichiers : liste + 6 fichiers {loaded:?}, premier rendu \
+             {drawn:?}, première image {:?} (cible ≤ 200 ms)",
+            loaded + drawn
+        );
+    }
+
+    /// Banc (spec §5.21) : diff combiné de 300 fichiers, première image (6 chargés) ; cible ≤ 200 ms.
+    #[gpui::test]
+    #[ignore = "banc : chiffres au rapport, jamais en CI"]
+    fn bench_combined_300_files(cx: &mut TestAppContext) {
+        combined_300(cx);
+    }
+
+    /// `bench_combined_300_files`, texte mis en forme par CoreText (macOS).
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "banc : chiffres au rapport, jamais en CI"]
+    fn bench_combined_300_files_coretext() {
+        crate::test_support::with_platform_text(combined_300);
     }
 
     fn settled_but_first(cx: &mut TestAppContext, t: &Entity<DiffTab>) {
