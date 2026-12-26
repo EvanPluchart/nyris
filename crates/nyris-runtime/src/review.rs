@@ -27,8 +27,8 @@ pub fn format_notes(notes: &[NoteRef]) -> String {
 }
 
 /// L'échappement d'Orca (`\\`, `\"`, `\r`, `\n`), étendu en `\u{…}` à tout autre caractère
-/// caché (`hidden::hidden` : contrôles, fins de ligne, sens d'écriture, invisibles, blancs). Le corps
-/// garde la tabulation et les insécables d'un texte français (U+00A0, U+202F) ; le chemin, rien.
+/// caché (`hidden::hidden` : contrôles et tabulation, fins de ligne, sens d'écriture, invisibles,
+/// blancs). Seule exemption : le corps garde les insécables d'un texte français (U+00A0, U+202F).
 fn escape(text: &str, path: bool) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -37,7 +37,7 @@ fn escape(text: &str, path: bool) -> String {
             '"' => out.push_str("\\\""),
             '\r' => out.push_str("\\r"),
             '\n' => out.push_str("\\n"),
-            '\t' | '\u{a0}' | '\u{202f}' if !path => out.push(c),
+            '\u{a0}' | '\u{202f}' if !path => out.push(c),
             c if crate::hidden::hidden(c) => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
             c => out.push(c),
         }
@@ -142,6 +142,9 @@ mod tests {
         );
         let files = text.lines().filter(|l| l.starts_with("File:")).count();
         assert_eq!(files, 2, "{text}");
+        // Tabulation : un contrôle comme un autre, même dans le corps.
+        let tab = format_notes(&[note("t", 1, 1, "a\tb")]);
+        assert!(tab.ends_with("User comment: \"a\\u{9}b\""), "{tab}");
         // Étiquettes, sélecteurs de variante, trait d'union conditionnel, opérateurs invisibles,
         // remplissage hangul : échappés dans le chemin comme dans le corps.
         for c in [

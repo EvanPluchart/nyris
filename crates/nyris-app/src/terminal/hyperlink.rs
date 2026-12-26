@@ -503,7 +503,7 @@ pub(crate) fn hidden(c: char) -> bool {
 /// Blanc Unicode (U+00A0, U+202F avant AM/PM des captures macOS, U+2000 à U+200A, U+2028, U+3000…)
 /// et blanc d'aspect (U+2800) : échappé à l'affichage, jamais une raison de refuser.
 pub(crate) fn blank(c: char) -> bool {
-    (!c.is_ascii() && c.is_whitespace()) || c == '\u{2800}'
+    nyris_runtime::hidden::blank(c)
 }
 
 /// Cible telle qu'affichée ou copiée : caractères cachés et blancs Unicode échappés (`\u{202e}`), jamais bruts.

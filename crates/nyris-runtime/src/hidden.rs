@@ -16,10 +16,16 @@ pub fn format_char(c: char) -> bool {
             | '\u{e0000}'..='\u{e0fff}')
 }
 
-/// Caractère caché : `format_char`, tout blanc autre que l'espace (U+00A0, U+202F, U+2028…), ou le
-/// blanc braille U+2800. Les appelants gardent ce qu'il leur faut (`\n`, `\t`).
+/// Blanc Unicode (U+00A0, U+202F avant AM/PM des captures macOS, U+2000 à U+200A, U+2028, U+3000…)
+/// et blanc d'aspect (U+2800) : échappé à l'affichage, jamais une raison de refuser un lien.
+pub fn blank(c: char) -> bool {
+    (!c.is_ascii() && c.is_whitespace()) || c == '\u{2800}'
+}
+
+/// Caractère caché : `format_char` ou `blank` (les blancs ASCII autres que l'espace sont des
+/// contrôles). Les appelants gardent ce qu'il leur faut (`\n`, `\t`).
 pub fn hidden(c: char) -> bool {
-    format_char(c) || (c.is_whitespace() && c != ' ') || c == '\u{2800}'
+    format_char(c) || blank(c)
 }
 
 #[cfg(test)]

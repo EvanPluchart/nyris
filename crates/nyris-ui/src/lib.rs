@@ -127,7 +127,8 @@ fn with_syntax_palettes(themes: &str) -> String {
             _ => HighlightTheme::default_light(),
         };
         let style = serde_json::to_value(&palette.style).expect("palette du kit");
-        theme["highlight"] = style;
+        // La syntaxe seule : fond d'éditeur, ligne active et diagnostics restent ceux d'Atelier.
+        theme["highlight"] = serde_json::json!({ "syntax": style["syntax"] });
     }
     set.to_string()
 }
@@ -180,6 +181,18 @@ mod tests {
                 Some((name, rgb_u8(color)))
             })
             .collect()
+    }
+
+    /// Seule la palette syntaxique du kit entre dans les thèmes Atelier : ni fond d'éditeur, ni
+    /// ligne active, ni diagnostics.
+    #[test]
+    fn atelier_gets_syntax_only() {
+        let set: serde_json::Value =
+            serde_json::from_str(&with_syntax_palettes(ATELIER_THEMES)).unwrap();
+        for theme in set["themes"].as_array().unwrap() {
+            let keys: Vec<&String> = theme["highlight"].as_object().unwrap().keys().collect();
+            assert_eq!(keys, ["syntax"], "{}", theme["name"]);
+        }
     }
 
     /// Atelier Sombre (spec §5.20) : chaque couleur de la coloration syntaxique tient 4,5:1 sur le
