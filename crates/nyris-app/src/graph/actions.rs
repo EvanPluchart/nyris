@@ -613,6 +613,49 @@ mod tests {
         }
     }
 
+    /// Noms et libellés du dépôt (message d'un stash compris) passés par `display()` : aucun
+    /// caractère caché brut dans le menu ni dans une confirmation.
+    #[test]
+    fn menu_escapes_repo_strings() {
+        let gref = |name: &str, kind: GraphRefKind, label: &str| v1::GraphRef {
+            name: name.into(),
+            kind: kind as i32,
+            label: label.into(),
+            ..Default::default()
+        };
+        let ctx = ExecCtx {
+            here: Some(ws("lab", Some("refs/heads/main"), false)),
+            others: Vec::new(),
+        };
+        let refs = [
+            gref("refs/heads/a\u{202e}b", GraphRefKind::Local, ""),
+            gref("refs/remotes/origin/c\u{2066}d", GraphRefKind::Remote, ""),
+            gref("refs/tags/v\u{200f}1", GraphRefKind::Tag, ""),
+        ];
+        let entries = row_menu(SHA, &refs.iter().collect::<Vec<_>>(), &ctx);
+        let stash = gref(
+            "stash@{0}",
+            GraphRefKind::Stash,
+            "stash@{0}: On main: x\u{202e}y",
+        );
+        let stashed = row_menu(SHA, &[&stash], &ctx);
+        let delete = GraphAction::BranchDelete {
+            full: "refs/heads/a\u{202e}b".into(),
+            force: true,
+        };
+        let Plan::Run { confirm, .. } = plan(&delete, &ctx) else {
+            panic!("suppression refusée");
+        };
+        let hidden = ['\u{202e}', '\u{2066}', '\u{200f}'];
+        for text in flat(&entries)
+            .into_iter()
+            .chain(flat(&stashed))
+            .chain(confirm)
+        {
+            assert!(!text.contains(hidden), "caractère caché brut : {text:?}");
+        }
+    }
+
     /// Les ops portent des noms complets ou des sha, jamais un nom relatif ; une création porte le nom
     /// tapé (le démon ne normalise pas une création) ; un stash, son sha.
     #[test]

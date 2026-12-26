@@ -1815,3 +1815,38 @@ fn octopus_parents_capped(cx: &mut TestAppContext) {
         Some("… et d'autres parents")
     );
 }
+
+/// Clic droit sur une autre ligne que la choisie : le menu est celui de la ligne cliquée, jamais
+/// de l'ancienne sélection.
+#[gpui::test]
+fn right_click_acts_on_clicked_row(cx: &mut TestAppContext) {
+    let (g, v) = menu_fake(cx, 1);
+    let mut vcx = painted(cx, &g);
+    let at = vcx
+        .debug_bounds("graph-subject-2")
+        .expect("ligne 2")
+        .center();
+    vcx.simulate_event(gpui::MouseDownEvent {
+        position: at,
+        button: gpui::MouseButton::Right,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    vcx.simulate_event(gpui::MouseUpEvent {
+        position: at,
+        button: gpui::MouseButton::Right,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+    });
+    vcx.run_until_parked();
+    assert_eq!(v.read_with(cx, |v, _| v.current()), Some(2));
+    let mut vcx = frame(cx, g.win.1);
+    vcx.simulate_keystrokes("down down down down enter");
+    until(cx, "cherry-pick envoyé", |_| ref_ops(&g.fake).len() == 1);
+    assert_eq!(
+        ref_ops(&g.fake)[0].target,
+        hex(&sha(2)),
+        "sélection d'avant"
+    );
+}
