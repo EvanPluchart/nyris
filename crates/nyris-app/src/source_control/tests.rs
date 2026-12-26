@@ -228,12 +228,18 @@ fn error_texts_are_french() {
         (
             "hook_failed",
             "pre-commit: secret",
-            "Un crochet git a refusé le commit",
+            "Un crochet git a refusé le commit : pre-commit: secret",
         ),
         (
             "signing_failed",
             "gpg: no key",
-            "Signature du commit impossible",
+            "Signature du commit impossible : gpg: no key",
+        ),
+        // Les 5 dernières lignes, chacune montrée sans caractère caché.
+        (
+            "hook_failed",
+            "1\n2\n3\n4\n5\n6 \u{202e}x\n",
+            "Un crochet git a refusé le commit : 2\n3\n4\n5\n6 \\u{202e}x",
         ),
         (
             "dubious_ownership",
@@ -501,12 +507,23 @@ fn remote_ops(fake: &Fake) -> Vec<(i32, bool)> {
     })
 }
 
-/// Tirer refusé (`dirty_worktree`) : toast « Remiser et tirer », qui retire avec `autostash`.
-#[gpui::test]
-fn pull_dirty_offers_autostash(cx: &mut TestAppContext) {
-    let fake = git_fake(cx);
-    set_status(&fake, Vec::new());
-    let o = opened(cx, &fake);
+/// Gestes envoyés, dans l'ordre : `("remote", kind)` ou `("ref", kind)`.
+fn gestures(fake: &Fake) -> Vec<(&'static str, i32)> {
+    fake.sent(|m| match m {
+        Method::GitRemoteOp(r) => Some(("remote", r.kind)),
+        Method::GitRefOp(r) => Some(("ref", r.kind)),
+        _ => None,
+    })
+}
+
+const PULL: (&str, i32) = ("remote", v1::GitRemoteKind::Pull as i32);
+const STASH: (&str, i32) = ("ref", v1::GitRefKind::StashPush as i32);
+const POP: (&str, i32) = ("ref", v1::GitRefKind::StashPop as i32);
+
+/// Tirer refusé (`dirty_worktree`), « Remiser et tirer » cliqué : le remisage fait, le tirer envoyé.
+fn stash_and_pull_clicked(cx: &mut TestAppContext, fake: &Fake) -> Opened {
+    set_status(fake, Vec::new());
+    let o = opened(cx, fake);
     fake.reply("GitRemoteOp", refused("dirty_worktree", "local changes"));
     let mut vcx = painted(cx, &o);
     click(&mut vcx, "scm-pull");
@@ -514,9 +531,69 @@ fn pull_dirty_offers_autostash(cx: &mut TestAppContext) {
         toasts().iter().any(|t| t.ends_with("[Remiser et tirer]"))
     });
     click_toast(cx, &o, "stash-and-pull");
-    let pull = v1::GitRemoteKind::Pull as i32;
-    until(cx, "retiré", |_| {
-        remote_ops(&fake) == [(pull, false), (pull, true)]
+    until(cx, "remisé", |_| gestures(fake) == [PULL, STASH]);
+    done(cx, &o.link, "op-1", None);
+    until(cx, "tiré", |_| gestures(fake) == [PULL, STASH, PULL]);
+    o
+}
+
+/// « Remiser et tirer » (erratum J5a final) : remiser, tirer, puis restaurer le stash, chaque pas un
+/// geste ; jamais `autostash`. Un clic suffit : tiré, changements revenus.
+#[gpui::test]
+fn stash_and_pull_restores_changes(cx: &mut TestAppContext) {
+    let fake = git_fake(cx);
+    let o = stash_and_pull_clicked(cx, &fake);
+    done(cx, &o.link, "op-2", None);
+    until(cx, "restauré", |_| {
+        gestures(&fake) == [PULL, STASH, PULL, POP]
+    });
+    done(cx, &o.link, "op-3", None);
+    crate::daemon_link::tests::barrier(cx, &fake.conn);
+    assert!(remote_ops(&fake).iter().all(|(_, autostash)| !autostash));
+    assert!(
+        !toasts().iter().any(|t| t.contains("stash")),
+        "{:?}",
+        toasts()
+    );
+    assert_eq!(gestures(&fake).len(), 4, "aucune boucle");
+}
+
+/// Le tirer échoue : arrêt, aucune restauration, le stash gardé et dit.
+#[gpui::test]
+fn stash_and_pull_keeps_stash_when_pull_fails(cx: &mut TestAppContext) {
+    let fake = git_fake(cx);
+    let o = stash_and_pull_clicked(cx, &fake);
+    let failed = v1::Error {
+        code: "git_failed".into(),
+        message: "fatal: unable to access".into(),
+    };
+    done(cx, &o.link, "op-2", Some(failed));
+    until(cx, "dit", |_| {
+        toasts()
+            .iter()
+            .any(|t| t.ends_with("vos changements restent dans le stash"))
+    });
+    crate::daemon_link::tests::barrier(cx, &fake.conn);
+    assert_eq!(gestures(&fake), [PULL, STASH, PULL]);
+}
+
+/// La restauration laisse des conflits (le démon garde alors le stash) : dit.
+#[gpui::test]
+fn stash_and_pull_says_when_pop_conflicts(cx: &mut TestAppContext) {
+    let fake = git_fake(cx);
+    let o = stash_and_pull_clicked(cx, &fake);
+    done(cx, &o.link, "op-2", None);
+    until(cx, "restauré", |_| {
+        gestures(&fake) == [PULL, STASH, PULL, POP]
+    });
+    let mut conflicted = entry("a.rs", "U", "U");
+    conflicted.conflict = "UU".into();
+    set_status(&fake, vec![conflicted]);
+    done(cx, &o.link, "op-3", None);
+    until(cx, "dit", |_| {
+        toasts()
+            .iter()
+            .any(|t| t == "Tiré, mais vos changements reviennent en conflit : le stash est gardé")
     });
 }
 
@@ -575,7 +652,7 @@ fn op_result_claimed_once(cx: &mut TestAppContext) {
     until(cx, "erreur montrée", |cx| error(cx).is_some());
     assert_eq!(
         error(cx).as_deref(),
-        Some("Un crochet git a refusé le commit")
+        Some("Un crochet git a refusé le commit : pre-commit")
     );
     // Réclamée une fois : la même issue, revenue, ne fait plus rien.
     let m = cx.update(|cx| model_of("lab", cx)).unwrap();
@@ -945,4 +1022,77 @@ fn panel_commit_refuses_a_lagging_space(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     crate::daemon_link::tests::barrier(cx, &fake.conn);
     assert_eq!(fake.asked("GitCommit"), 0);
+}
+
+/// « Valider et pousser », le commit fait et la poussée refusée (non-avance-rapide) : traité comme un
+/// commit réussi (message vidé, toast « Annuler ») suivi d'une poussée refusée (« Tirer puis
+/// pousser »).
+#[gpui::test]
+fn commit_ok_then_push_rejected(cx: &mut TestAppContext) {
+    let fake = git_fake(cx);
+    let mut status = set_status(&fake, vec![entry("a.rs", "M", ".")]);
+    status.head = "a".repeat(40);
+    fake.statuses
+        .lock()
+        .unwrap()
+        .insert("lab".into(), status.clone());
+    let o = opened(cx, &fake);
+    let mut vcx = painted(cx, &o);
+    let message = o.panel.read_with(&vcx, |p, _| p.message.clone());
+    vcx.update(|window, cx| message.update(cx, |s, cx| s.set_value("Corrige x", window, cx)));
+    let panel = o.panel.clone();
+    vcx.update(|window, cx| panel.update(cx, |p, cx| p.commit(v1::GitThen::Push, window, cx)));
+    until(cx, "validation envoyée", |_| fake.asked("GitCommit") == 1);
+    status.head = "b".repeat(40);
+    status.entries.clear();
+    fake.statuses.lock().unwrap().insert("lab".into(), status);
+    fake.reply(
+        "GitUndo",
+        response::Result::UndoPlan(v1::UndoPlan {
+            label: "Commit « Corrige x »".into(),
+            ..Default::default()
+        }),
+    );
+    let rejected = v1::Error {
+        code: "rejected_non_fast_forward".into(),
+        message: "fetch first".into(),
+    };
+    done(cx, &o.link, "op-1", Some(rejected));
+    until(cx, "tirer puis pousser", |_| {
+        toasts().iter().any(|t| t.ends_with("[Tirer puis pousser]"))
+    });
+    until(cx, "annuler", |_| {
+        toasts().contains(&"Annuler : Commit « Corrige x »".to_owned())
+    });
+    let m = cx.update(|cx| model_of("lab", cx)).unwrap();
+    let (committing, committed, error) =
+        m.read_with(cx, |m, _| (m.committing, m.committed, m.error.clone()));
+    assert!(!committing);
+    assert_eq!(committed, 1, "message remis");
+    assert_eq!(error, None, "pas un échec du commit");
+}
+
+/// Un crochet refuse le commit sans que HEAD bouge : un échec du commit, toujours.
+#[gpui::test]
+fn commit_and_push_refused_by_hook_stays_a_commit_failure(cx: &mut TestAppContext) {
+    let fake = git_fake(cx);
+    let mut status = set_status(&fake, vec![entry("a.rs", "M", ".")]);
+    status.head = "a".repeat(40);
+    fake.statuses.lock().unwrap().insert("lab".into(), status);
+    let o = opened(cx, &fake);
+    let mut vcx = painted(cx, &o);
+    let message = o.panel.read_with(&vcx, |p, _| p.message.clone());
+    vcx.update(|window, cx| message.update(cx, |s, cx| s.set_value("Corrige x", window, cx)));
+    let panel = o.panel.clone();
+    vcx.update(|window, cx| panel.update(cx, |p, cx| p.commit(v1::GitThen::Push, window, cx)));
+    until(cx, "validation envoyée", |_| fake.asked("GitCommit") == 1);
+    let hook = v1::Error {
+        code: "hook_failed".into(),
+        message: "lint".into(),
+    };
+    done(cx, &o.link, "op-1", Some(hook));
+    let m = cx.update(|cx| model_of("lab", cx)).unwrap();
+    until(cx, "erreur", |cx| m.read_with(cx, |m, _| m.error.is_some()));
+    assert_eq!(m.read_with(cx, |m, _| m.committed), 0);
+    assert!(!toasts().iter().any(|t| t.starts_with("Annuler :")));
 }

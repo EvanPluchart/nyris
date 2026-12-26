@@ -11,7 +11,7 @@ message Error { string code = 1; string message = 2; }
 
 // Opération en cours ou finie en erreur (dans `ProjectSnapshot.operations`). `kind` : `create`,
 // `delete`, `clone`, ou une opération git : `git-commit`, `git-fetch`, `git-pull`, `git-push`,
-// `git-publish`, `git-sync`, `git-fast-forward`, `git-ref`. `retry` : la création à relancer
+// `git-publish`, `git-sync`, `git-fast-forward`, `git-ref`, `git-undo`. `retry` : la création à relancer
 // telle quelle.
 message Operation {
   string op_id = 1;

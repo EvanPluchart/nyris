@@ -11,8 +11,8 @@ package nyris.v1;
 // Requêtes.
 
 // Espaces suivis par la connexion (remplace l'ensemble précédent). `selected` : espace de la fenêtre
-// active ; `visible` : espaces montrés par une fenêtre ; ignorés par J5a, remplis par l'app et lus par
-// la cadence des hébergeurs à partir de J5d.
+// active ; `visible` : espaces montrés par une fenêtre ; vides et ignorés en J5a, remplis par l'app et
+// lus par la cadence des hébergeurs à partir de J5d.
 message GitWatch {
   repeated string workspace_ids = 1;
   string selected = 2;
@@ -76,6 +76,8 @@ message GitRemoteOp {
   GitRemoteKind kind = 2;
   string remote = 3;
   bool force = 4;
+  // Ignoré : le démon tire toujours avec `--no-autostash` ; « Remiser et tirer » enchaîne remiser, tirer
+  // et restaurer le stash (spec §5.6, erratum J5a final).
   bool autostash = 5;
 }
 

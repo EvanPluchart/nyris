@@ -593,6 +593,12 @@ contenu ; les opérations longues rendent `OperationStarted` (réponse 16).
     propriétaire) et un worktree sale, git refuse de tirer ; sur ce refus précis, le toast d'erreur offre « Remiser et
     tirer » (`pull --autostash`), comme `git.autoStash` de VS Code, mais Nyris ne l'active jamais seul, car un
     `stash pop` qui conflictue à la fin laisse un état que l'utilisateur doit voir venir.
+    **Erratum J5a final** : « Remiser et tirer » n'est pas `pull --autostash` (le démon tire toujours avec
+    `--no-autostash` : le `stash apply` de git relirait la configuration apportée par le tirer). Le bouton
+    enchaîne trois gestes du démon, chacun passé par sa barrière : remiser (`StashPush`), tirer, puis
+    restaurer le stash (`StashPop`). Un tirer refusé arrête là, les changements restent dans le stash, et le
+    toast le dit ; une restauration en conflit garde le stash (le démon la journalise comme une application)
+    et le toast le dit aussi. `GitRemoteOp.autostash` est ignoré.
 - **Badges et base** :
   - **HEAD détachée** (Orca : `DetachedHeadBadge.tsx`) : badge « Détachée à a1b2c3d », avec l'action « Créer une
     branche ici ».
@@ -1407,7 +1413,9 @@ J5 n'a pas de condition de reprise propre ; il tient celle de J4 :
   - **réseau jamais tué** : un faux `git-remote-https` qui dort 60 s ; « Annuler » rend la main tout de suite, le
     processus finit seul (aucun signal reçu, vérifié par un témoin), et son créneau réseau reste pris jusqu'à sa fin ;
   - **tirer avec `pull.rebase=true` et un worktree sale** : le refus propose « Remiser et tirer » ; `--autostash`
-    n'est passé qu'après ce geste ;
+    n'est passé qu'après ce geste ; **Erratum J5a final** : `--autostash` n'est jamais passé, le geste
+    remise, tire puis restaure le stash ; un clic suffit, tiré et changements revenus ; tirer refusé, aucune
+    restauration et le stash gardé ;
   - **git trop ancien** : un faux `git --version` à 2.37 donne `git_too_old` sur toute requête J5 et laisse J3 ouvert ;
   - **conflits** : fusion, rebase, cherry-pick et revert ; UD, DU, AA et binaire ; « Marquer résolu » refusé avec un
     marqueur restant ; `conflict_stale` quand le fichier a changé depuis sa lecture ; ⌘S écrit sans `add` ; dans un

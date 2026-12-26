@@ -64,7 +64,8 @@ pub(crate) fn toast(note: Notification, text: &str, cx: &mut App) {
 }
 
 /// Refus du démon dit dans le panneau : les codes de J5a d'abord (certains ont ailleurs un autre
-/// texte), puis ceux de la barre de gauche. Seul `git_failed` montre la sortie de git, masquée.
+/// texte), puis ceux de la barre de gauche. `git_failed`, `hook_failed` et `signing_failed` montrent la
+/// sortie de git, masquée.
 pub(crate) fn error_text(e: &ClientError) -> String {
     let ClientError::Daemon(d) = e else {
         return crate::sidebar::error_text(e);
@@ -86,8 +87,20 @@ pub(crate) fn error_text(e: &ClientError) -> String {
         "conflicts" => "Conflits à résoudre d'abord".into(),
         "dirty_worktree" => "Modifications locales non validées".into(),
         "rejected_non_fast_forward" => "Le distant a des commits que vous n'avez pas".into(),
-        "hook_failed" => "Un crochet git a refusé le commit".into(),
-        "signing_failed" => "Signature du commit impossible".into(),
+        // Sortie du crochet ou de la signature, masquée par le démon : ses 5 dernières lignes, chacune
+        // sans caractère caché (une sortie de lint-staged pousserait sinon le champ hors de vue).
+        "hook_failed" | "signing_failed" => {
+            let lines: Vec<&str> = message.lines().filter(|l| !l.trim().is_empty()).collect();
+            let tail = lines[lines.len().saturating_sub(5)..]
+                .iter()
+                .map(|l| crate::terminal::hyperlink::display(l))
+                .collect::<Vec<_>>()
+                .join("\n");
+            crate::sidebar::error_text(&ClientError::Daemon(v1::Error {
+                code: d.code.clone(),
+                message: tail,
+            }))
+        }
         "snapshot_too_large" => {
             "Fichiers trop gros ou trop nombreux pour être gardés en vue d'une annulation".into()
         }
@@ -350,6 +363,8 @@ fn discard_sent(
 /// Valide le message de `space` (`amend` : modifie le dernier commit ; `then` : pousse ou
 /// synchronise ensuite). L'issue arrive par `OperationDone`, réclamée par `ProjectsModel::claim`.
 pub(crate) fn commit(space: &str, message: String, amend: bool, then: v1::GitThen, cx: &mut App) {
+    // HEAD à l'envoi : bougé à l'échec d'une poussée enchaînée, le commit est fait (`commit_failed`).
+    let head = model_of(space, cx).and_then(|m| m.read(cx).status.as_ref().map(|s| s.head.clone()));
     if let Some(m) = model_of(space, cx) {
         m.update(cx, |m, cx| {
             m.committing = true;
@@ -387,30 +402,64 @@ pub(crate) fn commit(space: &str, message: String, amend: bool, then: v1::GitThe
                     });
                 }
                 let id = op_id.clone();
-                claim(&op_id, cx, move |outcome, cx| {
-                    let current = commit_done(&ws, &id, outcome.is_ok(), cx);
-                    match outcome {
-                        Ok(()) => {
-                            reread(&ws, cx);
-                            undo_toast(&ws, cx);
-                        }
-                        Err(e) if current => refused(&ws, &e, Some(retry.clone()), cx),
-                        // Issue d'une validation lâchée (connexion perdue) : son erreur, sans
-                        // toucher à la validation en cours.
-                        Err(e) => {
-                            if let Some(m) = model_of(&ws, cx) {
-                                m.update(cx, |m, cx| {
-                                    m.error = Some(error_text(&e));
-                                    cx.notify();
-                                });
-                            }
-                        }
+                claim(&op_id, cx, move |outcome, cx| match outcome {
+                    Ok(()) => {
+                        commit_done(&ws, &id, true, cx);
+                        reread(&ws, cx);
+                        undo_toast(&ws, cx);
                     }
+                    // Le démon pousse ou synchronise dans la même opération : HEAD relu, bougé, le
+                    // commit est fait et c'est la suite qui a échoué.
+                    Err(e) if then != v1::GitThen::None => send(
+                        &ws.clone(),
+                        cx,
+                        |conn, workspace_id| async move { conn.git_status_get(&workspace_id).await },
+                        move |got, cx| {
+                            let moved = matches!((&got, &head), (Ok(s), Some(h)) if s.head != *h);
+                            commit_failed(&ws, &id, &e, moved, then, retry, cx)
+                        },
+                    ),
+                    Err(e) => commit_failed(&ws, &id, &e, false, then, retry, cx),
                 })
             }
             Err(e) => refused(&ws, &e, Some(retry), cx),
         },
     );
+}
+
+/// Échec `e` de la validation `op_id` sur `space`. `committed` (HEAD a bougé) : le commit est fait,
+/// seule la suite `then` a échoué ; traité comme un commit réussi suivi d'un refus distant
+/// (`remote_failed`, qui propose « Tirer puis pousser »).
+fn commit_failed(
+    space: &str,
+    op_id: &str,
+    e: &ClientError,
+    committed: bool,
+    then: v1::GitThen,
+    retry: Retry,
+    cx: &mut App,
+) {
+    let current = commit_done(space, op_id, committed, cx);
+    if committed {
+        reread(space, cx);
+        undo_toast(space, cx);
+        let kind = match then {
+            v1::GitThen::Sync => v1::GitRemoteKind::Sync,
+            _ => v1::GitRemoteKind::Push,
+        };
+        return remote_failed(space, kind, false, None, e, cx);
+    }
+    if current {
+        return refused(space, e, Some(retry), cx);
+    }
+    // Issue d'une validation lâchée (connexion perdue) : son erreur, sans toucher à la validation
+    // en cours.
+    if let Some(m) = model_of(space, cx) {
+        m.update(cx, |m, cx| {
+            m.error = Some(error_text(e));
+            cx.notify();
+        });
+    }
 }
 
 /// Issue de la validation `op_id` sur `space` : la validation en cours (`in_flight`) est finie ;
@@ -457,55 +506,17 @@ fn claim(
     projects.update(cx, |m, cx| m.claim(op_id, then, cx));
 }
 
-/// Opération distante sur `space`. Refus : `rejected_non_fast_forward` → toast « Tirer puis
-/// pousser » ; `dirty_worktree` sur un tirer → « Remiser et tirer » ; autres : dans le panneau. Faite :
-/// `next` suit (« Tirer puis pousser »).
+/// Opération distante sur `space`. Refus : `remote_failed`. Faite : `next` suit (« Tirer puis
+/// pousser »).
 pub(crate) fn remote(
     space: &str,
     kind: v1::GitRemoteKind,
     force: bool,
-    autostash: bool,
     next: Option<v1::GitRemoteKind>,
     cx: &mut App,
 ) {
     let ws = space.to_owned();
-    let failed = move |e: ClientError, cx: &mut App| match (code(&e), kind) {
-        ("rejected_non_fast_forward", _) => {
-            let space = ws.clone();
-            offer(
-                error_text(&e),
-                "Tirer puis pousser",
-                "pull-then-push",
-                move |cx| {
-                    let pull = v1::GitRemoteKind::Pull;
-                    remote(
-                        &space,
-                        pull,
-                        false,
-                        false,
-                        Some(v1::GitRemoteKind::Push),
-                        cx,
-                    )
-                },
-                cx,
-            )
-        }
-        ("dirty_worktree", v1::GitRemoteKind::Pull) => {
-            let space = ws.clone();
-            offer(
-                error_text(&e),
-                "Remiser et tirer",
-                "stash-and-pull",
-                move |cx| remote(&space, v1::GitRemoteKind::Pull, false, true, next, cx),
-                cx,
-            )
-        }
-        _ => {
-            let s = ws.clone();
-            let retry: Retry = Rc::new(move |cx| remote(&s, kind, force, autostash, next, cx));
-            refused(&ws, &e, Some(retry), cx)
-        }
-    };
+    let failed = move |e: ClientError, cx: &mut App| remote_failed(&ws, kind, force, next, &e, cx);
     let ws = space.to_owned();
     send(
         space,
@@ -515,7 +526,6 @@ pub(crate) fn remote(
                 workspace_id,
                 kind: kind as i32,
                 force,
-                autostash,
                 ..Default::default()
             };
             conn.git_remote_op(req).await
@@ -525,7 +535,7 @@ pub(crate) fn remote(
                 Ok(()) => {
                     reread(&ws, cx);
                     if let Some(next) = next {
-                        remote(&ws, next, false, false, None, cx);
+                        remote(&ws, next, false, None, cx);
                     }
                 }
                 Err(e) => failed(e, cx),
@@ -535,15 +545,118 @@ pub(crate) fn remote(
     );
 }
 
+/// Refus de l'opération distante `kind` de `space` : `rejected_non_fast_forward` → toast « Tirer
+/// puis pousser » ; `dirty_worktree` sur un tirer → « Remiser et tirer » ; autres : dans le panneau,
+/// l'opération relancée après approbation.
+fn remote_failed(
+    space: &str,
+    kind: v1::GitRemoteKind,
+    force: bool,
+    next: Option<v1::GitRemoteKind>,
+    e: &ClientError,
+    cx: &mut App,
+) {
+    let ws = space.to_owned();
+    match (code(e), kind) {
+        ("rejected_non_fast_forward", _) => offer(
+            error_text(e),
+            "Tirer puis pousser",
+            "pull-then-push",
+            move |cx| {
+                let push = Some(v1::GitRemoteKind::Push);
+                remote(&ws, v1::GitRemoteKind::Pull, false, push, cx)
+            },
+            cx,
+        ),
+        ("dirty_worktree", v1::GitRemoteKind::Pull) => offer(
+            error_text(e),
+            "Remiser et tirer",
+            "stash-and-pull",
+            move |cx| stash_and_pull(&ws, next, cx),
+            cx,
+        ),
+        _ => {
+            let retry: Retry = Rc::new(move |cx| remote(&ws, kind, force, next, cx));
+            refused(space, e, Some(retry), cx)
+        }
+    }
+}
+
+/// « Remiser et tirer » de `space` : remiser, tirer, puis restaurer le stash, chaque pas un geste du
+/// démon (jamais `--autostash`, spec §5.6, erratum J5a final), puis `next`. Tirer refusé : arrêt, les
+/// changements restent dans le stash. Restauration en conflit : le démon garde le stash, c'est dit.
+fn stash_and_pull(space: &str, next: Option<v1::GitRemoteKind>, cx: &mut App) {
+    let ws = space.to_owned();
+    let pulled = Rc::new(move |cx: &mut App| {
+        let ws = ws.clone();
+        let kept = |ws: &str, e: &ClientError, cx: &mut App| {
+            let text = format!("{} : vos changements restent dans le stash", error_text(e));
+            toast(Notification::warning(text.clone()), &text, cx);
+            reread(ws, cx);
+        };
+        send(
+            &ws.clone(),
+            cx,
+            |conn, workspace_id| async move {
+                let req = v1::GitRemoteOp {
+                    workspace_id,
+                    kind: v1::GitRemoteKind::Pull as i32,
+                    ..Default::default()
+                };
+                conn.git_remote_op(req).await
+            },
+            move |got, cx| match got {
+                Ok(op_id) => claim(&op_id, cx, move |outcome, cx| match outcome {
+                    Ok(()) => {
+                        let s = ws.clone();
+                        let popped = Rc::new(move |cx: &mut App| popped(&s, next, cx));
+                        ref_then(&ws, ref_kind(v1::GitRefKind::StashPop), popped, cx)
+                    }
+                    Err(e) => kept(&ws, &e, cx),
+                }),
+                Err(e) => kept(&ws, &e, cx),
+            },
+        );
+    });
+    ref_then(space, ref_kind(v1::GitRefKind::StashPush), pulled, cx);
+}
+
+/// Stash restauré par « Remiser et tirer » : des conflits restés disent le stash gardé ; sinon `next`.
+fn popped(space: &str, next: Option<v1::GitRemoteKind>, cx: &mut App) {
+    let ws = space.to_owned();
+    send(
+        space,
+        cx,
+        |conn, workspace_id| async move { conn.git_status_get(&workspace_id).await },
+        move |got, cx| {
+            let conflicted = got
+                .as_ref()
+                .is_ok_and(|s| s.entries.iter().any(|e| !e.conflict.is_empty()));
+            if conflicted {
+                let text = "Tiré, mais vos changements reviennent en conflit : le stash est gardé";
+                toast(Notification::warning(text), text, cx);
+            } else if let Some(next) = next {
+                remote(&ws, next, false, None, cx);
+            }
+        },
+    );
+}
+
 /// Opération de références de `space` (remiser, créer une branche, continuer, abandonner…) :
 /// `req` sans espace, qui est posé ici.
 pub(crate) fn ref_op(space: &str, req: v1::GitRefOp, cx: &mut App) {
+    ref_then(space, req, Rc::new(|_| {}), cx)
+}
+
+/// `ref_op`, puis `then` une fois faite.
+fn ref_then(space: &str, req: v1::GitRefOp, then: Rc<dyn Fn(&mut App)>, cx: &mut App) {
     let req = v1::GitRefOp {
         workspace_id: space.to_owned(),
         ..req
     };
-    let (ws, again) = (space.to_owned(), req.clone());
-    let retry: Retry = Rc::new(move |cx| ref_op(&again.workspace_id.clone(), again.clone(), cx));
+    let (ws, again, next) = (space.to_owned(), req.clone(), then.clone());
+    let retry: Retry =
+        Rc::new(move |cx| ref_then(&again.workspace_id.clone(), again.clone(), next.clone(), cx));
     let r2 = retry.clone();
     send(
         space,
@@ -551,7 +664,10 @@ pub(crate) fn ref_op(space: &str, req: v1::GitRefOp, cx: &mut App) {
         move |conn, _| async move { conn.git_ref_op(req).await },
         move |got, cx| match got {
             Ok(op_id) => claim(&op_id, cx, move |outcome, cx| match outcome {
-                Ok(()) => reread(&ws, cx),
+                Ok(()) => {
+                    reread(&ws, cx);
+                    then(cx)
+                }
                 Err(e) => refused(&ws, &e, Some(r2), cx),
             }),
             Err(e) => refused(&ws, &e, Some(retry), cx),
@@ -571,7 +687,7 @@ pub(crate) fn force_push(space: &str, branch: &str, window: &mut Window, cx: &mu
         ),
         "Les commits du distant absents ici seront perdus, sans annulation".into(),
         "Forcer la poussée",
-        move |_, cx| remote(&s, v1::GitRemoteKind::Push, true, false, None, cx),
+        move |_, cx| remote(&s, v1::GitRemoteKind::Push, true, None, cx),
     )
 }
 
@@ -655,7 +771,7 @@ pub(crate) fn run(shell: &Shell, command: Command, window: &mut Window, cx: &mut
     if !git {
         return;
     }
-    let remote_op = |kind, cx: &mut App| remote(&space, kind, false, false, None, cx);
+    let remote_op = |kind, cx: &mut App| remote(&space, kind, false, None, cx);
     match command {
         Command::Fetch => remote_op(Remote::Fetch, cx),
         Command::Pull => remote_op(Remote::Pull, cx),
@@ -1346,7 +1462,7 @@ impl ScPanel {
                     .disabled(busy)
                     .debug_selector(|| "scm-push".into())
                     .on_click(move |_, _, cx| {
-                        remote(&s1, v1::GitRemoteKind::Push, false, false, None, cx)
+                        remote(&s1, v1::GitRemoteKind::Push, false, None, cx)
                     }),
             )
             .child(
@@ -1357,7 +1473,7 @@ impl ScPanel {
                     .disabled(busy)
                     .debug_selector(|| "scm-pull".into())
                     .on_click(move |_, _, cx| {
-                        remote(&s2, v1::GitRemoteKind::Pull, false, false, None, cx)
+                        remote(&s2, v1::GitRemoteKind::Pull, false, None, cx)
                     }),
             )
             .child(div().flex_1())

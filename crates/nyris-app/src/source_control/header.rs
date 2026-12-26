@@ -143,7 +143,7 @@ impl ScPanel {
                     .disabled(busy)
                     .debug_selector(|| "scm-fetch".into())
                     .on_click(move |_, _, cx| {
-                        remote(&fetch, v1::GitRemoteKind::Fetch, false, false, None, cx)
+                        remote(&fetch, v1::GitRemoteKind::Fetch, false, None, cx)
                     }),
             )
             .child(more_menu(space, &status.branch, busy));
@@ -208,9 +208,8 @@ fn more_menu(space: &str, branch: &str, busy: bool) -> impl IntoElement + use<> 
             let s = space.clone();
             let remote_item = move |kind| {
                 let s = s.clone();
-                Box::new(move |_: &mut Window, cx: &mut App| {
-                    remote(&s, kind, false, false, None, cx)
-                }) as Box<MenuRun>
+                Box::new(move |_: &mut Window, cx: &mut App| remote(&s, kind, false, None, cx))
+                    as Box<MenuRun>
             };
             let (sf, sb, sr) = (space.clone(), branch.clone(), space.clone());
             let (ss, sp) = (space.clone(), space.clone());
