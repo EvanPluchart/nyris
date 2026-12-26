@@ -52,10 +52,11 @@ pub(crate) struct Scm {
     /// Dernier relevé de chaque checkout : rempli par chaque relevé du checkout principal
     /// (`read_location`, création par Nyris), jamais par la construction de l'instantané.
     trust: Mutex<HashMap<String, v1::GitTrust>>,
-    /// Relevé non approuvé d'un worktree lié après un tirer (checkout → (`path_key`, relevé)) : montré à la
-    /// place du principal (`trust_of`) jusqu'à ce que ce worktree soit relu approuvé ou son empreinte
-    /// approuvée. Seul un tirer en pose un : deux relevés ne s'alternent jamais.
-    linked: Mutex<HashMap<String, (String, v1::GitTrust)>>,
+    /// Relevés non approuvés de worktrees liés après un tirer ((checkout, `path_key`) → relevé) : le premier
+    /// d'un checkout est montré à la place du principal (`trust_of`), chacun jusqu'à ce que son worktree soit
+    /// relu approuvé ou son empreinte approuvée. Seul un tirer en pose un : deux relevés ne s'alternent
+    /// jamais.
+    linked: Mutex<std::collections::BTreeMap<(String, String), v1::GitTrust>>,
     /// `git --version`, lu une fois.
     version: OnceLock<Option<(u32, u32, u32)>>,
     live: Mutex<Live>,
@@ -221,13 +222,13 @@ impl Scm {
     /// tirer, sinon celui du checkout principal ; absent tant qu'aucun relevé.
     pub(crate) fn trust_of(&self, checkout_id: &str) -> Option<v1::GitTrust> {
         let linked = self.linked_lock();
-        match linked.get(checkout_id) {
-            Some((_, t)) => Some(t.clone()),
-            None => self.lock().get(checkout_id).cloned(),
-        }
+        let shown = self.first_linked(&linked, checkout_id);
+        shown.or_else(|| self.lock().get(checkout_id).cloned())
     }
 
-    fn linked_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (String, v1::GitTrust)>> {
+    fn linked_lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<(String, String), v1::GitTrust>> {
         self.linked.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -242,15 +243,28 @@ impl Scm {
         pulled: bool,
     ) -> bool {
         let mut linked = self.linked_lock();
-        let shown = linked.get(checkout_id).is_some_and(|(k, _)| *k == key);
-        if !pulled && !shown {
-            return false;
+        let at = (checkout_id.to_owned(), key);
+        let before = self.first_linked(&linked, checkout_id);
+        match (approved, linked.contains_key(&at)) {
+            (_, false) if !pulled => return false,
+            (true, _) => {
+                linked.remove(&at);
+            }
+            (false, _) => {
+                linked.insert(at, trust_view(c, false));
+            }
         }
-        if approved {
-            return shown && linked.remove(checkout_id).is_some();
-        }
-        let shown = (key, trust_view(c, false));
-        linked.insert(checkout_id.to_owned(), shown.clone()) != Some(shown)
+        before != self.first_linked(&linked, checkout_id)
+    }
+
+    /// Relevé lié montré pour le checkout (`trust_of`).
+    fn first_linked(
+        &self,
+        linked: &std::collections::BTreeMap<(String, String), v1::GitTrust>,
+        checkout_id: &str,
+    ) -> Option<v1::GitTrust> {
+        let first = linked.iter().find(|((c, _), _)| c == checkout_id);
+        first.map(|(_, t)| t.clone())
     }
 
     /// Version de git du démon, lue au premier appel (au démarrage).
@@ -279,9 +293,7 @@ impl Scm {
 
     pub(crate) fn approved(&self, checkout_id: &str, hash: &str) {
         let mut linked = self.linked_lock();
-        if linked.get(checkout_id).is_some_and(|(_, t)| t.hash == hash) {
-            linked.remove(checkout_id);
-        }
+        linked.retain(|(c, _), t| c != checkout_id || t.hash != hash);
         drop(linked);
         if let Some(t) = self.lock().get_mut(checkout_id)
             && t.hash == hash
@@ -852,6 +864,38 @@ mod tests {
             !b.marker("F").exists(),
             "fsmonitor posé après le relevé lancé"
         );
+    }
+
+    /// A4 : emplacement approuvé dont une inclusion est dans l'arbre (un tirer y serait refusé) : pas de
+    /// récupération de fond ; la même inclusion hors de l'arbre : récupéré.
+    #[tokio::test]
+    async fn in_tree_include_skips_background_fetch() {
+        use std::os::unix::fs::PermissionsExt;
+        for inside in [true, false] {
+            let b = bench();
+            let up = b.dir.path().join("up");
+            let body = format!(
+                "#!/bin/sh\ntouch '{}'\nexec git upload-pack \"$@\"\n",
+                b.marker("U").display()
+            );
+            std::fs::write(&up, body).unwrap();
+            std::fs::set_permissions(&up, std::fs::Permissions::from_mode(0o755)).unwrap();
+            b.config("remote.origin.uploadpack", up.to_str().unwrap());
+            let cfg = match inside {
+                true => b.clone.join("x.cfg"),
+                false => b.dir.path().join("x.cfg"),
+            };
+            std::fs::write(&cfg, "[core]\n\tabbrev = 12\n").unwrap();
+            b.config("include.path", cfg.to_str().unwrap());
+            let c = config::classify(&b.clone, Queue::Status).await.unwrap();
+            let saved = b
+                .projects
+                .db()
+                .trust_add("c", "c", GIT_CHECKOUT, &c.hash(), 1);
+            saved.unwrap();
+            super::watch::fetch(b.projects.clone(), "c".into(), b.clone.clone()).await;
+            assert_eq!(b.marker("U").exists(), !inside, "dans l'arbre : {inside}");
+        }
     }
 
     /// Récupération de fond lente (`uploadpack` qui dort, emplacement approuvé) : le verrou de l'arbre est

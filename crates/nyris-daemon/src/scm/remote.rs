@@ -2,7 +2,7 @@
 //! git réseau par `git::run_net`, jamais tué. Classement des erreurs d'après Orca (MIT, commit `aa011193`, `src/shared/git/remotes/git-remote-error.ts:219-237`),
 //! code écrit pour Nyris.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::pin::pin;
 use std::process::Output;
 
@@ -11,10 +11,10 @@ use tokio::sync::OwnedMutexGuard;
 
 use super::Gesture;
 use super::admission::Queue;
-use super::config::Neutral;
+use super::config::{Classified, Neutral};
 use super::exec::{GitCmd, Kind};
 use super::journal::{self, HEAD, OP_PULL};
-use crate::projects::git::GIT_TIMEOUT;
+use crate::projects::git::{self, GIT_TIMEOUT};
 use crate::projects::operations::{self, OpCtx, OpHandle};
 use crate::projects::{err, path_key};
 
@@ -256,14 +256,22 @@ fn same_name(t: &Target, branch: &str) -> Result<(), v1::Error> {
     }
 }
 
-/// Une inclusion de configuration de l'emplacement (`Classified::include_targets` : locale, de worktree ou
-/// du dossier commun, imbriquées comprises) se résout dans un arbre de travail du checkout (hors de son
-/// dossier git commun) : `pull_include_in_tree`. Un tirer ne change alors jamais la configuration en vigueur,
-/// ce qui ferme toute la famille des enfants de git qui la relisent après l'arbre changé (`stash apply`,
-/// `am`, fusions recréées…) et la course entre worktrees (`status::status_lock`). Chemin de worktree
-/// illisible (hors UTF-8) : refus aussi.
-async fn includes_in_tree(g: &Gesture, n: &Neutral) -> Result<(), v1::Error> {
-    if g.classified.include_targets.is_empty() {
+/// Une inclusion de configuration de l'emplacement `path` (`Classified::include_targets` : locale, de
+/// worktree ou du dossier commun, imbriquées et à condition inactive comprises) se résout dans un arbre de
+/// travail du checkout : `pull_include_in_tree`. Un tirer ne change alors jamais la configuration en
+/// vigueur, ce qui ferme toute la famille des enfants de git qui la relisent après l'arbre changé (`stash
+/// apply`, `am`, fusions recréées…) et la course entre worktrees (`status::status_lock`).
+///
+/// Arbres : `git::worktrees` du checkout principal `main` (git liste le dossier git à la place de l'arbre
+/// principal d'un `--separate-git-dir` ou d'un sous-module, que `worktrees` rend à sa racine), plus `path` et
+/// `main` ; la racine de `path` (`--show-toplevel`) doit en être, sinon refus. Chaque cible : `target_in_tree`.
+pub(crate) async fn includes_in_tree(
+    path: &Path,
+    main: Option<&Path>,
+    c: &Classified,
+    n: &Neutral,
+) -> Result<(), v1::Error> {
+    if c.include_targets.is_empty() {
         return Ok(());
     }
     let refused = |why: String| {
@@ -272,56 +280,95 @@ async fn includes_in_tree(g: &Gesture, n: &Neutral) -> Result<(), v1::Error> {
             format!("{why}: pull it from a terminal"),
         )
     };
+    let id = |p: &Path| identity(p).map_err(|e| refused(format!("{}: {e}", p.display())));
     let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-    let common = std::path::PathBuf::from(read(&g.path, &common, n).await?);
-    let listed = read(&g.path, &["worktree", "list", "--porcelain", "-z"], n).await?;
-    let mut trees = Vec::new();
-    for line in listed.split('\0') {
-        if let Some(tree) = line.trim().strip_prefix("worktree ") {
-            if tree.contains('\u{FFFD}') {
-                return Err(refused(format!("unreadable worktree path {tree:?}")));
-            }
-            trees.push(std::path::PathBuf::from(tree));
+    let git_dir = id(Path::new(&read(path, &common, n).await?))?;
+    let top = ["rev-parse", "--path-format=absolute", "--show-toplevel"];
+    let top = id(Path::new(&read(path, &top, n).await?))?;
+    let listed = git::worktrees(main.unwrap_or(path)).await?;
+    let mut roots = Vec::new();
+    let candidates = listed.iter().map(|w| w.path.as_path());
+    for root in candidates.chain([path]).chain(main) {
+        // Worktree parti (`prunable`) : rien n'y est lu.
+        if let Ok(root) = identity(root) {
+            roots.push(root);
         }
     }
-    let real = |p: &Path| [p.to_path_buf(), resolved(p)];
-    let git_dirs = real(&common);
-    for target in &g.classified.include_targets {
-        for t in real(target) {
-            let in_git = git_dirs.iter().any(|d| t.starts_with(d));
-            let tree = trees
-                .iter()
-                .flat_map(|w| real(w))
-                .find(|w| t.starts_with(w));
-            if let Some(tree) = tree.filter(|_| !in_git) {
-                let why = format!(
-                    "config include {} is inside worktree {}",
-                    target.display(),
-                    tree.display()
-                );
-                return Err(refused(why));
+    if !roots.contains(&top) {
+        return Err(refused(format!(
+            "{} is not a known worktree",
+            path.display()
+        )));
+    }
+    for target in &c.include_targets {
+        target_in_tree(target, &roots, git_dir)
+            .map_err(|why| refused(format!("config include {}: {why}", target.display())))?;
+    }
+    Ok(())
+}
+
+/// Préfixes que le démon résoudrait dans son propre contexte, pas dans celui de git (`/proc/self/cwd`).
+const PROCESS_PATHS: [&str; 2] = ["/proc", "/dev/fd"];
+
+/// `target` hors de tout arbre `roots` (identités `(dev, ino)`), ou dans le dossier git `git_dir` : par
+/// identité, jamais par chaîne (casse et NFD d'APFS, firmlinks, montages liés, liens). Le plus long
+/// préfixe existant P est résolu (`canonicalize`) ; ses ancêtres sont comparés aux racines, le dossier git
+/// atteint d'abord l'exemptant. Refus : lien pendant ou en boucle sur le chemin, `..` après P (la suite
+/// absente ne doit que descendre), toute erreur autre qu'un composant absent, `/proc` et `/dev/fd`.
+fn target_in_tree(target: &Path, roots: &[(u64, u64)], git_dir: (u64, u64)) -> Result<(), String> {
+    let process = |p: &Path| PROCESS_PATHS.iter().any(|x| p.starts_with(x));
+    if process(target) {
+        return Err("process-relative path".into());
+    }
+    let parts: Vec<Component> = target.components().collect();
+    let mut prefix = PathBuf::new();
+    let mut found = 0;
+    for part in &parts {
+        let next = prefix.join(part);
+        match std::fs::symlink_metadata(&next) {
+            Ok(m) => {
+                if m.file_type().is_symlink() && std::fs::canonicalize(&next).is_err() {
+                    return Err(format!("dangling or looping symlink {}", next.display()));
+                }
+                prefix = next;
+                found += 1;
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("{}: {e}", next.display())),
+        }
+    }
+    if parts[found..].contains(&Component::ParentDir) {
+        return Err("'..' below a missing directory".into());
+    }
+    let real = std::fs::canonicalize(&prefix).map_err(|e| format!("{}: {e}", prefix.display()))?;
+    if process(&real) {
+        return Err("process-relative path".into());
+    }
+    for dir in real.ancestors() {
+        let here = identity(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if here == git_dir {
+            return Ok(());
+        }
+        if roots.contains(&here) {
+            return Err(format!("inside worktree {}", dir.display()));
         }
     }
     Ok(())
 }
 
-/// `p` aux liens résolus, même absent : son plus long ancêtre existant résolu, la suite jointe telle quelle.
-fn resolved(p: &Path) -> std::path::PathBuf {
-    let mut rest = Vec::new();
-    let mut base = p;
-    loop {
-        if let Ok(real) = std::fs::canonicalize(base) {
-            return rest.iter().rev().fold(real, |acc, c| acc.join(c));
-        }
-        match (base.parent(), base.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_owned());
-                base = parent;
-            }
-            _ => return p.to_path_buf(),
-        }
-    }
+/// `(dev, ino)` de `p` (liens suivis).
+#[cfg(unix)]
+fn identity(p: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p)?;
+    Ok((m.dev(), m.ino()))
+}
+
+/// ponytail: sans `(dev, ino)` stable hors Unix, toute inclusion refuse le tirer ; identité de fichier
+/// Windows (`GetFileInformationByHandle`) si Nyris y tire un jour.
+#[cfg(not(unix))]
+fn identity(_: &Path) -> std::io::Result<(u64, u64)> {
+    Err(std::io::Error::other("no file identity on this platform"))
 }
 
 /// `--rebase` ou `--no-rebase` explicite, d'après `branch.<b>.rebase`, sinon `pull.rebase` : `merges`,
@@ -381,7 +428,10 @@ async fn pull(
     // écriture atomique, et annuler compare au sha attendu.
     let (g, lock) = super::lock_gesture(ctx, ws_id, first, Some(op)).await?;
     let mut n = g.writes();
-    includes_in_tree(&g, &n).await?;
+    let main = super::undo::checkout_of(ctx, &g.checkout_id)
+        .ok()
+        .map(|(m, _)| m);
+    includes_in_tree(&g.path, main.as_deref(), &g.classified, &n).await?;
     let t = target(&g.path, &n, &req.remote).await?;
     let branch = branch_of(&t)?.to_owned();
     let full = format!("refs/heads/{branch}");

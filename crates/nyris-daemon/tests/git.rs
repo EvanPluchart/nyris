@@ -2168,3 +2168,264 @@ async fn linked_pull_shows_new_trust_at_once() {
     assert_eq!(p.checkouts[0].git_trust.as_ref().unwrap().hash, trust.hash);
     approve(&conn, &a).await;
 }
+
+/// Emplacement `project` (et l'arbre `ws`, `project` si `None`) approuvé, ses inclusions réglées ; code du
+/// refus du geste `kind` (`ok` : réussi).
+async fn include_gesture(
+    home: &mut Home,
+    project: &Path,
+    ws: Option<&Path>,
+    kind: v1::GitRemoteKind,
+) -> String {
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = added(&conn, project).await;
+    // Inclusion non approuvée : statut refusé (`git_config_unknown`), relevé fait.
+    let _ = conn.git_status_get(&a.ws).await;
+    approve(&conn, &a).await;
+    let ws = match ws {
+        Some(path) => ws_at(&conn, path).await,
+        None => a.ws.clone(),
+    };
+    match remote(&conn, &mut events, remote_req(&ws, kind)).await {
+        Ok(_) => "ok".into(),
+        Err(e) => e.code,
+    }
+}
+
+/// Dépôt `main` poussé vers `distant.git`, l'amont en avance d'un commit `b.txt`.
+fn pushed_repo(root: &Path) -> std::path::PathBuf {
+    let repo = common::git_repo(root);
+    let bare = bare_origin(root, &repo);
+    common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let second = other_clone(root, &bare, "second");
+    committed(&second, "b.txt", "b");
+    common::git(&second, &["push", "-q"]);
+    repo
+}
+
+/// R1 : `--separate-git-dir` (git liste le dossier git à la place de l'arbre principal) ; inclusion dans
+/// l'arbre : refus.
+#[tokio::test]
+async fn separate_git_dir_include_refused() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    // Environnement git isolé du test (`gitconfig` au-dessus).
+    common::git_repo(&root);
+    let (sep, tree) = (root.join("sep.git"), root.join("sepwt"));
+    let init = ["init", "-q", "-b", "main", "--separate-git-dir"];
+    let mut args = init.to_vec();
+    args.extend([sep.to_str().unwrap(), tree.to_str().unwrap()]);
+    common::git(&root, &args);
+    committed(&tree, "partage.cfg", "[core]\n\tabbrev = 12\n");
+    common::git(&tree, &["config", "include.path", "../sepwt/partage.cfg"]);
+    let code = include_gesture(&mut home, &tree, None, v1::GitRemoteKind::Pull).await;
+    assert_eq!(code, "pull_include_in_tree");
+}
+
+/// R1 : sous-module au dossier git absorbé (`.git/modules/sm`), déclaré comme projet ; inclusion dans son
+/// arbre : refus.
+#[tokio::test]
+async fn absorbed_submodule_include_refused() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let src = root.join("source-sm");
+    std::fs::create_dir(&src).unwrap();
+    common::git(&src, &["init", "-q", "-b", "main"]);
+    committed(&src, "s", "s\n");
+    let add = ["-c", "protocol.file.allow=always", "submodule", "add", "-q"];
+    let mut args = add.to_vec();
+    args.extend([src.to_str().unwrap(), "sm"]);
+    common::git(&repo, &args);
+    let sm = repo.join("sm");
+    assert!(sm.join(".git").is_file());
+    committed(&sm, "x.cfg", "[core]\n\tabbrev = 12\n");
+    common::git(
+        &sm,
+        &["config", "include.path", sm.join("x.cfg").to_str().unwrap()],
+    );
+    let code = include_gesture(&mut home, &sm, None, v1::GitRemoteKind::Pull).await;
+    assert_eq!(code, "pull_include_in_tree");
+}
+
+/// R2 : cibles d'inclusion par identité (`(dev, ino)`), jamais par chaîne : lien pendant (dans `.git` ou
+/// hors de tout arbre) vers l'arbre, dossier lié, firmlink macOS ; une cible relative dans le dossier git
+/// (`conf/x.inc`), présente ou non, et une cible hors de tout arbre passent.
+#[tokio::test]
+async fn include_targets_checked_by_identity() {
+    type Setup = fn(&Path, &Path);
+    let cases: Vec<(&str, Setup, &str)> = vec![
+        (
+            "lien pendant dans .git",
+            |_, repo| {
+                let link = repo.join(".git/lien.cfg");
+                std::os::unix::fs::symlink(repo.join("nouveau.cfg"), link).unwrap();
+                common::git(repo, &["config", "include.path", "lien.cfg"]);
+            },
+            "pull_include_in_tree",
+        ),
+        (
+            "lien pendant hors des arbres",
+            |root, repo| {
+                let link = root.join("dehors.cfg");
+                std::os::unix::fs::symlink(repo.join("nouveau.cfg"), &link).unwrap();
+                common::git(repo, &["config", "include.path", link.to_str().unwrap()]);
+            },
+            "pull_include_in_tree",
+        ),
+        (
+            "dossier lié vers l'arbre",
+            |root, repo| {
+                std::fs::write(repo.join("x.cfg"), "[core]\n\tabbrev = 12\n").unwrap();
+                std::os::unix::fs::symlink(repo, root.join("lie-dossier")).unwrap();
+                let target = root.join("lie-dossier/x.cfg");
+                common::git(repo, &["config", "include.path", target.to_str().unwrap()]);
+            },
+            "pull_include_in_tree",
+        ),
+        (
+            "../ du dossier git vers l'arbre, absent",
+            |_, repo| common::git(repo, &["config", "include.path", "../absent.cfg"]),
+            "pull_include_in_tree",
+        ),
+        (
+            "conf/x.inc relatif, présent",
+            |_, repo| {
+                let conf = repo.join(".git/conf");
+                std::fs::create_dir_all(&conf).unwrap();
+                std::fs::write(conf.join("x.inc"), "[core]\n\tabbrev = 12\n").unwrap();
+                common::git(repo, &["config", "include.path", "conf/x.inc"]);
+            },
+            "ok",
+        ),
+        (
+            "conf/absent.inc relatif, absent",
+            |_, repo| common::git(repo, &["config", "include.path", "conf/absent.inc"]),
+            "ok",
+        ),
+        (
+            "hors de tout arbre",
+            |root, repo| {
+                let outside = root.join("hors.cfg");
+                std::fs::write(&outside, "[core]\n\tabbrev = 12\n").unwrap();
+                common::git(repo, &["config", "include.path", outside.to_str().unwrap()]);
+            },
+            "ok",
+        ),
+    ];
+    for (name, setup, want) in cases {
+        let mut home = Home::new().await;
+        let root = std::fs::canonicalize(home.dir.path()).unwrap();
+        let repo = pushed_repo(&root);
+        setup(&root, &repo);
+        let code = include_gesture(&mut home, &repo, None, v1::GitRemoteKind::Pull).await;
+        assert_eq!(code, want, "{name}");
+    }
+}
+
+/// R2 : firmlink macOS (`/System/Volumes/Data` + l'arbre) : même fichier, autre chemin ; refus.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn firmlink_include_refused() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = pushed_repo(&root);
+    std::fs::write(repo.join("x.cfg"), "[core]\n\tabbrev = 12\n").unwrap();
+    let alias = format!("/System/Volumes/Data{}", repo.join("x.cfg").display());
+    assert!(Path::new(&alias).exists(), "pas de firmlink ici : {alias}");
+    common::git(&repo, &["config", "include.path", &alias]);
+    let code = include_gesture(&mut home, &repo, None, v1::GitRemoteKind::Pull).await;
+    assert_eq!(code, "pull_include_in_tree");
+}
+
+/// R3 : chaque portée d'inclusion couverte, et l'avance rapide aussi : portée `worktree`, configuration
+/// commune vue d'un worktree lié, inclusion imbriquée hors de l'arbre qui y revient, `includeIf` à condition
+/// inactive.
+#[tokio::test]
+async fn include_rule_covers_every_scope() {
+    use v1::GitRemoteKind::{FastForward, Pull};
+    let in_tree = "[core]\n\tabbrev = 12\n";
+    for case in ["worktree", "lié", "imbriquée", "includeIf", "avance rapide"] {
+        let mut home = Home::new().await;
+        let root = std::fs::canonicalize(home.dir.path()).unwrap();
+        let repo = pushed_repo(&root);
+        std::fs::write(repo.join("partage.cfg"), in_tree).unwrap();
+        let lie = root.join("lie");
+        let (mut ws, mut kind) = (None, Pull);
+        match case {
+            "worktree" => {
+                common::git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+                let args = ["config", "--worktree", "include.path", "../partage.cfg"];
+                common::git(&repo, &args);
+            }
+            "lié" => {
+                common::git(&repo, &["config", "include.path", "../partage.cfg"]);
+                let add = ["worktree", "add", "-q", "--track", "-b", "lie", "../lie"];
+                let mut args = add.to_vec();
+                args.push("origin/main");
+                common::git(&repo, &args);
+                ws = Some(lie.as_path());
+            }
+            "imbriquée" => {
+                let outside = root.join("hors.cfg");
+                let nested = format!(
+                    "[include]\n\tpath = {}\n",
+                    repo.join("partage.cfg").display()
+                );
+                std::fs::write(&outside, nested).unwrap();
+                common::git(
+                    &repo,
+                    &["config", "include.path", outside.to_str().unwrap()],
+                );
+            }
+            "includeIf" => {
+                common::git(
+                    &repo,
+                    &["config", "includeIf.onbranch:zzz.path", "../partage.cfg"],
+                );
+            }
+            _ => {
+                common::git(&repo, &["config", "include.path", "../partage.cfg"]);
+                kind = FastForward;
+            }
+        }
+        let code = include_gesture(&mut home, &repo, ws, kind).await;
+        assert_eq!(code, "pull_include_in_tree", "{case}");
+    }
+}
+
+/// R4 : `rebase.backend=apply` réglé ; un rebasage qui s'arrête sur un conflit laisse l'état du moteur
+/// `merge` (`rebase-merge`), jamais celui d'`am` (`rebase-apply`).
+#[tokio::test]
+async fn pull_rebase_never_uses_am() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "c.txt", "base\n");
+    let bare = bare_origin(&root, &repo);
+    common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let second = other_clone(&root, &bare, "second");
+    committed(&second, "c.txt", "amont\n");
+    common::git(&second, &["push", "-q"]);
+    committed(&repo, "c.txt", "ici\n");
+    common::git(&repo, &["config", "pull.rebase", "true"]);
+    common::git(&repo, &["config", "rebase.backend", "apply"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let _ = remote(
+        &conn,
+        &mut events,
+        remote_req(&a.ws, v1::GitRemoteKind::Pull),
+    )
+    .await;
+    assert!(
+        !repo.join(".git/rebase-apply").exists(),
+        "moteur am utilisé"
+    );
+    assert!(
+        repo.join(".git/rebase-merge").exists(),
+        "rebasage jamais arrêté"
+    );
+}

@@ -308,6 +308,13 @@ pub(super) async fn fetch(projects: Arc<Projects>, checkout_id: String, path: Pa
         if !r.approved {
             return Ok(());
         }
+        // Un tirer y serait refusé (inclusion dans un arbre) : la configuration peut changer sous un
+        // processus extérieur, pas de récupération de fond non plus. Relevé de cette section.
+        let main = Some(path.as_path());
+        let refused = super::remote::includes_in_tree(&path, main, &r.classified, &r.neutral).await;
+        if refused.is_err() {
+            return Ok(());
+        }
         // Jamais dans les sous-modules : leur configuration et leurs crochets ne sont pas relevés.
         let args = ["fetch", "--prune", "--quiet", "--no-recurse-submodules"];
         let mut cmd = GitCmd::new(&path, Queue::Background, Kind::Net, &args);
