@@ -732,13 +732,22 @@ async fn ran(
     label: String,
 ) -> Result<Option<String>, v1::Error> {
     let (g, lock) = super::lock_gesture(ctx, &req.workspace_id, &first, Some(op)).await?;
-    let out = locked(op, ctx, req, &g, label).await;
-    // Valeurs d'après sous le verrou (`Pending::close`).
-    let out = match out {
-        Ok((Some(pending), outcome)) => pending.close().await.map(|row| (row, outcome)),
-        Ok((None, outcome)) => Ok((None, outcome)),
-        Err(e) => Err(e),
-    };
+    let out = async {
+        // Verrou du dossier commun (branches, tags, `refs/stash` partagés) tenu jusqu'aux valeurs d'après
+        // (`Pending::close`) : un geste d'un worktree lié n'y passe pas (sinon le sha d'un remisage serait
+        // celui de son stash).
+        let n = super::remote::tree_moving(&g);
+        let _common = op
+            .or_cancelled(git::common_lock(&g.path, &n.env()))
+            .await??;
+        let (pending, outcome) = locked(op, ctx, req, &g, label).await?;
+        let row = match pending {
+            Some(p) => p.close().await?,
+            None => None,
+        };
+        Ok::<_, v1::Error>((row, outcome))
+    }
+    .await;
     super::remote::reclassify(ctx, &g).await;
     drop(lock);
     let (row, outcome) = out?;
@@ -757,7 +766,7 @@ async fn ran(
     outcome.map(|()| stash)
 }
 
-/// Sous le verrou : verrou du dossier commun (branches, tags, `refs/stash` partagés), opération en cours
+/// Sous le verrou et le verrou du dossier commun (`ran`) : opération en cours
 /// (seuls continuer, abandonner, passer la mènent), nom seulement distant, barrière de l'arbre (`tree_gate`,
 /// gestes qui l'écrivent), état d'une opération étrangère (`todo_gate`), journal et instantané, puis git
 /// (`Kind::Long`, sans éditeur). Un conflit laissé (entrées `-u` apparues ; pour passer, toujours là) :
@@ -774,7 +783,6 @@ async fn locked(
     use v1::GitRefKind as K;
     let (kind, ws) = (req.kind(), g.path.as_path());
     let n = super::remote::tree_moving(g);
-    let _common = op.or_cancelled(git::common_lock(ws, &n.env())).await??;
     let state = super::commit::operation(ws).await?;
     let step = matches!(kind, K::Continue | K::Abort | K::Skip);
     if !step && state.is_some() {
