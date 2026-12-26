@@ -185,3 +185,45 @@ async fn kill_refuses_unattributed() {
     );
     assert!(helper.alive());
 }
+
+/// `SpaceScan` → opération finie, `UpkeepChanged{space}`, `SpaceReportGet` contient l'espace, et
+/// l'instantané porte `disk_bytes`.
+#[tokio::test]
+async fn space_scan_reports_and_snapshots() {
+    let (_home, conn, _root, space) = setup().await;
+    std::fs::write(space.join("f"), vec![7u8; 64 * 1024]).unwrap();
+    let mut events = conn.events();
+    let op = conn.space_scan(vec!["w".into()]).await.unwrap();
+    let (mut announced, mut finished) = (false, false);
+    tokio::time::timeout(common::GUARD, async {
+        while !(announced && finished) {
+            match events.recv().await.unwrap().kind {
+                Some(nyris_protocol::v1::event::Kind::UpkeepChanged(u)) => {
+                    announced |= u.kinds == ["space"] && u.workspace_ids == ["w"];
+                }
+                Some(nyris_protocol::v1::event::Kind::OperationDone(d)) if d.op_id == op => {
+                    assert!(matches!(
+                        d.outcome,
+                        Some(nyris_protocol::v1::operation_done::Outcome::Result(_))
+                    ));
+                    finished = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("mesure finie et annoncée");
+    let report = conn.space_report_get().await.unwrap();
+    let entry = report
+        .items
+        .iter()
+        .find(|e| e.workspace_id == "w")
+        .expect("espace mesuré");
+    assert!(entry.bytes >= 64 * 1024, "{entry:?}");
+    assert!(!entry.incomplete && entry.scanned_at > 0);
+    assert_eq!(report.total_bytes, entry.bytes);
+    let snapshot = conn.project_list().await.unwrap();
+    let w = snapshot.workspaces.iter().find(|w| w.id == "w").unwrap();
+    assert_eq!(w.disk_bytes, Some(entry.bytes));
+}

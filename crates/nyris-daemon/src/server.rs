@@ -210,6 +210,8 @@ pub(crate) async fn run_with(
     });
     let ctx = state.op_ctx();
     let setups = runner::watch_setups(ctx.clone());
+    // Espace disque (J5e) : passage quotidien, au démarrage puis toutes les 24 h.
+    let space = tokio::spawn(crate::upkeep::space::run(ctx.clone()));
     let (phase, phase_rx) = watch::channel(Phase::Running);
     tracing::info!(pid = std::process::id(), ?endpoint, "démon prêt");
 
@@ -256,7 +258,7 @@ pub(crate) async fn run_with(
     operations::abandon_launches(&ctx).await;
     state.terminals.wait_restored().await;
     for task in [
-        supervisor, watch, git_status, history, activity, setups, ports,
+        supervisor, watch, git_status, history, activity, setups, ports, space,
     ] {
         task.abort();
         let _ = task.await;
@@ -751,6 +753,7 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::ReviewNoteSet(_)
                 | Method::GitConflictResolve(_)
                 | Method::PortKill(_)
+                | Method::SpaceScan(_)
         )
     )
 }
@@ -1049,17 +1052,17 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             response::Result::Ports(crate::upkeep::ports::list(&state.projects, r).await)
         }
         Some(Method::PortKill(r)) => ok(state.projects.upkeep.ports.kill(&r)),
-        // Espace disque et nettoyage : tâches 3 à 5.
-        Some(
-            Method::SpaceScan(_)
-            | Method::SpaceReportGet(_)
-            | Method::CleanupPolicySet(_)
-            | Method::CleanupPreview(_)
-            | Method::CleanupRun(_),
-        ) => response::Result::Error(v1::Error {
-            code: "unknown_method".into(),
-            message: "méthode inconnue".into(),
-        }),
+        // Espace disque : la mesure tourne dans sa propre tâche, hors de la barrière.
+        Some(Method::SpaceScan(r)) => op(crate::upkeep::space::scan(&state.op_ctx(), r)),
+        Some(Method::SpaceReportGet(_)) => crate::upkeep::space::report(&state.projects)
+            .map_or_else(Error, response::Result::SpaceReport),
+        // Nettoyage : tâches 4 et 5.
+        Some(Method::CleanupPolicySet(_) | Method::CleanupPreview(_) | Method::CleanupRun(_)) => {
+            response::Result::Error(v1::Error {
+                code: "unknown_method".into(),
+                message: "méthode inconnue".into(),
+            })
+        }
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1810,11 +1813,13 @@ mod tests {
         assert!(!others.forwards(&changed));
     }
 
-    /// `PortKill` passe par la barrière d'écriture ; `PortsList` non.
+    /// `PortKill` et `SpaceScan` passent par la barrière d'écriture ; `PortsList` et `SpaceReportGet` non.
     #[test]
     fn port_kill_mutates() {
         assert!(mutates(Some(&Method::PortKill(Default::default()))));
         assert!(!mutates(Some(&Method::PortsList(Default::default()))));
+        assert!(mutates(Some(&Method::SpaceScan(Default::default()))));
+        assert!(!mutates(Some(&Method::SpaceReportGet(Default::default()))));
     }
 
     /// `GitWatch` et `GitStatusGet` sont servis, hors de la barrière d'écriture : un ensemble suivi

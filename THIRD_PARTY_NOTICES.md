@@ -530,6 +530,10 @@ plus `streaming-iterator` 0.1.9 (MIT ou Apache-2.0).
     colonne `line_end` de `crates/nyris-daemon/migrations/0009_git.sql` ;
   - `src/shared/shell/launch/shell-path-quoting.ts` (déjà cité plus haut) : citation du chemin de « Copier la
     commande git diff », dans `crates/nyris-app/src/diff/model.rs`.
+- Espace disque (J5e), même commit ; règles seulement, code écrit pour Nyris :
+  `src/main/workspaces/space-analysis/workspace-reclaimable-bytes.ts` (blocs de 512 o, inode à plusieurs
+  liens compté une fois et récupérable seulement si tous ses liens sont dans l'espace, `.pnpm` exclu sous un
+  `node_modules/.modules.yaml`), dans `crates/nyris-daemon/src/upkeep/space.rs`.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)
