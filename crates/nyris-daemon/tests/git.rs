@@ -5328,3 +5328,47 @@ async fn shutdown_during_conflict_resolve_returns_within_budget() {
     assert!(ssh.alive(), "faux ssh tué avec le démon");
     assert_eq!(ssh.signals(), "", "signal reçu par le faux ssh");
 }
+
+/// Le fichier en conflit est une inclusion suivie de la configuration : « Marquer résolu » avec un
+/// contenu qui y ajoute `filter.x.clean` est refusé, le témoin ne tourne jamais, rien n'est indexé.
+#[tokio::test]
+async fn resolve_into_tracked_include_refused() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    // Modifié ici, supprimé là-bas (`UD`) : le fichier reste une configuration lisible, sans marqueur.
+    committed(&repo, "partage.cfg", "[core]\n\tabbrev = 12\n");
+    common::git(&repo, &["checkout", "-q", "-b", "b"]);
+    common::git(&repo, &["rm", "-q", "partage.cfg"]);
+    common::git(&repo, &["commit", "-q", "-m", "retiré"]);
+    common::git(&repo, &["checkout", "-q", "main"]);
+    committed(&repo, "partage.cfg", "[core]\n\tabbrev = 10\n");
+    out(&repo, &["merge", "b"]);
+    assert!(
+        !out(&repo, &["ls-files", "-u"]).is_empty(),
+        "pas de conflit"
+    );
+    common::git(&repo, &["config", "include.path", "../partage.cfg"]);
+    std::fs::write(repo.join(".git/info/attributes"), "* filter=x\n").unwrap();
+    let witness = root.join("témoin");
+    let clean = root.join("bin").join("cl");
+    script(&clean, &witness, "cat");
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let _ = conn.git_status_get(&a.ws).await;
+    approve(&conn, &a).await;
+    let c = conn.git_conflict_get(&a.ws, "partage.cfg").await.unwrap();
+    let before = disk(&repo, "partage.cfg");
+    let req = v1::GitConflictResolve {
+        content: Some(format!("[filter \"x\"]\n\tclean = {}\n", clean.display()).into_bytes()),
+        mark_resolved: true,
+        ..resolve_req(&a.ws, "partage.cfg", &c)
+    };
+    assert_eq!(
+        code(conn.git_conflict_resolve(req).await),
+        "include_in_tree"
+    );
+    assert!(!witness.exists(), "filtre lancé par l'inclusion écrite");
+    assert_eq!(disk(&repo, "partage.cfg"), before);
+    assert!(!out(&repo, &["ls-files", "-u", "partage.cfg"]).is_empty());
+}

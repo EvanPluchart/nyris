@@ -226,8 +226,15 @@ pub(crate) async fn resolve(
             let message = format!("conflict markers left in {path}");
             return Err(err("conflicts", message));
         }
-        let g = match req.mark_resolved {
-            true => Some(guard().await?),
+        // Le fichier écrit peut être une inclusion suivie ou un programme de l'arbre : barrière d'inclusion
+        // avant l'écriture (modèle du tirer), puis un relevé neuf avant `add`, qui lirait la configuration
+        // écrite.
+        let first = match req.mark_resolved {
+            true => {
+                let g = guard().await?;
+                super::refs::tree_gate(ctx, &g, &super::remote::tree_moving(&g)).await?;
+                Some(g)
+            }
             false => None,
         };
         let (at, rel) = (root.clone(), path.clone());
@@ -235,7 +242,15 @@ pub(crate) async fn resolve(
             .await
             .map_err(|e| err("io", format!("conflict write: {e}")))?
             .map_err(|e| err("io", format!("{path}: {e}")))?;
-        if let Some(g) = g {
+        if let Some(first) = first {
+            let g = guard().await?;
+            if g.classified.hash() != first.classified.hash() {
+                return Err(err(
+                    "git_trust_required",
+                    "this repository's configuration changed: approve it again",
+                ));
+            }
+            super::refs::tree_gate(ctx, &g, &super::remote::tree_moving(&g)).await?;
             stage::add_locked(&g, &paths, false).await?;
         }
     } else if req.mark_resolved {
