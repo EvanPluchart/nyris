@@ -1001,7 +1001,7 @@ mod tests {
         })
     }
 
-    /// Frappes littérales (`secondary-l`) écrites comme gpui sur l'OS courant (`cmd-l`, `ctrl-l`).
+    /// Frappes littérales (`secondary-u`) écrites comme gpui sur l'OS courant (`cmd-u`, `ctrl-u`).
     fn keys(cx: &mut VisualTestContext, literal: &str) -> String {
         cx.update(|_, cx| {
             let os = cx.platform_info().os;
@@ -1054,7 +1054,7 @@ mod tests {
         // Échap annule, avec ou sans frappe déjà tapée.
         capture(&h, cx, settings.clone(), "escape");
         assert_eq!(captured(&h, cx), None, "Échap sans frappe");
-        capture(&h, cx, settings, "secondary-l escape");
+        capture(&h, cx, settings, "secondary-u escape");
         assert_eq!(captured(&h, cx), None, "Échap après une frappe");
         assert_eq!(quits.get(), 2);
     }
@@ -1065,12 +1065,12 @@ mod tests {
     fn single_keystroke_ends_after_a_pause(cx: &mut TestAppContext) {
         let (h, _, cx) = setup(cx, None, false);
         let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
-        capture(&h, cx, settings, "secondary-l");
+        capture(&h, cx, settings, "secondary-u");
         assert!(recording(&h, cx));
         cx.executor().advance_clock(CHORD_WAIT);
         frame(cx);
         assert!(!recording(&h, cx));
-        assert_eq!(captured(&h, cx), Some(vec![keys(cx, "secondary-l")]));
+        assert_eq!(captured(&h, cx), Some(vec![keys(cx, "secondary-u")]));
         cx.update(|window, cx| {
             assert!(h.editor.read(cx).validate_focus.is_focused(window));
         });
@@ -1137,11 +1137,11 @@ mod tests {
         let hand =
             r#"[{"context":"Workspace","bindings":{"cmd-j":"nyris::ThemeDark"},"note":"gardée"}]"#;
         let (h, path, cx) = setup(cx, Some(hand), true);
-        let (old, new) = (keys(cx, "secondary-,"), keys(cx, "secondary-l"));
+        let (old, new) = (keys(cx, "secondary-,"), keys(cx, "secondary-u"));
         assert_eq!(settings_keys(cx), std::slice::from_ref(&old));
 
         let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
-        capture_one(&h, cx, settings, "secondary-l");
+        capture_one(&h, cx, settings, "secondary-u");
         assert_eq!(captured(&h, cx), Some(vec![new.clone()]));
         cx.update(|window, cx| h.editor.update(cx, |e, cx| e.validate(window, cx)));
         assert_eq!(captured(&h, cx), None);
@@ -1171,11 +1171,11 @@ mod tests {
     #[gpui::test]
     fn validate_applies_without_a_watcher(cx: &mut TestAppContext) {
         let (h, _, cx) = setup(cx, None, false);
-        let (old, new) = (keys(cx, "secondary-,"), keys(cx, "secondary-l"));
+        let (old, new) = (keys(cx, "secondary-,"), keys(cx, "secondary-u"));
         assert_eq!(settings_keys(cx), std::slice::from_ref(&old));
 
         let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
-        capture_one(&h, cx, settings, "secondary-l");
+        capture_one(&h, cx, settings, "secondary-u");
         validate(&h, cx);
         assert_eq!(settings_keys(cx), std::slice::from_ref(&new));
 
@@ -1217,7 +1217,7 @@ mod tests {
     fn escape_closes_the_panel_after_capture(cx: &mut TestAppContext) {
         let (h, _, cx) = setup(cx, None, false);
         let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
-        capture_one(&h, cx, settings.clone(), "secondary-l");
+        capture_one(&h, cx, settings.clone(), "secondary-u");
         assert!(!recording(&h, cx));
         cx.simulate_keystrokes("escape");
         frame(cx);
@@ -1228,7 +1228,7 @@ mod tests {
         assert_eq!(captured(&h, cx), None, "maj-Échap");
 
         // Après « Valider », le focus revient aussi à la recherche.
-        capture_one(&h, cx, settings, "secondary-l");
+        capture_one(&h, cx, settings, "secondary-u");
         validate(&h, cx);
         assert!(search_focused(&h, cx));
     }
@@ -1253,12 +1253,12 @@ mod tests {
 
         let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
         assert_eq!(settings.keys, std::slice::from_ref(&comma));
-        capture_one(&h, cx, settings, "secondary-l");
+        capture_one(&h, cx, settings, "secondary-u");
         validate(&h, cx);
         let doc = read(&path);
         assert_eq!(doc[0]["bindings"][&comma], "nyris::OpenPalette", "{doc}");
         assert_eq!(
-            doc[0]["bindings"][&keys(cx, "secondary-l")],
+            doc[0]["bindings"][&keys(cx, "secondary-u")],
             "nyris::OpenSettings"
         );
     }
@@ -1270,7 +1270,7 @@ mod tests {
         let broken = "[{ \"bindings\": ";
         let (h, path, cx) = setup(cx, Some(broken), false);
         let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
-        capture_one(&h, cx, settings, "secondary-l");
+        capture_one(&h, cx, settings, "secondary-u");
         cx.update(|window, cx| h.editor.update(cx, |e, cx| e.validate(window, cx)));
         assert_eq!(std::fs::read(&path).unwrap(), broken.as_bytes());
         cx.update(|_, cx| {

@@ -136,6 +136,15 @@ impl RightBar {
         window.focus(&self.focus, cx);
     }
 
+    /// Ouverte sur `panel`, le focus laissé où il est ; écrite si elle change.
+    pub(crate) fn reveal(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        if !self.open || self.panel != panel {
+            self.open = true;
+            self.panel = panel;
+            self.save(cx);
+        }
+    }
+
     /// Largeur relâchée, à 100 % et bornée ; écrite si elle change.
     pub(crate) fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
         if width != self.width {
@@ -153,6 +162,7 @@ pub(crate) fn band(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
         (b.open, b.panel)
     };
     let theme = cx.theme();
+    let (ring, transparent) = (theme.ring, theme.transparent);
     v_flex()
         .id("right-bar-band")
         .debug_selector(|| "right-bar-band".into())
@@ -176,6 +186,11 @@ pub(crate) fn band(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
                 .aria_label(panel.label())
                 .aria_selected(selected)
                 .size(scaled(28., cx))
+                // Au clavier : arrêt de tabulation, Entrée ou Espace (clic natif) ; anneau de focus.
+                .tab_index(0)
+                .border_1()
+                .border_color(transparent)
+                .focus_visible(move |tab| tab.border_color(ring))
                 .flex()
                 .items_center()
                 .justify_center()

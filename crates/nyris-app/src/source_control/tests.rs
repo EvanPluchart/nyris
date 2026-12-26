@@ -756,3 +756,70 @@ fn amend_commit_keeps_text_typed_in_flight(cx: &mut TestAppContext) {
     let _ = frame(cx, o.win.1);
     assert_eq!(text(cx), "Ancien bis");
 }
+
+/// Commandes « Git » (palette, menu) sur l'espace de la fenêtre : récupérer, remiser ; forcer et
+/// abandonner confirmés « sans annulation » ; valider sans message donne le focus au message ;
+/// barre fermée, la commande l'ouvre (son retour s'y lit).
+#[gpui::test]
+fn git_commands_act_on_window_space(cx: &mut TestAppContext) {
+    use crate::commands::{GitAbort, GitCommit, GitFetch, GitForcePush, GitStash};
+    let fake = git_fake(cx);
+    set_status(&fake, Vec::new());
+    let o = opened(cx, &fake);
+    toggle(cx, &o.win);
+    let open = |cx: &mut TestAppContext| right(cx, &o.win).read_with(cx, |b, _| b.open);
+    assert!(!open(cx));
+    let mut vcx = painted(cx, &o);
+    vcx.dispatch_action(GitFetch);
+    let fetch = v1::GitRemoteKind::Fetch as i32;
+    until(cx, "récupéré", |_| remote_ops(&fake) == [(fetch, false)]);
+    assert!(open(cx), "la barre s'ouvre sur Modifications");
+
+    let mut vcx = painted(cx, &o);
+    vcx.dispatch_action(GitStash);
+    let stash = v1::GitRefKind::StashPush as i32;
+    let ref_ops = |fake: &Fake| {
+        fake.sent(|m| match m {
+            Method::GitRefOp(r) => Some(r.kind),
+            _ => None,
+        })
+    };
+    until(cx, "remisé", |_| ref_ops(&fake) == [stash]);
+
+    for (action, title) in [
+        (
+            Box::new(GitForcePush) as Box<dyn gpui::Action>,
+            "Forcer la poussée de main ?",
+        ),
+        (Box::new(GitAbort), "Abandonner l'opération en cours ?"),
+    ] {
+        CONFIRMS.with(|c| c.borrow_mut().clear());
+        let mut vcx = painted(cx, &o);
+        vcx.update(|window, cx| window.dispatch_action(action.boxed_clone(), cx));
+        vcx.run_until_parked();
+        let (shown, text) = confirms().pop().expect(title);
+        assert_eq!(shown, title);
+        assert!(text.ends_with("sans annulation"), "{text}");
+        vcx.update(|window, cx| window.close_dialog(cx));
+    }
+    assert_eq!(
+        remote_ops(&fake).len(),
+        1,
+        "rien de forcé sans confirmation"
+    );
+    assert_eq!(
+        ref_ops(&fake),
+        [stash],
+        "rien d'abandonné sans confirmation"
+    );
+
+    let mut vcx = painted(cx, &o);
+    vcx.dispatch_action(GitCommit);
+    vcx.run_until_parked();
+    let message = o.panel.read_with(&vcx, |p, _| p.message.clone());
+    let focused = vcx.update(|window, cx| {
+        gpui::Focusable::focus_handle(message.read(cx), cx).is_focused(window)
+    });
+    assert!(focused, "message vide : le champ prend le focus");
+    assert_eq!(fake.asked("GitCommit"), 0);
+}

@@ -37,6 +37,11 @@ use crate::commands::{
     ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
     ToggleZoomPane,
 };
+use crate::commands::{
+    GitAbort, GitAmend, GitCommit, GitCommitAndPush, GitContinue, GitFetch, GitForcePush,
+    GitPublish, GitPull, GitPush, GitSkip, GitStash, GitStashPop, GitSync, GitUndo,
+    ShowSourceControl, ToggleRightSidebar,
+};
 use crate::daemon_link::{Link, LinkEvent};
 use crate::daemon_state::DaemonState;
 use crate::floating::Floating;
@@ -1281,8 +1286,26 @@ impl Shell {
         cx.notify();
     }
 
+    /// ⌘L : la barre de droite fermée s'ouvre sur son panneau, qui prend le focus ; ouverte, elle se
+    /// ferme, et le focus qu'elle avait revient à la zone principale. Sans barre peinte : rien.
+    fn toggle_right_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bar) = self.right_shown(cx).cloned() else {
+            return;
+        };
+        if bar.read(cx).open {
+            let inside = self.region(Region::RightBar).contains_focused(window, cx);
+            bar.update(cx, |b, cx| b.toggle(cx));
+            if inside {
+                self.focus_main(window, cx);
+            }
+        } else {
+            let panel = bar.read(cx).panel;
+            bar.update(cx, |b, cx| b.show(panel, window, cx));
+        }
+    }
+
     /// La barre de droite, si elle est peinte : fenêtre complète, démon `git.v1`.
-    fn right_shown(&self, cx: &App) -> Option<&Entity<RightBar>> {
+    pub(crate) fn right_shown(&self, cx: &App) -> Option<&Entity<RightBar>> {
         let git = self
             .link
             .read(cx)
@@ -1709,6 +1732,13 @@ impl Render for Shell {
             .on_action(cx.listener(|shell, _: &FocusNextRegion, window, cx| {
                 shell.cycle_region(true, window, cx)
             }))
+            .on_action(cx.listener(|s, _: &ToggleRightSidebar, w, cx| s.toggle_right_bar(w, cx)))
+            .on_action(cx.listener(|s, _: &ShowSourceControl, w, cx| {
+                if let Some(bar) = s.right_shown(cx).cloned() {
+                    bar.update(cx, |b, cx| b.show(right_bar::Panel::Changes, w, cx));
+                }
+            }))
+            .map(|root| git_actions(root, cx))
             .on_action(cx.listener(|shell, _: &FocusPrevRegion, window, cx| {
                 shell.cycle_region(false, window, cx)
             }))
@@ -2047,6 +2077,32 @@ pub(crate) fn pane_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) -
     on::<OpenQuickCommands, _>(el, ws, |ws, w, cx| {
         ws.on_active(w, cx, |v, w, cx| v.open_quick_commands(w, cx))
     })
+}
+
+/// Les commandes « Git » sur la racine (spec J5 §5.19) : l'espace de la fenêtre
+/// (`source_control::run`).
+fn git_actions(root: Div, cx: &mut Context<Shell>) -> Div {
+    use crate::source_control::Command as C;
+    fn on<A: gpui::Action>(root: Div, command: C, cx: &mut Context<Shell>) -> Div {
+        root.on_action(
+            cx.listener(move |s, _: &A, w, cx| crate::source_control::run(s, command, w, cx)),
+        )
+    }
+    let root = on::<GitFetch>(root, C::Fetch, cx);
+    let root = on::<GitPull>(root, C::Pull, cx);
+    let root = on::<GitPush>(root, C::Push, cx);
+    let root = on::<GitForcePush>(root, C::ForcePush, cx);
+    let root = on::<GitSync>(root, C::Sync, cx);
+    let root = on::<GitPublish>(root, C::Publish, cx);
+    let root = on::<GitCommit>(root, C::Commit, cx);
+    let root = on::<GitCommitAndPush>(root, C::CommitAndPush, cx);
+    let root = on::<GitAmend>(root, C::Amend, cx);
+    let root = on::<GitStash>(root, C::Stash, cx);
+    let root = on::<GitStashPop>(root, C::StashPop, cx);
+    let root = on::<GitUndo>(root, C::Undo, cx);
+    let root = on::<GitContinue>(root, C::Continue, cx);
+    let root = on::<GitAbort>(root, C::Abort, cx);
+    on::<GitSkip>(root, C::Skip, cx)
 }
 
 /// Conteneur d'une région F6 : focusable, nommé, anneau de focus ambre (`ring`) au clavier et
@@ -6534,6 +6590,13 @@ mod right_bar_tests {
             .right
     }
 
+    /// Barre de droite au clavier : ⌘L, Ctrl+Maj+L hors macOS.
+    const TOGGLE_RIGHT: &str = if cfg!(target_os = "macos") {
+        "cmd-l"
+    } else {
+        "ctrl-shift-l"
+    };
+
     fn bar(cx: &mut TestAppContext, win: &Win) -> Entity<RightBar> {
         win.2
             .read_with(cx, |s, _| s.right_bar.clone())
@@ -6688,10 +6751,112 @@ mod right_bar_tests {
         let mut vcx = frame(cx, tabs.1);
         assert!(vcx.debug_bounds("right-bar-band").is_none());
         // ⌘L (tâche 12) n'y fait rien.
-        vcx.simulate_keystrokes("cmd-l");
+        vcx.simulate_keystrokes(TOGGLE_RIGHT);
         vcx.run_until_parked();
         assert!(vcx.debug_bounds("right-bar").is_none());
         assert!(tabs.2.read_with(cx, |s, _| s.right_bar.is_none()));
+    }
+
+    /// ⌘L (Ctrl+Maj+L hors macOS) : la barre de droite s'ouvre et prend le focus ; encore, elle se
+    /// ferme et le focus revient à la zone principale.
+    #[gpui::test]
+    fn cmd_l_toggles_right_bar(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[], Vec::new());
+        let (_link, win) = launched_win(cx, &fake);
+        let shell = win.2.clone();
+        let mut vcx = frame(cx, win.1);
+        vcx.update(|window, cx| {
+            let main = shell.read(cx).region(Region::Main).clone();
+            window.focus(&main, cx);
+        });
+        vcx.simulate_keystrokes(TOGGLE_RIGHT);
+        vcx.run_until_parked();
+        assert!(bar(cx, &win).read_with(cx, |b, _| b.open), "ouverte");
+        let mut vcx = frame(cx, win.1);
+        assert!(vcx.debug_bounds("right-bar").is_some());
+        assert_eq!(focused(&shell, &mut vcx), Some(Region::RightBar));
+        vcx.simulate_keystrokes(TOGGLE_RIGHT);
+        vcx.run_until_parked();
+        assert!(!bar(cx, &win).read_with(cx, |b, _| b.open), "fermée");
+        let mut vcx = frame(cx, win.1);
+        assert_eq!(focused(&shell, &mut vcx), Some(Region::Main));
+    }
+
+    /// La bande au clavier : son onglet « Modifications » est un arrêt de tabulation ; Entrée
+    /// (appui puis relâche) ouvre la barre.
+    #[gpui::test]
+    fn band_reachable_by_keyboard(cx: &mut TestAppContext) {
+        use crate::test_support::a11y_tree;
+        let fake = Fake::new(cx, &[], Vec::new());
+        let (_link, win) = launched_win(cx, &fake);
+        let mut vcx = frame(cx, win.1);
+        vcx.update(|window, _| window.activate_window());
+        vcx.simulate_accessibility_activation();
+        let mut reached = false;
+        for _ in 0..80 {
+            vcx.simulate_keystrokes("tab");
+            let mut f = frame(cx, win.1);
+            let (nodes, focus) = a11y_tree(&mut f);
+            let node = focus.and_then(|k| nodes.get(&k).cloned());
+            let tab = node.is_some_and(|n| {
+                n["aria"]["label"].as_str() == Some(Panel::Changes.label())
+                    && n["aria"]["role"] == "Tab"
+            });
+            if tab {
+                reached = true;
+                let enter = gpui::Keystroke::parse("enter").unwrap();
+                f.simulate_event(gpui::KeyDownEvent {
+                    keystroke: enter.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                });
+                f.simulate_event(gpui::KeyUpEvent { keystroke: enter });
+                f.run_until_parked();
+                break;
+            }
+        }
+        assert!(reached, "l'onglet de la bande, atteint par Tab");
+        assert!(bar(cx, &win).read_with(cx, |b, _| b.open), "Entrée l'ouvre");
+    }
+
+    /// ⌘Z (Ctrl-Z hors macOS) dans la liste du panneau : `GitUndo { dry_run }` ; dans le message,
+    /// l'annulation du texte, aucune requête.
+    #[gpui::test]
+    fn cmd_z_undoes_in_panel_but_not_in_message(cx: &mut TestAppContext) {
+        use crate::source_control::tests::{git_fake, opened, painted, select, set_status};
+        use nyris_protocol::v1::request::Method;
+        let undo = if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        };
+        let fake = git_fake(cx);
+        set_status(&fake, Vec::new());
+        let o = opened(cx, &fake);
+        let dry_runs = |fake: &Fake| {
+            fake.sent(|m| match m {
+                Method::GitUndo(u) => Some(u.dry_run),
+                _ => None,
+            })
+        };
+        let mut vcx = painted(cx, &o);
+        let message = o.panel.read_with(&vcx, |p, _| p.message.clone());
+        vcx.update(|window, cx| message.update(cx, |s, cx| s.focus(window, cx)));
+        vcx.run_until_parked();
+        vcx.simulate_input("ab");
+        vcx.simulate_keystrokes(undo);
+        vcx.run_until_parked();
+        let text = message.read_with(&vcx, |s, _| s.value().to_string());
+        assert_ne!(text, "ab", "le texte est annulé");
+        barrier(cx, &fake.conn);
+        assert!(
+            dry_runs(&fake).is_empty(),
+            "aucune requête depuis le message"
+        );
+        let mut vcx = painted(cx, &o);
+        select(&mut vcx, &o, "staged");
+        vcx.simulate_keystrokes(undo);
+        until(cx, "annulation demandée", |_| dry_runs(&fake) == [true]);
     }
 
     /// À 200 % : bande peinte 80 px, largeur enregistrée 320 peinte 640, barre de gauche 280

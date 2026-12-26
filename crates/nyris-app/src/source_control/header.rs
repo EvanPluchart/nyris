@@ -13,7 +13,9 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_fl
 use nyris_protocol::v1;
 use nyris_ui::zoom::scaled;
 
-use super::{MenuRun, ScPanel, confirm, conn, error_text, ref_kind, ref_op, remote, toast, undo};
+use super::{
+    MenuRun, ScPanel, conn, error_text, force_push, ref_kind, ref_op, remote, toast, undo,
+};
 use crate::daemon_link::Link;
 use crate::sidebar::call;
 use crate::sidebar::form::{self, Form, FormView};
@@ -191,7 +193,7 @@ impl ScPanel {
 
 /// Le menu ⋯ de l'en-tête.
 fn more_menu(space: &str, branch: &str, busy: bool) -> impl IntoElement + use<> {
-    let (space, branch) = (space.to_owned(), display(branch));
+    let (space, branch) = (space.to_owned(), branch.to_owned());
     Button::new("scm-more")
         .icon(IconName::Ellipsis)
         .accessibility_label("Plus d'actions git")
@@ -214,17 +216,7 @@ fn more_menu(space: &str, branch: &str, busy: bool) -> impl IntoElement + use<> 
             let (ss, sp) = (space.clone(), space.clone());
             menu.item(item(
                 "Forcer la poussée",
-                Box::new(move |window, cx| {
-                    let s = sf.clone();
-                    confirm(
-                        window,
-                        cx,
-                        format!("Forcer la poussée de {sb} ?"),
-                        "Les commits du distant absents ici seront perdus".into(),
-                        "Forcer la poussée",
-                        move |_, cx| remote(&s, v1::GitRemoteKind::Push, true, false, None, cx),
-                    )
-                }),
+                Box::new(move |window, cx| force_push(&sf, &sb, window, cx)),
             ))
             .item(item("Synchroniser", remote_item(v1::GitRemoteKind::Sync)))
             .item(item(

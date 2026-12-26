@@ -6,11 +6,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    Action, App, Context, ElementId, Hsla, Role, ScrollStrategy, Window, actions, div, prelude::*,
-    uniform_list,
+    Action, App, Context, ElementId, Entity, Hsla, MouseButton, Role, ScrollStrategy, Window,
+    actions, div, prelude::*, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem, ShowContextMenu};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
 use nyris_protocol::v1;
 use nyris_ui::zoom::scaled;
@@ -39,7 +40,8 @@ actions!(
         SelectPageDown,
         SelectPageUp,
         SelectFirst,
-        SelectLast
+        SelectLast,
+        OpenEntryMenu
     ]
 );
 
@@ -359,12 +361,25 @@ impl ScPanel {
             .on_action(cx.listener(|p, _: &SelectLast, _, cx| {
                 p.move_selection(cx, |_, n| n.saturating_sub(1))
             }))
+            // Maj-F10, touche menu : le menu de la ligne choisie, celui du clic droit.
+            .on_action(cx.listener(|p, _: &OpenEntryMenu, window, cx| {
+                if p.selected_line(cx).is_some() {
+                    window.dispatch_action(ShowContextMenu.boxed_clone(), cx);
+                }
+            }))
             .map(|el| {
                 if empty {
                     el.child(super::note("scm-clean", super::banners::CLEAN, cx))
                         .child(super::note("scm-fetched", fetched, cx))
                 } else {
                     el.child(list)
+                }
+            })
+            .context_menu({
+                let panel = cx.entity().downgrade();
+                move |menu, _, cx| match panel.upgrade() {
+                    Some(panel) => entry_menu(menu, &panel, cx),
+                    None => menu,
                 }
             })
     }
@@ -412,11 +427,23 @@ impl ScPanel {
             .text_sm()
             .when(is_selected, |el| el.bg(focused_bg))
             .hover(move |el| el.bg(hover_bg))
-            .on_click(cx.listener(move |p, _, window, cx| {
-                p.selected = Some(select_key.clone());
-                window.focus(&p.list_focus, cx);
-                cx.notify();
-            }));
+            .on_click({
+                let key = select_key.clone();
+                cx.listener(move |p, _, window, cx| {
+                    p.selected = Some(key.clone());
+                    window.focus(&p.list_focus, cx);
+                    cx.notify();
+                })
+            })
+            // Clic droit : la ligne choisie d'abord, le menu de la liste la lit.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |p, _, window, cx| {
+                    p.selected = Some(select_key.clone());
+                    window.focus(&p.list_focus, cx);
+                    cx.notify();
+                }),
+            );
         match line {
             Line::Header { .. } => {
                 el = el.font_weight(gpui::FontWeight::SEMIBOLD);
@@ -555,6 +582,55 @@ impl ScPanel {
     }
 }
 
+/// Menu de la ligne choisie (clic droit, Maj-F10, touche menu) : les gestes de ses boutons, au
+/// clavier ; le kit rend le focus à la liste à la fermeture.
+fn entry_menu(menu: PopupMenu, panel: &Entity<ScPanel>, cx: &App) -> PopupMenu {
+    let p = panel.read(cx);
+    let (Some(space), Some((line, all))) = (p.space(cx), p.selected_line(cx)) else {
+        return menu;
+    };
+    let section = line.section();
+    let paths = line.paths(&all);
+    let (s, ps) = (space.clone(), paths.clone());
+    let mut menu = menu.item(
+        PopupMenuItem::new(toggle_label(section))
+            .on_click(move |_, _, cx| stage(&s, ps.clone(), section == Section::Staged, cx)),
+    );
+    if let Line::File { row, .. } = &line {
+        let (shown, target) = (panel.downgrade(), row.clone());
+        menu = menu.item(PopupMenuItem::new("Ouvrir").on_click(move |_, _, cx| {
+            shown.update(cx, |p, cx| p.open_in_system(&target, cx)).ok();
+        }));
+        if section == Section::Conflicts {
+            let op = p
+                .model(cx)
+                .and_then(|m| m.read(cx).status.as_ref()?.operation.clone())
+                .unwrap_or_default();
+            for (word, side, which) in [
+                ("l'actuel", op.current_label, v1::ConflictSide::Current),
+                ("l'entrant", op.incoming_label, v1::ConflictSide::Incoming),
+            ] {
+                let label = match side.as_str() {
+                    "" => format!("Garder {word}"),
+                    side => format!("Garder {word} ({})", display(side)),
+                };
+                let (s, path) = (space.clone(), row.entry.path.clone());
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .on_click(move |_, _, cx| take(&s, path.clone(), which, cx)),
+                );
+            }
+        }
+    }
+    if matches!(section, Section::Changed | Section::Untracked) {
+        menu = menu.item(
+            PopupMenuItem::new("Abandonner…")
+                .on_click(move |_, window, cx| discard(&space, paths.clone(), window, cx)),
+        );
+    }
+    menu
+}
+
 #[cfg(test)]
 thread_local! {
     /// Commandes lancées par « Ouvrir » d'un conflit : programme puis arguments.
@@ -670,6 +746,9 @@ pub(crate) fn bindings(mac: bool) -> Vec<(&'static str, Box<dyn Action>, Option<
         ("pageup", Box::new(SelectPageUp), ctx),
         ("home", Box::new(SelectFirst), ctx),
         ("end", Box::new(SelectLast), ctx),
+        // Menu de la ligne (J3) ; la touche menu de Windows (`VK_APPS`) aussi.
+        ("shift-f10", Box::new(OpenEntryMenu), ctx),
+        ("menu", Box::new(OpenEntryMenu), ctx),
     ];
     if mac {
         // La touche Suppr d'un clavier Mac ; fn-⌫ est `delete`.
@@ -724,6 +803,35 @@ mod tests {
         vcx.simulate_keystrokes("space");
         until(cx, "retiré", |_| stages(&fake).len() == 2);
         assert_eq!(stages(&fake)[1], (vec!["b.rs".to_owned()], true));
+    }
+
+    /// Menu de la ligne au clavier (Maj-F10, touche menu) : ses entrées font les gestes de la ligne
+    /// (indexer ; abandonner, confirmé) ; le focus revient à la liste.
+    #[gpui::test]
+    fn entry_menu_from_keyboard(cx: &mut TestAppContext) {
+        let fake = git_fake(cx);
+        set_status(&fake, vec![entry("a.rs", ".", "M")]);
+        let o = opened(cx, &fake);
+        let mut vcx = painted(cx, &o);
+        select(&mut vcx, &o, "changed:a.rs");
+        vcx.simulate_keystrokes("shift-f10");
+        let mut vcx = frame(cx, o.win.1);
+        // Première entrée : « Indexer ».
+        vcx.simulate_keystrokes("down enter");
+        until(cx, "indexé", |_| stages(&fake).len() == 1);
+        assert_eq!(stages(&fake)[0], (vec!["a.rs".to_owned()], false));
+        let mut vcx = frame(cx, o.win.1);
+        let list = o.panel.read_with(&vcx, |p, _| p.list_focus.clone());
+        assert!(
+            vcx.update(|window, _| list.is_focused(window)),
+            "retour à la liste"
+        );
+        vcx.simulate_keystrokes("menu");
+        let mut vcx = frame(cx, o.win.1);
+        // Dernière entrée : « Abandonner… », confirmé.
+        vcx.simulate_keystrokes("up enter");
+        until(cx, "confirmation", |_| !confirms().is_empty());
+        assert_eq!(confirms()[0].0, "Abandonner les modifications ?");
     }
 
     /// Entrée sur un fichier : l'éditeur du système, sur le chemin canonique dans l'espace ; un

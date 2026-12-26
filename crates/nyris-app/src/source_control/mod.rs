@@ -559,6 +559,125 @@ pub(crate) fn ref_op(space: &str, req: v1::GitRefOp, cx: &mut App) {
     );
 }
 
+/// Forcer la poussée de `space` (sa branche `branch`), toujours confirmé ; rien au journal.
+pub(crate) fn force_push(space: &str, branch: &str, window: &mut Window, cx: &mut App) {
+    let s = space.to_owned();
+    confirm(
+        window,
+        cx,
+        format!(
+            "Forcer la poussée de {} ?",
+            crate::terminal::hyperlink::display(branch)
+        ),
+        "Les commits du distant absents ici seront perdus, sans annulation".into(),
+        "Forcer la poussée",
+        move |_, cx| remote(&s, v1::GitRemoteKind::Push, true, false, None, cx),
+    )
+}
+
+/// Continuer, passer ou abandonner l'opération en cours de `space`. Passer et abandonner perdent du
+/// travail sans ligne au journal (spec J5 §5.12) : confirmés, « sans annulation ».
+pub(crate) fn operation_step(space: &str, kind: v1::GitRefKind, window: &mut Window, cx: &mut App) {
+    let (title, text, ok) = match kind {
+        v1::GitRefKind::Abort => (
+            "Abandonner l'opération en cours ?",
+            "Les résolutions déjà faites seront perdues, sans annulation",
+            "Abandonner",
+        ),
+        v1::GitRefKind::Skip => (
+            "Passer le commit en cours ?",
+            "Ses changements ne seront pas appliqués, sans annulation",
+            "Passer",
+        ),
+        _ => return ref_op(space, ref_kind(kind), cx),
+    };
+    let s = space.to_owned();
+    confirm(window, cx, title.into(), text.into(), ok, move |_, cx| {
+        ref_op(&s, ref_kind(kind), cx)
+    })
+}
+
+/// Commande « Git » de la palette, du menu ou d'un raccourci.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Command {
+    Fetch,
+    Pull,
+    Push,
+    ForcePush,
+    Sync,
+    Publish,
+    Commit,
+    CommitAndPush,
+    Amend,
+    Stash,
+    StashPop,
+    Undo,
+    Continue,
+    Abort,
+    Skip,
+}
+
+/// `command` sur l'espace de la fenêtre de `shell`. La barre de droite s'ouvre sur Modifications,
+/// où se lisent l'avancement et les refus ; sans espace git, elle prend aussi le focus, sur l'état
+/// vide du panneau. Fenêtre d'onglets (pas de barre) : les gestes sans le message.
+pub(crate) fn run(shell: &Shell, command: Command, window: &mut Window, cx: &mut App) {
+    use crate::right_bar::Panel;
+    use v1::GitRemoteKind as Remote;
+    let bar = shell.right_shown(cx).cloned();
+    let space = shell.current_space(cx);
+    let git = !space.is_empty() && location(&space, cx).is_some_and(|(ws, _)| ws.kind != "folder");
+    if let Some(bar) = &bar {
+        bar.update(cx, |b, cx| {
+            if git {
+                b.reveal(Panel::Changes, cx)
+            } else {
+                b.show(Panel::Changes, window, cx)
+            }
+        });
+    }
+    if !git {
+        return;
+    }
+    let remote_op = |kind, cx: &mut App| remote(&space, kind, false, false, None, cx);
+    match command {
+        Command::Fetch => remote_op(Remote::Fetch, cx),
+        Command::Pull => remote_op(Remote::Pull, cx),
+        Command::Push => remote_op(Remote::Push, cx),
+        Command::Sync => remote_op(Remote::Sync, cx),
+        Command::Publish => remote_op(Remote::Publish, cx),
+        Command::ForcePush => {
+            let branch = model_of(&space, cx)
+                .and_then(|m| m.read(cx).status.as_ref().map(|s| s.branch.clone()))
+                .or_else(|| location(&space, cx).map(|(ws, _)| ws.branch))
+                .unwrap_or_default();
+            force_push(&space, &branch, window, cx)
+        }
+        Command::Stash => ref_op(&space, ref_kind(v1::GitRefKind::StashPush), cx),
+        Command::StashPop => ref_op(&space, ref_kind(v1::GitRefKind::StashPop), cx),
+        Command::Undo => undo(&space, window, cx),
+        Command::Continue => operation_step(&space, v1::GitRefKind::Continue, window, cx),
+        Command::Abort => operation_step(&space, v1::GitRefKind::Abort, window, cx),
+        Command::Skip => operation_step(&space, v1::GitRefKind::Skip, window, cx),
+        Command::Commit | Command::CommitAndPush | Command::Amend => {
+            let Some(panel) = bar.map(|b| b.read(cx).changes.clone()) else {
+                return;
+            };
+            panel.update(cx, |p, cx| {
+                if matches!(command, Command::Amend) {
+                    p.set_amend(true, window, cx);
+                }
+                let empty = p.message.read(cx).value().trim().is_empty();
+                match command {
+                    Command::Commit if !empty => p.commit(v1::GitThen::None, window, cx),
+                    Command::CommitAndPush if !empty => p.commit(v1::GitThen::Push, window, cx),
+                    // Modifier, ou rien à valider : le message prend le focus.
+                    _ => p.message.update(cx, |m, cx| m.focus(window, cx)),
+                }
+            })
+        }
+    }
+}
+
 /// `GitRefOp` d'une seule sorte (`kind`), sans nom ni cible.
 pub(crate) fn ref_kind(kind: v1::GitRefKind) -> v1::GitRefOp {
     v1::GitRefOp {
@@ -1015,6 +1134,8 @@ impl Render for ScPanel {
         let root = v_flex()
             .id("scm-panel")
             .debug_selector(|| "scm-panel".into())
+            // ⌘Z (Ctrl-Z) : la dernière opération git ; le message, plus profond, garde la sienne.
+            .key_context("SourceControl")
             .size_full()
             .min_h_0();
         let Some(space) = self.space(cx) else {

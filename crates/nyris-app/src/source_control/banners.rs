@@ -10,7 +10,7 @@ use nyris_protocol::v1;
 use nyris_runtime::client::ClientError;
 use nyris_ui::zoom::scaled;
 
-use super::{note, ref_kind, ref_op};
+use super::{note, operation_step};
 use crate::terminal::hyperlink::display;
 
 /// État vide d'un dépôt propre.
@@ -172,7 +172,7 @@ pub(crate) fn operation_banner(
             .xsmall()
             .disabled(busy)
             .debug_selector(move || id.into())
-            .on_click(move |_, _, cx| ref_op(&space, ref_kind(kind), cx))
+            .on_click(move |_, window, cx| operation_step(&space, kind, window, cx))
     };
     let resume = button("scm-op-continue", "Continuer", v1::GitRefKind::Continue);
     let resume = if conflicts == 0 {
@@ -201,7 +201,8 @@ mod tests {
     use nyris_protocol::v1::response;
 
     use super::super::tests::{
-        click, entry, git_fake, opened, painted, refused, select, set_snapshot, set_status, toasts,
+        click, confirms, entry, git_fake, opened, painted, refused, select, set_snapshot,
+        set_status, toasts,
     };
     use super::*;
     use crate::daemon_link::tests::until;
@@ -267,6 +268,13 @@ mod tests {
             "fusion : pas de Passer"
         );
         click(&mut vcx, "scm-op-abort");
+        // Destructif : confirmé, et dit sans annulation (spec J5 §5.12, aucune ligne au journal).
+        let (title, text) = confirms().pop().expect("confirmation");
+        assert_eq!(title, "Abandonner l'opération en cours ?");
+        assert!(text.ends_with("sans annulation"), "{text}");
+        assert!(ref_ops(&fake).is_empty(), "rien avant la confirmation");
+        let mut vcx = frame(cx, o.win.1);
+        click(&mut vcx, "scm-confirm-ok");
         until(cx, "abandon", |_| {
             ref_ops(&fake) == [v1::GitRefKind::Abort as i32]
         });
