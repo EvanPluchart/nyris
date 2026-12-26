@@ -893,7 +893,57 @@ fn find_focuses_field_escape_returns(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     let field = vcx.update(|window, cx| input.focus_handle(cx).is_focused(window));
     assert!(field, "champ sans focus");
+    type_in(&mut vcx, &input, "sujet");
     vcx.simulate_keystrokes("escape");
     let list = vcx.update(|window, _| focus.is_focused(window));
     assert!(list, "liste sans focus");
+}
+
+/// Génération 2 arrivée par une page avant les infos : la sélection n'est pas prise sur la ligne de
+/// même indice de la génération 2 ; elle est retrouvée par son sha.
+#[gpui::test]
+fn page_first_swap_keeps_selection(cx: &mut TestAppContext) {
+    let leaf = leaf_with("{}", Some(&sha(5)));
+    let mut second = v1::GraphInfo {
+        graph_id: "g1".into(),
+        generation: 2,
+        ready: 10,
+        lanes: 1,
+        complete: true,
+        ..Default::default()
+    };
+    second.commit_graph = true;
+    let g = graph_fake_held(
+        cx,
+        Some(&leaf),
+        vec![
+            ("GitGraphOpen", info("g1", 10)),
+            ("GitGraphOpen", response::Result::GraphInfo(second)),
+            ("GitGraphSearch", matches("g1", 1, &[5])),
+            ("GitGraphSearch", matches("g1", 2, &[6])),
+            ("GitGraphRows", shifted("g1", 2, 10, 1)),
+        ],
+        &["GitGraphRows"],
+    );
+    let v = view(cx, &g);
+    until(cx, "sélection restaurée", |cx| {
+        v.read_with(cx, |v, _| v.cursor == Some(5))
+    });
+    g.fake.held.lock().unwrap().clear();
+    until(cx, "génération 2", |cx| {
+        v.read_with(cx, |v, _| {
+            v.info.as_ref().is_some_and(|i| i.generation == 2)
+        })
+    });
+    until(cx, "retrouvée", |cx| {
+        v.read_with(cx, |v, _| v.cursor == Some(6))
+    });
+    let sha5 = (v1::GraphSearchKind::Sha, hex(&sha(5)));
+    assert_eq!(searches(&g.fake), [sha5.clone(), sha5]);
+    cx.executor().advance_clock(SELECT_WRITE);
+    cx.run_until_parked();
+    assert_eq!(
+        graph_leaves(cx, &g)[0]["selected"],
+        Value::String(hex(&sha(5)))
+    );
 }

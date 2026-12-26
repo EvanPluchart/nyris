@@ -402,7 +402,9 @@ impl GraphView {
     /// Lignes `visible` montrées : les pages manquantes autour demandées.
     fn fetch(&mut self, visible: Range<usize>, cx: &mut Context<Self>) {
         self.visible = visible.clone();
-        if let Some(r) = self.cache.get(visible.start as u32) {
+        // Cache d'une génération plus récente que les infos : le haut d'avant reste l'ancre.
+        let current = (self.info.as_ref()).is_some_and(|i| i.generation == self.cache.generation());
+        if let Some(r) = self.cache.get(visible.start as u32).filter(|_| current) {
             self.top = Some(r.sha.clone());
         }
         let (Some(info), Some(conn)) = (&self.info, self.doc.read(cx).conn.clone()) else {
@@ -459,12 +461,19 @@ impl GraphView {
             (info.ready, info.complete) = (page.ready, page.complete);
         }
         // Table des références (ou génération) plus récente que la nôtre : infos relues d'abord.
-        let stale = page.refs_len as usize > info.refs.len() || page.generation > info.generation;
+        let newer = page.generation > info.generation;
+        let stale = page.refs_len as usize > info.refs.len() || newer;
         self.cache.insert(page);
+        if newer {
+            // Génération plus récente arrivée avant ses infos : l'indice choisi est celui d'avant ;
+            // la ligne se retrouve par son sha (`current`), puis par l'ancrage d'`opened`.
+            self.cursor = None;
+        } else {
+            self.sync_selected(cx);
+        }
         if stale {
             self.open(cx);
         }
-        self.sync_selected(cx);
         cx.notify();
     }
 
