@@ -2,7 +2,7 @@
 //! git réseau par `git::run_net`, jamais tué. Classement des erreurs d'après Orca (MIT, commit `aa011193`, `src/shared/git/remotes/git-remote-error.ts:219-237`),
 //! code écrit pour Nyris.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::pin::pin;
 use std::process::Output;
 
@@ -11,7 +11,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use super::Gesture;
 use super::admission::Queue;
-use super::config::{Classified, Neutral};
+use super::config::{Classified, Neutral, walk_include};
 use super::exec::{GitCmd, Kind};
 use super::journal::{self, HEAD, OP_PULL};
 use crate::projects::git::{self, GIT_TIMEOUT};
@@ -307,45 +307,33 @@ pub(crate) async fn includes_in_tree(
     Ok(())
 }
 
-/// Préfixes que le démon résoudrait dans son propre contexte, pas dans celui de git (`/proc/self/cwd`).
-const PROCESS_PATHS: [&str; 2] = ["/proc", "/dev/fd"];
-
 /// `target` hors de tout arbre `roots` (identités `(dev, ino)`), ou dans le dossier git `git_dir` : par
-/// identité, jamais par chaîne (casse et NFD d'APFS, firmlinks, montages liés, liens). Le plus long
-/// préfixe existant P est résolu (`canonicalize`) ; ses ancêtres sont comparés aux racines, le dossier git
-/// atteint d'abord l'exemptant. Refus : lien pendant ou en boucle sur le chemin, `..` après P (la suite
-/// absente ne doit que descendre), toute erreur autre qu'un composant absent, `/proc` et `/dev/fd`.
+/// identité, jamais par chaîne (casse et NFD d'APFS, firmlinks, montages liés). Suivi lien par lien
+/// (`config::walk_include`, qui refuse `/proc`, `/dev/fd`, `..` sous un absent et plus de 40 liens) : le
+/// dossier qui porte chaque lien rencontré, puis le chemin résolu, sont jugés (`judged`). Un lien suivi dans
+/// un arbre refuse même s'il mène dehors : un tirer pourrait le rediriger.
 fn target_in_tree(target: &Path, roots: &[(u64, u64)], git_dir: (u64, u64)) -> Result<(), String> {
-    let process = |p: &Path| PROCESS_PATHS.iter().any(|x| p.starts_with(x));
-    if process(target) {
-        return Err("process-relative path".into());
+    let walk = walk_include(target)?;
+    for holder in &walk.holders {
+        judged(holder, false, roots, git_dir).map_err(|e| format!("symlink {e}"))?;
     }
-    let parts: Vec<Component> = target.components().collect();
-    let mut prefix = PathBuf::new();
-    let mut found = 0;
-    for part in &parts {
-        let next = prefix.join(part);
-        match std::fs::symlink_metadata(&next) {
-            Ok(m) => {
-                if m.file_type().is_symlink() && std::fs::canonicalize(&next).is_err() {
-                    return Err(format!("dangling or looping symlink {}", next.display()));
-                }
-                prefix = next;
-                found += 1;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(e) => return Err(format!("{}: {e}", next.display())),
-        }
-    }
-    if parts[found..].contains(&Component::ParentDir) {
-        return Err("'..' below a missing directory".into());
-    }
-    let real = std::fs::canonicalize(&prefix).map_err(|e| format!("{}: {e}", prefix.display()))?;
-    if process(&real) {
-        return Err("process-relative path".into());
-    }
-    for dir in real.ancestors() {
-        let here = identity(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    judged(&walk.path, walk.missing, roots, git_dir)
+}
+
+/// Ancêtres de `path` du plus proche au plus lointain : le dossier git d'abord atteint l'exempte, une racine
+/// d'arbre le refuse. `missing` : la fin de `path` peut manquer (sautée jusqu'au premier existant).
+fn judged(
+    path: &Path,
+    missing: bool,
+    roots: &[(u64, u64)],
+    git_dir: (u64, u64),
+) -> Result<(), String> {
+    for dir in path.ancestors() {
+        let here = match identity(dir) {
+            Ok(here) => here,
+            Err(e) if missing && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        };
         if here == git_dir {
             return Ok(());
         }
@@ -595,6 +583,91 @@ async fn read(ws: &Path, args: &[&str], n: &Neutral) -> Result<String, v1::Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Inclusion jugée lien par lien (B1, B2) : arbre principal `arbre` (dossier git `arbre/.git`), arbre lié
+    /// `lie`, `dehors` hors de tout arbre. Chaque lien rencontré est jugé au dossier qui le porte (le dossier
+    /// git l'exempte, un arbre le refuse), puis la cible résolue.
+    #[cfg(unix)]
+    #[test]
+    fn include_walk_judges_every_hop() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (tree, lie, out) = (base.join("arbre"), base.join("lie"), base.join("dehors"));
+        for d in [tree.join(".git"), lie.clone(), out.join("d")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for f in [
+            out.join("real.cfg"),
+            out.join("d/x.cfg"),
+            tree.join("f.cfg"),
+        ] {
+            std::fs::write(f, "[core]\n\tabbrev = 12\n").unwrap();
+        }
+        let roots = [identity(&tree).unwrap(), identity(&lie).unwrap()];
+        let git_dir = identity(&tree.join(".git")).unwrap();
+        symlink(out.join("real.cfg"), tree.join("trk.cfg")).unwrap();
+        symlink(out.join("d"), tree.join("trkdir")).unwrap();
+        symlink(tree.join("trk.cfg"), out.join("hop")).unwrap();
+        symlink("../arbre/trk.cfg", out.join("rel")).unwrap();
+        symlink(out.join("real.cfg"), lie.join("lk")).unwrap();
+        symlink(out.join("real.cfg"), tree.join(".git/l")).unwrap();
+        symlink(tree.join("f.cfg"), tree.join(".git/g")).unwrap();
+        for i in 0..41 {
+            symlink(out.join(format!("c{}", i + 1)), out.join(format!("c{i}"))).unwrap();
+        }
+        symlink(out.join("real.cfg"), out.join("c41")).unwrap();
+        symlink(out.join("x2"), out.join("x1")).unwrap();
+        symlink(out.join("x1"), out.join("x2")).unwrap();
+        symlink(out.join("b"), out.join("a")).unwrap();
+        symlink(out.join("real.cfg"), out.join("b")).unwrap();
+        symlink(tree.join("sub"), out.join("m")).unwrap();
+        symlink("/dev/fd", out.join("fd")).unwrap();
+        let cases: [(&str, std::path::PathBuf, bool); 14] = [
+            (
+                "a lien de fichier dans l'arbre",
+                tree.join("trk.cfg"),
+                false,
+            ),
+            (
+                "b lien de dossier dans l'arbre",
+                tree.join("trkdir/x.cfg"),
+                false,
+            ),
+            (
+                "b' le même, fichier absent",
+                tree.join("trkdir/absent.cfg"),
+                false,
+            ),
+            ("c chaîne par l'arbre", out.join("hop"), false),
+            ("d chaîne relative par l'arbre", out.join("rel"), false),
+            ("e lien dans un arbre lié", lie.join("lk"), false),
+            ("f lien dans .git vers dehors", tree.join(".git/l"), true),
+            ("g lien dans .git vers l'arbre", tree.join(".git/g"), false),
+            ("h chaîne de 41 liens", out.join("c0"), false),
+            ("h' boucle", out.join("x1"), false),
+            ("i chaîne hors des arbres", out.join("a"), true),
+            ("j .. sous un saut absent", out.join("m/../x.cfg"), false),
+            ("/dev/fd par un lien", out.join("fd/0"), false),
+            ("fichier hors des arbres", out.join("real.cfg"), true),
+        ];
+        for (name, target, ok) in cases {
+            let got = target_in_tree(&target, &roots, git_dir);
+            assert_eq!(got.is_ok(), ok, "{name} : {got:?}");
+        }
+    }
+
+    /// B2 : `/proc/self/cwd` par un lien, résolu par le démon dans son propre contexte : refusé.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn include_walk_refuses_proc_hop() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::fs::canonicalize(dir.path()).unwrap();
+        std::os::unix::fs::symlink("/proc/self/cwd", out.join("l")).unwrap();
+        let root = identity(&out).unwrap();
+        let got = target_in_tree(&out.join("l/x.cfg"), &[], root);
+        assert!(got.is_err(), "{got:?}");
+    }
 
     /// Un stderr réel de git 2.54 par cas.
     #[test]

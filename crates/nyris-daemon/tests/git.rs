@@ -2429,3 +2429,48 @@ async fn pull_rebase_never_uses_am() {
         "rebasage jamais arrêté"
     );
 }
+
+/// B1 : `team.cfg` suivi, lien vers `<dehors>/real.cfg`, inclus (`include.path=../team.cfg`) ; l'amont le
+/// redirige vers `evil.cfg` suivi (crochet par configuration). Tirer, synchroniser, avancer : refusés
+/// avant tout réseau, HEAD inchangé, rien de fusionné, le crochet jamais lancé.
+#[tokio::test]
+async fn include_through_tracked_symlink_refused() {
+    use v1::GitRemoteKind::{FastForward, Pull, Sync};
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let real = root.join("real.cfg");
+    std::fs::write(&real, "[core]\n\tabbrev = 12\n").unwrap();
+    let witness = root.join("témoin");
+    let hook = root.join("bin").join("crochet");
+    script(&hook, &witness, "");
+    let evil = format!(
+        "[x]\n\tevil = 1\n[hook \"x\"]\n\tcommand = {}\n\tevent = post-merge\n",
+        hook.display()
+    );
+    std::fs::write(repo.join("evil.cfg"), &evil).unwrap();
+    std::os::unix::fs::symlink(&real, repo.join("team.cfg")).unwrap();
+    common::git(&repo, &["add", "team.cfg", "evil.cfg"]);
+    common::git(&repo, &["commit", "-q", "-m", "équipe"]);
+    let bare = bare_origin(&root, &repo);
+    common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    common::git(&repo, &["config", "include.path", "../team.cfg"]);
+    let second = other_clone(&root, &bare, "second");
+    std::fs::remove_file(second.join("team.cfg")).unwrap();
+    std::os::unix::fs::symlink("evil.cfg", second.join("team.cfg")).unwrap();
+    common::git(&second, &["commit", "-q", "-am", "redirigé"]);
+    common::git(&second, &["push", "-q"]);
+    let head = out(&repo, &["rev-parse", "HEAD"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = added(&conn, &repo).await;
+    let _ = conn.git_status_get(&a.ws).await;
+    approve(&conn, &a).await;
+    for kind in [Pull, Sync, FastForward] {
+        let e = remote(&conn, &mut events, remote_req(&a.ws, kind)).await;
+        assert_eq!(e.unwrap_err().code, "pull_include_in_tree", "{kind:?}");
+        assert_eq!(out(&repo, &["rev-parse", "HEAD"]), head, "{kind:?}");
+        assert_eq!(out(&repo, &["config", "--get", "x.evil"]), "", "{kind:?}");
+        assert!(!witness.exists(), "{kind:?} : crochet lancé");
+    }
+}

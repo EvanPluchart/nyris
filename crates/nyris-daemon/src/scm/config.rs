@@ -357,6 +357,82 @@ pub(crate) async fn classify(workspace: &Path, queue: Queue) -> Result<Classifie
     Ok(c)
 }
 
+/// Préfixes que le démon résoudrait dans son propre contexte, pas dans celui de git (`/proc/self/cwd`).
+const PROCESS_PATHS: [&str; 2] = ["/proc", "/dev/fd"];
+/// Liens suivis au plus sur un chemin d'inclusion (au-delà, refus, comme `ELOOP`).
+const LINK_HOPS: usize = 40;
+
+/// Chemin d'inclusion suivi lien par lien (`walk_include`).
+#[derive(Debug)]
+pub(crate) struct IncludeWalk {
+    /// Dossier physique qui porte chaque lien rencontré, liens trouvés en développant d'autres compris.
+    pub holders: Vec<PathBuf>,
+    /// Chemin physique, sans plus aucun lien ; sa fin peut manquer (`missing`).
+    pub path: PathBuf,
+    pub missing: bool,
+}
+
+/// Suit la cible d'inclusion absolue `target` composant par composant, comme le noyau pour git : chaque lien
+/// lu (`read_link`), sa cible relative résolue depuis le dossier physique qui le porte. Refus : `/proc` ou
+/// `/dev/fd` à n'importe quel saut (résolus par le démon dans son propre contexte), `..` sous un composant
+/// absent (y compris dans la cible d'un lien), plus de `LINK_HOPS` liens, toute erreur autre qu'un composant
+/// absent. Seule source de vérité du contrôle d'un tirer (`remote::target_in_tree`) et de l'empreinte
+/// (`hash_hooks`) : les deux jugent le même fichier.
+pub(crate) fn walk_include(target: &Path) -> Result<IncludeWalk, String> {
+    use std::collections::VecDeque;
+    if !target.is_absolute() {
+        return Err("relative include path".into());
+    }
+    let unshift = |todo: &mut VecDeque<OsString>, p: &Path| {
+        for part in p.components().rev() {
+            todo.push_front(part.as_os_str().to_owned());
+        }
+    };
+    let process = |p: &Path| PROCESS_PATHS.iter().any(|x| p.starts_with(x));
+    let mut todo = VecDeque::new();
+    unshift(&mut todo, target);
+    let (mut path, mut holders, mut hops, mut missing) = (PathBuf::from("/"), Vec::new(), 0, false);
+    while let Some(part) = todo.pop_front() {
+        if part == "/" {
+            path = PathBuf::from("/");
+        } else if part == ".." {
+            if missing {
+                return Err("'..' below a missing directory".into());
+            }
+            path.pop();
+        } else if part != "." {
+            path.push(&part);
+        }
+        if process(&path) {
+            return Err(format!("process-relative path {}", path.display()));
+        }
+        if missing || part == "/" || part == "." || part == ".." {
+            continue;
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => {
+                hops += 1;
+                if hops > LINK_HOPS {
+                    return Err(format!("more than {LINK_HOPS} symlinks"));
+                }
+                let link =
+                    std::fs::read_link(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                path.pop();
+                holders.push(path.clone());
+                unshift(&mut todo, &link);
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing = true,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok(IncludeWalk {
+        holders,
+        path,
+        missing,
+    })
+}
+
 /// Profondeur d'inclusion de git, et cibles hachées au plus.
 const INCLUDE_DEPTH: usize = 10;
 const INCLUDES_MAX: usize = 64;
@@ -525,8 +601,13 @@ async fn hash_hooks(
             hashed.push((d.named, hook_files(&d.dir, &d.prefix, &mut budget)?));
         }
         let mut targets = Vec::new();
-        for (label, path) in includes {
+        for (label, target) in includes {
+            // Suivie lien par lien comme pour un tirer : le fichier haché est celui que git lit.
+            let walk =
+                walk_include(&target).map_err(|e| format!("include {}: {e}", target.display()))?;
+            let path = walk.path;
             let sum = match std::fs::metadata(&path) {
+                _ if walk.missing => "absent".to_owned(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent".to_owned(),
                 Err(e) => return Err(format!("cannot read include {}: {e}", path.display())),
                 Ok(m) if !m.is_file() => {
@@ -1973,6 +2054,24 @@ local\0file:.git/config\0y.flag\0";
         sh_git(&sub, &["config", "include.path", "x.cfg"]);
         sh_git(&outer, &["add", "-A"]);
         let e = classify(&outer, Queue::Status).await.unwrap_err();
+        assert_eq!(e.code, "git_hooks_unreadable", "{}", e.message);
+    }
+
+    /// B2 : cible d'inclusion par `/proc/self/cwd` (lue par le démon dans son propre contexte, par git dans
+    /// l'arbre) : jamais hachée, `git_hooks_unreadable`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn proc_hop_include_never_hashed() {
+        use crate::projects::git::set_env;
+        use crate::projects::test_git::{isolated_env, repo, sh_git};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let link = dir.path().join("l");
+        std::os::unix::fs::symlink("/proc/self/cwd", &link).unwrap();
+        let target = link.join("x.cfg");
+        sh_git(&repo, &["config", "include.path", target.to_str().unwrap()]);
+        let e = classify(&repo, Queue::Status).await.unwrap_err();
         assert_eq!(e.code, "git_hooks_unreadable", "{}", e.message);
     }
 
