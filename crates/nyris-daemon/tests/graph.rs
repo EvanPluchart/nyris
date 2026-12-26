@@ -681,6 +681,8 @@ async fn many_long_tags_open() {
         stream.push_str(&format!("reset refs/tags/{long}{mark}\nfrom :{mark}\n\n"));
     }
     fast_import(&repo, &stream);
+    // Comme un vrai dépôt cloné : 50 000 références libres dépassent le délai git sur un runner macOS lent.
+    out(&repo, &["pack-refs", "--all"]);
     let conn = home.desktop_git().await;
     let a = added(&conn, &repo).await;
     let info = conn
