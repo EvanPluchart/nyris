@@ -1,5 +1,20 @@
 # J5b — Diff, notes de revue, conflits à 3 volets : plan d'implémentation
 
+> **Amendement (dérive J4/J5a, 2026-12-25)** : plan recalé sur le code de `main` (`30e9210`), sur `j4c-fenetres` et sur
+> le plan J5a amendé (`docs-j5a-derive`, `6a9fc15`), d'après `.superpowers/sdd/2026-12-24-j5b-diff-revue/drift.md`
+> (14 dérives), les reports C2, C5, C6, C12, C13, C17 de la pré-vol et les décisions du propriétaire de `progress.md`.
+> Changements : base = `main` après la fusion de J4c **et** de J5a ; capacité absente = `unknown_method` (tâche 1) ;
+> `Reader` / `reader` consommés de J5a T3, plus créés ici (tâche 2) ; `read_blob` : `undo_stale` traduit, taille lue
+> avant (tâche 2) ; constante `journal::OP_DISCARD` (tâche 3) ; `GitConflictResolve` attend le `write_lock` en
+> `select!` contre `WriteGate::closing()` et gagne le test d'arrêt (tâche 4) ; **forme exacte de la fabrique de
+> `view_slot.rs`** (`make_view`, `render_view_slot`, `view_title`, `Leaves` à 6, titre par `space_doc.rs`), que J5c,
+> J5d et J5e consomment telle quelle (tâche 5) ; `error_text` sans second bras `unknown_method`, toast par
+> `old_daemon_toast(text, cx)` (tâche 5) ; `DiffFileEntry` → `Row` pour `tree_rows`, union `GitWatch` sur toutes les
+> fenêtres de `Link::shells()` (tâche 7) ; notes effacées par `mutate::forget_rows` (tâche 8) ; actions hors palette
+> dans les espaces de noms `diff` et `conflict`, liste blanche Ctrl+lettre complète, `menu_tree_matches_spec` mis à
+> jour (tâche 11) ; toute taille nouvelle par `zoom::scaled`. Le compte « Fenêtres » n'est pas asserté en J5. Les
+> numéros de ligne cités sont ceux de `30e9210` ou de `j4c-fenetres` : chercher par nom.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Numéros de J5b (à lire en premier, J5c part de la fin de ces plages) :**
@@ -22,9 +37,10 @@ Noms de messages que J5b ajoute à `git.proto` (J5c ne les redéfinit pas ; il r
 **Découpage :** J5 compte cinq plans, **J5a → (J5b ∥ J5c) → (J5d ∥ J5e)** (spec §7). **J5b** (ce plan, 12 tâches)
 donne le diff en onglet (fichier seul ou combiné, coloré, indexation par bloc), les notes de revue gardées par le démon
 et envoyées à un terminal par collage encadré, et la vue de conflit à 3 volets qui remplace le repli de J5a. J5b démarre
-**après la fusion de J5a** et tourne **à côté de J5c** : un seul agent lourd à la fois pour J5b, ses tâches se suivent.
-Il est écrit contre le plan J5a (`39b21f9`) tel que prévu : chaque implémenteur relit les fichiers partagés avant de les
-toucher (« Merge notes »).
+**depuis `main` après la fusion de J4c et de J5a** et tourne **à côté de J5c** : un seul agent lourd à la fois pour
+J5b, ses tâches se suivent. Il est écrit contre le plan J5a amendé (`docs-j5a-derive`, `6a9fc15`) et consomme les types
+de fenêtre de J4c (`Link::shells`, `WinKind`) : chaque implémenteur relit les fichiers partagés avant de les toucher
+(« Merge notes »).
 
 **Goal :** Entrée sur un fichier de Modifications ouvre « Δ app.rs » en onglet (unifié ou côte à côte, coloré, mots
 changés, replis) ; on indexe, retire ou abandonne un bloc (puis annule) ; un diff combiné de 300 fichiers s'ouvre vite et
@@ -69,8 +85,8 @@ Ordre : **1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10 → 11 → 12
 | Phase | Voie | Tâches | Fichiers touchés |
 |---|---|---|---|
 | 1 | seule | 1 | `proto/nyris/v1/{git.proto,daemon.proto}`, `nyris-runtime/src/client.rs`, `nyris-daemon/src/server.rs` |
-| 2 | démon | 2–4, partie démon de 8 | `nyris-daemon/src/{scm/{diff.rs,blob.rs,hunk.rs,conflict.rs,stage.rs,mod.rs},db/scm.rs,server.rs,projects/*}`, `nyris-daemon/tests/git.rs` |
-| 3 | app | 5–11 | `nyris-app/src/{diff/*,conflict/*,view_slot.rs,tab_area.rs,tab_title.rs,source_control/*,terminal/view.rs,daemon_link.rs,commands.rs,keymap/defaults.rs,menus.rs,shell.rs,main.rs}`, `nyris-app/Cargo.toml`, `nyris-runtime/src/{review.rs,lib.rs}` |
+| 2 | démon | 2–4, partie démon de 8 | `nyris-daemon/src/{scm/{diff.rs,blob.rs,hunk.rs,conflict.rs,stage.rs,mod.rs},db/scm.rs,server.rs,projects/mutate.rs}`, `nyris-daemon/tests/git.rs` |
+| 3 | app | 5–11 | `nyris-app/src/{diff/*,conflict/*,view_slot.rs,tab_area.rs,tab_title.rs,space_doc.rs,source_control/*,terminal/view.rs,daemon_link.rs,commands.rs,keymap/defaults.rs,menus.rs,shell.rs,main.rs}`, `nyris-app/Cargo.toml`, `nyris-runtime/src/{review.rs,lib.rs,layout.rs}` |
 | 4 | seule | 12 | `nyris-ui/src/tokens.rs`, bancs, tests de bout en bout, `docs/features.md`, `THIRD_PARTY_NOTICES.md` |
 
 - **Plafond machine** : J5c tourne à côté (spec §7) ; J5b n'a donc **qu'un agent lourd à la fois** (implémenteur ou
@@ -102,7 +118,16 @@ Repris de la spec (mot pour mot pour ce qui touche J5b) :
   `gesture_guard` et `mutates()` ; l'écriture seule d'un fichier (⌘S) passe par `mutates()` sans `gesture_guard`
   (aucune commande git).
 - **Codes d'erreur stables** ajoutés : `stale_diff`, `conflict_stale` (et `too_large`, `conflicts`, `unsupported`,
-  `invalid_argument`, `git_too_old` de J5a). Messages anglais, passés par `redact`.
+  `invalid_argument`, `git_too_old` de J5a). Messages anglais, passés par `redact`. Capacité `git.v1` absente →
+  `unknown_method` rendu par le client sans requête (`Connection::require`, `client.rs:416`), comme en J5a ;
+  `unsupported` reste « bras pas encore câblé ». `undo_stale` (de `catfile::read_blob`) ne sort jamais d'une lecture
+  J5b : traduit en `stale_diff` ou `conflict_stale`.
+- **Arrêt du démon** (décision du propriétaire) : aucun gestionnaire ne tient la `WriteGate` ni n'attend le
+  `write_lock` sans `select!` contre `WriteGate::closing()` (J5a T6) ; refus `db` à l'arrêt. J5b n'a aucun appel externe
+  long : ses gestes restent dans `mutates()`.
+- **Zoom** : toute taille fixe nouvelle (barres d'outils, gouttière, volets, étagère) est peinte par
+  `nyris_ui::zoom::scaled(px, cx)` ; les tâches 5, 7, 8 et 10, qui en peignent, ont chacune un test à
+  `set_ui_zoom(2.0, cx)` (modèle `pane_header_height_scales`).
 - **Budgets** (spec §5.7) : ligne > 1 000 caractères sans coloration ni mots changés (défauts du kit) ; fichier
   > 10 000 lignes changées replié dans le diff combiné, « Charger (12 400 lignes) » ; patch > 8 Mio, > 120 000 lignes
   d'un côté ou > 6 000 000 caractères → `too_large` ; blob > 10 Mio non lu ; diff combiné : 6 fichiers à l'ouverture,
@@ -217,12 +242,13 @@ Règles du dépôt et de la machine (identiques à J5a) :
     `git_diff_file(&self, req: v1::GitDiffFile) -> Result<v1::DiffPatch, _>`, `git_blob_get(&self, req) ->
     Result<v1::Blob, _>`, `review_note_list(&self, ws: &str) -> Result<v1::ReviewNotes, _>`, `review_note_set(&self,
     req) -> Result<v1::ReviewNotes, _>`, `git_conflict_get(&self, ws: &str, path: &str) -> Result<v1::Conflict, _>`,
-    `git_conflict_resolve(&self, req) -> Result<v1::Conflict, _>` ; chacune exige `CAP_GIT` (comme J5a).
+    `git_conflict_resolve(&self, req) -> Result<v1::Conflict, _>` ; chacune exige `CAP_GIT` par `require` (comme
+    J5a : absente → `unknown_method`).
   - `server.rs` : bras 58–64 → `unsupported` (« not implemented yet »), remplacés tâche par tâche ; `mutates()` gagne
     `ReviewNoteSet` et `GitConflictResolve`.
 - [ ] **Step 1 : tests rouges** :
-  - `client.rs` : `diff_methods_need_git_cap` (sans `git.v1` → `unsupported` local, rien envoyé ; avec → la requête 59
-    part).
+  - `client.rs` : `diff_methods_need_git_cap` (sans `git.v1` → `ClientError::Daemon` de code `unknown_method`, rendu
+    par `Connection::require`, rien envoyé ; avec → la requête 59 part).
   - `server.rs` : `j5b_requests_routed_but_unsupported` (58–64 → `unsupported` ; `ReviewNoteSet` et
     `GitConflictResolve` passent par `mutates`, `GitDiffFile` et `GitConflictGet` non) ;
     `stage_with_hunk_still_unsupported` (`GitStage { hunk: Some(_) }` → `unsupported`, comportement de J5a).
@@ -235,14 +261,13 @@ Règles du dépôt et de la machine (identiques à J5a) :
 server.rs}`, `crates/nyris-daemon/tests/git.rs` ; Test : `#[cfg(test)]` de `diff.rs`, `blob.rs`, `tests/git.rs`.
 
 **Interfaces :**
-- Consumes (J5a) : `GitCmd`, `Kind::Read`, `Queue::Interactive`, `classify`, `background_args`, `Scm::trust_of`,
-  `version` (garde `git_too_old`), `catfile::read_blob` (sha seul), `redact`, base de l'espace (`Workspace.base_ref`,
-  sinon défaut du projet de J3c `bases.rs`).
+- Consumes (J5a) : `GitCmd`, `Kind::Read`, `Queue::Interactive`, `scm::reader(ctx, workspace_id) -> Result<Reader,
+  v1::Error>` et `Reader { path, checkout_id, classified, approved, neutral }` (J5a T3, report C6 : version,
+  `classify`, `background_args` ; jamais `git_trust_required`), `catfile::read_blob(checkout, sha, max)` (sha seul ;
+  `missing` → `undo_stale`), `redact`, base de l'espace (`Workspace.base_ref`, sinon défaut du projet de J3c
+  `bases.rs`).
 - Produces :
-  - `scm/mod.rs` : `pub(crate) struct Reader { path: PathBuf, checkout_id: String, neutral: Neutral }` ; `pub(crate)
-    async fn reader(ctx: &OpCtx, workspace_id: &str) -> Result<Reader, v1::Error>` (version, `classify`,
-    `background_args(_, approved)` ; jamais `git_trust_required`). Si `Scm::status` de J5a fait déjà ce relevé en
-    ligne, il est extrait ici et `Scm::status` l'appelle (une seule fonction).
+  - `scm/mod.rs` : seulement `mod diff; mod blob;` (J5b ne crée ni `Reader` ni `reader`).
   - `diff.rs` (en-tête : Orca `large-diff-render-limit.ts`, `git-show-max-bytes.ts`), fonctions pures :
     - `pub(crate) struct SourceArgs { args: Vec<OsString>, old_rev: String, new_rev: String }` ; `pub(crate) fn
       source_args(src: &v1::DiffSource, merge_base: Option<&str>) -> Result<SourceArgs, v1::Error>` : `UNSTAGED` → rien
@@ -288,8 +313,11 @@ server.rs}`, `crates/nyris-daemon/tests/git.rs` ; Test : `#[cfg(test)]` de `diff
     ou 10 Mio, 10 Mio)` ; `rev_or_stage` vide → worktree (`pub(crate) fn worktree_file(root: &Path, rel: &str) ->
     Result<PathBuf, v1::Error>` : chemin relatif sans `..` ni racine, dont chaque dossier parent résolu reste sous `root` canonique ; le dernier composant n'est jamais suivi : un lien
     symbolique rend sa cible en texte, comme git, sinon fichier régulier exigé) ; `:0`–`:3` ou une révision validée comme ci-dessus →
-    `rev-parse --verify --quiet --end-of-options <spec>:<path>` **dans l'espace** → sha → `catfile::read_blob(checkout,
-    sha, max)` ; au-delà → `Blob { too_large, size }` sans données ; `binary` par `looks_binary`.
+    `rev-parse --verify --quiet --end-of-options <spec>:<path>` **dans l'espace** → sha → taille lue d'abord par
+    `cat-file -s <sha>` (`GitCmd`, `Kind::Read`, `Reader.neutral`) : au-delà de `max` → `Blob { too_large, size }`
+    sans rien lire ; sinon `catfile::read_blob(checkout, sha, max)`. Un `undo_stale` rendu par `read_blob` (blob
+    élagué entre la liste et la lecture) devient `stale_diff` « blob gone since the diff was listed » : le texte
+    d'annulation de J5a n'arrive jamais sur un diff. `binary` par `looks_binary`.
   - `server.rs` : bras 58, 59, 60.
 - [ ] **Step 1 : tests rouges** :
   - `diff.rs` : `source_args_cases` (chaque sorte ; `-x` et `a\nb` → `invalid_argument` ; `REVIEW` → `unsupported`) ;
@@ -304,7 +332,9 @@ server.rs}`, `crates/nyris-daemon/tests/git.rs` ; Test : `#[cfg(test)]` de `diff
     commit, range) ; `diff_file_text_and_hunks` ; `diff_file_windows1252` (note `windows-1252`) ;
     `diff_file_too_large` (fichier de 9 Mio → `too_large`, `bytes` > 8 Mio, aucune trame au-delà de 16 Mio) ;
     `diff_file_binary_image` (png → `binary { image: true }`, tailles) ; `blob_get_stages_and_worktree` (`:0`,
-    `HEAD`, worktree, `--` refusé) ; `blob_over_10_mib_not_read` ; **`diff_reads_never_run_local_commands`** (dépôt
+    `HEAD`, worktree, `--` refusé) ; `blob_over_10_mib_not_read` (`too_large`, `size` exacte, aucune donnée lue) ;
+    `pruned_blob_is_stale_diff` (sha d'un blob absent → `stale_diff`, jamais `undo_stale`) ;
+    **`diff_reads_never_run_local_commands`** (dépôt
     d'archive non approuvé : `core.fsmonitor` commande, `diff.x.textconv` avec `*.txt diff=x`, `filter.x.clean` avec
     `*.dat filter=x`, et un `filter` posé par un `include.path` dans le worktree, chacun écrit un témoin ; `GitDiffList`
     unstaged, `GitDiffFile` sur `a.txt` et `b.dat`, `GitBlobGet` worktree et `:0` réussissent ; aucun témoin) ;
@@ -319,7 +349,7 @@ server.rs}`, `crates/nyris-daemon/tests/git.rs` ; Test : `#[cfg(test)]` de `diff
 
 **Interfaces :**
 - Consumes : `diff::split_patch`, `gesture_guard`, `git::write_lock`, `snapshot::{take, seal}`, `journal::{begin,
-  label}`, `Cadence::resume`, `Scm::status` (J5a).
+  OP_DISCARD}` (J5a T5, report C14 : jamais de chaîne littérale pour `op`), `Cadence::resume`, `Scm::status` (J5a).
 - Produces :
   - `hunk.rs` : `pub(crate) fn hunk_patch(raw: &[u8], path: &str, h: &v1::HunkRef) -> Result<Vec<u8>, v1::Error>`
     (pure) : un seul fichier dont le chemin est `path` ; la ligne `index` porte `old_blob..new_blob` de la référence
@@ -333,8 +363,10 @@ server.rs}`, `crates/nyris-daemon/tests/git.rs` ; Test : `#[cfg(test)]` de `diff
     réentrant) ; diff relu par le démon (`Stage`, `Discard` : `diff --full-index -U3
     --no-ext-diff --no-textconv -- <path>` ; `Unstage` : idem avec `--cached`) ; `hunk_patch` ; puis `apply --cached
     --recount --whitespace=nowarn -` (`Stage`), avec `-R` (`Unstage`), ou `apply --recount -R -` sur le worktree
-    (`Discard`, après `snapshot::take([path])`, puis `seal` et journal `discard` libellé « Abandonner un bloc de
-    <fichier> ») ; patch sur stdin. Le diff relu se déduit du geste (`HunkRef` ne porte pas de source). Un non suivi → `invalid_argument` (l'app ne
+    (`Discard`, après `snapshot::take([path])`, puis `seal` et journal par `journal::begin(ws_path, ws_id,
+    journal::OP_DISCARD, "Abandonner un bloc de <fichier>".into(), &[])` puis `with_snapshot` et `finish`) ; patch sur
+    stdin. L'attente du verrou est celle de `stage` / `discard` de J5a, déjà en `select!` contre
+    `WriteGate::closing()` (J5a T6) : `apply_hunk_locked` n'attend jamais le verrou lui-même. Le diff relu se déduit du geste (`HunkRef` ne porte pas de source). Un non suivi → `invalid_argument` (l'app ne
     propose que l'indexation du fichier entier).
   - `stage.rs` : `GitStage { hunk: Some }` → `apply_hunk(Stage | Unstage)`, `GitDiscard { hunk: Some }` →
     `apply_hunk(Discard)` ; plus d'un chemin avec `hunk` → `invalid_argument`.
@@ -356,22 +388,27 @@ server.rs}`, `crates/nyris-daemon/tests/git.rs` ; Test : `#[cfg(test)]` de `diff
 server.rs}`, `crates/nyris-daemon/tests/git.rs` ; Test : `#[cfg(test)]` de `conflict.rs`, `tests/git.rs`.
 
 **Interfaces :**
-- Consumes : `reader`, `gesture_guard`, `catfile::read_blob`, `diff::{looks_binary, bom}`, `stage::has_markers`,
+- Consumes : `reader` (J5a T3), `gesture_guard`, `catfile::read_blob`, `diff::{looks_binary, bom}`, `stage::has_markers`,
   le chemin `take` de `stage` (J5a, extrait en `take_locked`), `status::{detect_operation, conflict_labels}` (les mêmes entrées que
-  `GitOperationState.current_label` / `incoming_label`), `orca_import::sha256_hex`, `git::write_lock`.
+  `GitOperationState.current_label` / `incoming_label`), `orca_import::sha256_hex`, `git::write_lock`,
+  `WriteGate::closing()` (J5a T6).
 - Produces :
   - `conflict.rs` : `pub(crate) struct Unmerged { stage: u8, mode: u32, sha: String }` ; `pub(crate) fn
     parse_unmerged_z(z: &[u8]) -> Vec<Unmerged>` ; `pub(crate) fn kind(stages: &[u8]) -> &'static str` (1+2+3 `UU`,
     2+3 `AA`, 1+2 `UD`, 1+3 `DU`, 2 `AU`, 3 `UA`, 1 `DD`).
   - `pub(crate) async fn get(ctx, ws: &str, path: &str) -> Result<v1::Conflict, v1::Error>` : `reader` (lecture
     neutralisée) ; `ls-files -u -z -- <path>` **dans l'espace** ; chaque étage par `read_blob` (≤ 2 Mio et ≤ 20 000
-    lignes chacun, sinon `single_pane` et étages non envoyés) ; résultat lu sur disque (≤ 8 Mio, sinon `too_large`) ;
+    lignes chacun, sinon `single_pane` et étages non envoyés ; un `undo_stale` de `read_blob` devient
+    `conflict_stale` « stage gone, reload ») ; résultat lu sur disque (≤ 8 Mio, sinon `too_large`) ;
     `read_hash` = `sha256_hex` du fichier, vide s'il est absent ; `binary` (un étage ou le résultat binaire) ; `utf8`
     (toutes les parties présentes en UTF-8 valide, BOM permis ; sinon `single_pane`) ; libellés par rôle. Chemin sans
     entrée non fusionnée → `invalid_argument` « not in conflict ».
   - `pub(crate) async fn resolve(ctx, req: v1::GitConflictResolve) -> Result<v1::Conflict, v1::Error>` : `write_lock`
     tenu de la vérification de l'empreinte jusqu'au `add`, pris une seule fois : le chemin `take` de J5a est coupé en
-    `stage` (prend le verrou) et `take_locked(guard, …)` (le reçoit), que `resolve` appelle ; empreinte actuelle ≠ `read_hash` → `conflict_stale`
+    `stage` (prend le verrou) et `take_locked(guard, …)` (le reçoit), que `resolve` appelle. `resolve` tourne sous
+    `WriteGate::run` (bras dans `mutates()`) : son attente du `write_lock` est un `select!` contre
+    `ctx.writes.closing()` (J5a T6) → refus `db` « daemon shutting down », rien écrit ; un push abandonné qui tient le
+    verrou ne bloque donc jamais l'arrêt. Empreinte actuelle ≠ `read_hash` → `conflict_stale`
     « file changed on disk since it was read » ; puis, dans cet ordre :
     - `take` ≠ `NONE` → `gesture_guard` puis `take_locked` ;
     - `delete` → `gesture_guard`, `rm -q -- <path>` ;
@@ -395,28 +432,71 @@ server.rs}`, `crates/nyris-daemon/tests/git.rs` ; Test : `#[cfg(test)]` de `conf
     `crlf_round_trip` (résultat CRLF renvoyé tel quel : octets égaux) ; `take_through_resolve_does_not_hang`
     (`take` par `GitConflictResolve`, échéance `harness::wait`) ; `big_conflict_single_pane` (3 Mio) ;
     `non_utf8_single_pane` ; **`conflict_get_never_runs_local_commands`** (dépôt d'archive avec `filter.x.clean` et
-    `diff.x.textconv` témoins : `GitConflictGet` réussit, aucun témoin ; « Marquer résolu » → `git_trust_required`).
+    `diff.x.textconv` témoins : `GitConflictGet` réussit, aucun témoin ; « Marquer résolu » → `git_trust_required`) ;
+    **`shutdown_during_conflict_resolve_returns_within_budget`** (calqué sur `shutdown_not_blocked_by_abandoned_push`
+    de J5a : push abandonné sur le faux `ssh` qui tient le `write_lock` de l'espace, un `GitConflictResolve` en attente
+    du verrou, `Shutdown` → le démon sort en moins de `SHUTDOWN_WAIT` (échéance `harness::wait` de 4 s),
+    `GitConflictResolve` refusé en `db`, fichier en conflit intact, faux `ssh` toujours vivant et sans signal).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « conflits : étages, libellés, enregistrer, marquer résolu ».
 
 ### Task 5 : app — vue `diff` (fichier seul), réglages, budgets, binaires, images, actions de bloc
 
 **Files :** Create `crates/nyris-app/src/diff/{mod.rs,model.rs,image.rs}` ; Modify `crates/nyris-app/src/{view_slot.rs,
-tab_area.rs,tab_title.rs,source_control/{mod.rs,list.rs},main.rs}` ; Test : `#[cfg(test)]` de `diff/model.rs`,
-`diff/mod.rs`, `diff/image.rs`, `view_slot.rs`, `source_control/list.rs`.
+tab_area.rs,tab_title.rs,space_doc.rs,source_control/{mod.rs,list.rs},main.rs}`, `crates/nyris-runtime/src/layout.rs` ;
+Test : `#[cfg(test)]` de `diff/model.rs`, `diff/mod.rs`, `diff/image.rs`, `view_slot.rs`, `tab_area.rs`,
+`tab_title.rs`, `space_doc.rs`, `source_control/list.rs`, `layout.rs`.
 
 **Interfaces :**
-- Consumes : méthodes du client (tâche 1), `Node::View { view, id, extra }`, `SpaceDoc::update`, `Doc::{insert_tab,
-  activate}`, `render_view_slot` (J4b), `ScModel`, `Sections`, `error_text`, `menus::show_toast`, toast
-  « Annuler : <libellé> » de J5a, toast « Démon trop ancien » avec « Redémarrer le démon » (J4 §5.3),
-  `cx.open_with_system`, `DiffState`, `Diff`, `DiffFile::parse_with`, `DiffGutterMarker`.
+- Consumes : méthodes du client (tâche 1), `Node::View { view, id, extra }`, `Node::{view_kind, active_leaf,
+  leaf_ids}`, `SpaceDoc::update`, `Doc::{insert_tab, activate}`, `render_view_slot` et `kind_label` (J4b,
+  `view_slot.rs`), `TabArea::sync` (création des `slots`, `slots.retain`) et `render_node` (J4b/J4c, `tab_area.rs`),
+  `SpaceDoc::tab_titles` et `tab_title::{TitleInput, titles}` (J4a), `ScModel`, `Sections`,
+  `source_control::error_text` (J5a T10), `menus::show_toast`, toast « Annuler : <libellé> » de J5a,
+  `daemon_link::old_daemon_toast(text: &str, cx: &mut App)` (J5a T9 : identifiant `OldDaemon`, bouton « Redémarrer le
+  démon »), `cx.open_with_system`, `DiffState`, `Diff`, `DiffFile::parse_with`, `DiffGutterMarker`,
+  `nyris_ui::zoom::scaled`.
 - Produces :
+  - **Fabrique de vues (report C2 ; forme figée ici, J5c, J5d et J5e n'y ajoutent qu'un bras)** :
+    - `nyris-runtime/src/layout.rs` : `pub fn view_extra(&self, id: &str) -> Option<&Map<String, Value>>` sur `Node`
+      (clés libres de la feuille `View` d'identifiant `id` ; `None` pour un terminal ou une feuille absente).
+    - `view_slot.rs` :
+      - `pub(crate) fn make_view(kind: &str, id: &str, extra: &Map<String, Value>, doc: &Entity<SpaceDoc>, window:
+        &mut Window, cx: &mut Context<TabArea>) -> Option<AnyView>` : un `match` sur `kind` ; `"diff"` →
+        `DiffTab` ; `"conflict"` → `ConflictTab` (tâche 10) ; toute autre sorte → `None`. Chaque plan suivant ajoute
+        son bras (`"graph"` J5c, `"review"` J5d, `"space"` J5e) et rien d'autre.
+      - `pub(crate) fn render_view_slot(kind: &str, id: &str, view: Option<AnyView>, focus: Option<FocusHandle>,
+        on_close: impl Fn(&mut Window, &mut App) + 'static, cx: &App) -> impl IntoElement` : la place garde
+        `key_context("ViewSlot")`, `ClosePane` et l'anneau de focus (`zoom::scaled(RING, cx)`) ; `Some(view)` → la vue
+        en enfant, pleine taille (elle porte son propre contexte : `Diff`, `Conflict`…) ; `None` → texte et « Fermer »
+        de J4b, inchangés.
+      - `pub(crate) fn view_title(kind: &str, extra: &Map<String, Value>) -> Option<String>` : titre propre d'une vue,
+        tiré de sa seule feuille ; `"diff"` → `diff::model::title(&spec_from_extra(extra)?)` ; `"conflict"` (tâche 10)
+        ; autre → `None` (repli sur `kind_label`). Un titre fixe (« Graphe », « Espace disque ») va dans
+        `kind_label`, pas ici.
+    - `tab_area.rs` : champ `pub(crate) leaf_views: HashMap<String, AnyView>` de `TabArea`. Dans `TabArea::sync`, la
+      boucle qui crée les `slots` des vues montrées appelle aussi `make_view` pour chaque feuille `View` montrée qui
+      n'a pas d'entrée (`extra` par `tree.view_extra(id)`, `doc` = `self.doc`) ; une entrée est retirée quand sa
+      feuille n'est plus dans **aucun** onglet du document (fermée, déplacée vers une autre fenêtre), jamais quand
+      son onglet est seulement caché : un conflit non enregistré survit à un changement d'onglet. `type Leaves<'a>`
+      passe de 5 à 6 éléments, la table des vues après celle des places :
+      `(&'a HashMap<String, Entity<TerminalView>>, &'a HashMap<String, (FocusHandle, Subscription)>, &'a
+      HashMap<String, AnyView>, bool, Option<&'a (String, Side, Size<Pixels>)>, Option<&'a Pressed>)` ; `render_node`
+      lit `(panes, slots, views, offline, hint, pressed)` et passe `views.get(id).cloned()` à `render_view_slot` ;
+      ses trois appels (deux dans `render`, un récursif) passent `&self.leaf_views`.
+    - `tab_title.rs` : `TitleInput` gagne `view_title: Option<String>` ; `titles` : `title`, sinon `label`, sinon
+      `view_title`, sinon `kind_label(view)`, sinon OSC, dossier, « Terminal N » (ordre de J4a inchangé autour).
+    - `space_doc.rs` (`SpaceDoc::tab_titles`, ~l. 683 sur `main`, ~l. 685 sur `j4c-fenetres`) : `view_title` rempli
+      depuis la feuille active de l'onglet (`view_kind` + `view_extra` → `view_slot::view_title`).
   - `diff/model.rs` (pur) : `pub(crate) struct DiffSpec { workspace: String, source: v1::DiffSource, path:
-    Option<String>, old_path: Option<String>, split: bool, wrap: bool, ignore_ws: bool, collapse: bool }` ; `pub(crate)
+    Option<String>, old_path: Option<String>, split: bool, wrap: bool, ignore_ws: bool, collapse: bool, files:
+    Option<usize> }` ; `pub(crate)
     fn spec_from_extra(extra: &Map<String, Value>) -> Option<DiffSpec>` et `spec_to_extra(&DiffSpec) -> Map` (clés de
     la spec : `workspace`, `source`, `path`, `mode` `"unified"|"split"`, `wrap`, `ws`, `collapse` ; `source` en objet
-    `{"kind": "unstaged", "a"?, "b"?, "symmetric"?, "parent"?}`) ; `pub(crate) fn title(spec: &DiffSpec, files:
-    Option<usize>) -> String` (« Δ app.rs » ; « Δ Modifications (12 fichiers) », sources : unstaged
+    `{"kind": "unstaged", "a"?, "b"?, "symmetric"?, "parent"?}` ; plus `files`, nombre de fichiers du diff combiné,
+    écrit par `DiffTab` quand la liste arrive et seulement s'il change, pour que le titre se tire de la feuille seule) ;
+    `pub(crate) fn title(spec: &DiffSpec) -> String` (« Δ app.rs » ; « Δ Modifications (12 fichiers) », « Δ
+    Modifications » tant que `files` est absent ; sources : unstaged
     « Modifications », staged « Index », head « Espace », branch « Branche », commit « a1b2c3d », range « a..b ») ;
     `pub(crate) fn size_text(bytes: u64) -> String` (« 23 Mio », « 512 Kio », « 1,5 Mio ») ; `pub(crate) fn
     hunk_at(hunks: &[v1::HunkInfo], new_line: u32) -> Option<usize>`.
@@ -441,16 +521,16 @@ tab_area.rs,tab_title.rs,source_control/{mod.rs,list.rs},main.rs}` ; Test : `#[c
       en-tête } }` ; « Abandonner le bloc » confirmé (« Abandonner ce bloc de src/app.rs ? On peut annuler. ») puis
       toast « Annuler : … » ; aucune action de bloc sur un non suivi, avec « Ignorer les espaces » ni avec « Afficher tout le fichier » (le démon
       relit en `-U3` : l'en-tête d'un bloc élargi ne correspondrait jamais, décision 18) ;
-    - erreurs : `stale_diff` → toast « Le fichier a changé : diff rechargé » et relecture ; `unknown_method` (démon J5a),
-      et `unsupported` d'une action de bloc (démon J5a) → toast « Démon trop ancien » avec « Redémarrer le
-      démon » ; autres → `error_text`.
+    - erreurs : `stale_diff` → toast « Le fichier a changé : diff rechargé » et relecture ; `unknown_method` (démon J5a
+      qui ne connaît pas les bras 58–64) et `unsupported` d'une action de bloc (démon J5a, `hunk` refusé) →
+      `daemon_link::old_daemon_toast(&error_text(&e), cx)` (textes de J5a : « Démon trop ancien : git indisponible »,
+      « Pas encore pris en charge par ce démon » ; un seul toast `OldDaemon`, bouton « Redémarrer le démon ») ;
+      autres → `error_text`.
+    - tailles fixes (barre d'outils, barre du bloc courant, bandeaux) par `zoom::scaled`.
   - `diff/image.rs` : `DiffPatch.binary.image` → deux `git_blob_get` (`old_rev`/`new_rev` du patch, chemins ancien et
     nouveau) ; « Avant » et « Après » côte à côte (mode côte à côte) ou empilés (unifié), dimensions et taille sous
     chaque image (`gpui::Image::from_bytes` avec le format de l'extension ; svg compris) ; côté absent → « (absent) » ;
     `too_large` → « Image trop volumineuse (12 Mio) ».
-  - `view_slot.rs` : `render_view_slot` devient une fabrique : `"diff"` → `DiffTab` (entité gardée par `TabArea` par
-    identifiant de feuille, retirée à la fermeture), `"conflict"` → `ConflictTab` (tâche 10 ; d'ici là le
-    remplaçant de J4b) ; autre sorte → remplaçant de J4b. `tab_title` : feuille `diff` → `diff::model::title`.
   - Ouvrir un diff : `pub(crate) fn open_diff(spec: DiffSpec, window, cx)` : un onglet de vue `diff` (identifiant
     `v-<12 hexadécimaux>`) inséré et activé par `SpaceDoc::update` ; un onglet de même espace, source et chemin existe
     déjà → il est activé à la place.
@@ -458,17 +538,33 @@ tab_area.rs,tab_title.rs,source_control/{mod.rs,list.rs},main.rs}` ; Test : `#[c
     `staged`, Non suivis → `unstaged` ; Conflits → inchangé jusqu'à la tâche 10 ; `OpenInSystemEditor` (Alt-Entrée)
     garde l'éditeur du système. Test J5a réécrit : `enter_opens_system_editor` → `enter_opens_diff_tab` et
     `alt_enter_opens_system_editor`.
-  - `source_control/mod.rs` : `error_text` gagne `stale_diff` « Le fichier a changé depuis l'affichage du diff »,
-    `conflict_stale` « Le fichier a changé depuis sa lecture », `unknown_method` « Démon trop ancien : redémarrez-le ».
+  - `source_control/mod.rs` : `error_text` gagne seulement `stale_diff` « Le fichier a changé depuis l'affichage du
+    diff » et `conflict_stale` « Le fichier a changé depuis sa lecture » ; `unknown_method` et `unsupported` gardent
+    leur bras de J5a (un second bras serait un motif inaccessible, rouge sous clippy `-D warnings`).
 - [ ] **Step 1 : tests rouges** :
-  - `diff/model.rs` : `spec_round_trips_extra` (clés inconnues gardées par J4b) ; `titles` ; `size_texts`.
+  - `layout.rs` : `view_extra_finds_view_leaf` (feuille `View` imbriquée dans une scission → ses clés ; terminal ou
+    identifiant absent → `None`).
+  - `view_slot.rs` : `factory_builds_diff_only` (`make_view("diff", ..)` → `Some` ; `"chat"` → `None`, place de J4b
+    rendue avec son texte) ; `view_title_cases` (`diff` avec `path` → « Δ app.rs » ; `diff` combiné avec `files: 12`
+    → « Δ Modifications (12 fichiers) » ; sorte inconnue → `None`).
+  - `tab_area.rs` (faux démon) : `leaf_view_kept_while_tab_hidden` (onglet de diff caché puis remontré → même
+    entité, aucun second `GitDiffFile`) ; `leaf_view_dropped_on_close` (feuille fermée → entrée retirée de
+    `leaf_views`).
+  - `tab_title.rs` : `view_title_before_kind_label` (`view_title: Some("Δ app.rs")` → « Δ app.rs » ; `None` →
+    « Diff ») ; `space_doc.rs` : `diff_tab_titled_from_leaf` (`tab_titles` d'un onglet dont la feuille active est un
+    diff → « Δ app.rs »).
+  - `diff/model.rs` : `spec_round_trips_extra` (clés inconnues gardées par J4b, `files` compris) ; `titles` ;
+    `size_texts`.
   - `diff/mod.rs` (faux démon) : `diff_view_restored` (document avec une feuille `diff` → `GitDiffFile` avec la source
     de la feuille) ; **`too_large_never_rendered`** (`too_large { bytes: 24_117_248 }` → « Trop volumineux pour
     l'affichage (23 Mio) », `DiffState` jamais créé) ; `binary_shows_sizes` ; `windows1252_note` ;
     `toggles_persist_in_leaf` (« Côte à côte » → feuille réécrite `"mode":"split"`) ; `ws_hides_hunk_actions` ;
     `whole_file_hides_hunk_actions` ;
     `hunk_buttons_send_hunk_ref` (Indexer le bloc → `GitStage` avec les blobs et l'en-tête du bloc courant) ;
-    `discard_hunk_confirms_then_toast` ; `stale_diff_reloads` ; `old_daemon_unknown_method_toast`.
+    `discard_hunk_confirms_then_toast` ; `stale_diff_reloads` ; `old_daemon_unknown_method_toast` (faux démon `J5` de
+    J5a qui répond `unknown_method` à `GitDiffFile` → un seul toast `OldDaemon` « Démon trop ancien : git
+    indisponible » avec « Redémarrer le démon ») ; `diff_toolbar_scales_with_zoom` (`set_ui_zoom(2.0, cx)` → hauteur de
+    la barre d'outils doublée).
   - `diff/image.rs` : `image_before_after` (png de 2×3 → deux `GitBlobGet`, « 2 × 3 px » affiché).
   - `source_control/list.rs` : `enter_opens_diff_tab`, `alt_enter_opens_system_editor`, `same_diff_reuses_tab`.
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
@@ -497,12 +593,14 @@ tab_area.rs,tab_title.rs,source_control/{mod.rs,list.rs},main.rs}` ; Test : `#[c
 ### Task 7 : diff combiné, chargement à la demande, F7, recherche, ouvrir en onglets, fraîcheur
 
 **Files :** Create `crates/nyris-app/src/diff/load.rs` ; Modify `crates/nyris-app/src/{diff/{mod.rs,model.rs},
-daemon_link.rs,source_control/model.rs}` ; Test : `#[cfg(test)]` de `diff/load.rs`, `diff/mod.rs`.
+daemon_link.rs}` ; Test : `#[cfg(test)]` de `diff/load.rs`, `diff/mod.rs`, `diff/model.rs`, `daemon_link.rs`.
 
 **Interfaces :**
 - Consumes : `git_diff_list`, `git_diff_file`, `DiffState::{set_files, set_file_collapsed, top_visible_line,
   scroll_to_line, scroll_to_file}`, `DiffEvent::Scrolled`, `Diff::{render_header_suffix, span_highlights}`,
-  `LiveRegion`, `source_control::model::tree_rows` (J5a), `Doc::can_add_tab` (J4a), `LinkEvent::Event(GitChanged)`.
+  `LiveRegion`, `source_control::model::{Row, tree_rows}` (J5a T10 : `tree_rows(entries: &[Row], collapsed:
+  &HashSet<String>) -> Vec<TreeRow>`), `Doc::can_add_tab` (J4a), `LinkEvent::Event(GitChanged)`, `Link::shells()`
+  (J4c, `windows/mod.rs`) et le calcul de l'union de `GitWatch` dans `Link` (J5a T10).
 - Produces :
   - `diff/load.rs` (en-tête : Orca `combined-diff-on-demand-load.ts`) : `pub(crate) struct Loader` (pur, horloge
     passée) : `new(entries: &[v1::DiffFileEntry])` ; `wanted(&self, top_file: usize) -> Vec<usize>` (les 6 premiers à
@@ -517,8 +615,9 @@ daemon_link.rs,source_control/model.rs}` ; Test : `#[cfg(test)]` de `diff/load.r
     (`DiffEvent::SelectionStarted` … `SelectionEnded`), et s'applique à sa fin (décision 12). En-têtes : `render_header_suffix` montre « Charger (12 400 lignes) » (manuel),
     « Chargement… », « Chargement impossible — Réessayer » (échec ou 30 s). `truncated` → bandeau « 5 000 premiers
     fichiers sur 6 210 ».
-  - Liste des fichiers repliable (bouton « Fichiers (12) ») : `tree_rows` de J5a sur les entrées ; clic →
-    `scroll_to_file`.
+  - Liste des fichiers repliable (bouton « Fichiers (12) ») : `diff/model.rs` `pub(crate) fn file_rows(entries:
+    &[v1::DiffFileEntry]) -> Vec<Row>` (pure : chemin, ancien chemin, lettre `status`, rien d'autre) puis `tree_rows` de
+    J5a, inchangé ; clic → `scroll_to_file`. Lignes de `scaled(26., cx)`.
   - F7 / Maj-F7 : actions `DiffNextHunk`, `DiffPrevHunk` (liaisons tâche 11) : table des blocs des fichiers chargés
     (`DiffPatch.hunks`), bloc suivant ou précédent la position courante, passage au fichier suivant (chargé d'abord s'il
     ne l'est pas) ; `scroll_to_line` sur la première ligne du bloc (côté `Modified`, ou `Original` si `new_lines == 0`) ;
@@ -533,8 +632,12 @@ daemon_link.rs,source_control/model.rs}` ; Test : `#[cfg(test)]` de `diff/load.r
     Sans espace git dans la fenêtre : toast « Aucun dépôt git dans cet espace ».
   - Fraîcheur : `unstaged`, `staged`, `head`, `branch` se relisent sur `GitChanged{status}` de leur espace (liste puis
     fichiers chargés ; une relecture en vol au plus, une de plus si un événement arrive pendant), position gardée par
-    `top_visible_line` / `scroll_to_line`. `commit` et `range` ne se relisent pas. `daemon_link.rs` : l'union envoyée
-    par `GitWatch` (J5a) inclut les espaces qui ont un onglet de diff ou de conflit ouvert.
+    `top_visible_line` / `scroll_to_line`. `commit` et `range` ne se relisent pas.
+  - `daemon_link.rs` : `pub(crate) const WATCHED_VIEWS: &[&str] = &["diff", "conflict"]` ; l'union que `Link` envoie
+    par `GitWatch` (J5a T10, calculée sur **toutes** les fenêtres de `Link::shells()`, renvoyée à chaque changement et
+    à chaque connexion) gagne tout espace dont le `SpaceDoc` montré par l'une de ces fenêtres porte une feuille d'une
+    sorte de `WATCHED_VIEWS` (onglets cachés compris), en plus de la règle « Modifications ouverte » de J5a. J5c
+    n'ajoute que `"graph"` à cette table (report C3).
 - [ ] **Step 1 : tests rouges** :
   - `diff/load.rs` : `six_first_then_overscan` ; `manual_over_10000` ; `three_in_flight` ; `timeout_after_30s`.
   - `diff/mod.rs` (faux démon) : **`combined_loads_on_demand`** (30 fichiers → 6 `GitDiffFile` à l'ouverture ;
@@ -544,15 +647,21 @@ daemon_link.rs,source_control/model.rs}` ; Test : `#[cfg(test)]` de `diff/load.r
     `f7_walks_hunks_across_files` (et texte de la région vivante) ; `find_highlights_and_steps` ;
     `open_in_tabs_confirms_over_20` ; `live_reload_keeps_line` (`GitChanged{status}` → relu, même ligne visible) ; `reload_keeps_selection` (sélection
     des lignes 40–52 gardée ; saisie de note ouverte → relecture différée jusqu'à « Annuler ») ;
-    `commit_source_not_live` ; `watch_includes_diff_tabs`.
+    `commit_source_not_live` ; `file_list_scales_with_zoom` (`set_ui_zoom(2.0, cx)` : lignes de la liste des
+    fichiers peintes à 52 px).
+  - `diff/model.rs` : `file_rows_keep_rename` (`R` avec ancien chemin → ligne `ancien → nouveau` dans `tree_rows`).
+  - `daemon_link.rs` : `watch_includes_diff_tabs` (calqué sur `watch_follows_open_panels` de J5a : deux fenêtres
+    complètes, panneau fermé partout ; un onglet de diff dans l'une → `GitWatch` porte son espace ; fermé → `GitWatch`
+    vide).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « diff combiné : chargement à la demande, F7, recherche, onglets ».
 
 ### Task 8 : notes de revue — démon (`review_notes`) et app (⌘⇧A, annotations, étagère)
 
 **Files :** Create `crates/nyris-runtime/src/review.rs`, `crates/nyris-app/src/diff/notes.rs` ; Modify
-`crates/nyris-daemon/src/{db/scm.rs,server.rs,projects/*}` (suppression d'un espace), `crates/nyris-runtime/src/lib.rs`,
-`crates/nyris-app/src/diff/mod.rs` ; Test : `#[cfg(test)]` de `db/scm.rs`, `server.rs`, `review.rs`, `diff/notes.rs`.
+`crates/nyris-daemon/src/{db/scm.rs,server.rs,projects/mutate.rs}` (oubli d'un espace), `crates/nyris-runtime/src/lib.rs`,
+`crates/nyris-app/src/diff/mod.rs` ; Test : `#[cfg(test)]` de `db/scm.rs`, `server.rs`, `projects/mutate.rs`,
+`review.rs`, `diff/notes.rs`.
 
 **Interfaces :**
 - Consumes : table `review_notes` (`0009`), `GitChanged`, `ClientCaps::forwards` (J5a), `DiffState::selected_lines`,
@@ -565,7 +674,10 @@ daemon_link.rs,source_control/model.rs}` ; Test : `#[cfg(test)]` de `diff/load.r
     `note_delete(&self, ws, id)` ; `notes_set_state(&self, ws, ids, state, now)` (`sent` pose `sent_at`).
     Validation au bras 62 (`invalid_argument`) : `side` `old` | `new`, `line_start ≤ line_end`, 0 et 0 = fichier,
     corps non vide après rognage et ≤ 64 Kio, chemin relatif sans `..`, `state` `open` | `sent` | `resolved`,
-    `source` `user` (`forge` en J5d). La suppression d'un espace (J3) supprime ses notes.
+    `source` `user` (`forge` en J5d). `Db::notes_forget(&self, ids: &[String]) -> rusqlite::Result<()>` :
+    `review_notes.workspace_id` n'a pas de clé étrangère (`0009`), rien ne cascade ; elle est appelée **une seule
+    fois**, dans `mutate::forget_rows` (`projects/mutate.rs`, à côté de `layout_delete`), par où passent les cinq
+    chemins qui retirent une ligne d'espace (`add.rs`, `create.rs`, `delete.rs`, deux dans `mutate.rs`).
   - Démon, `server.rs` : bras 61, 62 (rend la liste de l'espace) ; après chaque `ReviewNoteSet`, `GitChanged {
     workspace_id, kinds: ["notes"] }` aux clients `git.v1`.
   - `nyris-runtime/src/review.rs` (en-tête : Orca `diff-comments-format.ts:8-40`) : `pub struct NoteRef<'a> { path:
@@ -581,15 +693,18 @@ daemon_link.rs,source_control/model.rs}` ; Test : `#[cfg(test)]` de `diff/load.r
     « Résoudre », « Supprimer ».
   - Étagère en tête du diff : « 4 notes ouvertes » (« 1 note ouverte » ; masquée à 0) avec « Tout envoyer » (tâche 9),
     « Copier » (`format_notes` → presse-papiers, état inchangé), « Tout résoudre » (`ids` + `state: "resolved"`).
+    Hauteur de l'étagère et marges des annotations par `zoom::scaled`.
 - [ ] **Step 1 : tests rouges** :
   - `db/scm.rs` : `notes_round_trip` ; `set_state_marks_sent_at`. `server.rs` : `note_validation` ;
     `notes_event_to_other_client` (deux connexions `git.v1` : la seconde reçoit `GitChanged{notes}`) ;
-    `notes_survive_restart` (démon relancé sur la même base) ; `workspace_removal_drops_notes`.
+    `notes_survive_restart` (démon relancé sur la même base) ; `mutate.rs` : `workspace_removal_drops_notes`
+    (`forget_rows(&db, &[id])` → `notes_list(id)` vide ; les notes d'un autre espace restent).
   - `review.rs` : `format_matches_orca` (une ligne, un intervalle, tout le fichier, guillemets, barre oblique inverse,
     `\n` et `\r`, deux notes séparées par une ligne vide).
   - `diff/notes.rs` (faux démon) : `add_note_on_selection` (action `DiffAddNote` sur les lignes 40–52 → `ReviewNoteSet`
     avec `new`, 40, 52) ; `gutter_plus_opens_composer` ; `notes_shown_as_annotations` ; `shelf_counts_and_resolve_all` ;
-    `copy_uses_orca_format` ; `other_client_note_appears`.
+    `copy_uses_orca_format` ; `other_client_note_appears` ; `shelf_scales_with_zoom` (`set_ui_zoom(2.0, cx)` :
+    hauteur de l'étagère doublée).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « notes de revue : démon, annotations, étagère ».
 
@@ -632,14 +747,18 @@ mod.rs},tab_area.rs}` ; Test : `#[cfg(test)]` de `diff/send.rs`, `terminal/view.
 ### Task 10 : app — vue de conflit à 3 volets (remplace le repli de J5a)
 
 **Files :** Create `crates/nyris-app/src/conflict/{mod.rs,model.rs}` ; Modify `crates/nyris-app/src/{view_slot.rs,
-tab_title.rs,source_control/{list.rs,banners.rs},main.rs}`, `crates/nyris-runtime/src/review.rs` ; Test : `#[cfg(test)]` de
-`conflict/model.rs`, `conflict/mod.rs`, `review.rs`, `source_control/banners.rs`.
+source_control/{list.rs,banners.rs},main.rs}`, `crates/nyris-runtime/src/review.rs` ; Test : `#[cfg(test)]` de
+`conflict/model.rs`, `conflict/mod.rs`, `view_slot.rs`, `review.rs`, `source_control/banners.rs`.
 
 **Interfaces :**
 - Consumes : `git_conflict_get`, `git_conflict_resolve`, `DiffFile::parse_conflicts` et `DiffConflict::{lines,
   current_lines, base_lines, incoming_lines}` (publics), `Input` de gpui-base en mode code (lecture seule pour les
-  volets du haut), `send_text` (tâche 9), `open_diff` (ouverture par feuille), `Dialog`.
+  volets du haut), `send_text` (tâche 9), `open_diff` (ouverture par feuille), `Dialog`, la fabrique de la tâche 5
+  (`make_view`, `view_title`, `kind_label`).
 - Produces :
+  - `view_slot.rs` : bras `"conflict"` de `make_view` (→ `ConflictTab`) et de `view_title` (« Conflit : app.rs », nom
+    de fichier de `path`) ; `kind_label` gagne `"conflict" => "Conflit"` (repli). Ni `tab_title.rs` ni `space_doc.rs`
+    ne changent : le titre passe par la tâche 5.
   - `conflict/model.rs` (pur) : `pub(crate) enum Take { Current, Incoming, Both, Base }` ; `pub(crate) fn
     apply_take(text: &str, ix: usize, take: Take) -> Option<String>` : relit `text` par `parse_conflicts`, remplace les
     lignes du conflit `ix` (marqueurs compris) par les lignes sources de la partie choisie, fins de ligne gardées telles
@@ -663,7 +782,8 @@ tab_title.rs,source_control/{list.rs,banners.rs},main.rs}`, `crates/nyris-runtim
       rôle ; `single_pane` : le seul résultat éditable si `utf8`, sinon un message et « Ouvrir dans l'éditeur du
       système », plus « Marquer résolu » ;
     - « Envoyer au terminal » : `review::format_conflict` → `send_text` ;
-    - fermer avec des modifications non enregistrées → « Fermer sans enregistrer ? ».
+    - fermer avec des modifications non enregistrées → « Fermer sans enregistrer ? » ;
+    - hauteurs des volets, des barres de bloc et des en-têtes de volet par `zoom::scaled`.
   - `nyris-runtime/src/review.rs` : `pub fn format_conflict(path: &str, blocks: &[(u32, u32, &str)]) -> String`
     (`File: <chemin>`, puis par bloc `Lines: a-b` et le texte du bloc avec ses marqueurs, blocs séparés par une ligne
     vide).
@@ -677,20 +797,25 @@ tab_title.rs,source_control/{list.rs,banners.rs},main.rs}`, `crates/nyris-runtim
   - `conflict/mod.rs` (faux démon) : `conflict_view_restored` (libellés, trois volets) ; `hunk_buttons_splice_parts` ;
     **`save_then_save_again`** (deux ⌘S : la seconde porte l'empreinte rendue par la première) ;
     `mark_resolved_markers_dialog_then_force` ; `stale_dialog_reload` ; `ud_keep_or_delete` ; `binary_take` ;
-    `single_pane_over_budget` ; `send_conflict_to_terminal`.
+    `single_pane_over_budget` ; `send_conflict_to_terminal` ; `conflict_panes_scale_with_zoom` (`set_ui_zoom(2.0, cx)`
+    : en-têtes de volet peints au double).
+  - `view_slot.rs` : `conflict_titled_from_leaf` (`view_title("conflict", {"path":"src/app.rs"})` → « Conflit :
+    app.rs »).
   - `source_control/banners.rs` : `open_opens_conflict_view` ; `enter_on_conflict_opens_view` (`list.rs`).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « conflits : vue à 3 volets, Actuel / Entrant / Base ».
 
 ### Task 11 : raccourcis, commandes « Git », menus
 
-**Files :** Modify `crates/nyris-app/src/{keymap/defaults.rs,commands.rs,shell.rs,menus.rs,diff/mod.rs}`,
+**Files :** Modify `crates/nyris-app/src/{keymap/defaults.rs,commands.rs,shell.rs,menus.rs,diff/mod.rs,conflict/mod.rs}`,
 `docs/superpowers/specs/2026-12-18-j1-design.md` (table §5.5) ; Test : `#[cfg(test)]` de `keymap/defaults.rs`,
-`commands.rs`, `shell.rs`.
+`commands.rs`, `menus.rs`, `shell.rs`.
 
 **Interfaces :**
 - Produces :
-  - Liaisons J5b (frappes exactes ; `OpenEntry` / `enter` de J5a garde sa ligne, son sens change en tâche 5) :
+  - Liaisons J5b (frappes exactes ; `OpenEntry` / `enter` de J5a garde sa ligne, son sens change en tâche 5). Chaque
+    liaison a une ligne dans `default_bindings` **et** une dans `SPEC` (report C17 : `defaults_cover_spec_table` les
+    compare) ; la ligne `cmd-shift-g` → `TerminalFindPrevious` de `TerminalSearch` est gardée :
 
     | Action | macOS | Linux, Windows | Contexte |
     |---|---|---|---|
@@ -702,25 +827,38 @@ tab_title.rs,source_control/{list.rs,banners.rs},main.rs}`, `crates/nyris-runtim
     | `ConflictSave` | `cmd-s` | `ctrl-s` | `Conflict` |
 
     `ctrl-shift-a` reste « Tout sélectionner » dans `Terminal` ; `cmd-f` de `Terminal` (`TerminalFind`) garde son sens.
-  - Exception Ctrl+lettre (spec §5.19) : `ctrl-f` dans `Diff` ; **`ctrl-s` dans `Conflict`** (décision 8).
+  - Exception Ctrl+lettre (spec §5.19, reports C5 et C13) : J5b écrit la liste blanche **entière** de J5, pour que
+    J5c n'ait rien à y changer : `ctrl-z` dans `SourceControl` et `Graph` ; `ctrl-f` dans `Diff` et `Graph` ;
+    **`ctrl-s` dans `Conflict`** (décision 8).
   - `commands.rs`, catégorie « Git » **+11 → 28** : `OpenWorkspaceChanges` « Ouvrir les modifications de l'espace »,
     `OpenBranchChanges` « Ouvrir les modifications de la branche », `OpenStagedChanges` « Ouvrir les modifications
     indexées », `OpenChangesInTabs` « Ouvrir les modifications en onglets », `SendNotesToTerminal` « Envoyer les notes
     au terminal », `DiffNextHunk` « Bloc suivant », `DiffPrevHunk` « Bloc précédent », `DiffAddNote` « Noter la
     ligne », `DiffToggleWrap` « Diff : retour à la ligne », `DiffToggleSplit` « Diff : côte à côte »,
-    `DiffIgnoreWhitespace` « Diff : ignorer les espaces ». `DiffFind` et `ConflictSave` hors palette (comme les actions
-    de liste).
-  - `menus.rs` : menu « Git » gagne « Ouvrir les modifications de l'espace » et « Ouvrir les modifications en
-    onglets » ; le ⋯ du diff liste retour à la ligne (avec son raccourci, ou sans si `alt-z` ne correspond pas sur
-    AZERTY), côte à côte, ignorer les espaces, afficher tout le fichier, copier la commande git diff.
+    `DiffIgnoreWhitespace` « Diff : ignorer les espaces ». `DiffFind` et `ConflictSave` hors palette et hors registre,
+    comme les actions de liste de J5a : déclarées par `actions!(diff, [DiffFind])` (`diff/mod.rs`) et
+    `actions!(conflict, [ConflictSave])` (`conflict/mod.rs`), jamais dans l'espace `nyris`
+    (`every_command_has_label_and_category` exige que toute action `nyris::*` enregistrée soit dans `commands()`) ;
+    leurs lignes `SPEC` restent.
+  - `menus.rs` : le menu « Git » de J5a (**macOS seulement**, `cfg!(target_os = "macos")`) gagne « Ouvrir les
+    modifications de l'espace » et « Ouvrir les modifications en onglets », après « Valider » ; hors macOS, aucun menu
+    « Git », les deux commandes restent dans la palette. `menu_tree_matches_spec` (`menus.rs:373`) est mis à jour au
+    même commit. Le ⋯ du diff (menu contextuel, hors de l'arbre figé) liste retour à la ligne (avec son raccourci, ou
+    sans si `alt-z` ne correspond pas sur AZERTY), côte à côte, ignorer les espaces, afficher tout le fichier, copier
+    la commande git diff.
   - Table J1 §5.5 complétée.
 - [ ] **Step 1 : tests rouges** :
   - `keymap/defaults.rs` : `defaults_cover_spec_table` (lignes ci-dessus) ; `no_default_chord_shadows_a_single_key` ;
-    `no_j5_ctrl_letter_global_or_terminal` (`ctrl-f` seulement dans `Graph`, `Diff` ; `ctrl-s` seulement dans
-    `Conflict` ; `ctrl-z` seulement dans `SourceControl`) ; `alt_z_azerty_recorded` (frappe Option-Z enregistrée d'un
+    `no_j5_ctrl_letter_global_or_terminal` (test de J5a élargi à la liste blanche complète : `ctrl-f` seulement dans
+    `Graph`, `Diff` ; `ctrl-s` seulement dans `Conflict` ; `ctrl-z` seulement dans `SourceControl`, `Graph`) ;
+    `alt_z_azerty_recorded` (frappe Option-Z enregistrée d'un
     Mac AZERTY rejouée → `DiffToggleWrap` ; si elle ne correspond pas, le test fige l'absence et la ligne `SPEC` le
     dit).
-  - `commands.rs` : décompte « Git » == 28 ; `shell.rs` `every_command_is_wired` couvre les 11.
+  - `commands.rs` : décompte « Git » == 28 (17 de J5a + 11 ; si J5c fusionne avant, le second à fusionner asserte
+    30, report C11 ; aucun autre décompte asserté, « Fenêtres » compris) ; `every_command_has_label_and_category` vert
+    avec `diff::DiffFind` et `conflict::ConflictSave` hors registre ; `shell.rs` `every_command_is_wired` couvre les 11.
+  - `menus.rs` : `menu_tree_matches_spec` mis à jour (menu « Git » avec ses deux entrées de plus sous macOS ; absent
+    ailleurs).
   - `shell.rs` (faux démon) : `f7_in_diff_and_conflict` ; `ctrl_shift_a_still_selects_in_terminal` (Linux).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « diff et conflits : raccourcis, commandes, menus ».
@@ -766,13 +904,18 @@ tab_title.rs,source_control/{list.rs,banners.rs},main.rs}`, `crates/nyris-runtim
 
 ## Merge notes
 
-- **Base** : J5a fusionné (plan `39b21f9`). Relire avant de toucher : `scm/{mod.rs,stage.rs,catfile.rs,status.rs,
-  config.rs}`, `source_control/{list.rs,banners.rs,mod.rs}`, `daemon_link.rs` (union de `GitWatch`), `view_slot.rs`
-  et `tab_area.rs` (J4b), `terminal/view.rs`.
+- **Base** : `main` après la fusion de J4c et de J5a (plan J5a amendé, `docs-j5a-derive`, `6a9fc15`). Relire avant de
+  toucher : `scm/{mod.rs,stage.rs,catfile.rs,status.rs,config.rs,journal.rs}`, `server.rs` (`WriteGate::closing`),
+  `projects/mutate.rs` (`forget_rows`), `source_control/{list.rs,banners.rs,mod.rs}`, `daemon_link.rs` (union de
+  `GitWatch` sur `Link::shells()`, `old_daemon_toast`), `view_slot.rs`, `tab_area.rs`, `tab_title.rs`, `space_doc.rs`
+  (J4b, J4c), `menus.rs` (`menu_tree_matches_spec` avec les entrées de J4c et de J5a), `terminal/view.rs`.
 - **J5b ∥ J5c** : tous deux ajoutent des blocs à `git.proto`, des bras à `daemon.proto` et `server.rs`, des méthodes à
-  `client.rs`, des lignes `SPEC` à `keymap/defaults.rs`, des commandes « Git » à `commands.rs`, des sortes à
+  `client.rs`, des lignes `SPEC` à `keymap/defaults.rs`, des commandes « Git » à `commands.rs`, une sorte à
   `view_slot.rs`. Numéros disjoints (table en tête). **Le second à fusionner garde les lignes des deux et additionne les
-  comptes** : « Git » = 17 (J5a) + 11 (J5b) + celles de J5c.
+  comptes** : « Git » = 17 (J5a) + 11 (J5b) + 2 (J5c) = **30** (report C11). La fabrique de `view_slot.rs`, `Leaves` à 6
+  et `TitleInput.view_title` sont à J5b (report C2) : si J5c fusionne d'abord avec un `match` provisoire, J5b le
+  remplace par la forme de la tâche 5 et y range le bras `"graph"` ; la table `WATCHED_VIEWS` de `daemon_link.rs`
+  garde `"graph"` (report C3).
 - **J5c réutilise** `DiffSource` (`COMMIT`, avec le `workspace_id` d'un espace de l'emplacement) et l'onglet
   `DiffTab` (`open_diff`) pour son « diff intégré » s'il fusionne après J5b ; sinon il complète à la fusion (spec §7).
 - **`HunkRef`, `GitStage.hunk`, `GitDiscard.hunk`** viennent du contrat de J5a ; J5b n'ajoute aucun champ à un message
@@ -810,10 +953,10 @@ tab_title.rs,source_control/{list.rs,banners.rs},main.rs}`, `crates/nyris-runtim
 6. **Cibles de l'envoi = terminaux de l'espace dans les onglets de la fenêtre** : seul `TerminalView.model.modes`
    connaît le mode 2004 (ni le démon ni le pty-host ne l'exposent à part l'instantané d'attache) ; un onglet stationné
    est réveillé avant l'envoi. Sans cible, le texte est copié.
-7. **Pas de `DiffConflictResolution::Base` dans gpui-kit 1.0.0** (seulement `Current`, `Incoming`, `Both`), et
-   `resolved_text` exige que tous les conflits soient résolus : le résultat est un `Input` éditable, et chaque bouton de
-   bloc relit le texte par `parse_conflicts` puis remplace les lignes par celles de `current_lines()`, `base_lines()`
-   ou `incoming_lines()` (publics). La spec §5.9 se trompe sur ce point.
+7. **Le bouton « Base » vient toujours de `base_lines()`** (report C12), que le kit ait ou non
+   `DiffConflictResolution::Base` : `resolved_text` exige que tous les conflits soient résolus, donc le résultat est un
+   `Input` éditable, et chaque bouton de bloc relit le texte par `parse_conflicts` puis remplace les lignes par celles
+   de `current_lines()`, `base_lines()` ou `incoming_lines()` (publics). Personne n'a à relire la source du kit.
 8. **`ctrl-s` lié dans `Conflict`** hors macOS (la spec dit « Ctrl-S ailleurs » sans l'ajouter à l'exception
    Ctrl+lettre) : ce contexte ne contient jamais de terminal, comme `Diff` et `Graph`.
 9. **Non suivis montrés dans les sources `unstaged`, `head` et `branch`** (toutes contre le worktree) (patch d'ajout construit par le démon, pas `diff
@@ -832,14 +975,27 @@ tab_title.rs,source_control/{list.rs,banners.rs},main.rs}`, `crates/nyris-runtim
 13. **⌘F du diff cherche dans les fichiers chargés seulement**, et le dit.
 14. **Relevé de configuration à chaque lecture** (pas de cache entre `GitDiffList` et ses fichiers) : un
     `includeIf "onbranch:"` peut changer entre deux, et le relevé coûte quelques ms.
-15. **Un démon J5a face à une app J5b** répond `unknown_method` (même capacité `git.v1`) : l'app le traduit en toast
-    « Démon trop ancien » avec « Redémarrer le démon ».
+15. **Un démon J5a face à une app J5b** répond `unknown_method` (même capacité `git.v1`) : l'app passe le texte de
+    `error_text` de J5a à `daemon_link::old_daemon_toast(text, cx)`, un seul toast `OldDaemon` avec « Redémarrer le
+    démon » ; aucun texte ni toast de plus.
 16. **Aucune note n'est « envoyée » par « Copier »** ; seul un envoi réussi au terminal change l'état.
 17. **Un onglet de diff identique (espace, source, chemin) est réactivé** au lieu d'en ouvrir un second.
 18. **Pas d'action de bloc avec « Afficher tout le fichier »** (comme avec `-w`) : le démon relit le diff en `-U3`, et
     l'en-tête d'un bloc élargi ne correspondrait jamais (`stale_diff` à coup sûr).
 19. **`write_lock` pris à un seul endroit** : les entrées de J5a (`stage`, `discard`) prennent le verrou puis
     délèguent à des fonctions `*_locked(guard, …)`, que `resolve` et `apply_hunk` appellent aussi.
+20. **Fabrique de vues** (amendement, report C2) : les entités de vue naissent dans `TabArea::sync`, qui a `Window` et
+    `Context<TabArea>` (un `Input` du kit en a besoin), pas dans `render_node`, qui n'a pas de `Window` ; le rendu ne
+    fait que lire `leaf_views` (6ᵉ élément de `Leaves`). Une entité vit tant que sa feuille est dans le document,
+    onglet caché compris.
+21. **Titre d'onglet tiré de la feuille** (amendement) : `SpaceDoc::tab_titles` ne voit pas les entités de `TabArea` ;
+    `view_title(kind, extra)` lit donc la seule feuille, et le diff combiné y écrit `files` (une écriture quand le
+    nombre change) pour « Δ Modifications (12 fichiers) ».
+22. **Arrêt** (décision du propriétaire) : `GitConflictResolve` reste dans `mutates()` (écriture locale courte) et
+    attend le `write_lock` en `select!` contre `WriteGate::closing()` ; test
+    `shutdown_during_conflict_resolve_returns_within_budget`.
+23. **Notes oubliées avec l'espace par `mutate::forget_rows`** (amendement) : un seul point d'accroche pour les cinq
+    chemins qui retirent une ligne d'espace, le même que l'espace disque de J5e.
 
 ## Vérification manuelle : non vérifiée, à faire par le propriétaire
 

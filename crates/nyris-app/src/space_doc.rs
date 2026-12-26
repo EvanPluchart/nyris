@@ -98,16 +98,72 @@ impl ReadOnly {
     }
 }
 
+/// Portée d'une vue du document (spec J4 §5.5) : la fenêtre complète, ou une fenêtre d'onglets
+/// (son identifiant dans `ui.windows`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Scope {
+    Full,
+    Window(String),
+}
+
+impl Scope {
+    /// Clé `window` de ses onglets ; `None` : la complète.
+    pub(crate) fn window(&self) -> Option<&str> {
+        match self {
+            Scope::Full => None,
+            Scope::Window(w) => Some(w),
+        }
+    }
+}
+
+/// Fenêtres d'onglets vivantes et leur préférence, et le champ focalisé de chaque portée.
+type Windows = HashMap<String, Option<String>>;
+
+/// Onglet montré par la portée `scope` de `doc` : celui d'un champ focalisé dans cette portée
+/// (`local`), sinon sa préférence (`active` pour la complète, celle de la fenêtre sinon) si elle y
+/// est, sinon le plus récent de `mru` qui y est, sinon le premier. Lecture tolérante : clé périmée,
+/// `active` d'un autre client.
+fn shown_in<'a>(
+    doc: &'a Doc,
+    scope: &Scope,
+    windows: &Windows,
+    local: &HashMap<Scope, String>,
+) -> Option<&'a Tab> {
+    let live = |w: &str| windows.contains_key(w);
+    let window = scope.window();
+    local
+        .get(scope)
+        .and_then(|t| doc.tab(t))
+        .filter(|t| t.scope(&live) == window)
+        .or_else(|| {
+            let preferred = match scope {
+                Scope::Full => doc.active.as_deref(),
+                Scope::Window(w) => windows.get(w).and_then(Option::as_deref),
+            };
+            doc.shown_in(window, preferred, &live)
+        })
+}
+
+/// L'onglet `tab` est montré par une portée (la complète ou une fenêtre d'onglets vivante).
+fn shown_anywhere(doc: &Doc, tab: &str, windows: &Windows, local: &HashMap<Scope, String>) -> bool {
+    std::iter::once(Scope::Full)
+        .chain(windows.keys().map(|w| Scope::Window(w.clone())))
+        .any(|scope| shown_in(doc, &scope, windows, local).is_some_and(|t| t.id == tab))
+}
+
 /// Où placer un terminal neuf.
 #[derive(Clone)]
 pub(crate) enum Placement {
-    /// Nouvel onglet en fin de barre, actif.
-    Tab,
-    /// Après `target` de l'onglet `tab`, le long de `axis`.
+    /// Nouvel onglet en fin de barre : actif, ou montré dans la fenêtre d'onglets `window` (clé posée
+    /// dans la même écriture, `active` inchangé).
+    Tab { window: Option<String> },
+    /// Après `target` de l'onglet `tab`, le long de `axis`. `window` : la fenêtre d'onglets du
+    /// geste, pour l'onglet neuf qui remplace `tab` fermé entre-temps (jamais `active` touché).
     Split {
         tab: String,
         target: String,
         axis: Axis,
+        window: Option<String>,
     },
 }
 
@@ -133,16 +189,22 @@ struct Held {
     /// Onglet rendu actif, et l'actif d'avant : un document relu dont l'actif a changé entre-temps
     /// (la CLI) garde le sien, juste après celui-ci dans `mru`.
     tab: Option<(String, Option<String>)>,
+    /// Onglet montré par une fenêtre d'onglets : rejoué par `Doc::touch` (`mru`, non-lu), jamais
+    /// `active`.
+    touch: Option<String>,
 }
 
-/// Changement d'un onglet par l'app (titre, épingle, couleur, non-lu), gardé jusqu'à l'accusé du
-/// démon : rejoué sur un document relu d'ici là (`conflict`, autre client), sinon perdu.
+/// Changement d'un onglet par l'app (titre, épingle, couleur, non-lu, clé `window`), gardé jusqu'à
+/// l'accusé du démon : rejoué sur un document relu d'ici là (`conflict`, autre client), sinon perdu.
 #[derive(Clone, PartialEq)]
 enum TabEdit {
     Title(Option<String>),
     Pinned(bool),
     Color(Option<&'static str>),
     Unread,
+    /// `set_window`, ou la clé de ⌘T d'une fenêtre d'onglets ; vers une fenêtre fermée entre-temps,
+    /// pas rejouée.
+    Window(Option<String>),
 }
 
 impl TabEdit {
@@ -155,8 +217,9 @@ impl TabEdit {
         ]
     }
 
-    /// Posé sur l'onglet `id` de `doc` (absent : rien) ; vrai s'il change.
-    fn apply(&self, doc: &mut Doc, id: &str) -> bool {
+    /// Posé sur l'onglet `id` de `doc` (absent : rien) ; vrai s'il change. `live` : fenêtres
+    /// d'onglets vivantes.
+    fn apply(&self, doc: &mut Doc, id: &str, live: &dyn Fn(&str) -> bool) -> bool {
         let Some(tab) = doc.tab(id) else {
             return false;
         };
@@ -168,6 +231,9 @@ impl TabEdit {
             TabEdit::Pinned(pinned) => doc.set_pinned(id, *pinned),
             TabEdit::Color(color) => doc.set_color(id, *color),
             TabEdit::Unread => return doc.set_unread(id),
+            TabEdit::Window(w) => {
+                return w.as_deref().is_none_or(live) && doc.set_window(id, w.as_deref(), live);
+            }
         }
         true
     }
@@ -240,17 +306,23 @@ pub(crate) struct SpaceDoc {
     /// Écritures envoyées à l'écrivain de cette connexion, et la dernière qu'il a réussie (son rang).
     sent: u64,
     acked: Arc<AtomicU64>,
-    /// Onglet d'un champ qui a le focus (`set_active_local`) : montré ici à la place de l'actif,
-    /// jamais écrit.
-    local_tab: Option<String>,
+    /// Onglet d'un champ qui a le focus (`set_active_local`), par portée : montré dans cette portée
+    /// à la place de sa préférence, jamais écrit. Un par portée : la vue d'une fenêtre sans champ
+    /// n'efface pas celui d'une autre.
+    local: HashMap<Scope, String>,
+    /// Fenêtres d'onglets vivantes de ce document (ouvertes, ou enregistrées et pas encore
+    /// ouvertes) et l'onglet que chacune préfère montrer. Tenu par l'app seule (`Link` les attache) :
+    /// recopié dans `WinRecord.active_tab` par la vue de la fenêtre, jamais écrit dans le document.
+    pub(crate) windows: Windows,
     /// Caché (terminal flottant) : rien de relu ; le document, la connexion et l'écrivain restent.
     /// Un espace quitté n'est jamais caché : son document suit tout (spec J4 §5.5).
     parked: bool,
     /// Espace réaffiché (`reshow`) : le chargement suivant le traite comme un lancement (plus de
     /// terminal : un shell neuf), sans le cacher pendant ce chargement.
     relaunch: bool,
-    /// Espace quitté avant son premier chargement : celui-ci, arrivé pendant l'absence, n'ouvre pas
-    /// de terminal ; le retour (`reshow`) le fera.
+    /// Lancement retenu (espace quitté avant son premier chargement, ou chargé par une fenêtre
+    /// d'onglets seule) : aucun chargement ne lance l'espace ni n'ouvre de terminal ; le prochain
+    /// affichage (`unhide`, `reshow`) le fera.
     hold_launch: bool,
     /// Lu sans être montré (palette ⌘J, `Link::load_docs`) : aucun chargement n'y lance l'espace
     /// (aucun terminal ouvert, `launched` gardé pour le premier affichage) ni n'annonce sa lecture
@@ -321,7 +393,8 @@ impl SpaceDoc {
             edits: Vec::new(),
             sent: 0,
             acked: Arc::default(),
-            local_tab: None,
+            local: HashMap::new(),
+            windows: HashMap::new(),
             parked: false,
             relaunch: false,
             hold_launch: false,
@@ -368,18 +441,100 @@ impl SpaceDoc {
         self.format = format;
     }
 
-    /// Onglet montré : celui d'un champ qui a le focus, sinon l'actif.
-    pub(crate) fn shown(&self) -> Option<&Tab> {
-        let doc = self.doc.as_ref()?;
-        self.local_tab
-            .as_deref()
-            .and_then(|t| doc.tab(t))
-            .or_else(|| doc.active_tab())
+    /// Onglet montré par la portée `scope` (`shown_in`).
+    pub(crate) fn shown(&self, scope: &Scope) -> Option<&Tab> {
+        shown_in(self.doc.as_ref()?, scope, &self.windows, &self.local)
     }
 
-    /// Arbre de l'onglet montré.
-    pub(crate) fn tree(&self) -> Option<&Node> {
-        self.shown().map(|t| &t.tree)
+    /// Arbre de l'onglet montré par `scope`.
+    pub(crate) fn tree(&self, scope: &Scope) -> Option<&Node> {
+        self.shown(scope).map(|t| &t.tree)
+    }
+
+    /// Fenêtres d'onglets vivantes, pour les méthodes de `Doc`.
+    fn live(&self) -> HashSet<String> {
+        self.windows.keys().cloned().collect()
+    }
+
+    /// Portée de l'onglet `tab` : sa fenêtre d'onglets si elle est vivante, sinon la complète.
+    pub(crate) fn scope_of(&self, tab: &str) -> Scope {
+        let live = |w: &str| self.windows.contains_key(w);
+        self.doc
+            .as_ref()
+            .and_then(|d| d.tab(tab))
+            .and_then(|t| t.scope(&live))
+            .map_or(Scope::Full, |w| Scope::Window(w.to_owned()))
+    }
+
+    /// Onglets de la portée `scope`, dans l'ordre de la barre.
+    pub(crate) fn tabs_in(&self, scope: &Scope) -> Vec<&Tab> {
+        let live = |w: &str| self.windows.contains_key(w);
+        self.doc
+            .as_ref()
+            .map(|d| d.tabs_in(scope.window(), &live))
+            .unwrap_or_default()
+    }
+
+    /// Fenêtre d'onglets `id` vivante, qui préfère montrer `active` (restaurée, ouverte). Rien
+    /// d'écrit : les vues se réaccordent.
+    pub(crate) fn attach_window(
+        &mut self,
+        id: String,
+        active: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.windows.insert(id, active);
+        cx.notify();
+    }
+
+    /// Fenêtre d'onglets `id` fermée : ses onglets reviennent dans la complète (leur clé désigne une
+    /// fenêtre disparue). Rien d'écrit.
+    pub(crate) fn detach_window(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.windows.remove(id);
+        self.local.remove(&Scope::Window(id.to_owned()));
+        cx.notify();
+    }
+
+    /// Onglet `tab` montré dans sa fenêtre d'onglets (sa préférence), s'il en a une.
+    fn prefer(&mut self, tab: &str) {
+        if let Scope::Window(w) = self.scope_of(tab) {
+            self.windows.insert(w, Some(tab.to_owned()));
+        }
+    }
+
+    /// Clé `window` de l'onglet `tab` posée (`Some`) ou retirée : une écriture. Vers une fenêtre,
+    /// l'onglet y devient la préférence, en tête de `mru` dans la même écriture (montré ensuite,
+    /// aucune retenue de plus) ; vers la complète, il en devient l'actif. Lecture seule : refusé,
+    /// avec son toast. Vrai si la clé a changé.
+    pub(crate) fn set_window(
+        &mut self,
+        tab: &str,
+        window: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let live = self.live();
+        let live = |w: &str| live.contains(w);
+        let sent = self.sent;
+        let moved = self.update(cx, |d| {
+            let moved = d.set_window(tab, window, &live);
+            if moved && window.is_some() {
+                d.touch(tab);
+            }
+            moved
+        });
+        if !moved {
+            return false;
+        }
+        // Gardée jusqu'à l'accusé de cette écriture (déjà partie : son rang), rejouée sur un
+        // `conflict` d'ici là.
+        self.pend(tab.to_owned(), TabEdit::Window(window.map(str::to_owned)));
+        if let Some(edit) = self.edits.last_mut().filter(|_| self.sent > sent) {
+            edit.2 = Some(self.sent);
+        }
+        if let Some(w) = window {
+            self.windows.insert(w.to_owned(), Some(tab.to_owned()));
+        }
+        true
     }
 
     /// Caché : rien n'est relu ; réaffiché comme au lancement (disposition vide, ou ne gardant que des
@@ -400,6 +555,7 @@ impl SpaceDoc {
     pub(crate) fn unhide(&mut self, focus: bool) {
         self.parked = false;
         self.quiet = false;
+        self.hold_launch = false;
         self.launch_focus = focus;
     }
 
@@ -410,8 +566,8 @@ impl SpaceDoc {
         self.hold_launch = false;
     }
 
-    /// Espace quitté : pas encore lancé (ou relancé, `reshow`), aucun terminal ne s'y ouvre avant
-    /// son retour.
+    /// Espace quitté, ou montré par une fenêtre d'onglets seule : pas encore lancé (ou relancé,
+    /// `reshow`), aucun terminal ne s'y ouvre avant son affichage suivant (`unhide`, `reshow`).
     pub(crate) fn hold_launch(&mut self) {
         self.hold_launch = !self.launched || self.relaunch;
     }
@@ -598,8 +754,12 @@ impl SpaceDoc {
                 known.then(|| self.forget_exited(exit.terminal_id.clone(), cx))
             }
             Kind::TerminalBell(bell) => {
-                // Onglet caché : non lu, écrit seulement en passant de faux à vrai.
+                // Onglet caché : non lu, écrit seulement en passant de faux à vrai. Montré par une
+                // portée (la complète, une fenêtre d'onglets) : rien.
                 let tab = self.tab_of(&bell.terminal_id)?;
+                if shown_anywhere(self.doc.as_ref()?, &tab, &self.windows, &self.local) {
+                    return None;
+                }
                 if self.doc.as_mut()?.set_unread(&tab) {
                     self.pend(tab, TabEdit::Unread);
                     self.save();
@@ -767,16 +927,23 @@ impl SpaceDoc {
         self.edits.push((tab, edit, None));
     }
 
-    /// `f` sur l'arbre de l'onglet montré ; écrit s'il rend vrai.
+    /// `f` sur l'arbre de l'onglet montré par `scope` ; écrit s'il rend vrai.
     pub(crate) fn update_shown(
         &mut self,
+        scope: &Scope,
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut Node) -> bool,
     ) -> bool {
-        let Some(tab) = self.shown().map(|t| t.id.clone()) else {
+        let Some(tab) = self.shown(scope).map(|t| t.id.clone()) else {
             return false;
         };
         self.update(cx, |doc| doc.tab_mut(&tab).is_some_and(|t| f(&mut t.tree)))
+    }
+
+    /// Lecture seule posée telle quelle (tests).
+    #[cfg(test)]
+    pub(crate) fn set_read_only(&mut self, read_only: Option<ReadOnly>) {
+        self.read_only = read_only;
     }
 
     /// Arbre posé tel quel, en un onglet (tests).
@@ -805,8 +972,12 @@ impl SpaceDoc {
     }
 
     /// Onglet `tab` rendu actif (non lu effacé) ; écrit après `ACTIVE_SAVE_DELAY` sans autre
-    /// changement, rejoué sur un document relu d'ici là.
+    /// changement, rejoué sur un document relu d'ici là. Dans une fenêtre d'onglets : il y devient
+    /// la préférence, `mru` seul change (`Doc::touch`), jamais l'actif de la complète.
     pub(crate) fn activate(&mut self, tab: &str, cx: &mut Context<Self>) {
+        if let Scope::Window(w) = self.scope_of(tab) {
+            return self.touch(w, tab, cx);
+        }
         let Some(doc) = &mut self.doc else {
             return;
         };
@@ -814,12 +985,40 @@ impl SpaceDoc {
         if before.as_deref() == Some(tab) || !doc.activate(tab) {
             return;
         }
-        self.local_tab = None;
+        self.local.remove(&Scope::Full);
         // Lu : son non-lu en attente n'est plus rejoué.
         self.edits
             .retain(|(t, e, _)| t != tab || *e != TabEdit::Unread);
         let held = self.held_tab(tab.to_owned(), before);
         self.hold(held, cx);
+    }
+
+    /// `activate` dans la fenêtre d'onglets `w` : préférence de la fenêtre, `mru` et non-lu, retenus
+    /// comme une activation (`Held.touch`).
+    fn touch(&mut self, w: String, tab: &str, cx: &mut Context<Self>) {
+        let Some(doc) = &mut self.doc else {
+            return;
+        };
+        let scope = Scope::Window(w.clone());
+        let same = self.windows.get(&w).and_then(Option::as_deref) == Some(tab)
+            && doc.mru.last().map(String::as_str) == Some(tab);
+        self.local.remove(&scope);
+        self.windows.insert(w, Some(tab.to_owned()));
+        if same || !doc.touch(tab) {
+            cx.notify();
+            return;
+        }
+        self.edits
+            .retain(|(t, e, _)| t != tab || *e != TabEdit::Unread);
+        self.prune();
+        let held = self.held.take().unwrap_or_default();
+        self.hold(
+            Held {
+                touch: Some(tab.to_owned()),
+                ..held
+            },
+            cx,
+        );
     }
 
     /// Activation retenue de l'onglet `tab`, `before` étant l'actif d'avant ce geste. Une activation
@@ -842,17 +1041,14 @@ impl SpaceDoc {
         let Some(tab) = self.tab_of(id) else {
             return;
         };
-        if self
-            .doc
-            .as_ref()
-            .and_then(Doc::active_tab)
-            .map(|t| t.id.as_str())
-            != Some(&tab)
-        {
-            // Panneau d'un onglet tenu par un champ : l'onglet redevient l'actif.
+        // Comparé au montré de sa portée, champ retiré : un clic dans une fenêtre d'onglets ne
+        // bascule jamais la complète ; panneau d'un onglet tenu par un champ : l'onglet redevient
+        // la préférence de sa portée.
+        let scope = self.scope_of(&tab);
+        self.local.remove(&scope);
+        if self.shown(&scope).map(|t| t.id.as_str()) != Some(&tab) {
             self.activate(&tab, cx);
         }
-        self.local_tab = None;
         let Some(t) = self.doc.as_mut().and_then(|d| d.tab_mut(&tab)) else {
             return;
         };
@@ -884,22 +1080,22 @@ impl SpaceDoc {
     /// Panneau `pane` de l'onglet `tab`, où un champ a le focus (recherche, renommage, menu) : montré
     /// et actif ici, jamais écrit pour lui-même ; sinon ⌘W, la recherche et le titre viseraient un
     /// autre panneau que celui du champ, et le focus serait pris au champ (règle J2c1).
-    pub(crate) fn set_active_local(&mut self, tab: &str, pane: &str) {
-        let Some(doc) = &mut self.doc else {
-            return;
-        };
-        let Some(shown) = doc.tab_mut(tab) else {
+    pub(crate) fn set_active_local(&mut self, scope: &Scope, tab: &str, pane: &str) {
+        let Some(shown) = self.doc.as_mut().and_then(|d| d.tab_mut(tab)) else {
             return;
         };
         shown.tree.set_active(pane);
-        self.local_tab = (doc.active.as_deref() != Some(tab)).then(|| tab.to_owned());
+        self.local.remove(scope);
+        if self.shown(scope).is_some_and(|t| t.id != tab) {
+            self.local.insert(scope.clone(), tab.to_owned());
+        }
     }
 
     /// Panneau `id` de l'onglet montré rendu actif au clavier (⌘] / ⌘[), écrit aussitôt ; le zoom
     /// d'un autre panneau tombe dans la même écriture. Lecture seule : local, sans toast, comme à la
     /// souris.
-    pub(crate) fn set_active_pane(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(tab) = self.shown().map(|t| t.id.clone()) else {
+    pub(crate) fn set_active_pane(&mut self, scope: &Scope, id: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.shown(scope).map(|t| t.id.clone()) else {
             return;
         };
         let Some(t) = self.doc.as_mut().and_then(|d| d.tab_mut(&tab)) else {
@@ -913,20 +1109,27 @@ impl SpaceDoc {
         cx.notify();
     }
 
-    /// Plus de champ focalisé : l'onglet actif est de nouveau montré.
-    pub(crate) fn clear_local(&mut self) {
-        self.local_tab = None;
+    /// Plus de champ focalisé dans `scope` : sa préférence est de nouveau montrée.
+    pub(crate) fn clear_local(&mut self, scope: &Scope) {
+        self.local.remove(scope);
     }
 
-    /// Après le panneau actif de l'onglet montré, le long de `axis` ; sans panneau, un onglet neuf.
-    pub(crate) fn after_active(&self, axis: Axis) -> Placement {
-        match (self.shown(), self.tree().and_then(Node::active_leaf)) {
+    /// Après le panneau actif de l'onglet montré par `scope`, le long de `axis` ; sans panneau, un
+    /// onglet neuf de cette portée.
+    pub(crate) fn after_active(&self, scope: &Scope, axis: Axis) -> Placement {
+        match (
+            self.shown(scope),
+            self.tree(scope).and_then(Node::active_leaf),
+        ) {
             (Some(tab), Some(target)) => Placement::Split {
                 tab: tab.id.clone(),
                 target: target.to_owned(),
                 axis,
+                window: scope.window().map(str::to_owned),
             },
-            _ => Placement::Tab,
+            _ => Placement::Tab {
+                window: scope.window().map(str::to_owned),
+            },
         }
     }
 
@@ -949,7 +1152,7 @@ impl SpaceDoc {
             return;
         };
         let full = match (&placement, &self.doc) {
-            (Placement::Tab, Some(doc)) => {
+            (Placement::Tab { .. }, Some(doc)) => {
                 (self.format == Format::V2 && !doc.can_add_tab()).then_some(TABS_FULL)
             }
             (Placement::Split { tab, .. }, Some(doc)) => doc
@@ -1035,8 +1238,9 @@ impl SpaceDoc {
             tracing::error!("nouveau terminal : {error}");
             this.update(cx, |doc, cx| {
                 doc.creating -= 1;
-                // Plus rien à attendre et plus aucun panneau : vide.
-                if doc.tree().is_none() && doc.creating == 0 {
+                // Plus rien à attendre et plus aucun panneau (dans tout le document) : vide.
+                let none = doc.doc.as_ref().is_none_or(|d| d.tabs.is_empty());
+                if none && doc.creating == 0 {
                     cx.emit(DocEvent::Emptied);
                 }
                 if gone {
@@ -1075,12 +1279,12 @@ impl SpaceDoc {
     /// Zoom du panneau actif de l'onglet montré posé ou retiré (`Doc::toggle_zoom`) : une écriture.
     /// Refusé : lecture seule (son toast). Rien dans un arbre nu (flottant, vieux démon) : `zoomed`
     /// ne s'y écrit pas.
-    pub(crate) fn toggle_zoom(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn toggle_zoom(&mut self, scope: &Scope, cx: &mut Context<Self>) -> bool {
         if self.refused(cx) || self.format != Format::V2 || self.offline(cx) {
             return false;
         }
         let Some((tab, leaf)) = self
-            .shown()
+            .shown(scope)
             .and_then(|t| Some((t.id.clone(), t.tree.active_leaf()?.to_owned())))
         else {
             return false;
@@ -1090,11 +1294,11 @@ impl SpaceDoc {
 
     /// Tailles de toutes les scissions de l'onglet montré retirées (`Node::equalize`) : une écriture
     /// s'il en avait. Lecture seule : refusé.
-    pub(crate) fn equalize(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn equalize(&mut self, scope: &Scope, cx: &mut Context<Self>) -> bool {
         if self.refused(cx) || self.offline(cx) {
             return false;
         }
-        self.update_shown(cx, Node::equalize)
+        self.update_shown(scope, cx, Node::equalize)
     }
 
     /// Ferme les onglets `tabs` : leurs terminaux tués, une écriture. Lecture seule : refusé.
@@ -1118,9 +1322,7 @@ impl SpaceDoc {
         let emptied = doc.tabs.is_empty();
         self.placed.retain(|(p, ..)| !killed.contains(p));
         self.born.retain(|(p, _)| !killed.contains(p));
-        if self.local_tab.as_ref().is_some_and(|t| tabs.contains(t)) {
-            self.local_tab = None;
-        }
+        self.local.retain(|_, t| !tabs.contains(t));
         for id in &killed {
             self.kill(id, cx);
         }
@@ -1148,7 +1350,13 @@ impl SpaceDoc {
             full_toast(PANES_FULL, cx);
             return false;
         }
-        self.update(cx, |d| d.merge_tab(from, into, target, side))
+        let live = self.live();
+        let live = |w: &str| live.contains(w);
+        if !self.update(cx, |d| d.merge_tab(from, into, target, side, &live)) {
+            return false;
+        }
+        self.prefer(into);
+        true
     }
 
     /// Feuille `leaf` déplacée au côté `side` de la feuille `target` de `into` (`Doc::move_leaf`) :
@@ -1171,7 +1379,13 @@ impl SpaceDoc {
             full_toast(PANES_FULL, cx);
             return false;
         }
-        self.update(cx, |d| d.move_leaf(leaf, into, target, side))
+        let live = self.live();
+        let live = |w: &str| live.contains(w);
+        if !self.update(cx, |d| d.move_leaf(leaf, into, target, side, &live)) {
+            return false;
+        }
+        self.prefer(into);
+        true
     }
 
     /// Feuille `leaf` sortie dans un onglet neuf, actif, à la place `at` (`Doc::leaf_to_tab`) : une
@@ -1200,7 +1414,19 @@ impl SpaceDoc {
             full_toast(TABS_FULL, cx);
             return false;
         }
-        self.update(cx, |d| d.leaf_to_tab(leaf, at).is_some())
+        let live = self.live();
+        let live = |w: &str| live.contains(w);
+        let mut made = None;
+        if !self.update(cx, |d| {
+            made = d.leaf_to_tab(leaf, at, &live);
+            made.is_some()
+        }) {
+            return false;
+        }
+        if let Some(tab) = made {
+            self.prefer(&tab);
+        }
+        true
     }
 
     /// Onglet `tab` déplacé à la place `to`, dans sa partition (épinglés ou non) ; écrit s'il a bougé.
@@ -1388,8 +1614,15 @@ impl SpaceDoc {
         };
         // Changements d'onglet pas encore accusés : rejoués sur le document relu (onglets encore là).
         if let (Format::V2, Ok(_), Some(doc)) = (self.format, &stored, &mut doc) {
+            let live = self.live();
+            let live = |w: &str| live.contains(w);
             for (tab, edit, _) in &self.edits {
-                edit.apply(doc, tab);
+                // Non-lu d'un onglet montré par une portée : pas rejoué.
+                if *edit == TabEdit::Unread && shown_anywhere(doc, tab, &self.windows, &self.local)
+                {
+                    continue;
+                }
+                edit.apply(doc, tab, &live);
             }
         }
         // Activation retenue, pas encore écrite : rejouée sur le document relu (la structure d'un
@@ -1411,6 +1644,10 @@ impl SpaceDoc {
                     doc.activate(&foreign);
                 }
             }
+            // Montré par une fenêtre d'onglets : `mru` seulement, jamais `active`.
+            if let Some(tab) = &held.touch {
+                doc.touch(tab);
+            }
         }
         let finished: Vec<String> = doc
             .iter()
@@ -1423,7 +1660,14 @@ impl SpaceDoc {
             self.forget_exited(id.clone(), cx).detach();
         }
         // Lu sans être montré : le lancement attend le premier affichage.
-        let launching = !self.quiet && (!self.launched || std::mem::take(&mut self.relaunch));
+        // Retenu : montré (la zone se peint), le lancement reporté au prochain affichage (`unhide`,
+        // `reshow`), comme après un premier chargement en échec.
+        let on_hold = !self.quiet && self.hold_launch;
+        let launching =
+            !self.quiet && !on_hold && (!self.launched || std::mem::take(&mut self.relaunch));
+        if on_hold && !self.launched {
+            self.relaunch = true;
+        }
         self.launched |= !self.quiet;
         // Ce qui s'écrit : le document accordé ; un arbre nu lu n'est réécrit en v2 qu'à une vraie
         // modification (documents comparés, pas leur texte) ; l'actif d'un champ
@@ -1475,11 +1719,7 @@ impl SpaceDoc {
         let focus = focus || (launching && self.launch_focus);
         // Un terminal déjà demandé (montré, caché, remontré avant sa création) : c'est lui qui arrive.
         // Lecture seule : aucun.
-        let create = launching
-            && only_finished
-            && self.creating == 0
-            && read_only.is_none()
-            && !self.hold_launch;
+        let create = launching && only_finished && self.creating == 0 && read_only.is_none();
         self.loaded = Loaded {
             count: self.loaded.count + 1,
             focus,
@@ -1489,11 +1729,17 @@ impl SpaceDoc {
             // Au lancement, jamais d'écran vide : un terminal (spec §2, objectif 3), même si les
             // seuls panneaux, sortis avec 0, vont se fermer ; dans le dossier du panneau actif.
             let cwd = self
-                .tree()
+                .tree(&Scope::Full)
                 .and_then(Node::active)
                 .and_then(|a| list.iter().find(|t| t.terminal_id == a))
                 .map(|t| t.cwd.clone());
-            self.create(Placement::Tab, focus, cwd, DEFAULT_SIZE, cx);
+            self.create(
+                Placement::Tab { window: None },
+                focus,
+                cwd,
+                DEFAULT_SIZE,
+                cx,
+            );
         }
         cx.notify();
     }
@@ -1537,6 +1783,8 @@ impl SpaceDoc {
             };
             self.doc = bare(Some(tree));
         } else {
+            let live = self.live();
+            let live = |w: &str| live.contains(w);
             let mut doc = self.doc.take().unwrap_or_default();
             let before = doc.active.clone();
             match (doc.tab_of(&id).map(str::to_owned), &placement) {
@@ -1553,36 +1801,66 @@ impl SpaceDoc {
                 {
                     doc.remove_tab(&orphan);
                     split_into(&mut doc, &id, &placement);
-                    doc.activate(tab);
+                    doc.show(tab, &live);
                 }
-                // Déjà placé (resynchronisation venue entre-temps) : son onglet devient l'actif.
+                // Déjà placé (resynchronisation venue entre-temps) : son onglet est montré.
                 (Some(tab), _) => {
                     if let Some(t) = doc.tab_mut(&tab) {
                         t.tree.set_active(&id);
                     }
-                    doc.activate(&tab);
+                    doc.show(&tab, &live);
                 }
                 (None, Placement::Split { tab, .. }) if doc.tab(tab).is_some() => {
                     split_into(&mut doc, &id, &placement);
-                    doc.activate(tab);
+                    doc.show(tab, &live);
                 }
-                // Onglet neuf, ou onglet visé fermé entre-temps.
-                _ => doc = tabs::add_tab(Some(doc), &id, None, None),
+                // Onglet neuf, ou onglet visé fermé entre-temps ; ⌘T d'une fenêtre d'onglets : sa
+                // clé dans la même écriture, montré là-bas, l'actif de la complète inchangé.
+                _ => {
+                    doc = tabs::add_tab(Some(doc), &id, None, None);
+                    let (Placement::Tab { window } | Placement::Split { window, .. }) = &placement;
+                    if let Some(w) = window
+                        && live(w)
+                        && let Some(tab) = doc.tab_of(&id).map(str::to_owned)
+                        && let Some(t) = doc.tab_mut(&tab)
+                    {
+                        t.window = Some(w.clone());
+                        doc.active = before.clone();
+                        // Rejouée sur un `conflict` (le relu adopte le terminal sans clé).
+                        self.pend(tab, TabEdit::Window(Some(w.clone())));
+                    }
+                }
             }
+            let tab = doc.tab_of(&id).map(str::to_owned);
             // Onglet rendu actif (⌘T) : retenu comme une activation, rejoué sur un document relu
-            // jusqu'à l'accusé.
+            // jusqu'à l'accusé ; montré par une fenêtre d'onglets : retenu comme un `touch`.
             if doc.active != before
                 && let Some(tab) = doc.active.clone()
             {
                 self.held = Some(self.held_tab(tab, before));
+            } else if let Some(tab) = &tab
+                && doc.tab(tab).and_then(|t| t.scope(&live)).is_some()
+            {
+                self.prune();
+                let held = self.held.take().unwrap_or_default();
+                self.held = Some(Held {
+                    touch: Some(tab.clone()),
+                    ..held
+                });
             }
             self.doc = Some(doc);
+            if let Some(tab) = &tab {
+                self.prefer(tab);
+            }
             if matches!(placement, Placement::Split { .. }) {
                 self.placed.push((id.clone(), placement, None));
             }
         }
         if focus {
-            self.local_tab = None;
+            let scope = self
+                .tab_of(&id)
+                .map_or(Scope::Full, |tab| self.scope_of(&tab));
+            self.local.remove(&scope);
         }
         self.save();
         cx.notify();
@@ -1812,7 +2090,10 @@ impl SpaceDoc {
 /// Terminal `id` placé dans `doc` selon la scission `placement` : après sa cible, sinon à droite de
 /// l'actif de l'onglet visé ; rien si l'onglet n'existe plus ou pour `Placement::Tab`.
 fn split_into(doc: &mut Doc, id: &str, placement: &Placement) {
-    let Placement::Split { tab, target, axis } = placement else {
+    let Placement::Split {
+        tab, target, axis, ..
+    } = placement
+    else {
         return;
     };
     let Some(t) = doc.tab_mut(tab) else {
@@ -2032,7 +2313,7 @@ mod doc_tests {
 
         fn panes(&self, cx: &mut TestAppContext) -> Vec<String> {
             self.doc.read_with(cx, |doc, _| {
-                doc.tree()
+                doc.tree(&Scope::Full)
                     .map(|t| t.panes().into_iter().map(str::to_owned).collect())
                     .unwrap_or_default()
             })
@@ -2080,7 +2361,7 @@ mod doc_tests {
 
     fn split(t: &Doc1, id: &str, cx: &mut TestAppContext) {
         t.doc.update(cx, |doc, cx| {
-            let placement = doc.after_active(Axis::H);
+            let placement = doc.after_active(&Scope::Full, Axis::H);
             doc.insert(id.into(), placement, true, cx)
         });
     }
@@ -2121,12 +2402,12 @@ mod doc_tests {
         );
         assert_eq!(t.panes(cx), ["b", "c"]);
         t.doc.update(cx, |doc, cx| {
-            let placement = doc.after_active(Axis::H);
+            let placement = doc.after_active(&Scope::Full, Axis::H);
             doc.create(placement, true, None, DEFAULT_SIZE, cx);
             doc.close_pane("c", cx);
             // ⌘] : panneau actif changé ici, sans toast ni écriture.
-            doc.set_active_pane("c", cx);
-            assert_eq!(doc.tree().unwrap().active(), Some("c"));
+            doc.set_active_pane(&Scope::Full, "c", cx);
+            assert_eq!(doc.tree(&Scope::Full).unwrap().active(), Some("c"));
             // Sortie 0 : le panneau se ferme, sans écriture.
             doc.remove_pane("b", cx);
             doc.activate_pane("d", cx);
@@ -2172,7 +2453,7 @@ mod doc_tests {
                 // Chargement lancé (sa liste ne verra pas « n »), puis le terminal placé.
                 doc.loads += 1;
                 let from = doc.loads;
-                doc.insert("n".into(), Placement::Tab, true, cx);
+                doc.insert("n".into(), Placement::Tab { window: None }, true, cx);
                 doc.list_from = Some(from);
                 doc.apply(json, &stale, false, cx);
             });
@@ -2211,7 +2492,7 @@ mod doc_tests {
             assert_eq!(*t.read_only.borrow(), [kind], "{json}");
             assert_eq!(t.panes(cx), ["a"]);
             t.doc.update(cx, |doc, cx| {
-                let placement = doc.after_active(Axis::H);
+                let placement = doc.after_active(&Scope::Full, Axis::H);
                 doc.create(placement, true, None, DEFAULT_SIZE, cx);
                 doc.update(cx, |_| true);
             });
@@ -2371,6 +2652,7 @@ mod doc_tests {
                 tab: "t-b".into(),
                 target: "b".into(),
                 axis: Axis::H,
+                window: None,
             };
             doc.insert("e".into(), placement, true, cx)
         });
@@ -2442,6 +2724,194 @@ mod doc_tests {
         let doc = parsed(&sent[0]);
         assert_eq!(doc.active.as_deref(), Some("t-a"));
         assert!(!doc.tab("t-a").unwrap().unread);
+    }
+
+    /// `t-a`, `t-b` (actif) dans la complète ; `t-d`, `t-e` tenus par la fenêtre d'onglets `w1`.
+    const WIN: &str = r#"{"v":2,"tabs":[
+        {"id":"t-a","tree":{"terminal":"a","active":true}},
+        {"id":"t-b","tree":{"terminal":"b","active":true}},
+        {"id":"t-d","window":"w1","tree":{"terminal":"d","active":true}},
+        {"id":"t-e","window":"w1","tree":{"terminal":"e","active":true}}
+    ],"active":"t-b","mru":["t-a","t-b"]}"#;
+
+    /// `WIN` chargé, `w1` vivante (préférence `t-d`).
+    fn load_win(cx: &mut TestAppContext) -> Doc1 {
+        let t = load(cx, Format::V2, WIN, &["a", "b", "d", "e"]);
+        t.doc.update(cx, |doc, cx| {
+            doc.attach_window("w1".into(), Some("t-d".into()), cx)
+        });
+        t
+    }
+
+    fn w1() -> Scope {
+        Scope::Window("w1".into())
+    }
+
+    /// Activer un onglet d'une fenêtre d'onglets : `mru` et préférence de la fenêtre, jamais
+    /// `active` (celui de la complète), écrit après le délai.
+    #[gpui::test]
+    fn window_activation_touches_not_active(cx: &mut TestAppContext) {
+        let mut t = load_win(cx);
+        t.doc.update(cx, |doc, cx| doc.activate("t-e", cx));
+        t.doc.read_with(cx, |doc, _| {
+            let d = doc.doc.as_ref().unwrap();
+            assert_eq!(d.active.as_deref(), Some("t-b"));
+            assert_eq!(d.mru.last().map(String::as_str), Some("t-e"));
+            assert_eq!(doc.windows["w1"].as_deref(), Some("t-e"));
+            assert_eq!(doc.shown(&Scope::Full).unwrap().id, "t-b");
+        });
+        cx.executor().advance_clock(ACTIVE_SAVE_DELAY);
+        cx.run_until_parked();
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(parsed(&sent[0]).active.as_deref(), Some("t-b"));
+    }
+
+    /// Retenue d'une fenêtre d'onglets rejouée sur un document relu (`conflict`) : `mru` seulement,
+    /// l'`active` relu reste.
+    #[gpui::test]
+    fn held_touch_replayed_as_touch(cx: &mut TestAppContext) {
+        let t = load_win(cx);
+        t.doc.update(cx, |doc, cx| doc.activate("t-e", cx));
+        let other = WIN.replace(r#""active":"t-b""#, r#""active":"t-a""#);
+        reload_after_conflict(&t, &other, cx);
+        t.doc.read_with(cx, |doc, _| {
+            let d = doc.doc.as_ref().unwrap();
+            assert_eq!(d.active.as_deref(), Some("t-a"));
+            assert_eq!(d.mru.last().map(String::as_str), Some("t-e"));
+        });
+    }
+
+    /// Sonnerie dans l'onglet montré par une fenêtre d'onglets : ni non-lu ni écriture.
+    #[gpui::test]
+    fn unread_spared_on_tab_window_shown(cx: &mut TestAppContext) {
+        let mut t = load_win(cx);
+        let bell = v1::Event {
+            kind: Some(Kind::TerminalBell(v1::TerminalBell {
+                terminal_id: "d".into(),
+            })),
+        };
+        t.doc.update(cx, |doc, cx| doc.on_event(&bell, cx));
+        assert!(t.sent().is_empty());
+        let unread = t.doc.read_with(cx, |doc, _| {
+            doc.doc.as_ref().unwrap().tab("t-d").unwrap().unread
+        });
+        assert!(!unread);
+    }
+
+    /// ⌘T dans la fenêtre d'onglets (`TabArea::new_tab` : `Placement::Tab { window }`) : le nouvel
+    /// onglet porte la clé dans la même écriture, montré là-bas ; `active` inchangé. (Le faux démon
+    /// de `windows` ne crée pas de terminal : vérifié ici, à l'insertion.)
+    #[gpui::test]
+    fn cmd_t_in_tab_window_keeps_tab_there(cx: &mut TestAppContext) {
+        let mut t = load_win(cx);
+        t.doc.update(cx, |doc, cx| {
+            let placement = doc.after_active(&w1(), Axis::H);
+            assert!(matches!(&placement, Placement::Split { tab, .. } if tab == "t-d"));
+            let placement = Placement::Tab {
+                window: w1().window().map(str::to_owned),
+            };
+            doc.insert("n".into(), placement, true, cx)
+        });
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1, "une écriture");
+        let d = parsed(&sent[0]);
+        let new = d.tabs.iter().find(|t| t.tree.panes() == ["n"]).unwrap();
+        assert_eq!(new.window.as_deref(), Some("w1"));
+        assert_eq!(d.active.as_deref(), Some("t-b"));
+        let shown = t
+            .doc
+            .read_with(cx, |doc, _| doc.shown(&w1()).map(|t| t.id.clone()));
+        assert_eq!(shown, Some(new.id.clone()));
+    }
+
+    /// Clé `window` posée (« Déplacer vers… ») puis l'écriture refusée (`conflict`) : rejouée sur le
+    /// document relu et réécrite ; une fois accusée, plus rejouée (T5 M2/M4).
+    #[gpui::test]
+    fn window_key_survives_conflict(cx: &mut TestAppContext) {
+        let mut t = load_win(cx);
+        t.doc
+            .update(cx, |doc, cx| assert!(doc.set_window("t-a", Some("w1"), cx)));
+        assert_eq!(t.sent().len(), 1);
+        reload_after_conflict(&t, WIN, cx);
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1, "réécrit");
+        let d = parsed(&sent[0]);
+        assert_eq!(d.tab("t-a").unwrap().window.as_deref(), Some("w1"));
+        t.doc
+            .update(cx, |doc, _| doc.acked.store(doc.sent, Ordering::SeqCst));
+        reload_after_conflict(&t, WIN, cx);
+        let key = t.doc.read_with(cx, |doc, _| {
+            doc.doc.as_ref().unwrap().tab("t-a").unwrap().window.clone()
+        });
+        assert_eq!(key, None, "accusée : plus rejouée");
+    }
+
+    /// ⌘T dans `w1`, l'écriture refusée (`conflict`) : le relu adopte le terminal, sa clé rejouée ;
+    /// il reste dans `w1` (T5 M2/M4).
+    #[gpui::test]
+    fn cmd_t_window_key_survives_conflict(cx: &mut TestAppContext) {
+        let mut t = load_win(cx);
+        t.doc.update(cx, |doc, cx| {
+            let placement = Placement::Tab {
+                window: Some("w1".into()),
+            };
+            doc.insert("n".into(), placement, true, cx)
+        });
+        assert_eq!(t.sent().len(), 1);
+        let list: Vec<_> = ["a", "b", "d", "e", "n"]
+            .iter()
+            .map(|id| alive(id))
+            .collect();
+        t.doc.update(cx, |doc, cx| {
+            lock(&doc.written).clear();
+            doc.apply(WIN, &list, false, cx)
+        });
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1, "réécrit");
+        let d = parsed(&sent[0]);
+        assert_eq!(d.tab("t-n").unwrap().window.as_deref(), Some("w1"));
+        assert_eq!(d.active.as_deref(), Some("t-b"));
+    }
+
+    /// Scission depuis `w1` dont l'onglet visé a fermé avant l'insertion : l'onglet neuf reste dans
+    /// `w1`, `active` de la complète inchangé (M3).
+    #[gpui::test]
+    fn split_from_tab_window_on_closed_tab_keeps_active(cx: &mut TestAppContext) {
+        let mut t = load_win(cx);
+        t.doc.update(cx, |doc, cx| {
+            let placement = Placement::Split {
+                tab: "t-gone".into(),
+                target: "x".into(),
+                axis: Axis::H,
+                window: Some("w1".into()),
+            };
+            doc.insert("n".into(), placement, true, cx)
+        });
+        let sent = t.sent();
+        let d = parsed(sent.last().unwrap());
+        let new = d.tabs.iter().find(|t| t.tree.panes() == ["n"]).unwrap();
+        assert_eq!(new.window.as_deref(), Some("w1"));
+        assert_eq!(d.active.as_deref(), Some("t-b"));
+    }
+
+    /// Un champ focalisé par portée : effacer celui de la complète garde celui de `w1`.
+    #[gpui::test]
+    fn local_tab_per_scope(cx: &mut TestAppContext) {
+        let t = load_win(cx);
+        let shown = |t: &Doc1, scope: &Scope, cx: &mut TestAppContext| {
+            t.doc
+                .read_with(cx, |doc, _| doc.shown(scope).map(|t| t.id.clone()))
+        };
+        t.doc.update(cx, |doc, _| {
+            doc.set_active_local(&Scope::Full, "t-a", "a");
+            doc.set_active_local(&w1(), "t-e", "e");
+        });
+        assert_eq!(shown(&t, &Scope::Full, cx).as_deref(), Some("t-a"));
+        assert_eq!(shown(&t, &w1(), cx).as_deref(), Some("t-e"));
+        t.doc.update(cx, |doc, _| doc.clear_local(&Scope::Full));
+        assert_eq!(shown(&t, &Scope::Full, cx).as_deref(), Some("t-b"));
+        assert_eq!(shown(&t, &w1(), cx).as_deref(), Some("t-e"), "gardé");
     }
 
     /// Deux activations rapprochées : une seule écriture, après le délai, avec la seconde.
@@ -2538,7 +3008,7 @@ mod doc_tests {
     fn new_tab_activation_survives_conflict(cx: &mut TestAppContext) {
         let mut t = load(cx, Format::V2, TABS, &["a", "b", "c", "d"]);
         t.doc.update(cx, |doc, cx| {
-            doc.insert("n".into(), Placement::Tab, true, cx)
+            doc.insert("n".into(), Placement::Tab { window: None }, true, cx)
         });
         assert_eq!(t.sent().len(), 1);
         let list: Vec<_> = ["a", "b", "c", "d", "n"]
@@ -2601,7 +3071,7 @@ mod doc_tests {
     fn click_after_new_tab_survives_conflict(cx: &mut TestAppContext) {
         let t = load(cx, Format::V2, TABS, &["a", "b", "c", "d"]);
         t.doc.update(cx, |doc, cx| {
-            doc.insert("n".into(), Placement::Tab, true, cx);
+            doc.insert("n".into(), Placement::Tab { window: None }, true, cx);
             doc.activate("t-a", cx);
         });
         let list: Vec<_> = ["a", "b", "c", "d", "n"]
@@ -2747,7 +3217,7 @@ mod doc_tests {
 
     fn t_panes(doc: &Entity<SpaceDoc>, cx: &mut TestAppContext) -> Vec<String> {
         doc.read_with(cx, |d, _| {
-            d.tree()
+            d.tree(&Scope::Full)
                 .map(|t| t.panes().into_iter().map(str::to_owned).collect())
                 .unwrap_or_default()
         })

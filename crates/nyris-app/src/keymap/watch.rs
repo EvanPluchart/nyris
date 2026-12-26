@@ -775,7 +775,6 @@ mod tests {
         });
         let main = cx.add_window(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));
         let other = cx.add_window(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));
-        cx.update(|cx| cx.set_global(crate::menus::MainWindow(main.into())));
         let counts = |cx: &mut TestAppContext| {
             [main, other].map(|w| {
                 w.update(cx, |_, window, cx| window.notifications(cx).len())
@@ -846,7 +845,6 @@ mod tests {
         cx.update(setup);
         let main = cx.add_window(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));
         let plain = cx.add_window(|_, _| EmptyView);
-        cx.update(|cx| cx.set_global(crate::menus::MainWindow(plain.into())));
         plain
             .update(cx, |_, window, _| window.activate_window())
             .unwrap();

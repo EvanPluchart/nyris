@@ -449,6 +449,29 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
   - `src/renderer/src/components/tab-bar/terminal-tabs/TabColorPickerRow.tsx:25-79` : hexadécimaux des neuf
     couleurs, auxquels `nearest_color` ramène la couleur d'un onglet de `defaultTabs`, dans
     `crates/nyris-runtime/src/tabs.rs`.
+- Fenêtres (J4c), même commit ; valeurs et règles seulement, code écrit pour Nyris :
+  - `src/main/window/presentation/remembered-window-bounds.ts` : place des fenêtres écrite 500 ms après le
+    dernier changement, bornes non agrandies gardées en plein écran, dans `crates/nyris-app/src/windows/mod.rs` ;
+  - `src/main/window/window-list/window-list-restore-plan.ts` : ordre de reprise des fenêtres (la principale,
+    puis les autres, parentes d'abord) et plein écran gardé seulement sur son écran, dans
+    `crates/nyris-app/src/windows/mod.rs` (`launch`) et `crates/nyris-app/src/windows/place.rs` ;
+  - `src/main/window/presentation/window-bounds-validation.ts:12-22` : fenêtre restaurée gardée si la moitié
+    de sa taille minimale reste visible (Orca reprend sinon ses bornes par défaut ; Nyris la recentre), dans
+    `crates/nyris-app/src/windows/place.rs` ;
+  - `src/main/window/ownership/secondary-window-initial-bounds.ts:9-95` : fenêtre d'onglets de 1120 × 740,
+    posée à `x − 560`, `y − 18` du point de lâcher, décalage de 28 px d'une fenêtre ouverte depuis une autre,
+    dans `crates/nyris-app/src/windows/place.rs` et `crates/nyris-app/src/windows/mod.rs` ;
+  - `src/renderer/src/lib/workspace/ownership/window-drop.ts:12-38` et
+    `src/main/window/ownership/window-drop-target.ts:11-29` : onglet lâché à moins de 36 px de sa fenêtre
+    non arraché, lâcher sur deux fenêtres qui se recouvrent annulé, dans `crates/nyris-app/src/windows/place.rs`
+    (`tear_target`) ;
+  - `src/renderer/src/components/tab-group/panel/TabWindowStripChips.tsx` : puces des fenêtres d'onglets dans
+    la barre d'onglets de la fenêtre complète, dans `crates/nyris-app/src/tab_bar.rs` ;
+  - `src/renderer/src/components/sidebar/workspace-actions/context-menu/WorktreeWindowMenuItems.tsx` :
+    « Afficher la fenêtre » ou « Ouvrir dans une nouvelle fenêtre » au menu d'un espace, dans
+    `crates/nyris-app/src/sidebar/menu.rs` ;
+  - `src/main/window/window-title-status-coordinator.ts:15-40` : indicateur `● ` en tête du titre de la
+    fenêtre, dans `crates/nyris-app/src/windows/title.rs`.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

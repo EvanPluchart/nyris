@@ -18,6 +18,7 @@ use gpui_kit::component::{
 };
 use serde_json::{Map, Value};
 
+use crate::daemon_link::Link;
 use crate::daemon_state::{DaemonState, status_label};
 use crate::menus::{AppSettings, save_settings, set_menus, show_toast};
 use crate::regions::Region;
@@ -233,7 +234,8 @@ pub(crate) fn resources(shell: &Shell, cx: &App) -> Option<Resources> {
     }
     // Un panneau agrandi est seul peint : 1 s'il est un terminal, 0 pour une vue.
     let panes = |area: &Entity<TabArea>| {
-        area.read(cx).doc.read(cx).shown().map_or(0, |tab| {
+        let area = area.read(cx);
+        area.doc.read(cx).shown(&area.scope).map_or(0, |tab| {
             let panes = tab.tree.panes();
             match zoomed_leaf(tab) {
                 Some(zoomed) => usize::from(panes.contains(&zoomed)),
@@ -241,13 +243,36 @@ pub(crate) fn resources(shell: &Shell, cx: &App) -> Option<Resources> {
             }
         })
     };
-    let mut shown = panes(&shell.workspace);
-    let mut views: usize = shell.areas.values().map(|a| a.read(cx).views.len()).sum();
-    // Le flottant n'est pas l'une des `areas` ; caché, il n'a aucune vue.
+    let mut shown = shell.workspace.as_ref().map_or(0, panes);
+    // Vues de cette fenêtre et des autres (la sienne, en cours de rendu, est lue par `shell`) ;
+    // `shown` reste celui de la fenêtre.
+    let others = Link::global(cx)
+        .map(|l| l.read(cx).shells())
+        .unwrap_or_default();
+    let others = others
+        .iter()
+        .filter(|(id, ..)| *id != shell.window_id)
+        .map(|(.., other)| other.read(cx));
+    let views: usize = std::iter::once(shell)
+        .chain(others)
+        .map(|s| {
+            let floating = s.floating.read(cx);
+            // Le flottant n'est pas l'une des `areas` ; caché, il n'a aucune vue.
+            let floating = if floating.visible {
+                floating.workspace.read(cx).views.len()
+            } else {
+                0
+            };
+            s.areas
+                .values()
+                .map(|a| a.read(cx).views.len())
+                .sum::<usize>()
+                + floating
+        })
+        .sum();
     let floating = shell.floating.read(cx);
     if floating.visible {
         shown += panes(&floating.workspace);
-        views += floating.workspace.read(cx).views.len();
     }
     // Même lecture que le démon : nombre tronqué, borné à 1–4096.
     let cap = cx

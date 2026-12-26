@@ -214,6 +214,7 @@ impl ProjectsModel {
         self.orca_profile
     }
 
+    #[cfg(test)]
     pub fn active(&self) -> &str {
         &self.active
     }
@@ -227,10 +228,15 @@ impl ProjectsModel {
         }
     }
 
-    /// Projet de l'espace affiché.
+    /// Projet de l'espace activé en dernier.
     pub(crate) fn active_project(&self) -> Option<&v1::Project> {
+        self.project_of(&self.active)
+    }
+
+    /// Projet de l'espace `space`.
+    pub(crate) fn project_of(&self, space: &str) -> Option<&v1::Project> {
         let snap = self.snapshot.as_ref()?;
-        let ws = snap.workspaces.iter().find(|w| w.id == self.active)?;
+        let ws = snap.workspaces.iter().find(|w| w.id == space)?;
         snap.projects.iter().find(|p| p.id == ws.project_id)
     }
 

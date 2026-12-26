@@ -101,10 +101,13 @@ pub struct Plan {
     gone: std::collections::BTreeSet<String>,
 }
 
+/// Clé de la ligne « Hors projet ».
+pub(crate) const OUT_OF_PROJECT: &str = "out";
+
 impl Row {
     pub fn key(&self) -> String {
         match self {
-            Row::OutOfProject => "out".into(),
+            Row::OutOfProject => OUT_OF_PROJECT.into(),
             Row::Header { key, .. } => key.clone(),
             Row::Workspace { id, .. } => format!("ws:{id}"),
             Row::HiddenProjects { .. } => "hidden".into(),

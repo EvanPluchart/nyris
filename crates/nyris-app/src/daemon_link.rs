@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, FutureExt as _, Global,
@@ -25,9 +25,11 @@ use tokio::time::timeout;
 use crate::daemon_state::{DaemonState, reconnects_after, set_pty_host_alive};
 use crate::gpui_tokio::Tokio;
 use crate::menus::show_toast;
+use crate::parking::{Policy, TabKey};
 use crate::sidebar::model::{self, ProjectsModel};
 use crate::space_doc::SpaceDoc;
 use crate::status_bar::{Item, STATUS_POLL, StatusPrefs};
+use crate::windows::WindowSet;
 
 /// Attente des documents lus pour la palette ⌘J (`Link::load_docs`) avant de la montrer.
 pub(crate) const PALETTE_LOAD_WAIT: Duration = Duration::from_millis(300);
@@ -111,6 +113,9 @@ pub(crate) fn old_daemon_toast(cx: &mut App) {
     show_toast(toast, cx);
 }
 
+/// Coquille d'une fenêtre et ses onglets cachés, depuis quand.
+pub(crate) type HiddenTabs = (WeakEntity<crate::shell::Shell>, Vec<(TabKey, Instant)>);
+
 /// `Link` de l'app.
 pub(crate) struct LinkHandle(Entity<Link>);
 
@@ -155,6 +160,21 @@ pub(crate) struct Link {
     pending: Vec<Task<()>>,
     /// Espace que rend le démon à la connexion ; `Err` : projets pas relus à temps.
     pub(crate) offered: Result<Option<String>, ()>,
+    /// `LinkEvent::Connected` émis pour la connexion en cours (projets relus) : une fenêtre ouverte
+    /// ensuite se branche tout de suite. `conn` posée ne suffit pas : les projets se relisent encore.
+    ready: bool,
+    /// Fenêtres de l'app, document `ui.windows`.
+    pub(crate) windows: WindowSet,
+    /// Fenêtre qui montre le terminal flottant (un seul document `floating`, une seule fenêtre).
+    pub(crate) floating_in: Option<String>,
+    /// Règle de stationnement des onglets cachés de l'app (`tabs.park_after_s`, spec J4 §5.5).
+    pub(crate) park_policy: Policy,
+    /// La minuterie de stationnement de l'app, posée à la prochaine échéance (`park_at`).
+    pub(crate) park_timer: Task<()>,
+    pub(crate) park_at: Option<Instant>,
+    /// Onglets cachés de chaque fenêtre, et depuis quand (`Shell::hidden_tabs`), avec sa coquille
+    /// (suivie ou non : toute coquille stationne).
+    pub(crate) hidden: HashMap<String, HiddenTabs>,
     /// Relevé des ressources (`GetStatus` toutes les 5 s), tant que connecté et « Ressources »
     /// montré (`sync_status_poll`) ; le lâcher annule la requête en vol.
     status_poll: Option<Task<()>>,
@@ -186,6 +206,16 @@ impl Link {
                 docs: HashMap::new(),
                 pending: Vec::new(),
                 offered: Ok(None),
+                ready: false,
+                windows: WindowSet::default(),
+                floating_in: None,
+                park_policy: cx
+                    .try_global::<crate::menus::AppSettings>()
+                    .map(|s| Policy::from_settings(&s.settings))
+                    .unwrap_or_default(),
+                park_timer: Task::ready(()),
+                park_at: None,
+                hidden: HashMap::new(),
                 status_poll: None,
                 // Sortie de l'app : les écritures retenues partent, attendues dans le délai de gpui.
                 _quit: cx.on_app_quit(Self::flush_all),
@@ -203,6 +233,15 @@ impl Link {
 
     pub(crate) fn connection(&self) -> Option<Arc<Connection>> {
         self.conn.clone()
+    }
+
+    /// Connectée, projets relus, `LinkEvent::Connected` déjà émis.
+    pub(crate) fn ready(&self) -> bool {
+        self.ready
+    }
+
+    pub(crate) fn paths(&self) -> &Paths {
+        &self.paths
     }
 
     /// Connexion posée sans rien charger (tests : faux démon).
@@ -280,20 +319,31 @@ impl Link {
         focus: bool,
         cx: &mut Context<Self>,
     ) -> Entity<SpaceDoc> {
-        let doc = self
-            .docs
+        let doc = self.doc_entry(name, dir, focus, cx);
+        doc.update(cx, |doc, _| doc.unhide(focus));
+        if let Some(conn) = self.conn.clone() {
+            self.attach(&doc, &conn, focus, cx);
+        }
+        doc
+    }
+
+    /// Document `name` du registre, créé au besoin (`focus` à son premier chargement), sans être
+    /// réaffiché ni relu : la connexion ou le montage le chargeront.
+    pub(crate) fn doc_entry(
+        &mut self,
+        name: &str,
+        dir: &str,
+        focus: bool,
+        cx: &mut Context<Self>,
+    ) -> Entity<SpaceDoc> {
+        self.docs
             .entry(SharedString::from(name.to_owned()))
             .or_insert_with(|| {
                 cx.new(|_| {
                     SpaceDoc::new(name.to_owned().into(), dir.to_owned()).launch_focus(focus)
                 })
             })
-            .clone();
-        doc.update(cx, |doc, _| doc.unhide(focus));
-        if let Some(conn) = self.conn.clone() {
-            self.attach(&doc, &conn, focus, cx);
-        }
-        doc
+            .clone()
     }
 
     /// Documents du registre, par disposition (palette ⌘J), en lecture seule.
@@ -370,18 +420,15 @@ impl Link {
         self.pending.push(load);
     }
 
-    /// Sortie de l'app : écritures retenues de tous les documents, envoyées et attendues.
+    /// Sortie de l'app : écritures retenues de tous les documents, puis `ui.windows`, envoyées et
+    /// attendues (spec §5.4 : le dernier changement d'onglet part avant).
     pub(crate) fn flush_all(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
         let flushes: Vec<_> = self
             .docs
             .values()
             .filter_map(|doc| doc.update(cx, |doc, cx| doc.flush(cx)))
             .collect();
-        async move {
-            for flush in flushes {
-                flush.await.ok();
-            }
-        }
+        self.flush_windows(flushes, cx)
     }
 
     /// « Réessayer » : essai tout de suite, délai remis à 500 ms.
@@ -499,6 +546,7 @@ impl Link {
         cx: &mut Context<Self>,
     ) -> Vec<Task<()>> {
         self.conn = Some(conn.clone());
+        self.ready = false;
         self.restarting = false;
         self.sync_status_poll(cx);
         if !conn.supports(nyris_protocol::CAP_LAYOUT_TABS) {
@@ -527,6 +575,8 @@ impl Link {
             // branché son espace avant la seconde.
             let emitted = this.update(cx, |link, cx| {
                 link.offered = offered;
+                link.ready = true;
+                link.windows_ready(cx);
                 cx.emit(LinkEvent::Connected { focus });
             });
             if emitted.is_err() {
@@ -613,6 +663,7 @@ impl Link {
     /// un arrêt annoncé (hors « Redémarrer le démon »).
     fn closed(&mut self, reconnect: bool, error: Option<String>, cx: &mut Context<Self>) {
         self.conn = None;
+        self.ready = false;
         self.sync_status_poll(cx);
         self.pending.clear();
         for doc in self.docs.values() {
@@ -907,7 +958,9 @@ pub(crate) mod tests {
                 load.detach();
             }
         });
-        let main = shell.read_with(cx, |s, cx| s.workspace.read(cx).doc.clone());
+        let main = shell.read_with(cx, |s, cx| {
+            s.workspace.as_ref().unwrap().read(cx).doc.clone()
+        });
         let read_only = |doc: &Entity<SpaceDoc>, cx: &mut gpui::VisualTestContext| {
             doc.read_with(cx, |d, _| d.read_only())
         };
@@ -955,7 +1008,7 @@ pub(crate) mod tests {
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         assert_eq!(toasts(cx), 0);
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         ws.update(cx, |ws, cx| ws.new_terminal(layout::Axis::H, cx));
         cx.run_until_parked();
         assert_eq!(toasts(cx), 1, "geste refusé");
@@ -993,7 +1046,9 @@ pub(crate) mod tests {
                 load.detach();
             }
         });
-        let main = shell.read_with(cx, |s, cx| s.workspace.read(cx).doc.clone());
+        let main = shell.read_with(cx, |s, cx| {
+            s.workspace.as_ref().unwrap().read(cx).doc.clone()
+        });
         let deadline = Instant::now() + Duration::from_secs(20);
         while main.read_with(cx, |d, _| d.loaded.count) == 0 {
             assert!(Instant::now() < deadline, "jamais : main chargée");
@@ -1016,14 +1071,22 @@ pub(crate) mod tests {
         nyris_protocol::CAP_GIT,
     ];
 
+    /// `Fake::windows_get` : `LayoutGet` d'`ui.windows` répondu tout de suite, retenu jusqu'au
+    /// retour à `ANSWER` (la connexion attend), ou jamais répondu.
+    pub(crate) const ANSWER: u8 = 0;
+    pub(crate) const HOLD: u8 = 1;
+    pub(crate) const NEVER: u8 = 2;
+
     /// Faux démon J4 qui garde ses dispositions (version comprise, `conflict` sur une version
     /// périmée) et ses terminaux, et note chaque requête : `LayoutGet:<nom>`, `LayoutSet:<nom>`, ou
-    /// le nom de la méthode. Instantané : `plan::fixture()`.
+    /// le nom de la méthode. Instantané : `plan::fixture()`. Il répond aussi aux connexions que la
+    /// liaison ouvre par `paths()`.
     pub(crate) struct Fake {
         pub(crate) conn: Arc<Connection>,
         pub(crate) asked: Arc<Mutex<Vec<String>>>,
         pub(crate) docs: Arc<Mutex<HashMap<String, (String, u64)>>>,
         pub(crate) terminals: Arc<Mutex<Vec<v1::TerminalInfo>>>,
+        pub(crate) windows_get: Arc<std::sync::atomic::AtomicU8>,
         pub(crate) _dir: tempfile::TempDir,
     }
 
@@ -1033,6 +1096,17 @@ pub(crate) mod tests {
             docs: &[(&str, &str)],
             terminals: Vec<v1::TerminalInfo>,
         ) -> Self {
+            Self::with(cx, &J4, docs, terminals)
+        }
+
+        /// `new`, capacités `caps`.
+        pub(crate) fn with(
+            cx: &mut TestAppContext,
+            caps: &[&str],
+            docs: &[(&str, &str)],
+            terminals: Vec<v1::TerminalInfo>,
+        ) -> Self {
+            use std::sync::atomic::Ordering::SeqCst;
             cx.executor().allow_parking();
             cx.update(crate::gpui_tokio::init);
             let asked = Arc::new(Mutex::new(Vec::new()));
@@ -1042,12 +1116,13 @@ pub(crate) mod tests {
                     .collect::<HashMap<_, _>>(),
             ));
             let terminals = Arc::new(Mutex::new(terminals));
+            let windows_get = Arc::new(std::sync::atomic::AtomicU8::new(ANSWER));
             let (log, stored, alive) = (asked.clone(), docs.clone(), terminals.clone());
-            let (conn, dir) = fake(cx, &J4, move |method| {
+            let gate = windows_get.clone();
+            let (conn, dir) = fake(cx, caps, move |method| {
                 let Some(method) = method else {
                     return response::Result::Ok(v1::Empty {});
                 };
-                let mut stored = stored.lock().unwrap();
                 let noted = match method {
                     Method::LayoutGet(get) => format!("LayoutGet:{}", get.name),
                     Method::LayoutSet(set) => format!("LayoutSet:{}", set.name),
@@ -1058,7 +1133,24 @@ pub(crate) mod tests {
                         .to_owned(),
                 };
                 log.lock().unwrap().push(noted);
+                if matches!(method, Method::LayoutGet(get) if get.name == layout::WINDOWS) {
+                    while gate.load(SeqCst) == HOLD {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    if gate.load(SeqCst) == NEVER {
+                        return response::Result::Error(v1::Error {
+                            code: crate::test_support::NO_REPLY.into(),
+                            message: String::new(),
+                        });
+                    }
+                }
+                let mut stored = stored.lock().unwrap();
                 match method {
+                    Method::GetStatus(_) => response::Result::Status(v1::Status {
+                        pid: 1,
+                        pty_host_alive: true,
+                        ..Default::default()
+                    }),
                     Method::ProjectList(_) => {
                         response::Result::ProjectSnapshot(crate::sidebar::plan::fixture())
                     }
@@ -1088,6 +1180,12 @@ pub(crate) mod tests {
                     Method::TerminalList(_) => response::Result::Terminals(v1::Terminals {
                         items: alive.lock().unwrap().clone(),
                     }),
+                    // Flux ouvert (vide) : sa vue le lâche par `TerminalDetach`.
+                    Method::TerminalAttach(a) => {
+                        response::Result::TerminalAttached(v1::TerminalAttached {
+                            stream_id: a.stream_id,
+                        })
+                    }
                     _ => response::Result::Ok(v1::Empty {}),
                 }
             });
@@ -1096,8 +1194,14 @@ pub(crate) mod tests {
                 asked,
                 docs,
                 terminals,
+                windows_get,
                 _dir: dir,
             }
+        }
+
+        /// Dossiers du faux démon : la liaison s'y connecte.
+        pub(crate) fn paths(&self) -> Paths {
+            Paths::from_home(self._dir.path().join("home")).unwrap()
         }
 
         pub(crate) fn asked(&self, what: &str) -> usize {
@@ -1461,7 +1565,7 @@ pub(crate) mod tests {
 }
 
 #[cfg(all(test, unix))]
-mod daemon_tests {
+pub(crate) mod daemon_tests {
     use std::time::{Duration, Instant};
 
     use gpui::TestAppContext;
@@ -1487,11 +1591,11 @@ mod daemon_tests {
         }
     }
 
-    fn connected(link: &Entity<Link>, cx: &mut TestAppContext) -> bool {
+    pub(crate) fn connected(link: &Entity<Link>, cx: &mut TestAppContext) -> bool {
         link.read_with(cx, |l, _| matches!(l.daemon, DaemonState::Connected(_)))
     }
 
-    fn retrying(link: &Entity<Link>, cx: &mut TestAppContext) -> bool {
+    pub(crate) fn retrying(link: &Entity<Link>, cx: &mut TestAppContext) -> bool {
         link.read_with(cx, |l, _| matches!(l.daemon, DaemonState::Retrying { .. }))
     }
 

@@ -217,7 +217,8 @@ pub(crate) async fn fake_daemon_with(
 /// Code d'erreur qu'une réponse de `fake_daemon_answering` porte pour n'être jamais envoyée.
 pub(crate) const NO_REPLY: &str = "test:no-reply";
 
-/// Faux démon qui annonce `capabilities`, puis répond `answer(méthode)` à chaque requête.
+/// Faux démon qui annonce `capabilities`, puis répond `answer(méthode)` à chaque requête, sur chaque
+/// connexion (celle rendue, et celles que la liaison de l'app ouvre par `paths`).
 pub(crate) async fn fake_daemon_answering(
     paths: Paths,
     capabilities: &[&str],
@@ -233,36 +234,42 @@ pub(crate) async fn fake_daemon_answering(
             .await
             .unwrap();
     nyris_runtime::token::create(&paths.token_path()).unwrap();
+    // Partagée par les connexions, une requête à la fois.
+    let answer = Arc::new(Mutex::new(answer));
     tokio::spawn(async move {
-        let mut s = listener.accept().await.unwrap();
-        let _hello = read_frame::<_, Envelope>(&mut s).await;
-        let ack = Frame::HelloAck(v1::HelloAck {
-            protocol_version: PROTOCOL_VERSION,
-            capabilities,
-            ..Default::default()
-        });
-        write_frame(&mut s, &Envelope { kind: Some(ack) })
-            .await
-            .unwrap();
-        while let Ok(Some(Envelope {
-            kind: Some(Frame::Request(req)),
-        })) = read_frame::<_, Envelope>(&mut s).await
-        {
-            let result = answer(req.method.as_ref());
-            // Requête laissée sans réponse (un document qui tarde).
-            if matches!(&result, v1::response::Result::Error(e) if e.code == NO_REPLY) {
-                continue;
-            }
-            let reply = Frame::Response(v1::Response {
-                id: req.id,
-                result: Some(result),
+        while let Ok(mut s) = listener.accept().await {
+            let (answer, capabilities) = (answer.clone(), capabilities.clone());
+            tokio::spawn(async move {
+                let _hello = read_frame::<_, Envelope>(&mut s).await;
+                let ack = Frame::HelloAck(v1::HelloAck {
+                    protocol_version: PROTOCOL_VERSION,
+                    capabilities,
+                    ..Default::default()
+                });
+                write_frame(&mut s, &Envelope { kind: Some(ack) })
+                    .await
+                    .unwrap();
+                while let Ok(Some(Envelope {
+                    kind: Some(Frame::Request(req)),
+                })) = read_frame::<_, Envelope>(&mut s).await
+                {
+                    let result = answer.lock().unwrap()(req.method.as_ref());
+                    // Requête laissée sans réponse (un document qui tarde).
+                    if matches!(&result, v1::response::Result::Error(e) if e.code == NO_REPLY) {
+                        continue;
+                    }
+                    let reply = Frame::Response(v1::Response {
+                        id: req.id,
+                        result: Some(result),
+                    });
+                    if write_frame(&mut s, &Envelope { kind: Some(reply) })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
             });
-            if write_frame(&mut s, &Envelope { kind: Some(reply) })
-                .await
-                .is_err()
-            {
-                return;
-            }
         }
     });
     nyris_runtime::client::connect(&paths, v1::ClientKind::Desktop)

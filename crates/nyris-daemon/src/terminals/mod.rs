@@ -1722,6 +1722,11 @@ pub(crate) mod tests {
     use super::*;
 
     const WAIT: Duration = Duration::from_secs(5);
+    /// Échéance d'`until`, relevée de 5 à 30 s pour les runners lents : les 12 Mio
+    /// d'`endless_sequence_is_cut_to_bound_the_journal` ont dépassé 5 s sous Windows. C'est un délai
+    /// relevé, pas une cause corrigée (le débit du runner) ; la condition attendue reste un signal réel,
+    /// et un vrai blocage met désormais 30 s à échouer.
+    const SLOW_RUNNER_WAIT: Duration = Duration::from_secs(30);
 
     /// Terminaux sans pty-host (`supervise` non lancé) ; garder l'émetteur rendu.
     pub(crate) fn bare() -> (Terminals, watch::Sender<Host>) {
@@ -1786,13 +1791,13 @@ pub(crate) mod tests {
     }
 
     async fn until(what: &str, done: impl Fn() -> bool) {
-        timeout(WAIT, async {
+        timeout(SLOW_RUNNER_WAIT, async {
             while !done() {
                 sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("{what} : pas vu en {WAIT:?}"));
+        .unwrap_or_else(|_| panic!("{what} : pas vu en {SLOW_RUNNER_WAIT:?}"));
     }
 
     /// Deux terminaux de l'espace `w`, dont un sorti, et un hors espace : seul le vivant de `w` compte.

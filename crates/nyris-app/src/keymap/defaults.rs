@@ -8,12 +8,12 @@ use crate::commands::{
     GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7, GoToTab8, GoToTab9, GoToWorkspace1,
     GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6, GoToWorkspace7,
     GoToWorkspace8, GoToWorkspace9, MinimizeWindow, MoveTabLeft, MoveTabRight, NewTerminal,
-    NewWorkspace, NextTab, NextTabSameKind, NextWorkspace, OpenJumpPalette, OpenKeybindings,
-    OpenPalette, OpenSettings, PrevTab, PrevTabSameKind, PrevWorkspace, Quit, RecentTab, RenameTab,
-    RenameWorkspace, SplitDown, SplitRight, TerminalCopy, TerminalFind, TerminalFindNext,
-    TerminalFindPrevious, TerminalPaste, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
-    ToggleFloatingTerminal, ToggleFullScreen, ToggleSidebar, ToggleZoomPane, ZoomIn, ZoomOut,
-    ZoomReset,
+    NewWindow, NewWorkspace, NextTab, NextTabSameKind, NextWorkspace, OpenJumpPalette,
+    OpenKeybindings, OpenPalette, OpenSettings, PrevTab, PrevTabSameKind, PrevWorkspace, Quit,
+    RecentTab, RenameTab, RenameWorkspace, SplitDown, SplitRight, TerminalCopy, TerminalFind,
+    TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll, TerminalSelectMode,
+    ToggleAllProjects, ToggleFloatingTerminal, ToggleFullScreen, ToggleSidebar, ToggleZoomPane,
+    ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::jump::{NextFilter, PrevFilter, SelectNext as JumpNext, SelectPrev as JumpPrev};
 use crate::sidebar::nav::{
@@ -256,6 +256,8 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         Os::MacOs => {
             bindings.push(("cmd-shift-w", Box::new(CloseWindow), None));
             bindings.push(("cmd-q", Box::new(Quit), None));
+            // Nouvelle fenêtre : ⌘⇧N sous macOS seulement (Ctrl+Maj+N est « Nouvel espace » ailleurs).
+            bindings.push(("cmd-shift-n", Box::new(NewWindow), None));
             // Menu « Fenêtre » (C22) ; ailleurs, Ctrl-M est Entrée dans un terminal et F11 reste aux
             // programmes.
             bindings.push(("cmd-m", Box::new(MinimizeWindow), None));
@@ -510,6 +512,8 @@ mod tests {
             Some("JumpPalette"),
         ),
         ("cmd-shift-w", "", "alt-f4", "nyris::CloseWindow", None),
+        // J4c : nouvelle fenêtre, macOS seulement (`ctrl-shift-n` est `NewWorkspace` ailleurs).
+        ("cmd-shift-n", "", "", "nyris::NewWindow", None),
         ("cmd-q", "ctrl-shift-q", "", "nyris::Quit", None),
         // J4d (C22) : menu « Fenêtre » de macOS ; ailleurs Ctrl-M est Entrée pour un terminal et F11
         // reste aux programmes.
