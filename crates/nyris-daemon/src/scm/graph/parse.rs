@@ -50,7 +50,7 @@ pub(crate) fn field_cap(i: usize, hash_len: usize) -> usize {
 }
 
 /// Octets gardés d'un nom ou d'un sujet : une ligne doit tenir dans une page.
-const TEXT_MAX: usize = 1024;
+pub(crate) const TEXT_MAX: usize = 1024;
 
 /// `FIELDS` champs séparés par NUL ; sha de `2 × hash_len` chiffres hexadécimaux. Erreur seulement si le
 /// sha ou un parent est illisible (ou le nombre de champs faux) : un UTF-8 invalide est remplacé par

@@ -2,7 +2,8 @@
 
 use nyris_protocol::v1;
 
-use super::parse::time;
+use super::parse::{PARENTS_MAX, TEXT_MAX, short_text, time};
+use super::records;
 use crate::projects::err;
 use crate::projects::git::GIT_TIMEOUT;
 use crate::projects::operations::OpCtx;
@@ -15,14 +16,21 @@ use crate::scm::exec::{GitCmd, Kind};
 const MESSAGE_MAX: usize = 64 << 10;
 /// Fichiers rendus au plus (`files_truncated` au-delà).
 const FILES_MAX: usize = 5000;
+/// Octets lus au plus de chaque passe de `diff-tree`.
+const FILES_BYTES: usize = 4 << 20;
+/// Octets gardés d'un chemin.
+const PATH_MAX: usize = 4096;
 /// En-tête : champs séparés par NUL et non par `\x1f` (spec) : un dépôt étranger peut mettre `\x1f` dans un
-/// nom ; le message vient en dernier et garde tout le reste.
+/// nom ; le message vient en dernier. `%G?` seulement dans un emplacement approuvé.
 const HEADER: &str = "--format=%H%x00%P%x00%aN%x00%aE%x00%at%x00%cN%x00%cE%x00%ct%x00%G?%x00%B";
+/// Non approuvé : la vérification suivrait la configuration du dépôt (`gpg.ssh.allowedSignersFile`,
+/// `gpg.minTrustLevel`, fichier de révocation) et pourrait dire `G` à tort ; le champ reste, vide.
+const UNVERIFIED: &str = "--format=%H%x00%P%x00%aN%x00%aE%x00%at%x00%cN%x00%cE%x00%ct%x00%x00%B";
 const HEADER_FIELDS: usize = 10;
 
 /// `GitCommitGet` : `sha` hexadécimal (40 ou 64) seulement ; lu dans l'espace qui demande, file
-/// `Interactive`, neutralisé par son relevé : `%G?` vérifie la signature, et le `gpg.program` d'un dépôt non
-/// approuvé ne tourne jamais.
+/// `Interactive`, neutralisé par son relevé. Approuvé, `%G?` vérifie la signature comme le terminal ; non
+/// approuvé, aucune vérification (`signature` vide, « non vérifiée »). Chaque sortie est bornée à la lecture.
 pub(crate) async fn commit_get(
     ctx: &OpCtx,
     req: v1::GitCommitGet,
@@ -42,10 +50,21 @@ pub(crate) async fn commit_get(
         "--no-color",
         "--no-show-signature",
         "--encoding=UTF-8",
-        HEADER,
+        if r.approved { HEADER } else { UNVERIFIED },
     ];
-    let header = read(&r, &[&fixed[..], &[req.sha.as_str()]].concat()).await?;
-    let mut d = parse_header(&header)?;
+    let cap = |i| {
+        1 + match i {
+            0 => 64,
+            1 => PARENTS_MAX * 65,
+            4 | 7 => 31,
+            8 => 7,
+            9 => MESSAGE_MAX,
+            _ => TEXT_MAX,
+        }
+    };
+    let args = [&fixed[..], &[req.sha.as_str()]].concat();
+    let (header, _) = records(cmd(&r, &args), HEADER_FIELDS, usize::MAX, cap).await?;
+    let mut d = parse_header(&joined(header))?;
     // Premier parent seul (une fusion se lit contre sa ligne principale) ; une racine contre l'arbre vide.
     let range = match d.parents.first() {
         Some(parent) => vec![parent.as_str(), req.sha.as_str()],
@@ -64,20 +83,36 @@ pub(crate) async fn commit_get(
         ];
         [&fixed[..], &range].concat()
     };
-    // ponytail: les deux sorties entières en mémoire avant la coupe à `FILES_MAX` (≈ 50 octets par fichier) ;
-    // lire par flux si un commit à des millions de fichiers compte.
-    let numstat = read(&r, &diff("--numstat")).await?;
-    let status = read(&r, &diff("--name-status")).await?;
-    (d.files, d.files_truncated) = parse_files(&numstat, &status);
+    // Trois jetons au plus par fichier (un renommage) : de quoi voir `FILES_MAX + 1` fichiers.
+    let tokens = 3 * (FILES_MAX + 1);
+    let numstat = records(cmd(&r, &diff("--numstat")), tokens, FILES_BYTES, |_| {
+        PATH_MAX + 1
+    });
+    let (numstat, cut) = numstat.await?;
+    let status = records(cmd(&r, &diff("--name-status")), tokens, FILES_BYTES, |_| {
+        PATH_MAX + 1
+    });
+    let (status, _) = status.await?;
+    let (files, truncated) = parse_files(&joined(numstat), &joined(status));
+    (d.files, d.files_truncated) = (files, truncated || cut);
     Ok(d)
 }
 
-/// Lecture dans l'espace de `r`, neutralisée, aucun transport ; sa sortie.
-async fn read(r: &Reader, args: &[&str]) -> Result<Vec<u8>, v1::Error> {
+/// Git dans l'espace de `r`, neutralisé, file `Interactive` (lu par `records`, aucun transport).
+fn cmd(r: &Reader, args: &[&str]) -> GitCmd {
     let mut cmd = GitCmd::new(&r.path, Queue::Interactive, Kind::Read(GIT_TIMEOUT), args);
     r.neutral.apply(&mut cmd);
-    cmd.no_net = true;
-    Ok(cmd.run(None, |_| {}).await?.stdout)
+    cmd
+}
+
+/// Enregistrements bout à bout, chacun terminé par NUL (sortie `-z` lue bornée).
+fn joined(records: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for r in records {
+        out.extend_from_slice(&r);
+        out.push(0);
+    }
+    out
 }
 
 /// En-tête de `log -1 -z` au format `HEADER` : neuf champs terminés par NUL, puis le message (qui peut en
@@ -107,11 +142,11 @@ fn parse_header(out: &[u8]) -> Result<v1::CommitDetail, v1::Error> {
     Ok(v1::CommitDetail {
         sha: hex(sha).ok_or_else(bad)?,
         parents,
-        author_name: text(an),
-        author_email: text(ae),
+        author_name: short_text(an),
+        author_email: short_text(ae),
         author_time: time(at),
-        committer_name: text(cn),
-        committer_email: text(ce),
+        committer_name: short_text(cn),
+        committer_email: short_text(ce),
         committer_time: time(ct),
         message: message.trim_end_matches('\n').to_owned(),
         signature: text(sig),
@@ -217,6 +252,21 @@ mod tests {
         assert!(d.parents.is_empty());
         assert_eq!(d.author_time, 0);
         assert_eq!(d.message, "é".repeat(MESSAGE_MAX / 2));
+        // Noms et courriels coupés à 1 Kio.
+        let long = "n".repeat(5000);
+        let mut out = [A, "", &long, &long, "1", &long, &long, "2", "N", "m"]
+            .join("\0")
+            .into_bytes();
+        out.push(0);
+        let d = parse_header(&out).unwrap();
+        for f in [
+            &d.author_name,
+            &d.author_email,
+            &d.committer_name,
+            &d.committer_email,
+        ] {
+            assert_eq!(f.len(), 1024);
+        }
         // Mal formés.
         assert!(parse_header(b"").is_err());
         assert!(parse_header(&header("zz", "m")).is_err());

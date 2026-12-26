@@ -350,7 +350,8 @@ message CommitDetail {
   string committer_email = 7;
   int64 committer_time = 8;
   string message = 9;
-  // Lettre de `%G?`.
+  // Lettre de `%G?` ; vide : non vérifiée (emplacement non approuvé, la vérification suivrait sa
+  // configuration).
   string signature = 10;
   repeated CommitDetailFile files = 11;
   bool files_truncated = 12;

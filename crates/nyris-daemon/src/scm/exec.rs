@@ -98,6 +98,8 @@ pub(crate) struct GitCmd {
     /// Annulation de l'opération (`OpHandle::cancel_watch`) : vraie une fois le créneau obtenu, git n'est
     /// jamais lancé (`cancelled`). Un git réseau déjà lancé, lui, finit seul.
     pub abort: Option<tokio::sync::watch::Receiver<bool>>,
+    /// `stream` d'un flux du graphe : un des créneaux `STREAMS`, hors des files d'admission.
+    pub graph_slot: bool,
 }
 
 impl GitCmd {
@@ -115,6 +117,7 @@ impl GitCmd {
             no_net: false,
             private: false,
             abort: None,
+            graph_slot: false,
         }
     }
 
@@ -169,18 +172,19 @@ impl GitCmd {
         Ok(Output { stderr, ..out })
     }
 
-    /// Lecture longue dont la sortie est lue à mesure (`GitStream::next_record`) : le graphe, `log -S`.
-    /// Toujours `Mode::Read` sans délai (`kind` ignoré), aucun transport, `GIT_NO_LAZY_FETCH` : jamais une
-    /// récupération d'un clone partiel. Le créneau d'admission est tenu toute la vie du flux ; lâché, git est
-    /// tué (lecture locale, rien à nettoyer).
+    /// Lecture dont la sortie est lue à mesure (`GitStream::next_record_capped`) : le graphe, `log -S`, toute
+    /// sortie d'un dépôt à borner à la lecture. Toujours `Mode::Read` sans délai (`kind` ignoré), aucun
+    /// transport, `GIT_NO_LAZY_FETCH` : jamais une récupération d'un clone partiel. Le créneau (file
+    /// d'admission, ou `STREAMS` si `graph_slot`) est tenu toute la vie du flux ; lâché, git est tué (lecture
+    /// locale, rien à nettoyer).
     pub(crate) async fn stream(mut self) -> Result<GitStream, v1::Error> {
         self.kind = Kind::Read(Duration::MAX);
         self.no_net = true;
         self.env
             .push(("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned()));
         let input = self.stdin.take();
-        let background = self.queue == Queue::Background;
-        let (mut cmd, permit) = self.prepare(background).await?;
+        let own = self.graph_slot;
+        let (mut cmd, permit) = self.prepare(own).await?;
         let mut child = cmd
             .stdin(match input {
                 Some(_) => Stdio::piped(),
@@ -328,7 +332,7 @@ pub(crate) struct GitStream {
 impl GitStream {
     /// Enregistrement suivant de stdout, jusqu'à `sep` (retiré) ou la fin. Fin : `None` si git a réussi,
     /// sinon une seule fois son échec (stderr masqué par `redact`), puis `None`.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn next_record(&mut self, sep: u8) -> Option<Result<Vec<u8>, v1::Error>> {
         self.next_record_capped(sep, usize::MAX).await
     }
@@ -338,6 +342,27 @@ impl GitStream {
         &mut self,
         sep: u8,
         keep: usize,
+    ) -> Option<Result<Vec<u8>, v1::Error>> {
+        self.record(sep, keep, true).await
+    }
+
+    /// Dernier enregistrement voulu : au plus `keep` octets, et rien de plus n'est lu (git qui écrit encore
+    /// est tué quand le flux est lâché). Le flux est fini ensuite.
+    pub(crate) async fn last_record(
+        &mut self,
+        sep: u8,
+        keep: usize,
+    ) -> Option<Result<Vec<u8>, v1::Error>> {
+        let r = self.record(sep, keep, false).await;
+        self.done = true;
+        r
+    }
+
+    async fn record(
+        &mut self,
+        sep: u8,
+        keep: usize,
+        drain: bool,
     ) -> Option<Result<Vec<u8>, v1::Error>> {
         if self.done {
             return None;
@@ -366,7 +391,7 @@ impl GitStream {
             let room = keep.saturating_sub(record.len());
             record.extend_from_slice(&field[..field.len().min(room)]);
             self.stdout.consume(used);
-            if end {
+            if end || (!drain && record.len() >= keep) {
                 return Some(Ok(record));
             }
         }
@@ -840,7 +865,9 @@ mod tests {
         fast_import(&repo, &linear_commits("long", 3000, None, 0));
         let log = || {
             let args = ["log", "-z", "--format=%H", "refs/heads/long"];
-            GitCmd::new(&repo, Queue::Background, Kind::Read(GIT_TIMEOUT), &args)
+            let mut cmd = GitCmd::new(&repo, Queue::Background, Kind::Read(GIT_TIMEOUT), &args);
+            cmd.graph_slot = true;
+            cmd
         };
         let mut a = log().stream().await.unwrap();
         let mut b = log().stream().await.unwrap();

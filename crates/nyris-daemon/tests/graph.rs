@@ -1130,6 +1130,21 @@ async fn commit_get_never_runs_local_gpg() {
         .map(|f| (f.path.as_str(), f.status.as_str(), f.added))
         .collect();
     assert_eq!(files, [("f", "A", 1)]);
+    // Racine (même arbre, sans parent) : comparée à l'arbre vide.
+    let tree = out(&repo, &["rev-parse", "HEAD^{tree}"]);
+    let racine = out(&repo, &["commit-tree", &tree, "-m", "racine"]);
+    let root_req = v1::GitCommitGet {
+        sha: racine,
+        ..req.clone()
+    };
+    let d = conn.git_commit_get(root_req).await.unwrap();
+    assert!(d.parents.is_empty());
+    let files: Vec<(&str, &str, u32)> = d
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.status.as_str(), f.added))
+        .collect();
+    assert_eq!(files, [("f", "A", 1)], "racine");
     let bad = v1::GitCommitGet {
         sha: "HEAD".into(),
         ..req
@@ -1138,4 +1153,101 @@ async fn commit_get_never_runs_local_gpg() {
     assert!(
         matches!(r, Err(nyris_runtime::client::ClientError::Daemon(e)) if e.code == "invalid_argument")
     );
+}
+
+/// Un faux git rend un message et des listes de fichiers de dizaines de Mio : `GitCommitGet` ne lit que ses
+/// bornes (64 Kio de message, 5 000 fichiers) et lâche git avant la fin de sa sortie.
+#[tokio::test]
+async fn commit_get_reads_bounded() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let sha = out(&repo, &["rev-parse", "HEAD"]);
+    let done = root.join("fini");
+    let body = format!(
+        r#"for last; do :; done
+case " $* " in
+*" log -1 "*"%x00%B "*) printf '%s|' "$last" "" A a@x 1 C c@x 2 N | tr '|' '\000'; yes m | head -c 50000000 && touch '{d}.log'; exit 0;;
+*" diff-tree "*" --numstat "*) yes "$(printf '1\t0\tf')" | head -n 3000000 | tr '\n' '\000' && touch '{d}.num'; exit 0;;
+*" diff-tree "*" --name-status "*) yes "$(printf 'A\tf')" | head -n 3000000 | tr '\t\n' '\000\000' && touch '{d}.st'; exit 0;;
+esac"#,
+        d = done.display()
+    );
+    let path = fake_git(&root, &body);
+    let conn = home.desktop_git_with(&[("PATH", path.as_os_str())]).await;
+    let a = added(&conn, &repo).await;
+    let req = v1::GitCommitGet {
+        workspace_id: a.ws.clone(),
+        sha,
+    };
+    let d = conn.git_commit_get(req).await.unwrap();
+    assert!(
+        d.message.len() <= 64 << 10 && d.message.len() > 60 << 10,
+        "{}",
+        d.message.len()
+    );
+    assert_eq!((d.files.len(), d.files_truncated), (5000, true));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for end in ["log", "num", "st"] {
+        let marker = root.join(format!("fini.{end}"));
+        assert!(!marker.exists(), "sortie {end} lue jusqu'au bout");
+    }
+}
+
+/// Dépôt non approuvé qui pose son `gpg.ssh.allowedSignersFile` : la signature SSH n'est pas vérifiée
+/// (`signature` vide, « non vérifiée »), jamais `G` ; approuvé, comme le terminal.
+#[tokio::test]
+async fn unapproved_signature_unverified() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let key = root.join("clé");
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", ""])
+        .arg("-f")
+        .arg(&key)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let signing = format!("user.signingkey={}", key.display());
+    common::git(
+        &repo,
+        &[
+            "-c",
+            "gpg.format=ssh",
+            "-c",
+            &signing,
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-S",
+            "-m",
+            "signé",
+        ],
+    );
+    let email = out(&repo, &["log", "-1", "--format=%ce"]);
+    let public = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+    std::fs::write(repo.join("permis"), format!("{email} {public}")).unwrap();
+    common::git(&repo, &["config", "gpg.ssh.allowedSignersFile", "permis"]);
+    assert_eq!(
+        out(&repo, &["log", "-1", "--format=%G?"]),
+        "G",
+        "banc : signature bonne"
+    );
+    let sha = out(&repo, &["rev-parse", "HEAD"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let req = v1::GitCommitGet {
+        workspace_id: a.ws.clone(),
+        sha,
+    };
+    let d = conn.git_commit_get(req.clone()).await.unwrap();
+    assert_eq!(
+        d.signature, "",
+        "signature vérifiée par la configuration du dépôt"
+    );
+    conn.git_status_get(&a.ws).await.unwrap();
+    approve(&conn, &a).await;
+    let d = conn.git_commit_get(req).await.unwrap();
+    assert_eq!(d.signature, "G", "approuvé : comme le terminal");
 }

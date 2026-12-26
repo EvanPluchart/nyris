@@ -778,6 +778,7 @@ async fn stream_into(
     );
     cmd.args.extend(scope.args);
     cmd.stdin = (!scope.stdin.is_empty()).then_some(scope.stdin);
+    cmd.graph_slot = true;
     n.apply(&mut cmd);
     let changed = || {
         if publish {
@@ -837,6 +838,45 @@ async fn stream_into(
     };
     era.progress.send_replace((ready, true));
     changed();
+}
+
+/// `cmd` lu par flux, au plus `GIT_TIMEOUT` : ses enregistrements terminés par NUL, le `i`-ième gardé
+/// jusqu'à `cap(i)` octets, `max` enregistrements et `bytes` octets gardés au plus. Vrai si une borne a
+/// arrêté la lecture : git est alors lâché (tué), la suite jamais lue.
+async fn records(
+    cmd: GitCmd,
+    max: usize,
+    bytes: usize,
+    cap: impl Fn(usize) -> usize,
+) -> Result<(Vec<Vec<u8>>, bool), v1::Error> {
+    let read = async {
+        let mut stream = cmd.stream().await?;
+        let (mut out, mut kept) = (Vec::new(), 0);
+        loop {
+            // Le dernier voulu n'est pas lu au-delà de sa borne : git est lâché juste après.
+            let rec = match out.len() + 1 == max {
+                true => stream.last_record(0, cap(out.len())).await,
+                false => stream.next_record_capped(0, cap(out.len())).await,
+            };
+            let Some(rec) = rec else { break };
+            let rec = rec?;
+            kept += rec.len();
+            out.push(rec);
+            if out.len() >= max || kept >= bytes {
+                return Ok((out, true));
+            }
+        }
+        Ok((out, false))
+    };
+    let timed_out = |_| {
+        err(
+            "git_timeout",
+            format!("git timed out after {GIT_TIMEOUT:?}"),
+        )
+    };
+    tokio::time::timeout(GIT_TIMEOUT, read)
+        .await
+        .map_err(timed_out)?
 }
 
 /// Lecture neutralisée par `n` dans `at` : file d'arrière-plan, aucun transport ; sa sortie.
@@ -912,10 +952,17 @@ async fn read_scope(
         "--encoding=UTF-8",
         STASH_FORMAT,
     ];
-    let mut args = args.to_vec();
-    let max = format!("--max-count={STASHES_MAX}");
-    args.push(&max);
-    let listed = read(checkout, &args, n, None).await?;
+    let mut cmd = GitCmd::new(checkout, Queue::Background, Kind::Read(GIT_TIMEOUT), &args);
+    n.apply(&mut cmd);
+    // Chaque champ borné à la lecture (un sujet de stash peut faire des Mio) ; `STASHES_MAX` stashes.
+    let hex = 2 * hash_len + 1;
+    let cap = |i: usize| match i % STASH_FIELDS {
+        0 => hex,
+        1 => 3 * hex, // base, index, non suivis
+        3 => 32,
+        _ => parse::TEXT_MAX + 1,
+    };
+    let (listed, _) = records(cmd, STASHES_MAX * STASH_FIELDS, usize::MAX, cap).await?;
     let labels = labels(projects, checkout_id)?;
     let mut side = Side {
         checked_out: tips
@@ -936,17 +983,13 @@ async fn read_scope(
     for (base, stash) in parse_stashes(&listed, hash_len) {
         side.stashes.entry(base).or_default().push(stash);
     }
-    let fingerprint = fingerprint(checkout, f, &tips, &listed, n).await?;
+    let fingerprint = fingerprint(checkout, f, &tips, &listed.join(&0u8), n).await?;
     Ok((tips, side, fingerprint))
 }
 
-/// Sortie de `stash list -z` au format `STASH_FORMAT` : `(base, stash)` dans l'ordre de la liste ; un stash
+/// Champs de `stash list -z` au format `STASH_FORMAT` : `(base, stash)` dans l'ordre de la liste ; un stash
 /// au sha ou à la base illisible est sauté (son rang compte quand même).
-fn parse_stashes(out: &[u8], hash_len: usize) -> Vec<(Vec<u8>, Stash)> {
-    let mut fields: Vec<&[u8]> = out.split(|&b| b == 0).collect();
-    if fields.len() % STASH_FIELDS == 1 && fields.last() == Some(&&b""[..]) {
-        fields.pop(); // NUL final de `-z`
-    }
+fn parse_stashes(fields: &[Vec<u8>], hash_len: usize) -> Vec<(Vec<u8>, Stash)> {
     let mut stashes = Vec::new();
     for (n, [sha, parents, author, at, subject]) in
         fields.as_chunks::<STASH_FIELDS>().0.iter().enumerate()
