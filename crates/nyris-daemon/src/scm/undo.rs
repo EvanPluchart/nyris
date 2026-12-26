@@ -872,6 +872,8 @@ mod git_tests {
                 .args(args)
                 .current_dir(&self.ws)
                 .envs(isolated_env(self.dir.path()))
+                .env("HOME", self.dir.path())
+                .env_remove("XDG_CONFIG_HOME")
                 .output()
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).trim().to_owned()

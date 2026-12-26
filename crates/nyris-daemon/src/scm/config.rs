@@ -2355,6 +2355,9 @@ local\0file:.git/config\0y.flag\0";
         let head = std::process::Command::new("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(&sub)
+            .envs(isolated_env(dir.path()))
+            .env("HOME", dir.path())
+            .env_remove("XDG_CONFIG_HOME")
             .output()
             .unwrap();
         let head = String::from_utf8(head.stdout).unwrap();

@@ -1158,6 +1158,8 @@ async fn sparse_partial_clone_status_stays_offline() {
         .arg(&root)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
+        .env("HOME", &root)
+        .env_remove("XDG_CONFIG_HOME")
         .status()
         .unwrap();
     assert!(made.success(), "préparation du clone partiel");

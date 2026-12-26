@@ -216,6 +216,8 @@ mod tests {
             .args(["hash-object", "-w", "f"])
             .current_dir(&repo)
             .envs(isolated_env(dir.path()))
+            .env("HOME", dir.path())
+            .env_remove("XDG_CONFIG_HOME")
             .output()
             .unwrap();
         let sha = String::from_utf8(out.stdout).unwrap().trim().to_owned();
