@@ -15,11 +15,11 @@ use gpui_kit::component::{Root, WindowExt as _};
 use nyris_ui::ThemeChoice;
 
 use crate::commands::{
-    BringAllToFront, CloseTab, CloseWindow, GitCommit, GitFetch, GitPull, GitPush, GitUndo,
-    MinimizeWindow, MoveSpaceToNewWindow, MoveTabToNewWindow, NewTerminal, NewWindow,
-    OpenJumpPalette, OpenKeybindings, OpenKeybindingsFile, OpenSettings, Quit,
-    ReturnTabToMainWindow, ShowSourceControl, ThemeDark, ThemeLight, ThemeSystem, ToggleFullScreen,
-    ToggleRightSidebar, ToggleStatusBar, ZoomIn, ZoomOut, ZoomReset, ZoomWindow,
+    BringAllToFront, CloseTab, CloseWindow, GitCommit, GitFetch, GitPull, GitPush, MinimizeWindow,
+    MoveSpaceToNewWindow, MoveTabToNewWindow, NewTerminal, NewWindow, OpenJumpPalette,
+    OpenKeybindings, OpenKeybindingsFile, OpenSettings, Quit, ReturnTabToMainWindow,
+    ShowSourceControl, ThemeDark, ThemeLight, ThemeSystem, ToggleFullScreen, ToggleRightSidebar,
+    ToggleStatusBar, ZoomIn, ZoomOut, ZoomReset, ZoomWindow,
 };
 use crate::settings::{self, Loaded, Settings};
 use crate::settings_window::{Section, open_keymap_file, open_settings};
@@ -237,7 +237,10 @@ fn build_menus(cx: &mut App) {
             MenuItem::action("Pousser", GitPush),
             MenuItem::action("Valider", GitCommit),
             MenuItem::separator(),
-            MenuItem::action("Annuler la dernière opération git", GitUndo),
+            MenuItem::action(
+                "Annuler la dernière opération git",
+                crate::source_control::UndoFromMenu,
+            ),
         ]));
     }
     menus.push(Menu::new("Fenêtre").items(window_menu));
@@ -589,6 +592,31 @@ mod tests {
         cx.update(|cx| cx.dispatch_action(&ToggleStatusBar));
         cx.run_until_parked();
         assert_eq!(menu_tree(cx), expected("Afficher la barre d'état"));
+    }
+
+    /// « Annuler la dernière opération git » du menu Git : une action sans liaison, donc sans
+    /// équivalent clavier ; sinon macOS ferait de ⌘Z, non traité ailleurs (terminal), une annulation
+    /// git hors du panneau.
+    #[gpui::test]
+    fn git_menu_undo_has_no_key_equivalent(cx: &mut TestAppContext) {
+        use gpui::OwnedMenuItem;
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let (_fake, _link, _a) = one_window(cx);
+        let menus = cx.update(|cx| cx.get_menus()).expect("barre de menus");
+        let git = menus.iter().find(|m| m.name == "Git").expect("menu Git");
+        let Some(OwnedMenuItem::Action { name, action, .. }) = git.items.last() else {
+            panic!("dernière entrée");
+        };
+        assert_eq!(name, "Annuler la dernière opération git");
+        let bound = cx.update(|cx| {
+            cx.key_bindings()
+                .borrow()
+                .bindings_for_action(action.as_ref())
+                .count()
+        });
+        assert_eq!(bound, 0, "{}", action.name());
     }
 
     /// Sans fenêtre au registre, ni liste ni séparateur en double.

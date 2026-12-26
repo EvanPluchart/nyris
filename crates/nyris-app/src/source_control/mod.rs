@@ -597,6 +597,11 @@ pub(crate) fn operation_step(space: &str, kind: v1::GitRefKind, window: &mut Win
     })
 }
 
+// « Annuler la dernière opération git » du menu Git : sans liaison, donc sans équivalent clavier.
+// Avec `nyris::GitUndo`, macOS montrerait ⌘Z au menu et y ferait tomber tout ⌘Z non traité
+// (terminal compris), hors du contexte `SourceControl`.
+gpui::actions!(source_control, [UndoFromMenu]);
+
 /// Commande « Git » de la palette, du menu ou d'un raccourci.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Command {
@@ -624,6 +629,7 @@ pub(crate) fn run(shell: &Shell, command: Command, window: &mut Window, cx: &mut
     use crate::right_bar::Panel;
     use v1::GitRemoteKind as Remote;
     let bar = shell.right_shown(cx).cloned();
+    let was_open = bar.as_ref().is_some_and(|b| b.read(cx).open);
     let space = shell.current_space(cx);
     let git = !space.is_empty() && location(&space, cx).is_some_and(|(ws, _)| ws.kind != "folder");
     if let Some(bar) = &bar {
@@ -662,17 +668,23 @@ pub(crate) fn run(shell: &Shell, command: Command, window: &mut Window, cx: &mut
             let Some(panel) = bar.map(|b| b.read(cx).changes.clone()) else {
                 return;
             };
-            panel.update(cx, |p, cx| {
-                if matches!(command, Command::Amend) {
-                    p.set_amend(true, window, cx);
-                }
-                let empty = p.message.read(cx).value().trim().is_empty();
-                match command {
-                    Command::Commit if !empty => p.commit(v1::GitThen::None, window, cx),
-                    Command::CommitAndPush if !empty => p.commit(v1::GitThen::Push, window, cx),
-                    // Modifier, ou rien à valider : le message prend le focus.
-                    _ => p.message.update(cx, |m, cx| m.focus(window, cx)),
-                }
+            // Hors de la mise à jour de la coquille, que le panneau lit (`ScPanel::space`).
+            window.defer(cx, move |window, cx| {
+                panel.update(cx, |p, cx| {
+                    // Le message est celui de l'espace montré avant, tant que `follow` n'a pas suivi :
+                    // barre fermée ou autre espace, rien n'est validé, le message prend le focus.
+                    let seen = was_open && p.showing() == Some(space.as_str());
+                    p.follow(window, cx);
+                    if matches!(command, Command::Amend) {
+                        p.set_amend(true, window, cx);
+                    }
+                    let ready = seen && !p.message.read(cx).value().trim().is_empty();
+                    match command {
+                        Command::Commit if ready => p.commit(v1::GitThen::None, window, cx),
+                        Command::CommitAndPush if ready => p.commit(v1::GitThen::Push, window, cx),
+                        _ => p.message.update(cx, |m, cx| m.focus(window, cx)),
+                    }
+                })
             })
         }
     }
@@ -989,6 +1001,11 @@ impl ScPanel {
         (!space.is_empty()).then_some(space)
     }
 
+    /// Espace dont le champ porte le message (le dernier suivi par `follow`).
+    fn showing(&self) -> Option<&str> {
+        self.shown.as_ref().map(|(s, _)| s.as_str())
+    }
+
     pub(crate) fn model(&self, cx: &App) -> Option<Entity<ScModel>> {
         model_of(&self.space(cx)?, cx)
     }
@@ -1073,6 +1090,10 @@ impl ScPanel {
         let Some(space) = self.space(cx) else {
             return;
         };
+        // Le champ porte le message d'un autre espace tant que `follow` n'a pas suivi : refusé.
+        if self.showing() != Some(space.as_str()) {
+            return;
+        }
         let committing = self.model(cx).is_some_and(|m| m.read(cx).committing);
         if message.trim().is_empty() || committing || running_op(&space, cx).is_some() {
             return;

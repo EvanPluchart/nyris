@@ -822,4 +822,53 @@ fn git_commands_act_on_window_space(cx: &mut TestAppContext) {
     });
     assert!(focused, "message vide : le champ prend le focus");
     assert_eq!(fake.asked("GitCommit"), 0);
+
+    // Message écrit, barre ouverte sur l'espace : la commande valide (le panneau lit la coquille,
+    // hors de sa mise à jour).
+    let mut vcx = painted(cx, &o);
+    vcx.simulate_input("Premier");
+    vcx.dispatch_action(GitCommit);
+    until(cx, "validé", |_| fake.asked("GitCommit") == 1);
+    // Modifier : la case cochée, rien d'envoyé.
+    let mut vcx = painted(cx, &o);
+    vcx.dispatch_action(crate::commands::GitAmend);
+    vcx.run_until_parked();
+    assert!(o.panel.read_with(&vcx, |p, _| p.amend), "case cochée");
+    assert_eq!(fake.asked("GitCommit"), 1);
+}
+
+/// Brouillon dans `lab`, barre fermée, fenêtre passée sur `api` : « Valider et pousser » ne valide
+/// rien (ni le brouillon de `lab` dans `api`) ; la barre s'ouvre, le message d'`api` a le focus.
+#[gpui::test]
+fn commit_command_never_commits_another_space_draft(cx: &mut TestAppContext) {
+    use crate::commands::GitCommitAndPush;
+    let fake = git_fake(cx);
+    set_status(&fake, Vec::new());
+    let mut api = set_status(&fake, Vec::new());
+    api.workspace_id = "api".into();
+    fake.statuses.lock().unwrap().insert("api".into(), api);
+    let o = opened(cx, &fake);
+    let mut vcx = painted(cx, &o);
+    let message = o.panel.read_with(&vcx, |p, _| p.message.clone());
+    vcx.update(|window, cx| message.update(cx, |s, cx| s.focus(window, cx)));
+    vcx.run_until_parked();
+    vcx.simulate_input("Brouillon de lab");
+    toggle(cx, &o.win);
+    show(cx, &o.win, "api");
+    let mut vcx = painted(cx, &o);
+    vcx.dispatch_action(GitCommitAndPush);
+    vcx.run_until_parked();
+    let mut vcx = painted(cx, &o);
+    crate::daemon_link::tests::barrier(cx, &fake.conn);
+    assert_eq!(fake.asked("GitCommit"), 0, "rien de validé");
+    assert!(
+        right(cx, &o.win).read_with(cx, |b, _| b.open),
+        "barre ouverte"
+    );
+    let focused = vcx.update(|window, cx| {
+        gpui::Focusable::focus_handle(message.read(cx), cx).is_focused(window)
+    });
+    assert!(focused, "le message a le focus");
+    let text = message.read_with(&vcx, |s, _| s.value().to_string());
+    assert_ne!(text, "Brouillon de lab", "le brouillon de lab ne suit pas");
 }

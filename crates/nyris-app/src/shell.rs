@@ -2100,6 +2100,7 @@ fn git_actions(root: Div, cx: &mut Context<Shell>) -> Div {
     let root = on::<GitStash>(root, C::Stash, cx);
     let root = on::<GitStashPop>(root, C::StashPop, cx);
     let root = on::<GitUndo>(root, C::Undo, cx);
+    let root = on::<crate::source_control::UndoFromMenu>(root, C::Undo, cx);
     let root = on::<GitContinue>(root, C::Continue, cx);
     let root = on::<GitAbort>(root, C::Abort, cx);
     on::<GitSkip>(root, C::Skip, cx)
