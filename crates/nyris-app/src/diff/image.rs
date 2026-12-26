@@ -65,21 +65,26 @@ fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// Options de lecture d'un svg du dépôt : aucun `href` externe n'est jamais suivi (fichier local, ou
-/// chemin UNC sous Windows qui livrerait l'identité NTLM) ; `seen` voit chacun. Les `data:` restent
-/// permis, leurs svg imbriqués n'ont pas de résolution externe (`usvg`).
+/// chemin UNC sous Windows qui livrerait l'identité NTLM) ; `seen` voit chacun. Aucune image `data:`
+/// non plus : un raster embarqué serait décodé sans budget ; l'aperçu le perd.
 fn svg_options<'a>(seen: impl Fn(&str) + Send + Sync + 'a) -> usvg::Options<'a> {
     let mut opt = usvg::Options::default();
     opt.image_href_resolver.resolve_string = Box::new(move |href, _| {
         seen(href);
         None
     });
+    opt.image_href_resolver.resolve_data = Box::new(|_, _, _| None);
     opt
 }
 
 /// svg rastérisé par `resvg` en png, côté le plus long borné à `SVG_MAX_SIDE` ; gpui ne voit que ce
-/// png. Rend aussi la taille déclarée.
+/// png. Rend aussi la taille déclarée. svgz (gzip) refusé avant tout : `from_str` ne décompresse
+/// jamais ; le texte est borné par le démon (`BLOB_MAX`).
 fn rasterize_svg(data: &[u8], opt: &usvg::Options) -> Option<(Vec<u8>, (u32, u32))> {
-    let tree = usvg::Tree::from_data(data, opt).ok()?;
+    if data.starts_with(&[0x1f, 0x8b]) {
+        return None;
+    }
+    let tree = usvg::Tree::from_str(std::str::from_utf8(data).ok()?, opt).ok()?;
     let size = tree.size();
     let scale = (SVG_MAX_SIDE / size.width().max(size.height())).min(1.);
     let (w, h) = (
@@ -300,15 +305,9 @@ mod tests {
         assert!(matches!(&side, Side::Shown { image, .. } if image.format == ImageFormat::Png));
     }
 
-    /// Bombe : un en-tête png de 10 000 × 5 000 (50 Mpx) n'est jamais décodé ; en-tête illisible :
-    /// refusé ; gif : première image réencodée en png.
-    #[test]
-    fn image_budget_refuses_bombs() {
-        let mut header = png(1, 1);
-        // IHDR : largeur puis hauteur, octets 16 à 24, puis son CRC (type et données, 12 à 29).
-        header[16..20].copy_from_slice(&10_000u32.to_be_bytes());
-        header[20..24].copy_from_slice(&5_000u32.to_be_bytes());
-        let crc = header[12..29].iter().fold(!0u32, |mut c, &b| {
+    /// CRC-32 (png, gzip).
+    fn crc32(bytes: &[u8]) -> u32 {
+        !bytes.iter().fold(!0u32, |mut c, &b| {
             c ^= u32::from(b);
             for _ in 0..8 {
                 c = if c & 1 == 1 {
@@ -318,8 +317,54 @@ mod tests {
                 };
             }
             c
-        });
-        header[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        })
+    }
+
+    /// En-tête png de 10 000 × 5 000 (50 Mpx), sans les pixels.
+    fn bomb_png() -> Vec<u8> {
+        let mut header = png(1, 1);
+        // IHDR : largeur puis hauteur, octets 16 à 24, puis son CRC (type et données, 12 à 29).
+        header[16..20].copy_from_slice(&10_000u32.to_be_bytes());
+        header[20..24].copy_from_slice(&5_000u32.to_be_bytes());
+        let crc = crc32(&header[12..29]);
+        header[29..33].copy_from_slice(&crc.to_be_bytes());
+        header
+    }
+
+    /// png embarqué en `data:` (une bombe) : jamais retenu, donc jamais décodé ; le svg reste
+    /// rastérisé sans lui.
+    #[test]
+    fn svg_embedded_raster_dropped() {
+        let href: String = bomb_png().iter().map(|b| format!("%{b:02X}")).collect();
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"><image href="data:image/png,{href}" width="4" height="2"/></svg>"#
+        );
+        let tree = usvg::Tree::from_str(&svg, &svg_options(|_| {})).unwrap();
+        assert!(tree.root().children().is_empty());
+        let side = prepare("logo.svg", svg.into_bytes(), 60);
+        assert!(matches!(&side, Side::Shown { image, .. } if image.format == ImageFormat::Png));
+    }
+
+    /// svgz (gzip) au nom `.svg` : refusé avant toute décompression.
+    #[test]
+    fn svgz_never_decompressed() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"/>"#;
+        // gzip à un bloc deflate stocké : en-tête, bloc final, CRC et taille.
+        let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 1];
+        let len = svg.len() as u16;
+        gz.extend(len.to_le_bytes());
+        gz.extend((!len).to_le_bytes());
+        gz.extend(svg);
+        gz.extend(crc32(svg).to_le_bytes());
+        gz.extend((svg.len() as u32).to_le_bytes());
+        assert_eq!(caption(&prepare("bombe.svg", gz, 90)), "Image illisible");
+    }
+
+    /// Bombe : un en-tête png de 10 000 × 5 000 (50 Mpx) n'est jamais décodé ; en-tête illisible :
+    /// refusé ; gif : première image réencodée en png.
+    #[test]
+    fn image_budget_refuses_bombs() {
+        let header = bomb_png();
         assert_eq!(dimensions(&header), Some((10_000, 5_000)));
         let side = prepare("big.png", header, 70);
         assert_eq!(caption(&side), "Image trop volumineuse (70 o)");

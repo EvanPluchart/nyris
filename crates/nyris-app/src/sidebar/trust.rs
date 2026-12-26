@@ -310,21 +310,27 @@ fn skip_label(kind: &str) -> &'static str {
     }
 }
 
-/// `text` tel qu'on le lit avant de l'approuver, et le nombre de caractères cachés qu'il porte,
-/// échappés en `\u{…}` : contrôles, sens d'écriture, invisibles, espaces autres que l'espace.
-/// Tabulations en espaces, CRLF en fin de ligne simple.
+/// `text` tel qu'on le lit avant de l'approuver, et le nombre de caractères cachés qu'il porte
+/// (`escape_hidden`). Tabulations en espaces, CRLF en fin de ligne simple.
 pub(crate) fn visible(text: &str) -> (String, usize) {
+    let (out, hidden) = escape_hidden(&text.replace("\r\n", "\n"));
+    (out.replace('\t', "    "), hidden)
+}
+
+/// `text` avec chaque caractère caché échappé en `\u{…}`, et leur nombre : contrôles, sens
+/// d'écriture, invisibles, blancs autres que l'espace. Gardés : `\n`, `\t`, `\r` suivi de `\n`.
+/// Règle unique de l'approbation et du diff.
+pub(crate) fn escape_hidden(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut hidden = 0;
-    for c in text.replace("\r\n", "\n").chars() {
-        match c {
-            '\n' | ' ' => out.push(c),
-            '\t' => out.push_str("    "),
-            c if hyperlink::hidden(c) || c.is_whitespace() || blank(c) => {
-                hidden += 1;
-                out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
-            }
-            c => out.push(c),
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let kept = matches!(c, '\n' | '\t' | ' ') || (c == '\r' && chars.peek() == Some(&'\n'));
+        if !kept && (hyperlink::hidden(c) || c.is_whitespace() || blank(c)) {
+            hidden += 1;
+            out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            out.push(c);
         }
     }
     (out, hidden)

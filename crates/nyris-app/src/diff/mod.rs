@@ -216,7 +216,7 @@ impl DiffTab {
         self.note = None;
         match &patch.body {
             Some(v1::diff_patch::Body::Text(text)) => {
-                let (text, hidden) = visible(text);
+                let (text, hidden) = crate::sidebar::trust::escape_hidden(text);
                 self.hidden = hidden;
                 match DiffFile::parse_with(&text, DiffParseOptions::new()) {
                     Ok(files) => self.state = Some(self.build_state(files, cx)),
@@ -739,22 +739,6 @@ fn copy_command(command: &str, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(command.to_owned()));
 }
 
-/// `text` avec chaque caractère caché (Trojan Source : bidi, contrôle) échappé en `\u{…}`, sauf
-/// tabulation, CR et LF ; et leur nombre. Les lignes restent les mêmes : les blocs du patch valent.
-fn visible(text: &str) -> (String, usize) {
-    let mut hidden = 0;
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if crate::terminal::hyperlink::hidden(c) && !matches!(c, '\t' | '\r' | '\n') {
-            hidden += 1;
-            out.push_str(&crate::terminal::hyperlink::display(&c.to_string()));
-        } else {
-            out.push(c);
-        }
-    }
-    (out, hidden)
-}
-
 const OFFLINE: &str = "Hors ligne : le diff reviendra à la reconnexion";
 
 /// « UTF-16 » / « UTF-32 » d'un encodage large signalé par le démon ; `None` sinon.
@@ -1073,6 +1057,18 @@ pub(crate) mod tests {
             stages(&d.fake)[0].hunk.as_ref().map(|h| h.new_lines),
             Some(2)
         );
+    }
+
+    /// Même règle que l'approbation (`trust::escape_hidden`) : CR seul, séparateur de ligne, blanc
+    /// idéographique, blanc braille échappés et comptés ; CRLF, tabulation, saut de ligne gardés.
+    #[test]
+    fn hidden_chars_shared_rule() {
+        use crate::sidebar::trust::escape_hidden;
+        for c in ['\r', '\u{2028}', '\u{3000}', '\u{2800}'] {
+            let (text, n) = escape_hidden(&format!("+a{c}b\n"));
+            assert_eq!((text.contains(c), n), (false, 1), "{c:?}");
+        }
+        assert_eq!(escape_hidden("+a\tb\r\n"), ("+a\tb\r\n".into(), 0));
     }
 
     /// Commande à copier avec un caractère caché : refusée, toast, presse-papiers intact.
