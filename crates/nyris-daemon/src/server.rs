@@ -138,6 +138,10 @@ pub(crate) async fn run_with(
     if let Err(e) = db.setups_settle_exited() {
         tracing::error!(error = %e, "base : setups finis avant l'arrêt");
     }
+    // Liens d'Orca gardés dans `extra_json` (J3), recopiés une seule fois (J5d).
+    if let Err(e) = crate::projects::orca_import::copy_orca_links(&db) {
+        tracing::error!(error = %e, "base : recopie des liens d'Orca");
+    }
     let db = Arc::new(Mutex::new(db));
     // En arrière-plan : ni le démarrage ni `GetStatus` n'attendent le pty-host. Les terminaux connus
     // sont restaurés (point de reprise et journal) avant la connexion au pty-host.
@@ -707,7 +711,8 @@ async fn handle(
     permit.send(response(request.id, result));
 }
 
-/// Requête qui écrit la base ou le disque (projets, groupes, espaces, import d'Orca, git).
+/// Requête qui écrit la base ou le disque (projets, groupes, espaces, import d'Orca, git, création de PR).
+/// Jamais `ReviewAction` : il attend `gh` jusqu'à 30 s, hors de la barrière.
 fn mutates(method: Option<&Method>) -> bool {
     matches!(
         method,
@@ -736,6 +741,7 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::GitRemoteOp(_)
                 | Method::GitRefOp(_)
                 | Method::GitUndo(_)
+                | Method::ReviewCreate(_)
         )
     )
 }
@@ -908,6 +914,12 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             .await
             .map_or_else(Error, response::Result::OrcaImportReport),
         Some(Method::OperationCancel(c)) => ok(operations::cancel(&state.projects, &c.op_id)),
+        // Espace depuis une PR ou un ticket : tâche 11.
+        Some(Method::WorkspaceCreate(r))
+            if !r.from_review.is_empty() || !r.from_issue.is_empty() =>
+        {
+            forge_unsupported()
+        }
         Some(Method::WorkspaceCreate(r)) => op(create::start(&state.op_ctx(), r).await),
         Some(Method::WorkspaceCreatePreview(r)) => op(create::preview(&state.op_ctx(), r).await),
         Some(Method::RefSearch(r)) => op(bases::search(&state.op_ctx(), r).await),
@@ -997,6 +1009,17 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             };
             previewed.map_or_else(Error, response::Result::MergePreview)
         }
+        // `forge.v1` : contrat posé, servi tâche par tâche.
+        Some(
+            Method::ForgeStatus(_)
+            | Method::ReviewGet(_)
+            | Method::ReviewAction(_)
+            | Method::ReviewCreate(_)
+            | Method::ChecksGet(_)
+            | Method::CheckLogGet(_)
+            | Method::WorkItemSearch(_)
+            | Method::ForgeRefresh(_),
+        ) => forge_unsupported(),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1005,6 +1028,14 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             })
         }
     }
+}
+
+/// Requête `forge.v1` que le démon ne sert pas encore.
+fn forge_unsupported() -> response::Result {
+    response::Result::Error(v1::Error {
+        code: "unsupported".into(),
+        message: "not implemented yet".into(),
+    })
 }
 
 /// Après le retrait d'espaces (`removed` : leurs identifiants), ferme leurs terminaux. Un terminal qui
@@ -1640,6 +1671,45 @@ mod tests {
             let (request, mut rx) = request_of(&state, method).await;
             request.await;
             assert_eq!(error_code(reply(rx.recv().await.unwrap())), code);
+        }
+    }
+
+    /// Méthodes 70–77 de `forge.v1` : routées, chacune `unsupported` tant que sa tâche ne la sert pas ;
+    /// seule `ReviewCreate` passe par la barrière d'écriture (`ReviewAction` attend `gh` hors d'elle).
+    /// Un `WorkspaceCreate` depuis une PR ou un ticket aussi, jusqu'à la tâche 11.
+    #[tokio::test]
+    async fn forge_requests_routed_but_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let methods = [
+            (Method::ForgeStatus(Default::default()), false),
+            (Method::ReviewGet(Default::default()), false),
+            (Method::ReviewAction(Default::default()), false),
+            (Method::ReviewCreate(Default::default()), true),
+            (Method::ChecksGet(Default::default()), false),
+            (Method::CheckLogGet(Default::default()), false),
+            (Method::WorkItemSearch(Default::default()), false),
+            (Method::ForgeRefresh(Default::default()), false),
+            (
+                Method::WorkspaceCreate(v1::WorkspaceCreate {
+                    from_review: "github:412".into(),
+                    ..Default::default()
+                }),
+                true,
+            ),
+            (
+                Method::WorkspaceCreate(v1::WorkspaceCreate {
+                    from_issue: "gitlab:45".into(),
+                    ..Default::default()
+                }),
+                true,
+            ),
+        ];
+        for (method, writes) in methods {
+            assert_eq!(mutates(Some(&method)), writes, "{method:?}");
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            assert_eq!(error_code(reply(rx.recv().await.unwrap())), "unsupported");
         }
     }
 

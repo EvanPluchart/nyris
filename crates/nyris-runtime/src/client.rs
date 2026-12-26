@@ -76,6 +76,15 @@ pub enum CloneReply {
     Started(String),
 }
 
+/// Réponse à [`Connection::review_create`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReviewCreated {
+    /// `dry_run` : titre, corps et base préremplis.
+    Draft(v1::ReviewDraft),
+    /// Création lancée : identifiant de l'opération.
+    Started(String),
+}
+
 /// Pourquoi une connexion s'est fermée, selon [`Connection::closed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClosedReason {
@@ -715,6 +724,79 @@ impl Connection {
         }
     }
 
+    /// Requête d'hébergeur : démon sans `CAP_FORGE` → `unknown_method`, rien d'envoyé.
+    async fn forge_request(&self, method: Method) -> Result<Reply, ClientError> {
+        self.require(nyris_protocol::CAP_FORGE)?;
+        self.request(method).await
+    }
+
+    async fn forge_ok(&self, method: Method) -> Result<(), ClientError> {
+        match self.forge_request(method).await? {
+            Reply::Ok(_) => Ok(()),
+            other => Err(unexpected("Ok", other)),
+        }
+    }
+
+    /// Hôtes du projet et ses PR ouvertes (cache).
+    pub async fn forge_status(&self, project_id: &str) -> Result<v1::ForgeState, ClientError> {
+        let status = v1::ForgeStatus {
+            project_id: project_id.into(),
+        };
+        match self.forge_request(Method::ForgeStatus(status)).await? {
+            Reply::ForgeState(state) => Ok(state),
+            other => Err(unexpected("ForgeState", other)),
+        }
+    }
+
+    pub async fn review_get(&self, req: v1::ReviewGet) -> Result<v1::Review, ClientError> {
+        match self.forge_request(Method::ReviewGet(req)).await? {
+            Reply::Review(review) => Ok(*review),
+            other => Err(unexpected("Review", other)),
+        }
+    }
+
+    pub async fn review_action(&self, req: v1::ReviewAction) -> Result<(), ClientError> {
+        self.forge_ok(Method::ReviewAction(req)).await
+    }
+
+    /// `dry_run` : brouillon prérempli ; sinon création lancée.
+    pub async fn review_create(&self, req: v1::ReviewCreate) -> Result<ReviewCreated, ClientError> {
+        match self.forge_request(Method::ReviewCreate(req)).await? {
+            Reply::ReviewDraft(draft) => Ok(ReviewCreated::Draft(draft)),
+            Reply::OperationStarted(started) => Ok(ReviewCreated::Started(started.op_id)),
+            other => Err(unexpected("ReviewDraft ou OperationStarted", other)),
+        }
+    }
+
+    pub async fn checks_get(&self, req: v1::ChecksGet) -> Result<v1::Checks, ClientError> {
+        match self.forge_request(Method::ChecksGet(req)).await? {
+            Reply::Checks(checks) => Ok(checks),
+            other => Err(unexpected("Checks", other)),
+        }
+    }
+
+    pub async fn check_log_get(&self, req: v1::CheckLogGet) -> Result<v1::CheckLog, ClientError> {
+        match self.forge_request(Method::CheckLogGet(req)).await? {
+            Reply::CheckLog(log) => Ok(log),
+            other => Err(unexpected("CheckLog", other)),
+        }
+    }
+
+    pub async fn work_item_search(
+        &self,
+        req: v1::WorkItemSearch,
+    ) -> Result<v1::WorkItems, ClientError> {
+        match self.forge_request(Method::WorkItemSearch(req)).await? {
+            Reply::WorkItems(items) => Ok(items),
+            other => Err(unexpected("WorkItems", other)),
+        }
+    }
+
+    /// Relecture demandée hors cadence ; rend aussitôt.
+    pub async fn forge_refresh(&self, req: v1::ForgeRefresh) -> Result<(), ClientError> {
+        self.forge_ok(Method::ForgeRefresh(req)).await
+    }
+
     /// Annule une opération en cours. Les méthodes de worktrees qui suivent échouent toutes en
     /// `unknown_method`, sans rien envoyer, face à un démon sans `CAP_WORKTREE`.
     pub async fn operation_cancel(&self, op_id: &str) -> Result<(), ClientError> {
@@ -1332,6 +1414,101 @@ mod tests {
                 let mut sent = Vec::new();
                 daemon.read_to_end(&mut sent).await.unwrap();
                 assert!(sent.is_empty(), "{} octets envoyés", sent.len());
+            });
+    }
+
+    /// Démon sans `forge.v1` : chaque méthode d'hébergeur échoue en `unknown_method` sans rien envoyer ;
+    /// avec elle, `ReviewCreate` part et rend un brouillon (`dry_run`) ou un identifiant d'opération.
+    #[test]
+    fn forge_methods_need_forge_cap() {
+        use std::task::{Context, Poll, Waker};
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+                let conn = conn_with(
+                    &[
+                        nyris_protocol::CAP_PROJECT,
+                        nyris_protocol::CAP_WORKTREE,
+                        nyris_protocol::CAP_GIT,
+                    ],
+                    ours,
+                );
+                let mut cx = Context::from_waker(Waker::noop());
+                fn code<T: std::fmt::Debug>(r: Poll<Result<T, ClientError>>) -> String {
+                    match r {
+                        Poll::Ready(Err(ClientError::Daemon(e))) => e.code,
+                        other => panic!("unknown_method attendu : {other:?}"),
+                    }
+                }
+                let codes = [
+                    code(std::pin::pin!(conn.forge_status("p")).poll(&mut cx)),
+                    code(std::pin::pin!(conn.review_get(Default::default())).poll(&mut cx)),
+                    code(std::pin::pin!(conn.review_action(Default::default())).poll(&mut cx)),
+                    code(std::pin::pin!(conn.review_create(Default::default())).poll(&mut cx)),
+                    code(std::pin::pin!(conn.checks_get(Default::default())).poll(&mut cx)),
+                    code(std::pin::pin!(conn.check_log_get(Default::default())).poll(&mut cx)),
+                    code(std::pin::pin!(conn.work_item_search(Default::default())).poll(&mut cx)),
+                    code(std::pin::pin!(conn.forge_refresh(Default::default())).poll(&mut cx)),
+                ];
+                assert!(codes.iter().all(|c| c == "unknown_method"), "{codes:?}");
+                drop(conn);
+                let mut sent = Vec::new();
+                daemon.read_to_end(&mut sent).await.unwrap();
+                assert!(sent.is_empty(), "{} octets envoyés", sent.len());
+
+                let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+                let conn = conn_with(&[nyris_protocol::CAP_FORGE], ours);
+                // Faux démon : un brouillon pour `dry_run`, sinon une opération lancée.
+                let fake = tokio::spawn(async move {
+                    for _ in 0..2 {
+                        let request = match read_frame::<_, Envelope>(&mut daemon).await.unwrap() {
+                            Some(Envelope {
+                                kind: Some(Kind::Request(request)),
+                            }) => request,
+                            other => panic!("requête attendue : {other:?}"),
+                        };
+                        let Some(Method::ReviewCreate(create)) = request.method else {
+                            panic!("ReviewCreate attendu : {request:?}");
+                        };
+                        let result = if create.dry_run {
+                            Reply::ReviewDraft(v1::ReviewDraft {
+                                title: create.title,
+                                ..Default::default()
+                            })
+                        } else {
+                            Reply::OperationStarted(v1::OperationStarted { op_id: "op".into() })
+                        };
+                        let response = Envelope {
+                            kind: Some(Kind::Response(v1::Response {
+                                id: request.id,
+                                result: Some(result),
+                            })),
+                        };
+                        write_frame(&mut daemon, &response).await.unwrap();
+                    }
+                    daemon
+                });
+                let draft = conn
+                    .review_create(v1::ReviewCreate {
+                        title: "T".into(),
+                        dry_run: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    draft,
+                    ReviewCreated::Draft(v1::ReviewDraft {
+                        title: "T".into(),
+                        ..Default::default()
+                    })
+                );
+                let started = conn.review_create(Default::default()).await.unwrap();
+                assert_eq!(started, ReviewCreated::Started("op".into()));
+                drop(fake.await.unwrap());
             });
     }
 

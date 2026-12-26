@@ -64,6 +64,9 @@ pub const CAP_SETUP_TRUST_ONLY: &str = "project.setup_trust_only.v1";
 /// Capacité du démon (`HelloAck`) : contrôle de source (`GitWatch`, `GitStatusGet`…, `GitChanged`).
 pub const CAP_GIT: &str = "git.v1";
 
+/// Capacité du démon (`HelloAck`) : hébergeurs GitHub et GitLab (`ForgeStatus`, `ReviewGet`…).
+pub const CAP_FORGE: &str = "forge.v1";
+
 /// Taille maximale d'une trame (corps protobuf, préfixe exclu), en octets.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 

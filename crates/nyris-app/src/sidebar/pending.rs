@@ -47,6 +47,10 @@ impl Button {
 
 /// Ce qu'un bouton demande au démon.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "valeur d'un clic, jamais gardée en nombre"
+)]
 pub enum PendingAction {
     /// `operation_cancel` : annule l'opération en cours, ou ferme celle en échec.
     Cancel(String),

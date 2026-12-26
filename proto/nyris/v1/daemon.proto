@@ -1,6 +1,7 @@
 syntax = "proto3";
 package nyris.v1;
 
+import "nyris/v1/forge.proto";
 import "nyris/v1/git.proto";
 import "nyris/v1/project.proto";
 import "nyris/v1/terminal.proto";
@@ -118,6 +119,15 @@ message Request {
     GitGraphSearch git_graph_search = 67;
     GitCommitGet git_commit_get = 68;
     GitMergePreview git_merge_preview = 69;
+    // J5d : hébergeurs (`forge.v1`).
+    ForgeStatus forge_status = 70;
+    ReviewGet review_get = 71;
+    ReviewAction review_action = 72;
+    ReviewCreate review_create = 73;
+    ChecksGet checks_get = 74;
+    CheckLogGet check_log_get = 75;
+    WorkItemSearch work_item_search = 76;
+    ForgeRefresh forge_refresh = 77;
   }
   reserved 55, 56, 57;
 }
@@ -175,6 +185,13 @@ message Response {
     GraphMatches graph_matches = 32;
     CommitDetail commit_detail = 33;
     MergePreview merge_preview = 34;
+    // J5d : hébergeurs (`forge.v1`).
+    ForgeState forge_state = 35;
+    Review review = 36;
+    ReviewDraft review_draft = 37;
+    Checks checks = 38;
+    CheckLog check_log = 39;
+    WorkItems work_items = 40;
   }
 }
 message Empty {}

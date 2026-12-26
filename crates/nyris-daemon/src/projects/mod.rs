@@ -135,7 +135,7 @@ impl Projects {
         // Révision lue avant les lignes : une écriture concurrente laisse au client une révision plus
         // ancienne (il relira), jamais une plus récente sur des lignes périmées.
         let revision = self.revision();
-        let (groups, projects, checkouts, workspaces, active) = {
+        let (groups, projects, checkouts, workspaces, active, mut links) = {
             let db = self.db();
             (
                 db.groups()?,
@@ -143,6 +143,7 @@ impl Projects {
                 db.checkouts()?,
                 db.workspaces()?,
                 db.meta_get("active_workspace")?,
+                db.workspace_links_all()?,
             )
         };
         // Hors du verrou de la base : `path_key` et `is_dir` touchent le disque.
@@ -165,6 +166,7 @@ impl Projects {
                     None => v1::WorkspaceVisibility::Visible,
                 };
                 let facts = git.get(&w.id).cloned().unwrap_or_default();
+                let (linked_review, linked_issue) = links.remove(&w.id).unwrap_or_default();
                 v1::Workspace {
                     id: w.id.clone(),
                     project_id: owner.map(|(c, _)| c.project_id.clone()).unwrap_or_default(),
@@ -200,6 +202,10 @@ impl Projects {
                     setup_state: w.setup_state.clone(),
                     setup_terminal_id: w.setup_terminal_id.clone().unwrap_or_default(),
                     git: self.scm.summary(&w.id),
+                    review: None,
+                    issue: None,
+                    linked_review: linked_review.unwrap_or_default(),
+                    linked_issue: linked_issue.unwrap_or_default(),
                 }
             })
             .collect();
@@ -218,6 +224,7 @@ impl Projects {
                 agent_trust: p.agent_trust.clone().unwrap_or_default(),
                 orca_id: p.orca_id.clone().unwrap_or_default(),
                 created_at: p.created_at,
+                forge: None,
                 checkouts: checkouts
                     .iter()
                     .filter(|c| c.project_id == p.id)

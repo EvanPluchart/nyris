@@ -3,6 +3,7 @@ fn main() {
     let fds = protox::compile(
         [
             "nyris/v1/daemon.proto",
+            "nyris/v1/forge.proto",
             "nyris/v1/git.proto",
             "nyris/v1/project.proto",
             "nyris/v1/pty_host.proto",
@@ -15,6 +16,8 @@ fn main() {
     prost_build::Config::new()
         // Son URL peut porter un mot de passe : `Debug` écrit à la main (`lib.rs`).
         .skip_debug([".nyris.v1.ProjectClone"])
+        // Page de PR (plus de 400 octets) : en boîte, sinon toute `Response` (et chaque `Envelope`) grossit.
+        .boxed(".nyris.v1.Response.result.review")
         .compile_fds(fds)
         .expect("génération du code protobuf");
 }

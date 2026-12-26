@@ -66,6 +66,9 @@ message WorkspaceCreate {
   bool always_trust = 8;
   string parent_id = 9;
   string comment = 10;
+  // Espace depuis une PR ou un ticket (`forge.v1`) : `github:412`, `gitlab:45`.
+  string from_review = 11;
+  string from_issue = 12;
 }
 message WorkspaceCreatePreview {
   string project_id = 1;

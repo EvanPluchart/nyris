@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
+pub mod forge;
 pub mod projects;
 pub mod scm;
 pub use projects::{CheckoutRow, GroupRow, ProjectRow, WorkspaceRow};
@@ -21,6 +22,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (7, include_str!("../migrations/0007_worktrees.sql")),
     (8, include_str!("../migrations/0008_tab_hints.sql")),
     (9, include_str!("../migrations/0009_git.sql")),
+    (10, include_str!("../migrations/0010_forge.sql")),
 ];
 
 pub struct Db {
