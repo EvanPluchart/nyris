@@ -123,7 +123,7 @@ async fn exec(
         ));
     }
     let out = match mode {
-        Mode::Long => run_lines(cmd, lock, on_line).await?,
+        Mode::Long => run_lines(cmd, lock, None, on_line).await?,
         // Seul appelant : la récupération de la base à la création d'un espace, un geste.
         Mode::Net => {
             // Le même environnement que `GitCmd` en `Net` : transports limités, `ssh` hors de la configuration
@@ -477,15 +477,29 @@ fn exited(pid: i32) -> bool {
     }
 }
 
-/// `run` sans délai, `lock` tenu jusqu'à la mort de git (voir `Running`).
+/// `run` sans délai, `lock` tenu jusqu'à la mort de git (voir `Running`) ; `input` sur son entrée s'il y en
+/// a une (le message d'un commit, `-F -`).
 pub(crate) async fn run_lines(
     #[cfg_attr(not(unix), allow(unused_mut))] mut cmd: Command,
     lock: Option<OwnedMutexGuard<()>>,
+    input: Option<Vec<u8>>,
     on_line: impl FnMut(&str),
 ) -> Result<Output, v1::Error> {
     #[cfg(unix)]
     cmd.process_group(0);
-    let (child, mut stdout, mut stderr) = spawn(cmd, Stdio::null())?;
+    let piped = match input {
+        Some(_) => Stdio::piped(),
+        None => Stdio::null(),
+    };
+    let (mut child, mut stdout, mut stderr) = spawn(cmd, piped)?;
+    let stdin = child.stdin.take();
+    // Écrite pendant la lecture des sorties (un long message ne bloque pas sur un tube plein), puis fermée.
+    let feed = async move {
+        if let (Some(mut stdin), Some(input)) = (stdin, input) {
+            let _ = stdin.write_all(&input).await;
+            let _ = stdin.shutdown().await;
+        }
+    };
     // ponytail: mis dans le job juste après son lancement, pas suspendu : un enfant lancé par git dans ce
     // court instant y échapperait. Lancer suspendu (`CREATE_SUSPENDED` + `ResumeThread`) si ça se voit.
     #[cfg(windows)]
@@ -507,7 +521,7 @@ pub(crate) async fn run_lines(
         },
         async {
             tokio::select! {
-                _ = async { tokio::join!(stdout.read_to_end(&mut out), read_lines(&mut stderr, &mut errs, on_line)) } => {}
+                _ = async { tokio::join!(feed, stdout.read_to_end(&mut out), read_lines(&mut stderr, &mut errs, on_line)) } => {}
                 () = async {
                     let _ = ended.await;
                     tokio::time::sleep(PIPE_GRACE).await;
@@ -1559,7 +1573,7 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("sleep 20 & echo fait; exit 3");
         let start = std::time::Instant::now();
-        let out = run_lines(cmd, None, |_| {}).await.unwrap();
+        let out = run_lines(cmd, None, None, |_| {}).await.unwrap();
         assert!(start.elapsed() < Duration::from_secs(10));
         assert_eq!(
             (out.status.code(), out.stdout),

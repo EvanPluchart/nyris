@@ -398,7 +398,7 @@ async fn run(
 }
 
 /// Checkout principal de l'espace (processus `cat-file` de l'emplacement) et son projet.
-fn checkout_of(ctx: &OpCtx, checkout_id: &str) -> Result<(PathBuf, String), v1::Error> {
+pub(super) fn checkout_of(ctx: &OpCtx, checkout_id: &str) -> Result<(PathBuf, String), v1::Error> {
     let checkouts = ctx.projects.db().checkouts().map_err(db_err)?;
     let c = checkouts.into_iter().find(|c| c.id == checkout_id);
     let c = c.ok_or_else(|| err("unknown_workspace", format!("no checkout {checkout_id}")))?;
@@ -1160,6 +1160,49 @@ mod git_tests {
             b.ctx.projects.db().undo_last("w").unwrap().unwrap().op,
             OP_DISCARD
         );
+    }
+
+    /// Arrêt pendant qu'un geste attend le `write_lock` (qu'un git abandonné peut garder) : il rend `db`
+    /// aussitôt, sans attendre le verrou ; une annulation en attente est annulée par l'arrêt des opérations.
+    #[tokio::test]
+    async fn shutdown_during_gesture_wait_returns_within_budget() {
+        let b = bench();
+        b.commit("un\n").await;
+        std::fs::write(b.ws.join("f"), "deux\n").unwrap();
+        let held = git::write_lock(&b.ws).await;
+        let ctx = b.ctx.clone();
+        let req = v1::GitStage {
+            workspace_id: "w".into(),
+            paths: vec!["f".into()],
+            ..Default::default()
+        };
+        let stage = tokio::spawn(async move { crate::scm::stage::stage(&ctx, req).await });
+        let ctx = b.ctx.clone();
+        let undo = tokio::spawn(async move {
+            undo(
+                &ctx,
+                v1::GitUndo {
+                    workspace_id: "w".into(),
+                    dry_run: false,
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!stage.is_finished() && !undo.is_finished());
+        let budget = std::time::Duration::from_secs(2);
+        crate::projects::operations::shutdown(&b.ctx).await;
+        let undone = tokio::time::timeout(budget, undo).await.unwrap().unwrap();
+        assert_eq!(undone.unwrap_err().code, "cancelled");
+        let close = tokio::spawn({
+            let gate = b.ctx.writes.clone();
+            async move { gate.close().await }
+        });
+        let staged = tokio::time::timeout(budget, stage).await.unwrap().unwrap();
+        assert_eq!(staged.unwrap_err().code, "db");
+        close.await.unwrap();
+        drop(held);
+        assert_eq!(b.out(&["diff", "--cached", "--name-only"]), "");
     }
 
     /// n3 : premier commit annulé après un `switch -c autre` sur le même sha (même seconde : le reflog ne

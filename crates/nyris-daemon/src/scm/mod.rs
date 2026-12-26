@@ -3,6 +3,7 @@
 
 pub(crate) mod admission;
 pub(crate) mod catfile;
+pub(crate) mod commit;
 pub(crate) mod config;
 // ponytail: en partie sans appelant hors des tests jusqu'aux tâches 4 à 7 de J5a, qui le consomment ;
 // retirer alors.
@@ -10,6 +11,7 @@ pub(crate) mod config;
 pub(crate) mod exec;
 pub(crate) mod journal;
 pub(crate) mod snapshot;
+pub(crate) mod stage;
 pub(crate) mod status;
 pub(crate) mod undo;
 pub(crate) mod version;

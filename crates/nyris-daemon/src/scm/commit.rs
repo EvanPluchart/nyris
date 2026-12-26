@@ -1,0 +1,245 @@
+//! Valider et modifier le dernier commit (spec §5.6) : opération longue `git-commit`, message sur l'entrée
+//! de git (`commit -F -`, jamais en argument), sortie des crochets en direct, journalisée (`commit`,
+//! `amend`).
+
+use std::path::Path;
+
+use nyris_protocol::v1;
+
+use super::admission::Queue;
+use super::config::Neutral;
+use super::exec::{GitCmd, Kind};
+use super::journal::{self, HEAD, OP_AMEND, OP_COMMIT};
+use crate::projects::err;
+use crate::projects::git::{self, GIT_TIMEOUT};
+use crate::projects::operations::{self, OpCtx, OpHandle};
+
+/// Sorte d'opération d'un commit (`ProjectSnapshot.operations`).
+pub(crate) const GIT_COMMIT: &str = "git-commit";
+/// Fin du stderr gardée dans le message d'erreur.
+const MESSAGE_TAIL: usize = 4096;
+
+/// Opération git en cours dans `ws` (`merge`, `rebase`, `am`…), lue sur le disque.
+async fn operation(ws: &Path) -> Result<Option<String>, v1::Error> {
+    let Some(dir) = super::status::git_dir(ws) else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || super::status::detect_operation(&dir).map(|o| o.kind))
+        .await
+        .map_err(|e| err("io", format!("operation probe: {e}")))
+}
+
+fn am_refused() -> v1::Error {
+    err("conflicts", "git am in progress")
+}
+
+/// `GitCommit` : refus immédiats (`then`, approbation, `git am`, message vide), puis l'opération
+/// `git-commit` dans sa propre tâche.
+pub(crate) async fn commit(
+    ctx: &OpCtx,
+    req: v1::GitCommit,
+) -> Result<v1::response::Result, v1::Error> {
+    if req.then() != v1::GitThen::None {
+        return Err(err(
+            "unsupported",
+            "commit then push or sync arrives with task 7",
+        ));
+    }
+    let ws_id = req.workspace_id.clone();
+    let first = super::gesture_guard(ctx, &ws_id).await?;
+    let state = operation(&first.path).await?;
+    if state.as_deref() == Some("am") {
+        return Err(am_refused());
+    }
+    // Finir une fusion (`MERGE_MSG`) ou modifier sans changer le message : seuls cas sans message.
+    if req.message.trim().is_empty() && !req.amend && state.as_deref() != Some("merge") {
+        return Err(err("invalid_argument", "empty commit message"));
+    }
+    let (_, project_id) = super::undo::checkout_of(ctx, &first.checkout_id)?;
+    let op = operations::start(
+        &ctx.projects,
+        v1::Operation {
+            kind: GIT_COMMIT.into(),
+            project_id: project_id.clone(),
+            workspace_id: ws_id.clone(),
+            label: match req.amend {
+                true => journal::label(OP_AMEND, ""),
+                false => journal::label(OP_COMMIT, subject(&req.message)),
+            },
+            ..Default::default()
+        },
+    )?;
+    let started = v1::OperationStarted {
+        op_id: op.op_id.clone(),
+    };
+    let ctx = ctx.clone();
+    // Hors de la requête, qui tient la barrière d'écriture.
+    tokio::spawn(async move {
+        let outcome = committed(&ctx, &op, &req, first).await;
+        if let Err(e) = &outcome {
+            tracing::warn!(op = %op.op_id, code = %e.code, "commit : {}", e.message);
+        }
+        op.done(outcome.map(|()| v1::OperationResult {
+            project_id,
+            workspace_id: ws_id,
+            ..Default::default()
+        }));
+    });
+    Ok(v1::response::Result::OperationStarted(started))
+}
+
+/// Première ligne non vide du message.
+fn subject(message: &str) -> &str {
+    message
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+}
+
+async fn committed(
+    ctx: &OpCtx,
+    op: &OpHandle,
+    req: &v1::GitCommit,
+    first: super::Gesture,
+) -> Result<(), v1::Error> {
+    let ws_id = req.workspace_id.as_str();
+    let (g, lock) = super::lock_gesture(ctx, ws_id, &first, Some(op)).await?;
+    let (ws, n) = (g.path.clone(), g.writes());
+    // Relu sous le verrou.
+    let state = operation(&ws).await?;
+    if state.as_deref() == Some("am") {
+        return Err(am_refused());
+    }
+    let merging = state.as_deref() == Some("merge");
+    // HEAD et sa branche : la branche d'un premier commit est celle que l'annulation videra.
+    let symbolic = read(&ws, &["symbolic-ref", "-q", "HEAD"], &n).await.ok();
+    let mut refs = vec![HEAD];
+    refs.extend(symbolic.as_deref().filter(|b| !b.is_empty()));
+    let (kind, label) = match req.amend {
+        true => (OP_AMEND, journal::label(OP_AMEND, "")),
+        false => {
+            let mut detail = subject(&req.message).to_owned();
+            if detail.is_empty() {
+                detail = merge_subject(&ws).await;
+            }
+            (OP_COMMIT, journal::label(OP_COMMIT, &detail))
+        }
+    };
+    let pending = journal::begin(&ws, ws_id, kind, label, &refs, &n).await?;
+    let mut args = vec!["commit"];
+    if req.amend {
+        args.push("--amend");
+    }
+    let empty = req.message.trim().is_empty();
+    match empty {
+        true => args.push("--no-edit"),
+        false => args.extend(["-F", "-"]),
+    }
+    if merging {
+        args.push("--cleanup=strip");
+    }
+    let mut cmd = GitCmd::new(&ws, Queue::Interactive, Kind::Long, &args);
+    cmd.stdin = (!empty).then(|| req.message.clone().into_bytes());
+    n.apply(&mut cmd);
+    op.progress("Validation", None, "");
+    // Annulé : git (et ses crochets) tués, le verrou rendu à leur mort.
+    let ran = cmd.run(Some(lock), |line| op.progress("Validation", None, line));
+    if let Err(e) = op.or_cancelled(ran).await? {
+        return Err(failure(&ws, &n, e).await);
+    }
+    // Repris pour lire les valeurs d'après : une autre écriture a pu passer entre la mort de git et ici, le
+    // journal recoupe alors HEAD et références à l'annulation.
+    let _lock = git::write_lock(&ws).await;
+    let _gate = ctx.writes.enter().await?;
+    pending.finish(ctx).await?;
+    ctx.projects.scm.gesture_done(ws_id);
+    Ok(())
+}
+
+/// Sortie d'une lecture, coupée.
+async fn read(ws: &Path, args: &[&str], n: &Neutral) -> Result<String, v1::Error> {
+    let mut cmd = GitCmd::new(ws, Queue::Interactive, Kind::Read(GIT_TIMEOUT), args);
+    n.apply(&mut cmd);
+    let out = cmd.run(None, |_| {}).await?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Sujet de `MERGE_MSG` (fin de fusion sans message).
+async fn merge_subject(ws: &Path) -> String {
+    let Some(dir) = super::status::git_dir(ws) else {
+        return String::new();
+    };
+    let text = tokio::task::spawn_blocking(move || {
+        super::status::read_small(&dir.join("MERGE_MSG"), 4096).unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    subject(&String::from_utf8_lossy(&text)).to_owned()
+}
+
+/// Un crochet `pre-commit` ou `commit-msg` tourne pour ce commit : fichier à `--git-path hooks/<nom>`
+/// (`core.hooksPath` compris, neutralisé ou non), ou crochet par configuration (`hook.<n>.event`).
+async fn hook_present(ws: &Path, n: &Neutral) -> bool {
+    for name in ["pre-commit", "commit-msg"] {
+        let args = ["rev-parse", "--git-path", &format!("hooks/{name}")];
+        if let Ok(path) = read(ws, &args, n).await
+            && ws.join(path).is_file()
+        {
+            return true;
+        }
+    }
+    let args = ["config", "--get-regexp", r"^hook\..*\.event$"];
+    let events = read(ws, &args, n).await.unwrap_or_default();
+    events.lines().any(|l| {
+        let event = l.rsplit(' ').next().unwrap_or("");
+        matches!(event, "pre-commit" | "commit-msg")
+    })
+}
+
+/// Code d'un échec de `git commit` : `signing_failed` (signature refusée), `git_identity_missing`,
+/// `hook_failed` (crochet présent, aucun autre motif reconnu), sinon tel quel ; message : fin masquée du
+/// stderr.
+async fn failure(ws: &Path, n: &Neutral, e: v1::Error) -> v1::Error {
+    let cut = e.message.len().saturating_sub(MESSAGE_TAIL);
+    let message = e.message[e.message.ceil_char_boundary(cut)..].to_owned();
+    if e.code != "git_failed" {
+        return v1::Error { message, ..e };
+    }
+    let m = e.message.as_str();
+    let signing = || async {
+        read(ws, &["config", "--type=bool", "--get", "commit.gpgsign"], n)
+            .await
+            .is_ok_and(|v| v == "true")
+    };
+    if m.contains("gpg failed to sign")
+        || m.contains("error: Couldn't load public key")
+        || (m.contains("failed to write commit object") && signing().await)
+    {
+        return err("signing_failed", message);
+    }
+    if [
+        "Please tell me who you are",
+        "identity unknown",
+        "empty ident name",
+    ]
+    .iter()
+    .any(|s| m.contains(s))
+    {
+        return err("git_identity_missing", message);
+    }
+    let known = m
+        .lines()
+        .any(|l| l.starts_with("fatal: ") || l.starts_with("error: "))
+        || [
+            "nothing to commit",
+            "nothing added to commit",
+            "no changes added to commit",
+        ]
+        .iter()
+        .any(|s| m.contains(s));
+    if !known && hook_present(ws, n).await {
+        return err("hook_failed", message);
+    }
+    err("git_failed", message)
+}

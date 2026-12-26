@@ -48,7 +48,7 @@ fn blocking_err(e: tokio::task::JoinError) -> v1::Error {
 }
 
 /// `rel`, chemin relatif d'un espace : composants ordinaires seulement, jamais `.git` (toute casse).
-fn checked(rel: &str) -> Result<PathBuf, v1::Error> {
+pub(crate) fn checked(rel: &str) -> Result<PathBuf, v1::Error> {
     let path = Path::new(rel);
     let ok = !rel.is_empty()
         && !rel.contains('\0')
@@ -62,7 +62,7 @@ fn checked(rel: &str) -> Result<PathBuf, v1::Error> {
 
 /// Aucun dossier parent de `rel` sous `ws` n'est un lien ni autre chose qu'un dossier (un parent absent
 /// arrête la vérification : rien plus bas n'existe).
-fn inside(ws: &Path, rel: &Path) -> bool {
+pub(crate) fn inside(ws: &Path, rel: &Path) -> bool {
     let mut at = ws.to_path_buf();
     let parents: Vec<_> = rel.components().collect();
     for c in &parents[..parents.len().saturating_sub(1)] {
@@ -78,7 +78,7 @@ fn inside(ws: &Path, rel: &Path) -> bool {
 }
 
 /// Ouvre `path` sans suivre de lien ni bloquer sur une FIFO ; fichier ordinaire seulement.
-fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

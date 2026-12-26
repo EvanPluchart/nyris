@@ -195,7 +195,20 @@ fn refusal_text(e: &ClientError) -> String {
         }
         "undo_stale" => "L'historique a bougé depuis : commit fait dans le terminal ?".into(),
         "undo_unsupported" => "Cette annulation ne peut pas être annulée".into(),
+        // J5a : indexer, abandonner, valider.
+        "conflicts" if message.starts_with("conflict markers left in ") => {
+            let path = message.trim_start_matches("conflict markers left in ");
+            format!("Marqueurs de conflit encore présents dans {path}")
+        }
+        "conflicts" if message.contains("git am") => {
+            "Terminez ou abandonnez d'abord le git am en cours".into()
+        }
         "conflicts" => "Abandonnez d'abord l'opération en cours".into(),
+        "too_large" if message.ends_with("bytes of untracked files") => {
+            "Plus de 100 Mo de fichiers non suivis : suppression définitive, sans annulation".into()
+        }
+        "hook_failed" => format!("Un crochet git a refusé le commit : {message}"),
+        "signing_failed" => format!("Signature du commit impossible : {message}"),
         "snapshot_too_large" => {
             "Fichiers trop gros ou trop nombreux pour être gardés en vue d'une annulation".into()
         }
@@ -325,6 +338,19 @@ mod tests {
             code: code.into(),
             message: message.into(),
         })
+    }
+
+    /// `conflicts` et `too_large` des gestes git : texte selon le message, pas celui d'un autre refus.
+    #[test]
+    fn git_gesture_texts_follow_the_message() {
+        let text = |c: &str, m: &str| error_text(&refused(c, m));
+        assert_eq!(
+            text("conflicts", "conflict markers left in src/a.rs"),
+            "Marqueurs de conflit encore présents dans src/a.rs"
+        );
+        assert!(text("conflicts", "git am in progress").contains("git am"));
+        assert!(text("too_large", "104857600 bytes of untracked files").contains("100 Mo"));
+        assert_eq!(text("too_large", "frame"), "Réponse du démon trop grosse");
     }
 
     /// Identifiants d'URL jamais montrés, où qu'ils soient dans le texte ; une adresse scp sans mot

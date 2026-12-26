@@ -82,7 +82,7 @@ pub(crate) struct GitCmd {
     pub operands: Vec<OsString>,
     /// Posé en dernier : passe avant `base_env`.
     pub env: Vec<(String, String)>,
-    /// Entrée de `Read` et `Write` ; `Long` et `Net` ont une entrée nulle.
+    /// Entrée de `Read`, `Write` et `Long` ; `Net` a une entrée nulle.
     pub stdin: Option<Vec<u8>>,
     pub queue: Queue,
     pub kind: Kind,
@@ -179,7 +179,7 @@ impl GitCmd {
             // `lock` et le créneau tenus jusqu'à la fin.
             Kind::Read(limit) => git::run(cmd, limit, self.stdin).await,
             Kind::Write => git::run(cmd, GIT_TIMEOUT, self.stdin).await,
-            Kind::Long => git::run_lines(cmd, lock, masked).await,
+            Kind::Long => git::run_lines(cmd, lock, self.stdin, masked).await,
             Kind::Net => git::run_net(cmd, lock, permit, masked).await,
         }?;
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -189,7 +189,12 @@ impl GitCmd {
                     "pushing to a local repository runs its hooks: approve this repository first";
                 return Err(err("git_trust_required", message));
             }
-            return Err(err(git::failure_code(&stderr), redact(&stderr, None)));
+            // « nothing to commit » sort sur stdout, stderr vide.
+            let said = match stderr.trim().is_empty() {
+                true => String::from_utf8_lossy(&out.stdout),
+                false => stderr.clone(),
+            };
+            return Err(err(git::failure_code(&said), redact(&said, None)));
         }
         let stderr = redact(&stderr, None).into_bytes();
         Ok(Output { stderr, ..out })
