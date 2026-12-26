@@ -6756,6 +6756,35 @@ mod right_bar_tests {
         assert_eq!(projects.read_with(cx, |m, _| m.state().width), left);
     }
 
+    /// Fenêtre de 1000 px à 100 %, barre de gauche ouverte (280) : la poignée tirée tout à gauche
+    /// s'arrête au maximum, 1000 − 320 − 280 − bande de 40 = 360, enregistré tel quel.
+    #[gpui::test]
+    fn right_width_max_counts_the_band(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, point};
+        let fake = Fake::new(cx, &[], Vec::new());
+        let (link, win) = launched_win(cx, &fake);
+        cx.simulate_window_resize(win.1, size(px(1000.), px(700.)));
+        bar(cx, &win).update(cx, |b, cx| b.toggle(cx));
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        cx.run_until_parked();
+        settled(cx, &link);
+        let mut vcx = frame(cx, win.1);
+        assert_eq!(width(&mut vcx, "sidebar-panel"), px(280.));
+        let edge = vcx.debug_bounds("right-bar").unwrap().left();
+        let (y, none) = (px(400.), Modifiers::default());
+        let far = px(300.);
+        vcx.simulate_mouse_down(point(edge - px(2.), y), MouseButton::Left, none);
+        vcx.simulate_mouse_move(point(edge - px(10.), y), Some(MouseButton::Left), none);
+        vcx.simulate_mouse_move(point(far, y), Some(MouseButton::Left), none);
+        vcx.simulate_mouse_up(point(far, y), MouseButton::Left, none);
+        vcx.run_until_parked();
+        assert_eq!(bar(cx, &win).read_with(cx, |b, _| b.width), 360.);
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        cx.run_until_parked();
+        settled(cx, &link);
+        assert_eq!(stored_right(&fake, &win.0).map(|r| r.width), Some(360.));
+    }
+
     /// Démon J4 (`layout.tabs.v1` sans `git.v1`) : barre absente, même ouverte ; un toast « Démon
     /// trop ancien : git indisponible » avec « Redémarrer le démon ».
     #[gpui::test]
