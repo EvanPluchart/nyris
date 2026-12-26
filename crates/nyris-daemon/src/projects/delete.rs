@@ -440,6 +440,8 @@ async fn remove(
             if req.force {
                 args.push("--force");
             }
+            // Verrou du worktree aussi, celui que prennent ses gestes git (annuler…) : jamais pendant eux.
+            let _worktree = git::write_lock(path).await;
             let removed = git::git_with(repo, &args, &[path.as_os_str()], Mode::Long, env).await;
             // Sali depuis la vérification (par l'archive, par exemple).
             removed.map_err(|e| match e.message.contains("--force") && !req.force {

@@ -14,7 +14,7 @@ use super::snapshot::{self, PathSnap};
 use crate::db::UndoRow;
 use crate::projects::discovery::db_err;
 use crate::projects::git::{self, GIT_TIMEOUT};
-use crate::projects::operations::OpCtx;
+use crate::projects::operations::{self, OpCtx};
 use crate::projects::{err, path_key};
 
 /// Une étape d'annulation. Les écritures de références comparent l'ancienne valeur (`update-ref … <old>`).
@@ -151,7 +151,34 @@ pub(crate) fn plan(row: &UndoRow, now: &RefsNow) -> Result<Vec<Step>, v1::Error>
             ));
         }
     };
+    if let Some(bad) = steps.iter().find(|s| !safe(s)) {
+        return Err(err("invalid_argument", format!("unsafe undo step {bad:?}")));
+    }
     Ok(steps)
+}
+
+/// Chaque argument d'une étape est un sha complet ou une référence sûre (`journal::ref_ok`) : rien qui
+/// commence par `-` n'atteint git (`reset --keep <sha>` n'a pas de `--`).
+fn safe(step: &Step) -> bool {
+    let sha = |s: &str| super::catfile::is_sha(s);
+    let branch = |n: &str| n.starts_with("refs/heads/") && journal::ref_ok(n);
+    match step {
+        Step::ResetSoft(s) | Step::ResetKeep(s) | Step::StashPop(s) | Step::StashStore(s) => sha(s),
+        Step::Checkout(t) => branch(t) || sha(t),
+        Step::DeleteRef(n) => journal::ref_ok(n),
+        Step::SetRef(n, s) => journal::ref_ok(n) && sha(s),
+        Step::RenameBranch(a, b) => branch(a) && branch(b),
+        Step::DeleteHead | Step::Restore => true,
+    }
+}
+
+/// L'étape écrit une référence partagée par tous les worktrees (`refs/stash`, branches renommées) : le
+/// verrou du dossier git commun est pris en plus de celui de l'espace.
+fn shared(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::StashPop(_) | Step::StashStore(_) | Step::RenameBranch(..)
+    )
 }
 
 /// Annulation d'une annulation : HEAD et références remis à leur valeur d'avant, chemins remis.
@@ -164,7 +191,11 @@ fn inverse(row: &UndoRow) -> Result<Vec<Step>, v1::Error> {
             "undoing the undo of a stash operation is not supported",
         ));
     }
+    // Chemins d'abord : la première annulation a laissé le disque d'avant, que `reset --keep` refuserait.
     let mut steps = Vec::new();
+    if !row.snapshot.is_empty() {
+        steps.push(Step::Restore);
+    }
     let head = row
         .refs
         .iter()
@@ -192,9 +223,6 @@ fn inverse(row: &UndoRow) -> Result<Vec<Step>, v1::Error> {
                 .iter()
                 .map(|r| Step::SetRef(r.name.clone(), r.before.clone().unwrap_or_default())),
         );
-    }
-    if !row.snapshot.is_empty() {
-        steps.push(Step::Restore);
     }
     Ok(steps)
 }
@@ -240,28 +268,35 @@ async fn write(ws: &Path, args: &[&str], neutral: &Neutral) -> Result<(), v1::Er
     git_in(ws, Kind::Write, args, neutral).await.map(drop)
 }
 
-/// Recoupement par le reflog (HEAD déplacé) : sa dernière entrée ne doit pas être plus récente que la
-/// ligne du journal, sinon HEAD a bougé puis est revenu. Reflog vide ou illisible : rien à recouper.
+/// Recoupement par le reflog (HEAD déplacé) : une entrée plus récente que la ligne du journal qui mène
+/// ailleurs que `head_after` dit que HEAD a bougé puis est revenu. Une entrée qui ne déplace rien
+/// (`stash`, `reset --hard`, `checkout` de la même branche) ne compte pas. Reflog vide ou illisible : rien
+/// à recouper.
 async fn reflog_moved_since(ws: &Path, row: &UndoRow, neutral: &Neutral) -> bool {
     let args = [
         "reflog",
         "show",
-        "-1",
+        "-n",
+        "50",
         "--date=unix",
-        "--format=%gd",
+        "--format=%H %gd",
         "HEAD",
     ];
     let Ok(out) = git_in(ws, Kind::Read(GIT_TIMEOUT), &args, neutral).await else {
         return false;
     };
-    let text = String::from_utf8_lossy(&out);
-    let when = text
-        .trim()
-        .strip_prefix("HEAD@{")
-        .and_then(|t| t.strip_suffix('}'))
-        .and_then(|t| t.parse::<i64>().ok());
-    // La ligne est écrite après l'opération : son entrée est au plus de la même seconde.
-    when.is_some_and(|secs| secs > row.created_at / 1000)
+    let after = row.head_after.as_deref().unwrap_or_default();
+    String::from_utf8_lossy(&out).lines().any(|line| {
+        let Some((sha, selector)) = line.split_once(' ') else {
+            return false;
+        };
+        let when = selector
+            .strip_prefix("HEAD@{")
+            .and_then(|t| t.strip_suffix('}'))
+            .and_then(|t| t.parse::<i64>().ok());
+        // La ligne est écrite après l'opération : son entrée est au plus de la même seconde.
+        when.is_some_and(|secs| secs > row.created_at / 1000) && sha != after
+    })
 }
 
 /// Exécute `step` (sauf `Restore`, fait par l'appelant), sous le `write_lock` déjà pris de `ws`.
@@ -278,14 +313,24 @@ async fn run(
             let args = ["update-ref", "-m", message, "HEAD", sha, &head_after];
             write(ws, &args, neutral).await
         }
+        // Jamais `-d HEAD` : HEAD détachée, git effacerait `.git/HEAD` lui-même.
         Step::DeleteHead => {
-            let args = ["update-ref", "-m", message, "-d", "HEAD", &head_after];
+            let read = Kind::Read(GIT_TIMEOUT);
+            let branch = git_in(ws, read, &["symbolic-ref", "-q", "HEAD"], neutral).await;
+            let branch = branch.map(|o| String::from_utf8_lossy(&o).trim().to_owned());
+            let Some(branch) = branch.ok().filter(|b| journal::ref_ok(b)) else {
+                return Err(err(
+                    "undo_stale",
+                    "HEAD is detached since: cannot remove the first commit",
+                ));
+            };
+            let args = ["update-ref", "-m", message, "-d", &branch, &head_after];
             write(ws, &args, neutral).await
         }
         Step::ResetKeep(sha) => write(ws, &["reset", "-q", "--keep", sha], neutral).await,
         Step::Checkout(target) => match target.strip_prefix("refs/heads/") {
-            Some(branch) => write(ws, &["switch", "-q", "--no-guess", branch], neutral).await,
-            None => write(ws, &["switch", "-q", "--detach", target], neutral).await,
+            Some(branch) => write(ws, &["switch", "-q", "--no-guess", "--", branch], neutral).await,
+            None => write(ws, &["switch", "-q", "--detach", "--", target], neutral).await,
         },
         Step::DeleteRef(name) => {
             let old = row.refs.iter().find(|r| &r.name == name);
@@ -299,10 +344,29 @@ async fn run(
             write(ws, &args, neutral).await
         }
         Step::RenameBranch(from, to) => {
-            write(ws, &["branch", "-m", short(from), short(to)], neutral).await
+            write(ws, &["branch", "-m", "--", short(from), short(to)], neutral).await
         }
-        // `refs/stash` vaut ce stash (garde du plan, sous le `write_lock`).
-        Step::StashPop(_) => write(ws, &["stash", "pop", "-q", "--index"], neutral).await,
+        // Appliqué par son sha, puis retiré à sa place : jamais un autre `stash@{0}` poussé entre-temps.
+        Step::StashPop(sha) => {
+            write(ws, &["stash", "apply", "-q", "--index", sha], neutral).await?;
+            let read = Kind::Read(GIT_TIMEOUT);
+            let list = git_in(ws, read, &["stash", "list", "--format=%H"], neutral).await?;
+            let list = String::from_utf8_lossy(&list);
+            match list.lines().position(|h| h == sha) {
+                Some(n) => {
+                    write(
+                        ws,
+                        &["stash", "drop", "-q", &format!("stash@{{{n}}}")],
+                        neutral,
+                    )
+                    .await
+                }
+                None => {
+                    tracing::warn!(stash = %sha, "stash applied by undo is no longer in the list");
+                    Ok(())
+                }
+            }
+        }
         Step::StashStore(sha) => {
             let args = ["log", "-1", "--format=%s", sha];
             let subject = git_in(ws, Kind::Read(GIT_TIMEOUT), &args, neutral).await?;
@@ -313,13 +377,12 @@ async fn run(
     }
 }
 
-/// Chemin du checkout principal de l'espace (processus `cat-file` de l'emplacement).
-fn checkout_path(ctx: &OpCtx, checkout_id: &str, ws: &Path) -> PathBuf {
-    let checkouts = ctx.projects.db().checkouts().unwrap_or_default();
-    checkouts
-        .into_iter()
-        .find(|c| c.id == checkout_id)
-        .map_or_else(|| ws.to_path_buf(), |c| c.path.into())
+/// Checkout principal de l'espace (processus `cat-file` de l'emplacement) et son projet.
+fn checkout_of(ctx: &OpCtx, checkout_id: &str) -> Result<(PathBuf, String), v1::Error> {
+    let checkouts = ctx.projects.db().checkouts().map_err(db_err)?;
+    let c = checkouts.into_iter().find(|c| c.id == checkout_id);
+    let c = c.ok_or_else(|| err("unknown_workspace", format!("no checkout {checkout_id}")))?;
+    Ok((c.path.into(), c.project_id))
 }
 
 /// `GitUndo` : journal vide → `nothing_to_undo` ; geste (`gesture_guard`) ; état relu sous `write_lock` ;
@@ -333,19 +396,36 @@ pub(crate) async fn undo(ctx: &OpCtx, req: v1::GitUndo) -> Result<v1::UndoPlan, 
         return Err(err("nothing_to_undo", "nothing to undo in this workspace"));
     };
     let g = super::gesture_guard(ctx, ws_id).await?;
-    // Création, suppression ou clone en cours sur cet espace : pas d'annulation (les `git-*` passent).
-    let busy = ctx
-        .projects
-        .operations
-        .list()
-        .into_iter()
-        .any(|o| o.workspace_id == ws_id && o.error.is_none() && !o.kind.starts_with("git-"));
-    if busy {
-        return Err(err(
-            "conflict",
-            format!("workspace {ws_id} is being changed"),
-        ));
-    }
+    let (checkout, project_id) = checkout_of(ctx, &g.checkout_id)?;
+    // Inscrite avant l'attente du verrou (vérifié et inscrit d'un coup) : une création, une suppression ou
+    // un clone de l'espace la refuse, et elle les refuse jusqu'à sa fin.
+    let op = operations::start(
+        &ctx.projects,
+        v1::Operation {
+            kind: GIT_UNDO.into(),
+            project_id,
+            workspace_id: ws_id.to_owned(),
+            label: row.label.clone(),
+            ..Default::default()
+        },
+    )?;
+    let out = undo_registered(ctx, &req, row, g, &checkout).await;
+    // Le refus éventuel va à la requête : l'opération ne reste jamais en erreur dans la liste.
+    op.done(Ok(Default::default()));
+    out
+}
+
+/// Sorte d'opération de l'annulation (`ProjectSnapshot.operations`).
+pub(crate) const GIT_UNDO: &str = "git-undo";
+
+async fn undo_registered(
+    ctx: &OpCtx,
+    req: &v1::GitUndo,
+    row: UndoRow,
+    g: super::Gesture,
+    checkout: &Path,
+) -> Result<v1::UndoPlan, v1::Error> {
+    let ws_id = req.workspace_id.as_str();
     // Le relevé d'avant le verrou peut avoir changé pendant l'attente : refait sous lui, seul celui-là sert.
     let locked = g.path.clone();
     let lock = git::write_lock(&locked).await;
@@ -370,6 +450,15 @@ pub(crate) async fn undo(ctx: &OpCtx, req: v1::GitUndo) -> Result<v1::UndoPlan, 
         operation,
     };
     let steps = plan(&row, &now)?;
+    // `refs/stash` et les branches sont partagés par les worktrees, verrouillés chacun par son chemin.
+    let _common = match steps.iter().any(shared) {
+        true => {
+            let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+            let dir = git::git_with(&ws, &args, &[], git::Mode::Read, &neutral.env()).await?;
+            Some(git::write_lock(&git::line(dir)?).await)
+        }
+        false => None,
+    };
     let moved = row.head_before != row.head_after;
     if moved && reflog_moved_since(&ws, &row, &neutral).await {
         return Err(stale());
@@ -414,7 +503,7 @@ pub(crate) async fn undo(ctx: &OpCtx, req: v1::GitUndo) -> Result<v1::UndoPlan, 
             .filter(|s| !refused.contains(&s.path))
             .cloned()
             .collect();
-        contents = snapshot::fetch(&checkout_path(ctx, &g.checkout_id, &ws), &keep).await?;
+        contents = snapshot::fetch(checkout, &keep).await?;
         plan.refused_paths = refused;
     }
     let mut ref_names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -575,7 +664,7 @@ mod tests {
         // Annulation d'une annulation de commit : HEAD revient en avant.
         assert_eq!(
             planned(&row(OP_UNDO, (Some(B), Some(A)), vec![])),
-            [ResetKeep(B.into()), Restore]
+            [Restore, ResetKeep(B.into())]
         );
         assert_eq!(
             plan(
@@ -719,6 +808,136 @@ mod git_tests {
         }
     }
 
+    /// Ligne posée telle quelle dans le journal de `w`.
+    fn push(b: &Bench, row: UndoRow) {
+        let row = UndoRow {
+            workspace_id: "w".into(),
+            created_at: crate::db::now_ms(),
+            ..row
+        };
+        b.ctx.projects.db().undo_push(&row).unwrap();
+    }
+
+    /// I1 : une branche du dépôt nommée `-Cmain` n'est jamais lue comme une option (`switch -Cmain`
+    /// réinitialiserait `main` de force) : refusée, `main` intact.
+    #[tokio::test]
+    async fn dash_branch_never_becomes_an_option() {
+        let b = bench();
+        let main = b.out(&["rev-parse", "main"]);
+        b.git(&["switch", "-q", "-c", "autre"]);
+        b.git(&["commit", "-q", "--allow-empty", "-m", "autre"]);
+        let head = b.out(&["rev-parse", "HEAD"]);
+        b.git(&["update-ref", "refs/heads/-Cmain", &main]);
+        push(
+            &b,
+            UndoRow {
+                op: OP_CHECKOUT.into(),
+                label: "x".into(),
+                refs: vec![crate::db::RefMove {
+                    name: HEAD.into(),
+                    before: Some("refs/heads/-Cmain".into()),
+                    after: Some("refs/heads/autre".into()),
+                }],
+                head_before: Some(head.clone()),
+                head_after: Some(head.clone()),
+                ..Default::default()
+            },
+        );
+        let e = b.undo(false).await.unwrap_err();
+        assert_eq!(e.code, "invalid_argument");
+        assert_eq!(b.out(&["rev-parse", "main"]), main);
+        assert_eq!(b.out(&["symbolic-ref", "HEAD"]), "refs/heads/autre");
+    }
+
+    /// I2 : un stash poussé entre-temps (worktree voisin, même `refs/stash`) n'est jamais celui réappliqué
+    /// ni retiré : le stash de la ligne est appliqué par son sha, puis retiré à sa place.
+    #[tokio::test]
+    async fn stash_pop_targets_its_sha() {
+        let b = bench();
+        b.commit("base\n").await;
+        std::fs::write(b.ws.join("f"), "le nôtre\n").unwrap();
+        b.git(&["stash", "push", "-q"]);
+        let ours = b.out(&["rev-parse", "refs/stash"]);
+        let wt = b.dir.path().join("voisin");
+        b.git(&["worktree", "add", "-q", wt.to_str().unwrap()]);
+        std::fs::write(wt.join("f"), "le voisin\n").unwrap();
+        sh_git(&wt, &["stash", "push", "-q"]);
+        let theirs = b.out(&["rev-parse", "refs/stash"]);
+        let row = UndoRow::default();
+        let n = Neutral::default();
+        run(&b.ws, &Step::StashPop(ours.clone()), &row, "m", &n)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(b.ws.join("f")).unwrap(),
+            "le nôtre\n"
+        );
+        assert_eq!(b.out(&["stash", "list", "--format=%H"]), theirs);
+    }
+
+    /// I3 : premier commit annulé alors que HEAD est détachée sur lui : refusé, `.git/HEAD` jamais effacé.
+    #[tokio::test]
+    async fn delete_head_never_removes_detached_head() {
+        let b = bench_at(true);
+        std::fs::write(b.ws.join("f"), "un\n").unwrap();
+        b.git(&["add", "f"]);
+        b.git(&["commit", "-q", "-m", "premier"]);
+        let sha = b.out(&["rev-parse", "HEAD"]);
+        b.git(&["switch", "-q", "--detach"]);
+        let row = UndoRow {
+            head_after: Some(sha.clone()),
+            ..Default::default()
+        };
+        let e = run(&b.ws, &Step::DeleteHead, &row, "m", &Neutral::default())
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "undo_stale");
+        assert!(b.ws.join(".git/HEAD").is_file());
+        assert_eq!(b.out(&["rev-parse", "HEAD"]), sha);
+    }
+
+    /// I4 : l'annulation est une opération `git-undo` inscrite dès avant l'attente du verrou : une
+    /// suppression qui démarre pendant elle est refusée ; une suppression en cours la refuse.
+    #[tokio::test]
+    async fn undo_and_delete_exclude_each_other() {
+        let b = bench();
+        b.commit("un\n").await;
+        let delete = || v1::Operation {
+            kind: "delete".into(),
+            project_id: "p".into(),
+            workspace_id: "w".into(),
+            ..Default::default()
+        };
+        let running = crate::projects::operations::start(&b.ctx.projects, delete()).unwrap();
+        assert_eq!(b.undo(false).await.unwrap_err().code, "conflict");
+        running.done(Ok(Default::default()));
+        let held = git::write_lock(&b.ws).await;
+        let ctx = b.ctx.clone();
+        let req = v1::GitUndo {
+            workspace_id: "w".into(),
+            dry_run: false,
+        };
+        let task = tokio::spawn(async move { undo(&ctx, req).await });
+        let undoing = |b: &Bench| {
+            let list = b.ctx.projects.operations.list();
+            list.iter()
+                .any(|o| o.kind == "git-undo" && o.workspace_id == "w")
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !undoing(&b) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "git-undo jamais inscrite"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let refused = crate::projects::operations::start(&b.ctx.projects, delete());
+        assert_eq!(refused.err().map(|e| e.code).as_deref(), Some("conflict"));
+        drop(held);
+        task.await.unwrap().unwrap();
+        assert!(!undoing(&b), "opération retirée à la fin");
+    }
+
     /// L'emplacement se met à lancer une commande pendant que l'annulation attend le `write_lock` : le geste
     /// est revérifié sous le verrou, l'annulation refusée, rien ne bouge.
     #[tokio::test]
@@ -732,8 +951,22 @@ mod git_tests {
             dry_run: false,
         };
         let task = tokio::spawn(async move { undo(&ctx, req).await });
-        // La première vérification passe (aucune commande), puis l'annulation attend le verrou.
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        // La première vérification passe (aucune commande) : l'annulation s'inscrit, puis attend le verrou.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !b
+            .ctx
+            .projects
+            .operations
+            .list()
+            .iter()
+            .any(|o| o.kind == GIT_UNDO)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "git-undo jamais inscrite"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         b.git(&["config", "core.fsmonitor", "/bin/echo"]);
         drop(held);
         let e = task.await.unwrap().unwrap_err();
@@ -833,6 +1066,18 @@ mod git_tests {
         b.git(&["commit", "-q", "--allow-empty", "-m", "terminal"]);
         b.git(&["reset", "-q", "--soft", "HEAD~1"]);
         assert_eq!(b.undo(false).await.unwrap_err().code, "undo_stale");
+    }
+
+    /// Une entrée du reflog qui ne déplace pas HEAD (`checkout` de la même branche) n'empêche pas d'annuler.
+    #[tokio::test]
+    async fn noop_reflog_entry_keeps_undo() {
+        let b = bench();
+        let (before, _) = b.commit("un\n").await;
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        b.git(&["checkout", "-q", "main"]);
+        b.git(&["reset", "-q", "--hard"]);
+        b.undo(false).await.unwrap();
+        assert_eq!(b.out(&["rev-parse", "HEAD"]), before);
     }
 
     #[tokio::test]

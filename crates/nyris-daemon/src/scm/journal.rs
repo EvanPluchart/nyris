@@ -72,6 +72,16 @@ pub(crate) fn label(op: &str, detail: &str) -> String {
     }
 }
 
+/// Nom complet de référence sûr à passer à git : `refs/…`, aucun composant vide ni commençant par `-` (un
+/// `refs/heads/-Cmain` du dépôt deviendrait une option), aucun caractère de motif ni de contrôle.
+pub(crate) fn ref_ok(name: &str) -> bool {
+    name.starts_with("refs/")
+        && !name.contains(['\0', '\n', '\r', '*', '?', '[', ' '])
+        && name
+            .split('/')
+            .all(|c| !c.is_empty() && !c.starts_with('-'))
+}
+
 /// Valeurs actuelles de HEAD (sha, `None` sans commit) et des références `names` (`HEAD` : nom
 /// symbolique ou sha ; une autre, `refs/…` sans déréférencer : un tag annoté rend son objet tag).
 pub(crate) async fn values(
@@ -79,9 +89,7 @@ pub(crate) async fn values(
     names: &[String],
     neutral: &Neutral,
 ) -> Result<(Option<String>, HashMap<String, Option<String>>), v1::Error> {
-    if let Some(bad) = names.iter().find(|n| {
-        *n != HEAD && (!n.starts_with("refs/") || n.contains(['\0', '\n', '*', '?', '[']))
-    }) {
+    if let Some(bad) = names.iter().find(|n| *n != HEAD && !ref_ok(n)) {
         return Err(err("invalid_argument", format!("invalid ref {bad:?}")));
     }
     let read = |args: &[&str]| {
@@ -92,6 +100,12 @@ pub(crate) async fn values(
     let text = |out: std::process::Output| String::from_utf8_lossy(&out.stdout).trim().to_owned();
     // Code 1 : HEAD détaché (une autre panne retombe sur le `rev-parse` qui suit, qui la rend).
     let symbolic = read(&["symbolic-ref", "-q", "HEAD"]).await.ok().map(text);
+    if let Some(bad) = symbolic.as_ref().filter(|s| !ref_ok(s)) {
+        return Err(err(
+            "invalid_argument",
+            format!("invalid HEAD target {bad:?}"),
+        ));
+    }
     let mut wanted: Vec<&str> = names
         .iter()
         .map(String::as_str)
@@ -216,6 +230,20 @@ impl Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refs_never_options() {
+        assert!(ref_ok("refs/heads/feature/x") && ref_ok("refs/stash"));
+        for bad in [
+            "refs/heads/-Cmain",
+            "refs/heads/a/-f",
+            "HEAD",
+            "refs//x",
+            "refs/heads/a b",
+        ] {
+            assert!(!ref_ok(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn labels_in_french() {
