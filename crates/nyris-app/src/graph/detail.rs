@@ -84,7 +84,9 @@ impl Detail {
 /// pas approuvé, aucune vérification n'a eu lieu, jamais « Signé ».
 pub(crate) fn signature_text(letter: &str) -> Option<&'static str> {
     match letter {
-        "G" | "U" => Some("Signé"),
+        "G" => Some("Signé"),
+        // Valide, mais la clé n'a pas la confiance de git : elle ne se lit pas comme `G`.
+        "U" => Some("Signé, clé non approuvée"),
         "B" | "R" => Some("Signature invalide"),
         "X" | "Y" => Some("Signature expirée"),
         "E" => Some("Signé, clé inconnue"),
@@ -467,7 +469,7 @@ impl GraphView {
         let signature = signature_text(&d.signature).map(|text| {
             let tone = match d.signature.as_str() {
                 "B" | "R" | "X" | "Y" => danger,
-                "G" | "U" => fg,
+                "G" => fg,
                 _ => muted,
             };
             row(cx).child(label("Signature", cx)).child(
@@ -588,7 +590,8 @@ mod tests {
     fn signature_texts() {
         for (letter, want) in [
             ("G", Some("Signé")),
-            ("U", Some("Signé")),
+            // Valide, mais d'une clé dont git ne connaît pas la confiance : jamais comme `G`.
+            ("U", Some("Signé, clé non approuvée")),
             ("B", Some("Signature invalide")),
             ("R", Some("Signature invalide")),
             ("X", Some("Signature expirée")),
