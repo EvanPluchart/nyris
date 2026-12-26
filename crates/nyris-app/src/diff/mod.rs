@@ -660,11 +660,21 @@ impl DiffTab {
         }
     }
 
-    /// `HunkRef` du bloc courant, tiré du patch lu (`GitDiffFile`).
+    /// `HunkRef` du bloc courant, tiré du patch lu (`GitDiffFile`), avec l'ancien chemin lu : le
+    /// démon relit un renommage comme la vue.
     fn hunk_ref(&self, cx: &App) -> Option<(String, v1::HunkRef)> {
         let patch = self.patch_shown()?;
         let h = patch.hunks.get(self.current(cx))?;
+        let old_path = match &self.combined {
+            Some(c) => c
+                .summary
+                .files
+                .get(self.current_file)
+                .map(|e| e.old_path.clone()),
+            None => self.spec.old_path.clone(),
+        };
         let hunk = v1::HunkRef {
+            old_path: old_path.unwrap_or_default(),
             old_blob: patch.old_blob.clone(),
             new_blob: patch.new_blob.clone(),
             old_start: h.old_start,
@@ -3177,16 +3187,20 @@ pub(crate) mod tests {
                 old_lines: 1,
                 new_start: 10,
                 new_lines: 2,
+                ..Default::default()
             })
         );
         loaded(cx, &t, 2);
     }
 
-    /// Source `staged` : « Retirer de l'index » seul, `GitStage{unstage}` avec le bloc. Un non suivi
-    /// (`unstaged` sans ancien blob, test suivant) n'a aucune action de bloc.
+    /// Source `staged` : « Retirer de l'index » seul, `GitStage{unstage}` avec le bloc et l'ancien
+    /// chemin d'un renommage. Un non suivi (`unstaged` sans ancien blob, test suivant) n'a aucune
+    /// action de bloc.
     #[gpui::test]
     fn staged_hunk_unstages(cx: &mut TestAppContext) {
-        let leaf = LEAF.replace("unstaged", "staged");
+        let leaf = LEAF
+            .replace("unstaged", "staged")
+            .replace(r#""path":"#, r#""old_path":"src/old.rs","path":"#);
         let d = diff_fake(cx, &leaf, vec![response::Result::DiffPatch(text_patch())]);
         let t = tab(cx, &d);
         loaded(cx, &t, 1);
@@ -3196,8 +3210,10 @@ pub(crate) mod tests {
         let s = &stages(&d.fake)[0];
         assert!(s.unstage);
         assert_eq!(
-            s.hunk.as_ref().map(|h| (h.old_start, h.new_start)),
-            Some((1, 1))
+            s.hunk
+                .as_ref()
+                .map(|h| (h.old_start, h.new_start, h.old_path.as_str())),
+            Some((1, 1, "src/old.rs"))
         );
     }
 

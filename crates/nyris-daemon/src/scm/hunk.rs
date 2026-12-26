@@ -49,24 +49,34 @@ fn git_quoted(name: &str) -> String {
     q
 }
 
-/// Patch du seul bloc `h` du diff `raw` d'un fichier : un seul fichier, `path` ; ligne `index` aux blobs de
-/// la référence (sha nul ou `""` : côté absent) et bloc `@@` de mêmes plages, sinon `stale_diff`. Rend
-/// l'en-tête du fichier plus les octets bruts du bloc, sans décodage.
+/// `diff --git a/<old> b/<new>` comme git l'écrit.
+fn git_header(old: &str, new: &str) -> String {
+    let (a, b) = (
+        git_quoted(&format!("a/{old}")),
+        git_quoted(&format!("b/{new}")),
+    );
+    format!("diff --git {a} {b}")
+}
+
+/// Patch du seul bloc `h` du diff `raw` d'un fichier : un seul fichier, `path` (ou le renommage de
+/// `h.old_path` en `path`) ; ligne `index` aux blobs de la référence (sha nul ou `""` : côté absent) et
+/// bloc `@@` de mêmes plages, sinon `stale_diff`. Rend l'en-tête du fichier plus les octets bruts du bloc,
+/// sans décodage ; pour un renommage, un en-tête de simple modification de `path` : appliqué (même à
+/// rebours), le bloc ne touche que le contenu, jamais le renommage.
 pub(crate) fn hunk_patch(raw: &[u8], path: &str, h: &v1::HunkRef) -> Result<Vec<u8>, v1::Error> {
     let stale = || err("stale_diff", "file changed since the diff was shown");
     if raw.is_empty() {
         return Err(stale());
     }
-    let header = format!(
-        "diff --git {} {}",
-        git_quoted(&format!("a/{path}")),
-        git_quoted(&format!("b/{path}"))
-    );
-    let mut lines = raw.split(|&b| b == b'\n');
+    let header = git_header(path, path);
+    let first = raw.split(|&b| b == b'\n').next();
+    let renamed = !h.old_path.is_empty()
+        && h.old_path != path
+        && first == Some(git_header(&h.old_path, path).as_bytes());
     let files = raw
         .split(|&b| b == b'\n')
         .filter(|l| l.starts_with(b"diff "));
-    if lines.next() != Some(header.as_bytes()) || files.count() != 1 {
+    if (!renamed && first != Some(header.as_bytes())) || files.count() != 1 {
         return Err(err(
             "invalid_argument",
             format!("the diff is not of {path}"),
@@ -88,12 +98,21 @@ pub(crate) fn hunk_patch(raw: &[u8], path: &str, h: &v1::HunkRef) -> Result<Vec<
         .iter()
         .find(|(i, _)| (i.old_start, i.old_lines, i.new_start, i.new_lines) == wanted)
         .ok_or_else(stale)?;
+    if renamed {
+        let (a, b) = (
+            git_quoted(&format!("a/{path}")),
+            git_quoted(&format!("b/{path}")),
+        );
+        let header = format!("{header}\n--- {a}\n+++ {b}\n");
+        return Ok([header.as_bytes(), &raw[range.clone()]].concat());
+    }
     Ok([&raw[parts.header.clone()], &raw[range.clone()]].concat())
 }
 
 /// Applique le bloc `h` de `path` pour le geste `g`, `write_lock` tenu par l'appelant (jamais repris ici :
 /// ni `scm::reader`, ni `status_lock`). Diff relu par le démon : worktree contre index (`Stage`, `Discard`),
-/// index contre HEAD (`Unstage`) ; patch sur l'entrée de `git apply`. `Discard` écrit l'arbre par les
+/// index contre HEAD (`Unstage`), avec `-M` et l'ancien chemin d'un renommage comme la vue l'a lu
+/// (`GitDiffFile`) ; patch sur l'entrée de `git apply`. `Discard` écrit l'arbre par les
 /// filtres : modèle du tirer (`tree_moving`, `tree_gate`, `reclassify`), instantané et ligne `discard` au
 /// journal, annulable.
 pub(crate) async fn apply_hunk_locked(
@@ -105,6 +124,10 @@ pub(crate) async fn apply_hunk_locked(
     mode: HunkMode,
 ) -> Result<(), v1::Error> {
     let ws = g.path.as_path();
+    let old_path = Some(h.old_path.as_str()).filter(|p| !p.is_empty() && *p != path);
+    if let Some(p) = old_path {
+        snapshot::checked(p)?;
+    }
     let n = match mode {
         HunkMode::Discard => remote::tree_moving(g),
         _ => g.writes(),
@@ -114,6 +137,7 @@ pub(crate) async fn apply_hunk_locked(
         "diff",
         "--full-index",
         "-U3",
+        "-M",
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
@@ -125,7 +149,8 @@ pub(crate) async fn apply_hunk_locked(
     }
     let args = git::status_args(&base, &n.env);
     let mut cmd = GitCmd::new(ws, Queue::Interactive, Kind::Read(STATUS_TIMEOUT), &args);
-    cmd.operands = vec![stage::literal(path).into()];
+    let paths = old_path.into_iter().chain([path]);
+    cmd.operands = paths.map(|p| stage::literal(p).into()).collect();
     n.apply(&mut cmd);
     let (out, tally) = cmd.run_capped(PATCH_MAX as usize).await?;
     // Trop gros pour être montré : aucun bloc n'a pu en être choisi.
@@ -196,6 +221,7 @@ index 1111111111111111111111111111111111111111..22222222222222222222222222222222
             old_lines: 3,
             new_start,
             new_lines: 3,
+            ..Default::default()
         }
     }
 
@@ -219,8 +245,31 @@ index 0000000000000000000000000000000000000000..22222222222222222222222222222222
             old_lines: 0,
             new_start: 1,
             new_lines: 1,
+            ..Default::default()
         };
         assert_eq!(hunk_patch(new, "f", &h).unwrap(), new);
+    }
+
+    /// Renommage relu en `-M` : en-tête rendu en simple modification du nouveau chemin (appliqué à
+    /// rebours, le renommage reste) ; sans l'ancien chemin dans la référence, ce n'est pas le diff de `f`.
+    #[test]
+    fn renamed_hunk_patch_keeps_the_rename() {
+        let index = format!("index {}..{} 100644\n", "1".repeat(40), "2".repeat(40));
+        let hunk = b"@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n".as_slice();
+        let raw = [
+            b"diff --git a/o b/f\nsimilarity index 90%\nrename from o\nrename to f\n".as_slice(),
+            index.as_bytes(),
+            b"--- a/o\n+++ b/f\n",
+            hunk,
+        ]
+        .concat();
+        let h = v1::HunkRef {
+            old_path: "o".into(),
+            ..href(1, 1)
+        };
+        let want = [b"diff --git a/f b/f\n--- a/f\n+++ b/f\n".as_slice(), hunk].concat();
+        assert_eq!(hunk_patch(&raw, "f", &h).unwrap(), want);
+        assert_eq!(code(hunk_patch(&raw, "f", &href(1, 1))), "invalid_argument");
     }
 
     #[test]

@@ -4546,6 +4546,7 @@ fn hunk_of(p: &v1::DiffPatch, i: usize) -> v1::HunkRef {
         old_lines: h.old_lines,
         new_start: h.new_start,
         new_lines: h.new_lines,
+        ..Default::default()
     }
 }
 
@@ -4624,6 +4625,67 @@ async fn hunk_stage_then_stale() {
     let mut two = hunk_stage(&a.ws, "a.txt", hunk_of(&p, 0), false);
     two.paths.push("neuf.txt".into());
     assert_eq!(code(conn.git_stage(two).await), "invalid_argument");
+}
+
+/// Renommage indexé avec deux modifications (`git mv a.txt b.txt` puis `add`), lu comme la vue le lit
+/// (`old_path`) : retirer un bloc de l'index réussit et garde le renommage indexé ; puis, `b.txt` changé
+/// dans l'arbre, indexer un bloc et en abandonner un autre réussissent aussi.
+#[tokio::test]
+async fn hunk_of_staged_rename() {
+    use v1::DiffSourceKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let (_, changed) = two_hunks(&repo);
+    common::git(&repo, &["checkout", "--", "a.txt"]);
+    common::git(&repo, &["mv", "a.txt", "b.txt"]);
+    std::fs::write(repo.join("b.txt"), &changed).unwrap();
+    common::git(&repo, &["add", "b.txt"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let read_as_view = |kind| {
+        let mut req = diff_req(source(&a.ws, kind, "", ""), "b.txt");
+        req.old_path = "a.txt".into();
+        conn.git_diff_file(req)
+    };
+    let renamed = |p: &v1::DiffPatch, i| v1::HunkRef {
+        old_path: "a.txt".into(),
+        ..hunk_of(p, i)
+    };
+    let p = read_as_view(K::DiffSourceStaged).await.unwrap();
+    assert_eq!(p.hunks.len(), 2);
+    conn.git_stage(hunk_stage(&a.ws, "b.txt", renamed(&p, 0), true))
+        .await
+        .unwrap();
+    let status = out(&repo, &["diff", "--cached", "-M", "--name-status"]);
+    assert!(
+        status.starts_with('R') && status.ends_with("a.txt\tb.txt"),
+        "{status}"
+    );
+    assert_eq!(out(&repo, &["ls-files"]), "b.txt");
+    let cached = out(&repo, &["diff", "--cached", "-M"]);
+    assert!(
+        cached.contains("+dix-huit") && !cached.contains("+deux"),
+        "{cached}"
+    );
+    assert!(out(&repo, &["diff"]).contains("+deux"));
+    assert_eq!(read(&repo, "b.txt"), changed);
+    // Arbre contre index : indexer le bloc retiré, puis abandonner un nouveau bloc.
+    let p = read_as_view(K::DiffSourceUnstaged).await.unwrap();
+    assert_eq!(p.hunks.len(), 1);
+    conn.git_stage(hunk_stage(&a.ws, "b.txt", renamed(&p, 0), false))
+        .await
+        .unwrap();
+    assert!(out(&repo, &["diff", "--cached", "-M"]).contains("+deux"));
+    std::fs::write(repo.join("b.txt"), changed.replace("l10\n", "dix\n")).unwrap();
+    let p = read_as_view(K::DiffSourceUnstaged).await.unwrap();
+    assert_eq!(p.hunks.len(), 1);
+    conn.git_discard(hunk_discard(&a.ws, "b.txt", renamed(&p, 0)))
+        .await
+        .unwrap();
+    assert_eq!(read(&repo, "b.txt"), changed);
+    let status = out(&repo, &["diff", "--cached", "-M", "--name-status"]);
+    assert!(status.starts_with('R'), "{status}");
 }
 
 #[tokio::test]

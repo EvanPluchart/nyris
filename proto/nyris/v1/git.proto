@@ -37,6 +37,10 @@ message HunkRef {
   uint32 old_lines = 4;
   uint32 new_start = 5;
   uint32 new_lines = 6;
+  // Ancien chemin d'un renommage, celui que la vue a lu (`GitDiffFile.old_path`) : le démon relit avec
+  // `-M` et les deux chemins. Champ J5b sans drapeau propre : un démon J5a refuse tout bloc
+  // (`unsupported`), comme `GitTrust.partial` (règle 74).
+  string old_path = 7;
 }
 message GitStage {
   string workspace_id = 1;
