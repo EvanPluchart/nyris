@@ -61,26 +61,32 @@ fn literal(path: &str) -> String {
     format!(":(literal){path}")
 }
 
-/// `git <args> -- <chemins littéraux>` qui écrit, neutralisé ; au-delà de `ARGV_PATHS`, par l'entrée de
-/// git (`--pathspec-from-file=- --pathspec-file-nul`).
+/// `git <args> -- <chemins littéraux>` qui écrit, neutralisé, sans les chemins `excluded`
+/// (`:(exclude,literal)`) ; au-delà de `ARGV_PATHS`, par l'entrée de git (`--pathspec-from-file=-
+/// --pathspec-file-nul`). `paths` jamais vide : des exclusions seules prendraient tout l'arbre.
 async fn write_paths(
     ws: &Path,
     args: &[&str],
     paths: &[String],
+    excluded: &[String],
     neutral: &Neutral,
 ) -> Result<(), v1::Error> {
     let mut cmd = GitCmd::new(ws, Queue::Interactive, Kind::Write, args);
-    if paths.len() > ARGV_PATHS {
+    let specs = paths.iter().map(|p| literal(p));
+    let specs: Vec<String> = specs
+        .chain(excluded.iter().map(|p| format!(":(exclude,literal){p}")))
+        .collect();
+    if specs.len() > ARGV_PATHS {
         cmd.args.push("--pathspec-from-file=-".into());
         cmd.args.push("--pathspec-file-nul".into());
         let mut input = Vec::new();
-        for p in paths {
-            input.extend_from_slice(literal(p).as_bytes());
+        for p in specs {
+            input.extend_from_slice(p.as_bytes());
             input.push(0);
         }
         cmd.stdin = Some(input);
     } else {
-        cmd.operands = paths.iter().map(|p| literal(p).into()).collect();
+        cmd.operands = specs.into_iter().map(Into::into).collect();
     }
     neutral.apply(&mut cmd);
     cmd.run(None, |_| {}).await.map(drop)
@@ -110,6 +116,18 @@ async fn read_paths(
 }
 
 /// Fichiers en conflit sous `paths`, et les étapes d'index (1 base, 2 actuel, 3 entrant) de chacun.
+/// Liens de sous-module (mode 160000, toute étape) de l'index sous `paths`.
+async fn gitlinks(
+    ws: &Path,
+    paths: &[String],
+    neutral: &Neutral,
+) -> Result<BTreeSet<String>, v1::Error> {
+    let records = read_paths(ws, &["ls-files", "-s", "-z"], paths, neutral).await?;
+    let links = records.iter().filter(|r| r.starts_with("160000 "));
+    let links = links.filter_map(|r| r.split_once('\t').map(|(_, p)| p.to_owned()));
+    Ok(links.collect())
+}
+
 async fn unmerged(
     ws: &Path,
     paths: &[String],
@@ -171,11 +189,30 @@ pub(crate) async fn stage(ctx: &OpCtx, req: v1::GitStage) -> Result<(), v1::Erro
         let mut head = GitCmd::new(ws, Queue::Interactive, Kind::Read(GIT_TIMEOUT), &args);
         n.apply(&mut head);
         match head.run(None, |_| {}).await {
-            Ok(_) => write_paths(ws, &["reset", "-q"], paths, &n).await?,
+            Ok(_) => write_paths(ws, &["reset", "-q"], paths, &[], &n).await?,
             // Sans commit : rien à quoi revenir, l'entrée est retirée de l'index.
-            Err(_) => write_paths(ws, &["rm", "--cached", "-r", "-q"], paths, &n).await?,
+            Err(_) => {
+                let entries = read_paths(ws, &["ls-files", "-z"], paths, &n).await?;
+                let mut cmd = GitCmd::new(
+                    ws,
+                    Queue::Interactive,
+                    Kind::Write,
+                    &["update-index", "--force-remove", "-z", "--stdin"],
+                );
+                cmd.stdin = Some(
+                    entries
+                        .iter()
+                        .flat_map(|e| [e.as_bytes(), b"\0"])
+                        .flatten()
+                        .copied()
+                        .collect(),
+                );
+                n.apply(&mut cmd);
+                cmd.run(None, |_| {}).await?;
+            }
         }
     } else {
+        let links = gitlinks(ws, paths, &n).await?;
         let conflicts = unmerged(ws, paths, &n).await?;
         match take {
             v1::ConflictSide::None => {
@@ -194,11 +231,24 @@ pub(crate) async fn stage(ctx: &OpCtx, req: v1::GitStage) -> Result<(), v1::Erro
                 if let Some(f) = left {
                     return Err(err("conflicts", format!("conflict markers left in {f}")));
                 }
-                write_paths(ws, &["add"], paths, &n).await?;
+                // Non approuvé : un sous-module n'est jamais indexé (`add` lirait son dépôt).
+                let mut excluded = Vec::new();
+                if !g.approved {
+                    if let Some(p) = paths.iter().find(|p| links.contains(*p)) {
+                        let message = format!("staging submodule {p} needs an approved repository");
+                        return Err(err("git_trust_required", message));
+                    }
+                    excluded = links.into_iter().collect();
+                }
+                write_paths(ws, &["add"], paths, &excluded, &n).await?;
             }
             side => {
                 if conflicts.is_empty() {
                     return Err(err("invalid_argument", "no conflict to resolve"));
+                }
+                if let Some(p) = conflicts.keys().find(|p| links.contains(*p)) {
+                    let message = format!("{p} is a submodule conflict: resolve it in a terminal");
+                    return Err(err("invalid_argument", message));
                 }
                 // Actuel = `--ours` (étape 2), entrant = `--theirs` (étape 3), en fusion comme en rebase.
                 let (flag, wanted) = match side {
@@ -211,12 +261,12 @@ pub(crate) async fn stage(ctx: &OpCtx, req: v1::GitStage) -> Result<(), v1::Erro
                 let present: Vec<String> = present.into_iter().map(|(p, _)| p).collect();
                 let absent: Vec<String> = absent.into_iter().map(|(p, _)| p).collect();
                 if !present.is_empty() {
-                    write_paths(ws, &["checkout", flag], &present, &n).await?;
-                    write_paths(ws, &["add"], &present, &n).await?;
+                    write_paths(ws, &["checkout", flag], &present, &[], &n).await?;
+                    write_paths(ws, &["add"], &present, &[], &n).await?;
                 }
                 // Le côté gardé n'a pas le fichier : il est retiré.
                 if !absent.is_empty() {
-                    write_paths(ws, &["rm", "-q"], &absent, &n).await?;
+                    write_paths(ws, &["rm", "-q"], &absent, &[], &n).await?;
                 }
             }
         }
@@ -282,10 +332,14 @@ pub(crate) async fn discard(ctx: &OpCtx, req: v1::GitDiscard) -> Result<(), v1::
     let first = super::gesture_guard(ctx, ws_id).await?;
     let (g, _lock) = super::lock_gesture(ctx, ws_id, &first, None).await?;
     let (ws, n, paths) = (g.path.as_path(), g.writes(), &req.paths);
-    let mut diff = vec!["diff", "--name-only", "-z", "--no-ext-diff"];
-    if !g.approved {
-        diff.push("--ignore-submodules=all");
-    }
+    // Sous-modules jamais abandonnés (approuvé ou non) : leur contenu n'irait pas dans l'instantané.
+    let diff = [
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-ext-diff",
+        "--ignore-submodules=all",
+    ];
     let changed = read_paths(ws, &diff, paths, &n).await?;
     let others = ["ls-files", "-z", "--others", "--exclude-standard"];
     let untracked = read_paths(ws, &others, paths, &n).await?;
@@ -322,18 +376,25 @@ pub(crate) async fn discard(ctx: &OpCtx, req: v1::GitDiscard) -> Result<(), v1::
         }
         None => None,
     };
-    if !changed.is_empty() {
-        write_paths(ws, &["restore", "--worktree"], &changed, &n).await?;
+    // Écriture ratée en route : journalisée quand même (`seal` relève l'état réel), l'annulation remet ce
+    // qui a été abandonné.
+    let wrote = async {
+        if !changed.is_empty() {
+            write_paths(ws, &["restore", "--worktree"], &changed, &[], &n).await?;
+        }
+        let root = ws.to_path_buf();
+        tokio::task::spawn_blocking(move || remove_untracked(&root, &untracked))
+            .await
+            .map_err(|e| err("io", format!("discard: {e}")))?
     }
-    let root = ws.to_path_buf();
-    tokio::task::spawn_blocking(move || remove_untracked(&root, &untracked))
-        .await
-        .map_err(|e| err("io", format!("discard: {e}")))??;
-    if let Some(p) = pending {
-        p.finish(ctx).await?;
-    }
+    .await;
+    let finished = match pending {
+        Some(p) => p.finish(ctx).await,
+        None => Ok(()),
+    };
     ctx.projects.scm.gesture_done(ws_id);
-    Ok(())
+    wrote?;
+    finished
 }
 
 #[cfg(test)]

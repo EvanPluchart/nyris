@@ -11,7 +11,7 @@ use super::config::Neutral;
 use super::exec::{GitCmd, Kind};
 use super::journal::{self, HEAD, OP_AMEND, OP_COMMIT};
 use crate::projects::err;
-use crate::projects::git::{self, GIT_TIMEOUT};
+use crate::projects::git::GIT_TIMEOUT;
 use crate::projects::operations::{self, OpCtx, OpHandle};
 
 /// Sorte d'opération d'un commit (`ProjectSnapshot.operations`).
@@ -88,6 +88,48 @@ pub(crate) async fn commit(
     Ok(v1::response::Result::OperationStarted(started))
 }
 
+/// Non approuvé : rien d'indexé, sous-modules ignorés, par rapport à HEAD (au parent de HEAD pour une
+/// modification ; arbre vide pour un premier commit modifié). Évite le chemin « nothing to commit » de
+/// `git commit`, qui lance `status` et peut entrer dans un sous-module. La modification d'une fusion,
+/// toujours permise par git, n'est pas vérifiée.
+async fn nothing_staged(ws: &Path, amend: bool, n: &Neutral) -> Result<bool, v1::Error> {
+    let mut base = None;
+    if amend {
+        if read(ws, &["rev-parse", "--verify", "-q", "HEAD^2"], n)
+            .await
+            .is_ok()
+        {
+            return Ok(false);
+        }
+        base = Some(
+            match read(ws, &["rev-parse", "--verify", "-q", "HEAD^"], n).await {
+                Ok(parent) => parent,
+                Err(_) => {
+                    let args = ["hash-object", "-t", "tree", "--stdin"];
+                    let mut cmd =
+                        GitCmd::new(ws, Queue::Interactive, Kind::Read(GIT_TIMEOUT), &args);
+                    cmd.stdin = Some(Vec::new());
+                    n.apply(&mut cmd);
+                    String::from_utf8_lossy(&cmd.run(None, |_| {}).await?.stdout)
+                        .trim()
+                        .to_owned()
+                }
+            },
+        );
+    }
+    let mut args = vec![
+        "diff",
+        "--cached",
+        "--name-only",
+        "-z",
+        "--ignore-submodules=all",
+    ];
+    args.extend(base.as_deref());
+    let mut cmd = GitCmd::new(ws, Queue::Interactive, Kind::Read(GIT_TIMEOUT), &args);
+    n.apply(&mut cmd);
+    Ok(cmd.run(None, |_| {}).await?.stdout.is_empty())
+}
+
 /// Première ligne non vide du message.
 fn subject(message: &str) -> &str {
     message
@@ -112,6 +154,9 @@ async fn committed(
         return Err(am_refused());
     }
     let merging = state.as_deref() == Some("merge");
+    if !g.approved && !merging && nothing_staged(&ws, req.amend, &n).await? {
+        return Err(err("git_failed", "nothing to commit"));
+    }
     // HEAD et sa branche : la branche d'un premier commit est celle que l'annulation videra.
     let symbolic = read(&ws, &["symbolic-ref", "-q", "HEAD"], &n).await.ok();
     let mut refs = vec![HEAD];
@@ -148,9 +193,9 @@ async fn committed(
     if let Err(e) = op.or_cancelled(ran).await? {
         return Err(failure(&ws, &n, e).await);
     }
-    // Repris pour lire les valeurs d'après : une autre écriture a pu passer entre la mort de git et ici, le
-    // journal recoupe alors HEAD et références à l'annulation.
-    let _lock = git::write_lock(&ws).await;
+    // Verrou rendu à la mort de git, jamais repris : la barrière d'abord, puis un verrou, partout (un verrou
+    // tenu en attendant la barrière bloquerait l'arrêt). Une écriture passée entre-temps fausserait les
+    // valeurs d'après ; l'annulation recoupe HEAD, références et reflog, et refuse plutôt (`undo_stale`).
     let _gate = ctx.writes.enter().await?;
     pending.finish(ctx).await?;
     ctx.projects.scm.gesture_done(ws_id);

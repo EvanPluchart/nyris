@@ -137,6 +137,7 @@ fn refusal_text(e: &ClientError) -> String {
         "dubious_ownership" => format!("Git refuse ce dépôt (propriétaire différent) : {message}"),
         "git_missing" => "git est introuvable".into(),
         "git_timeout" => "git ne répond pas".into(),
+        "git_failed" if message == "nothing to commit" => "Rien à valider : indexez d'abord".into(),
         "git_failed" => format!("git a échoué : {message}"),
         "invalid_name" => "Nom invalide".into(),
         "target_not_empty" => "Le dossier existe et n'est pas vide".into(),
@@ -145,6 +146,12 @@ fn refusal_text(e: &ClientError) -> String {
         }
         "unknown_project" | "unknown_workspace" | "unknown_group" => {
             "Introuvable : la liste a changé".into()
+        }
+        "invalid_argument" if message.ends_with("is a nested repository: delete it by hand") => {
+            "Dépôt imbriqué : supprimez-le à la main".into()
+        }
+        "invalid_argument" if message.ends_with("is a submodule conflict: resolve it in a terminal") => {
+            "Conflit de sous-module : résolvez-le dans un terminal".into()
         }
         "invalid_argument" => "Action refusée par le démon".into(),
         "not_gone" => "Cet espace existe encore : seul un espace disparu s'oublie".into(),
@@ -179,6 +186,9 @@ fn refusal_text(e: &ClientError) -> String {
         "git_too_old" => {
             let found = message.rsplit_once("found: ").map_or("?", |(_, v)| v);
             format!("Git 2.38 ou plus récent requis (trouvé : {})", found.trim_end_matches(')'))
+        }
+        "git_trust_required" if message.starts_with("staging submodule ") => {
+            "Indexer un sous-module : approuvez d'abord ce dépôt".into()
         }
         "git_trust_required" => "Ce dépôt lance des commandes : approuvez-le d'abord".into(),
         "git_hooks_unreadable" => {
@@ -351,6 +361,28 @@ mod tests {
         assert!(text("conflicts", "git am in progress").contains("git am"));
         assert!(text("too_large", "104857600 bytes of untracked files").contains("100 Mo"));
         assert_eq!(text("too_large", "frame"), "Réponse du démon trop grosse");
+        assert!(
+            text(
+                "invalid_argument",
+                "sub/ is a nested repository: delete it by hand"
+            )
+            .contains("imbriqué")
+        );
+        assert!(
+            text(
+                "invalid_argument",
+                "s is a submodule conflict: resolve it in a terminal"
+            )
+            .contains("sous-module")
+        );
+        assert!(
+            text(
+                "git_trust_required",
+                "staging submodule s needs an approved repository"
+            )
+            .contains("sous-module")
+        );
+        assert!(text("git_failed", "nothing to commit").starts_with("Rien à valider"));
     }
 
     /// Identifiants d'URL jamais montrés, où qu'ils soient dans le texte ; une adresse scp sans mot
