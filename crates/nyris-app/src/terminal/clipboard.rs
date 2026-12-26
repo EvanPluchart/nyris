@@ -68,13 +68,15 @@ pub fn quote_paths(paths: &[PathBuf], windows: bool) -> (String, usize) {
 /// `None` pour un chemin qu'aucune citation ne protège dans tous les shells : un caractère de
 /// contrôle (le collage le retirerait) ; sous Unix, `\` (fish le lit entre apostrophes) ; sous
 /// Windows, ce que PowerShell (`$`, `` ` ``, guillemets typographiques lus comme `"`) ou cmd (`%`,
-/// `!`, `^`) développent entre guillemets, et `"`.
+/// `!`, `^`) développent entre guillemets, et `"`. Sous Windows, un mot qui commence par `@` est
+/// cité (PowerShell y lit une dispersion).
 pub(crate) fn quote_path(path: &str, windows: bool) -> Option<String> {
     if path.chars().any(char::is_control) {
         return None;
     }
     let plain = |c: char| c.is_ascii_alphanumeric() || "_./@:-".contains(c) || windows && c == '\\';
-    if !path.is_empty() && path.chars().all(plain) {
+    let splat = windows && path.starts_with('@');
+    if !path.is_empty() && !splat && path.chars().all(plain) {
         Some(path.to_owned())
     } else if windows {
         const UNSAFE: [char; 9] = [

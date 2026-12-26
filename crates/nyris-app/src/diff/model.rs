@@ -284,7 +284,7 @@ pub(crate) fn file_label(path: &str, adds: usize, dels: usize) -> String {
 /// chemin d'un renommage puis le chemin. Non suivi : `git diff --no-index -- /dev/null <chemin>`.
 /// Chaque mot variable est cité pour le shell de l'OS (`quote_path`, règles d'Orca). `None` : un mot
 /// qu'aucune citation ne protège, une base de branche pas lue, une source sans commande.
-/// `old_rev` : celui du patch lu (base de la branche résolue par le démon).
+/// `old_rev` : celui du patch lu (base de la branche, parent d'un commit, résolus par le démon).
 pub(crate) fn git_command(
     spec: &DiffSpec,
     old_rev: &str,
@@ -308,7 +308,14 @@ pub(crate) fn git_command(
         K::DiffSourceBranch => (&[], vec![rev(old_rev)?]),
         K::DiffSourceCommit => {
             let a = rev(&s.a)?;
-            (&[], vec![format!("{a}^{}", s.parent + 1), a])
+            // Sous Windows, cmd lit `^` : le sha du parent lu par le démon (l'arbre vide d'une racine).
+            let hex =
+                matches!(old_rev.len(), 40 | 64) && old_rev.bytes().all(|b| b.is_ascii_hexdigit());
+            let parent = match windows && hex {
+                true => old_rev.to_owned(),
+                false => format!("{a}^{}", s.parent + 1),
+            };
+            (&[], vec![parent, a])
         }
         K::DiffSourceRange => {
             let dots = if s.symmetric { "..." } else { ".." };
@@ -623,6 +630,23 @@ mod tests {
         assert_eq!(
             cmd(K::DiffSourceReview, "x.rs", &none)("", false, false, false),
             None
+        );
+        // Windows : cmd lit `^` ; un commit prend le sha du parent lu (hex), sinon pas de commande.
+        let parent = "c0ffee".repeat(7)[..40].to_owned();
+        assert_eq!(
+            commit(&parent, false, false, true),
+            Some(format!("git diff {parent} a1 -- x.rs"))
+        );
+        assert_eq!(commit("a1^2", false, false, true), None);
+        // PowerShell lit `@nom` comme une dispersion : cité sous Windows seulement.
+        let at = cmd(K::DiffSourceUnstaged, "@x.rs", &none);
+        assert_eq!(
+            at(":0", false, false, true).as_deref(),
+            Some("git diff -- \"@x.rs\"")
+        );
+        assert_eq!(
+            at(":0", false, false, false).as_deref(),
+            Some("git diff -- @x.rs")
         );
     }
 
