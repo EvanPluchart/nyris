@@ -367,8 +367,8 @@ d'arrière-plan avec `-c core.fsmonitor=`, valeur vide) :
         chaque `core.hooksPath` (dossier résolu par git) et la cible de chaque inclusion, en champs préfixés de
         leur longueur. **Erratum (J5a, tâche 8)** : le contenu d'un `core.hooksPath` résolu dans l'arbre de
         travail, hors du dossier git (`.husky/`, suivi ou ignoré), n'est pas haché, seul son chemin, relatif au
-        haut de l'arbre, l'est ; une de ses entrées liée hors de l'arbre ou sous le dossier git est hachée
-        par contenu.
+        haut de l'arbre, l'est ; une de ses entrées qui est un lien est hachée par contenu, quelle que soit
+        sa cible.
   - **Aperçu de fusion** (`merge-tree`, §5.11) : il lance `merge.<n>.driver` et les filtres. Décision : traité comme
     `core.fsmonitor` — pourquoi : c'est une lecture sans geste d'écriture. Avec un pilote ou un filtre non approuvé,
     l'aperçu dit « Aperçu indisponible : configuration locale non approuvée » au lieu de le neutraliser (un pilote

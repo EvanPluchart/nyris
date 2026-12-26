@@ -555,32 +555,14 @@ const HOOK_MAX: u64 = 1 << 20;
 const HOOKS_MAX: u64 = 16 << 20;
 const HOOKS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Dossier de crochets à lire ; `named` : ses noms vont aussi dans `hooks` (affichage) ; `in_tree` : dans
-/// l'arbre, son chemin seul est haché, pas ses fichiers (sauf les liens qui en sortent, `InTree::escapes`).
+/// Dossier de crochets à lire ; `named` : ses noms vont aussi dans `hooks` (affichage) ; `in_tree` : son
+/// chemin relatif au haut de l'arbre, haché à la place de ses fichiers ordinaires (ses liens restent hachés
+/// par contenu, `hook_files`).
 struct HookDir {
     dir: PathBuf,
     prefix: String,
     named: bool,
-    in_tree: Option<InTree>,
-}
-
-/// `rel` : chemin relatif au haut de l'arbre `top` ; `top` et `git_dirs` canoniques.
-struct InTree {
-    rel: PathBuf,
-    top: PathBuf,
-    git_dirs: Vec<PathBuf>,
-}
-
-impl InTree {
-    /// `path` est un lien dont la cible est sous un dossier git ou hors de l'arbre : git lance un contenu
-    /// qu'aucun diff ne montre (un agent peut l'écrire sous `.git`), haché comme un crochet de `.git/hooks`.
-    fn escapes(&self, path: &Path) -> bool {
-        let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
-        link && {
-            let at = canonical(path);
-            !at.starts_with(&self.top) || self.git_dirs.iter().any(|g| at.starts_with(g))
-        }
-    }
+    in_tree: Option<PathBuf>,
 }
 
 impl HookDir {
@@ -597,15 +579,13 @@ impl HookDir {
     /// `git_dirs` : des fichiers suivis, le travail du dépôt (`.husky/`), qu'un diff montre ; seul le chemin
     /// est haché, relatif à `top` (le même pour chaque worktree lié : une approbation les couvre tous), les
     /// changer ne redemande rien (erratum J5a T8, décision 4). Ailleurs (sous `.git`, hors de l'arbre, ou un
-    /// `.husky` lié au dehors) : contenus hachés ; de même pour une entrée liée au dehors (`InTree::escapes`).
+    /// `.husky` lié au dehors) : contenus hachés.
     fn files(dir: PathBuf, prefix: String, top: Option<&Path>, git_dirs: &[&Path]) -> Self {
         let at = canonical(&dir);
-        let git_dirs: Vec<PathBuf> = git_dirs.iter().map(|g| canonical(g)).collect();
-        let in_tree = top.map(canonical).and_then(|top| {
-            let rel = at.strip_prefix(&top).ok()?.to_path_buf();
-            let outside = !git_dirs.iter().any(|g| at.starts_with(g));
-            outside.then_some(InTree { rel, top, git_dirs })
-        });
+        let in_tree = top
+            .and_then(|t| at.strip_prefix(canonical(t)).ok())
+            .filter(|_| !git_dirs.iter().any(|g| at.starts_with(canonical(g))))
+            .map(Path::to_path_buf);
         HookDir {
             dir,
             prefix,
@@ -626,9 +606,9 @@ async fn hash_hooks(
         let mut budget = HOOKS_MAX;
         let mut hashed = Vec::new();
         for d in dirs {
-            let mut files = hook_files(&d.dir, &d.prefix, d.in_tree.as_ref(), &mut budget)?;
-            if let Some(t) = &d.in_tree {
-                files.push((d.prefix, format!("dir:{}", t.rel.display())));
+            let mut files = hook_files(&d.dir, &d.prefix, d.in_tree.is_some(), &mut budget)?;
+            if let Some(rel) = &d.in_tree {
+                files.push((d.prefix, format!("dir:{}", rel.display())));
             }
             hashed.push((d.named, files));
         }
@@ -668,12 +648,13 @@ async fn hash_hooks(
 
 /// `(préfixe + nom, SHA-256 du contenu)` des crochets de `dir` (hors `*.sample` et dossiers ; liens
 /// suivis), triés. Dossier absent : aucun crochet. Dossier illisible, crochet qui n'est pas un fichier
-/// ordinaire, illisible, ou plafond dépassé (`budget`, décompté) : refus. `in_tree` : seuls les liens qui
-/// sortent de l'arbre ou mènent au dossier git sont lus.
+/// ordinaire, illisible, ou plafond dépassé (`budget`, décompté) : refus. `links_only` (dossier dans
+/// l'arbre) : seuls les liens sont lus ; git lance leur cible, qu'un diff ne montre pas (sous un `.git`,
+/// même imbriqué, ou hors de l'arbre), quelle qu'elle soit.
 fn hook_files(
     dir: &Path,
     prefix: &str,
-    in_tree: Option<&InTree>,
+    links_only: bool,
     budget: &mut u64,
 ) -> Result<Vec<(String, String)>, String> {
     let entries = match std::fs::read_dir(dir) {
@@ -689,7 +670,8 @@ fn hook_files(
             continue;
         }
         let path = entry.path();
-        if in_tree.is_some_and(|t| !t.escapes(&path)) {
+        let link = || std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+        if links_only && !link() {
             continue;
         }
         let meta = std::fs::metadata(&path);
@@ -2272,41 +2254,43 @@ local\0file:.git/config\0y.flag\0";
         assert_ne!(hash().await, with_git_hook, ".git/hooks/pre-commit changé");
     }
 
-    /// Un crochet d'un `core.hooksPath` dans l'arbre lié sous le dossier git ou hors de l'arbre : git lance la
-    /// cible, qu'un diff ne montre pas, donc son contenu est haché ; un lien vers un fichier de l'arbre reste
-    /// haché par chemin seulement.
+    /// Une entrée liée d'un `core.hooksPath` dans l'arbre est hachée par contenu, quelle que soit sa cible
+    /// (sous `.git`, dans le `.git` d'un dépôt imbriqué, hors de l'arbre, ou dans l'arbre) : git lance la
+    /// cible, qu'un diff ne montre pas. Un fichier ordinaire reste haché par chemin seulement.
     #[cfg(unix)]
     #[tokio::test]
-    async fn in_tree_hook_link_out_of_tree_hashed() {
+    async fn in_tree_hook_links_hashed() {
         use crate::projects::git::set_env;
         use crate::projects::test_git::{isolated_env, repo, sh_git};
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         let r = repo(dir.path());
         set_env(isolated_env(dir.path()));
-        for d in [".husky", ".git/evil", "scripts"] {
+        for d in [".husky", ".git/evil", "sub/.git/evil", "scripts"] {
             std::fs::create_dir_all(r.join(d)).unwrap();
         }
         let outside = dir.path().join("outside");
-        std::fs::write(r.join(".git/evil/pre-commit"), "a\n").unwrap();
-        std::fs::write(&outside, "a\n").unwrap();
-        std::fs::write(r.join("scripts/lint"), "a\n").unwrap();
-        symlink("../.git/evil/pre-commit", r.join(".husky/pre-commit")).unwrap();
-        symlink(&outside, r.join(".husky/pre-push")).unwrap();
-        symlink("../scripts/lint", r.join(".husky/commit-msg")).unwrap();
+        let targets = [
+            ("pre-commit", r.join(".git/evil/pre-commit")),
+            ("pre-push", r.join("sub/.git/evil/pre-push")),
+            ("commit-msg", outside),
+            ("post-merge", r.join("scripts/lint")),
+        ];
+        for (name, target) in &targets {
+            std::fs::write(target, "a\n").unwrap();
+            symlink(target, r.join(".husky").join(name)).unwrap();
+        }
+        std::fs::write(r.join(".husky/pre-rebase"), "a\n").unwrap();
         sh_git(&r, &["config", "core.hooksPath", ".husky"]);
         let hash = async || classify(&r, Queue::Status).await.unwrap().hash();
-        let before = hash().await;
-        std::fs::write(r.join("scripts/lint"), "b\n").unwrap();
-        assert_eq!(hash().await, before, "lien vers l'arbre : chemin seul");
-        std::fs::write(r.join(".git/evil/pre-commit"), "b\n").unwrap();
-        let after_git = hash().await;
-        assert_ne!(after_git, before, "cible sous .git changée : non redemandé");
-        std::fs::write(&outside, "b\n").unwrap();
-        assert_ne!(
-            hash().await,
-            after_git,
-            "cible hors de l'arbre changée : non redemandé"
-        );
+        let mut last = hash().await;
+        std::fs::write(r.join(".husky/pre-rebase"), "b\n").unwrap();
+        assert_eq!(hash().await, last, "fichier ordinaire : chemin seul");
+        for (name, target) in &targets {
+            std::fs::write(target, "b\n").unwrap();
+            let now = hash().await;
+            assert_ne!(now, last, "cible de {name} changée : non redemandé");
+            last = now;
+        }
     }
 }
