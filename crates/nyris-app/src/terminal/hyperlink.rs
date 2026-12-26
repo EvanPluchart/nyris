@@ -493,13 +493,21 @@ fn url_end(line: &str, body: usize) -> usize {
     end
 }
 
-/// Caractère qui ferait mentir une cible affichée : contrôle, contrôle de direction (Bidi_Control),
-/// format invisible (espaces sans chasse, jointures, U+FEFF).
+/// Caractère qui ferait mentir une cible affichée : contrôle, blanc non ASCII (U+00A0, U+2000 à
+/// U+200A, U+2028, U+3000…), format (Cf : direction, jointures, U+FEFF, étiquettes U+E0000…),
+/// ignorable par défaut (U+00AD, U+034F, U+115F, U+3164, sélecteurs de variante…) et blanc d'aspect
+/// (U+2800).
 pub(crate) fn hidden(c: char) -> bool {
     c.is_control()
+        || (!c.is_ascii() && c.is_whitespace())
         || matches!(c,
-            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-            | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{0600}'..='\u{0605}' | '\u{06dd}' | '\u{070f}'
+            | '\u{0890}' | '\u{0891}' | '\u{08e2}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+            | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// Cible telle qu'affichée ou copiée : caractères cachés échappés (`\u{202e}`), jamais bruts.
@@ -811,6 +819,34 @@ pub(crate) mod tests {
     #[test]
     fn display_escapes_hidden_characters() {
         assert_eq!(display("https://a.b/c"), "https://a.b/c");
+        // Blancs non ASCII, formats, ignorables par défaut, étiquettes : tous échappés.
+        for c in [
+            '\u{a0}',
+            '\u{2000}',
+            '\u{200a}',
+            '\u{3000}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{ffa0}',
+            '\u{ad}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{e0041}',
+            '\u{e007f}',
+            '\u{180e}',
+            '\u{34f}',
+            '\u{fe0f}',
+            '\u{206a}',
+        ] {
+            assert!(hidden(c), "U+{:04X}", u32::from(c));
+            assert_eq!(
+                display(&c.to_string()),
+                format!("\\u{{{:x}}}", u32::from(c))
+            );
+        }
+        assert!(!hidden('é') && !hidden(' ') && !hidden('→'));
         assert_eq!(
             display("https://e.fr/\u{202e}gpj.exe\u{200b}\u{7}"),
             "https://e.fr/\\u{202e}gpj.exe\\u{200b}\\u{7}"

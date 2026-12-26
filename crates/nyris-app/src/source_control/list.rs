@@ -15,6 +15,8 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
 use nyris_protocol::v1;
 use nyris_ui::zoom::scaled;
 
+use crate::terminal::hyperlink::display;
+
 use super::model::{Row, Section, Sections, TreeRow, View, a11y_label, sections, status_letter};
 use super::{ScPanel, discard, stage};
 
@@ -113,8 +115,8 @@ pub(crate) fn lines(all: &Sections, view: View, collapsed: &HashSet<String>) -> 
         match view {
             View::List => out.extend(rows.iter().map(|row| Line::File {
                 label: match row.entry.old_path.as_str() {
-                    "" => row.entry.path.clone(),
-                    old => format!("{old} → {}", row.entry.path),
+                    "" => display(&row.entry.path),
+                    old => format!("{} → {}", display(old), display(&row.entry.path)),
                 },
                 row: row.clone(),
                 depth: 0,
@@ -236,7 +238,7 @@ impl ScPanel {
         }
     }
 
-    /// Le fichier dans l'éditeur du système, s'il est sûr (`safe_target`) ; un exécutable, montré
+    /// Le fichier dans l'éditeur du système, s'il est sûr et inerte (`safe_target`) ; un autre type, montré
     /// dans le gestionnaire de fichiers ; sinon refusé (toast).
     fn open_in_system(&self, row: &Row, cx: &mut Context<Self>) {
         let Some(space) = self.space(cx) else {
@@ -413,7 +415,8 @@ impl ScPanel {
             .into_any_element()
     }
 
-    /// [+] [−] [↶] [✓] d'une ligne, libellés complets, montrés au survol et sur la ligne choisie.
+    /// [+] [−] [↶] [✓] d'une ligne, libellés complets, montrés au survol (au clavier : les touches
+    /// de la liste).
     fn line_buttons(
         &self,
         line: &Line,
@@ -426,8 +429,8 @@ impl ScPanel {
         let paths = line.paths(all);
         let what = match line {
             Line::Header { .. } => None,
-            Line::Folder { path, .. } => Some(path.clone()),
-            Line::File { row, .. } => Some(row.entry.path.clone()),
+            Line::Folder { path, .. } => Some(display(path)),
+            Line::File { row, .. } => Some(display(&row.entry.path)),
         };
         let key = line.key();
         let button = |id: &str, icon: IconName, label: String| {
@@ -484,14 +487,16 @@ pub(crate) enum Opened {
     Reveal(PathBuf),
 }
 
-/// Extensions lancées plutôt qu'ouvertes par le système.
-const RUNNABLE: [&str; 11] = [
-    "exe", "bat", "cmd", "com", "lnk", "ps1", "vbs", "js", "command", "app", "desktop",
+/// Seuls types que l'éditeur du système reçoit : des données inertes (texte, images, PDF). Tout le
+/// reste (scripts, svg, html, inconnu, sans extension) est montré dans le gestionnaire de fichiers.
+const INERT: [&str; 14] = [
+    "txt", "md", "json", "yaml", "yml", "toml", "csv", "log", "png", "jpg", "jpeg", "gif", "webp",
+    "pdf",
 ];
 
 /// `rel` (chemin donné par le dépôt) dans l'espace `root` : chemin canonique resté dans `root`,
-/// fichier ordinaire, sans caractère caché ; un exécutable (bit x, extension de `RUNNABLE`) est
-/// montré, jamais ouvert. Sinon `None`.
+/// fichier ordinaire, sans caractère caché, sinon `None`. Ouvert s'il est d'un type inerte
+/// (`INERT`) et sans bit x ; montré, jamais lancé, sinon.
 pub(crate) fn safe_target(root: &Path, rel: &str) -> Option<Opened> {
     if rel.chars().any(crate::terminal::hyperlink::hidden) {
         return None;
@@ -509,15 +514,14 @@ pub(crate) fn safe_target(root: &Path, rel: &str) -> Option<Opened> {
     let exec = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0;
     #[cfg(not(unix))]
     let exec = false;
-    let ext = path
+    let inert = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    let runnable = exec || ext.is_some_and(|e| RUNNABLE.contains(&e.as_str()));
-    Some(if runnable {
-        Opened::Reveal(path)
-    } else {
+        .is_some_and(|e| INERT.contains(&e.to_ascii_lowercase().as_str()));
+    Some(if inert && !exec {
         Opened::File(path)
+    } else {
+        Opened::Reveal(path)
     })
 }
 
@@ -598,7 +602,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("lab");
         std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/app.rs"), "fn main() {}").unwrap();
+        std::fs::write(root.join("src/notes.md"), "fn main() {}").unwrap();
         std::fs::write(dir.path().join("secret.txt"), "x").unwrap();
         let fake = git_fake(cx);
         let mut snap = crate::sidebar::plan::fixture();
@@ -616,7 +620,7 @@ mod tests {
         set_status(
             &fake,
             vec![
-                entry("src/app.rs", ".", "M"),
+                entry("src/notes.md", ".", "M"),
                 entry("../secret.txt", ".", "M"),
             ],
         );
@@ -625,9 +629,9 @@ mod tests {
         select(&mut vcx, &o, "changed:../secret.txt");
         vcx.simulate_keystrokes("enter");
         assert_eq!(vcx.opened_path(), None, "hors de l'espace : refusé");
-        select(&mut vcx, &o, "changed:src/app.rs");
+        select(&mut vcx, &o, "changed:src/notes.md");
         vcx.simulate_keystrokes("enter");
-        let want = root.join("src/app.rs").canonicalize().unwrap();
+        let want = root.join("src/notes.md").canonicalize().unwrap();
         assert_eq!(vcx.opened_path(), Some(want));
     }
 
@@ -640,25 +644,44 @@ mod tests {
         let root = dir.path().join("ws");
         std::fs::create_dir_all(root.join("d")).unwrap();
         std::fs::write(dir.path().join("out.txt"), "x").unwrap();
-        for f in ["a.rs", "run.bat", "x.COMMAND", "e\u{202e}txt.exe"] {
+        for f in [
+            "a.rs",
+            "run.bat",
+            "x.COMMAND",
+            "e\u{202e}txt.exe",
+            "notes.md",
+            "pic.PNG",
+            "go.terminal",
+            "x.py",
+            "logo.svg",
+            "page.html",
+            "Makefile",
+            "data.weird",
+        ] {
             std::fs::write(root.join(f), "x").unwrap();
         }
         let canon = |p: &str| root.join(p).canonicalize().unwrap();
-        assert_eq!(
-            safe_target(&root, "a.rs"),
-            Some(Opened::File(canon("a.rs")))
-        );
+        // Liste blanche : seuls les types inertes sont ouverts, le reste montré.
+        let file = |f: &str| Some(Opened::File(canon(f)));
+        let shown = |f: &str| Some(Opened::Reveal(canon(f)));
+        assert_eq!(safe_target(&root, "notes.md"), file("notes.md"));
+        assert_eq!(safe_target(&root, "pic.PNG"), file("pic.PNG"));
+        for f in [
+            "a.rs",
+            "run.bat",
+            "x.COMMAND",
+            "go.terminal",
+            "x.py",
+            "logo.svg",
+            "page.html",
+            "Makefile",
+            "data.weird",
+        ] {
+            assert_eq!(safe_target(&root, f), shown(f), "{f}");
+        }
         assert_eq!(safe_target(&root, "../out.txt"), None);
         assert_eq!(safe_target(&root, "d"), None, "dossier");
-        assert_eq!(safe_target(&root, "absent.rs"), None);
-        assert_eq!(
-            safe_target(&root, "run.bat"),
-            Some(Opened::Reveal(canon("run.bat")))
-        );
-        assert_eq!(
-            safe_target(&root, "x.COMMAND"),
-            Some(Opened::Reveal(canon("x.COMMAND")))
-        );
+        assert_eq!(safe_target(&root, "absent.md"), None);
         assert_eq!(
             safe_target(&root, "e\u{202e}txt.exe"),
             None,
@@ -669,14 +692,13 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             std::os::unix::fs::symlink(dir.path().join("out.txt"), root.join("link")).unwrap();
             assert_eq!(safe_target(&root, "link"), None, "lien vers l'extérieur");
-            std::fs::write(root.join("tool"), "#!/bin/sh").unwrap();
-            let mut perms = std::fs::metadata(root.join("tool")).unwrap().permissions();
+            std::fs::write(root.join("tool.txt"), "#!/bin/sh").unwrap();
+            let mut perms = std::fs::metadata(root.join("tool.txt"))
+                .unwrap()
+                .permissions();
             perms.set_mode(0o755);
-            std::fs::set_permissions(root.join("tool"), perms).unwrap();
-            assert_eq!(
-                safe_target(&root, "tool"),
-                Some(Opened::Reveal(canon("tool")))
-            );
+            std::fs::set_permissions(root.join("tool.txt"), perms).unwrap();
+            assert_eq!(safe_target(&root, "tool.txt"), shown("tool.txt"), "bit x");
         }
     }
 

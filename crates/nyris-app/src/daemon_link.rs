@@ -578,7 +578,11 @@ impl Link {
         } else if !conn.supports(nyris_protocol::CAP_GIT) {
             old_daemon_toast(NO_GIT, cx);
         }
-        // Chaque connexion reçoit son `GitWatch`, même vide (sa réponse dit un git trop ancien).
+        for model in self.scm.values() {
+            model.update(cx, |m, cx| m.reconnected(cx));
+        }
+        // Chaque connexion reçoit son `GitWatch`, même vide (sa réponse dit un git trop ancien) ;
+        // chaque espace suivi est relu.
         self.git_watched = None;
         self.sync_git_watch(cx);
         // Leur relecture continue au-delà du délai : seule l'attente s'arrête.
@@ -713,10 +717,18 @@ impl Link {
 
     /// Connexion fermée : documents et projets hors ligne (écrans gardés) ; nouvel essai, sauf après
     /// un arrêt annoncé (hors « Redémarrer le démon »).
-    fn closed(&mut self, reconnect: bool, error: Option<String>, cx: &mut Context<Self>) {
+    pub(crate) fn closed(
+        &mut self,
+        reconnect: bool,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.conn = None;
         self.ready = false;
         self.git_watched = None;
+        for model in self.scm.values() {
+            model.update(cx, |m, cx| m.disconnected(cx));
+        }
         self.sync_status_poll(cx);
         self.pending.clear();
         for doc in self.docs.values() {

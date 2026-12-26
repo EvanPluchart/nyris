@@ -9,6 +9,7 @@ use nyris_protocol::v1;
 use nyris_runtime::client::Connection;
 
 use crate::menus::AppSettings;
+use crate::terminal::hyperlink::display;
 
 /// Section du panneau, dans l'ordre de l'affichage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -151,7 +152,7 @@ pub(crate) fn a11y_label(row: &Row) -> String {
         Section::Changed => ", non indexé",
         Section::Conflicts | Section::Untracked => "",
     };
-    format!("{}, {word}{side}", row.entry.path)
+    format!("{}, {word}{side}", display(&row.entry.path))
 }
 
 /// Ligne de l'arbre d'une section.
@@ -217,7 +218,7 @@ fn emit(
         let shut = collapsed.contains(&path);
         out.push(TreeRow::Folder {
             path: path.clone(),
-            label,
+            label: display(&label),
             depth,
             collapsed: shut,
         });
@@ -228,8 +229,8 @@ fn emit(
     for row in &dir.files {
         let name = row.entry.path.rsplit('/').next().unwrap_or_default();
         let label = match row.entry.old_path.as_str() {
-            "" => name.to_owned(),
-            old => format!("{old} → {name}"),
+            "" => display(name),
+            old => format!("{} → {}", display(old), display(name)),
         };
         out.push(TreeRow::File {
             row: (*row).clone(),
@@ -315,6 +316,8 @@ pub(crate) struct ScModel {
     pub committing: bool,
     /// Validations faites : les panneaux qui montrent l'espace remettent leur champ.
     pub committed: u64,
+    /// Validation partie quand la connexion s'est perdue : son issue ne viendra peut-être jamais.
+    pub unknown: bool,
     fetch: Task<()>,
 }
 
@@ -330,7 +333,32 @@ impl ScModel {
             draft: None,
             committing: false,
             committed: 0,
+            unknown: false,
             fetch: Task::ready(()),
+        }
+    }
+
+    /// Connexion perdue : le statut reste montré, mais un démon relancé repart de la révision 1, et
+    /// la prochaine réponse est prise quelle que soit la sienne. Une validation partie est lâchée
+    /// (son issue peut ne jamais venir) : dite inconnue à la reconnexion.
+    pub(crate) fn disconnected(&mut self, cx: &mut Context<Self>) {
+        if let Some(status) = &mut self.status {
+            status.revision = 0;
+        }
+        self.fetch = Task::ready(());
+        self.loading = false;
+        if std::mem::take(&mut self.committing) {
+            self.unknown = true;
+        }
+        cx.notify();
+    }
+
+    /// Reconnecté : une validation perdue est dite inconnue (le statut, lui, est relu par la veille).
+    pub(crate) fn reconnected(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.unknown) {
+            self.error = Some("Résultat inconnu, statut rechargé".into());
+            self.trust = false;
+            cx.notify();
         }
     }
 
@@ -441,6 +469,33 @@ mod tests {
         renamed[0].entry.old_path = "src/old.rs".into();
         let t = tree_rows(&renamed, &HashSet::new());
         assert_eq!(shape(&t)[1], "1f src/old.rs → new.rs");
+    }
+
+    /// Un nom à U+202E ou saut de ligne est lu échappé, jamais comme un autre nom.
+    #[test]
+    fn labels_escape_hidden_characters() {
+        let row = Row {
+            section: Section::Staged,
+            entry: entry("a\u{202e}b.rs\nc", "M", "."),
+        };
+        assert_eq!(a11y_label(&row), "a\\u{202e}b.rs\\u{a}c, modifié, indexé");
+        let renamed = v1::GitEntry {
+            old_path: "x\u{200b}.rs".into(),
+            ..entry("y.rs", "R", ".")
+        };
+        let rows = tree_rows(
+            &[Row {
+                section: Section::Staged,
+                entry: renamed,
+            }],
+            &Default::default(),
+        );
+        assert!(
+            rows.iter().any(
+                |r| matches!(r, TreeRow::File { label, .. } if label == "x\\u{200b}.rs → y.rs")
+            ),
+            "{rows:?}"
+        );
     }
 
     #[test]

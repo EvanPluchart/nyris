@@ -594,7 +594,11 @@ fn undo_run(space: &str, cx: &mut App) {
                 if !plan.refused_paths.is_empty() {
                     let text = format!(
                         "Non remis, modifiés depuis : {}",
-                        plan.refused_paths.join(", ")
+                        plan.refused_paths
+                            .iter()
+                            .map(|p| crate::terminal::hyperlink::display(p))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     );
                     toast(Notification::warning(text.clone()), &text, cx);
                 }
@@ -663,56 +667,102 @@ fn location(space: &str, cx: &App) -> Option<(v1::Workspace, Option<v1::GitTrust
     Some((ws, trust))
 }
 
-/// Lignes de la confirmation d'approbation : une par crochet et par clé, caractères de contrôle,
-/// de direction et invisibles échappés (`\u{202e}`) pour qu'aucune ne s'étende sur deux lignes ni
-/// ne se fasse passer pour une autre ; une valeur dont `mask` cache une part le dit.
-pub(crate) fn trust_lines(trust: &v1::GitTrust) -> Vec<String> {
-    let display = |s: &str| spaces_shown(&crate::terminal::hyperlink::display(s));
-    let mut lines: Vec<String> = trust
+/// Entrées de la confirmation d'approbation, (clé, valeur) : « Crochet » et son nom, ou la clé de
+/// configuration et sa valeur, montrée entière (`shown`). Seule exception : l'identité d'une valeur
+/// d'une clé d'URL qui est une URL entière, sans caractère du shell (`masked_url`), et c'est dit.
+/// Au-delà de 200 caractères, la longueur suit.
+pub(crate) fn trust_lines(trust: &v1::GitTrust) -> Vec<(String, String)> {
+    let value = |raw: &str, key: &str| {
+        let (text, note) = match masked_url(key, raw) {
+            Some(masked) => (shown(&masked), " (identifiants masqués)"),
+            None => (shown(raw), ""),
+        };
+        let n = raw.chars().count();
+        let length = if n > 200 {
+            format!(" ({n} caractères)")
+        } else {
+            String::new()
+        };
+        format!("{text}{note}{length}")
+    };
+    let hooks = trust
         .hooks
         .iter()
-        .map(|h| format!("Crochet : {}", display(h)))
-        .collect();
-    lines.extend(trust.keys.iter().map(|k| {
-        let value = mask(&k.value);
-        let hidden = if value != k.value {
-            " (identifiants masqués)"
-        } else {
-            ""
-        };
-        format!("{} = {}{hidden}", display(&k.key), display(&value))
-    }));
-    if lines.is_empty() {
-        lines.push("Aucune commande relevée".into());
-    }
-    lines
+        .map(|h| ("Crochet".to_owned(), value(h, "")));
+    let keys = trust
+        .keys
+        .iter()
+        .map(|k| (shown(&k.key), value(&k.value, &k.key)));
+    hooks.chain(keys).collect()
 }
 
-/// Suite de 3 espaces ou plus montrée `␠×N` : une valeur ne pousse rien hors de la vue à coups
-/// d'espaces.
-fn spaces_shown(s: &str) -> String {
+/// « N commande(s) », au-dessus de la liste : rien ne s'y cache en bas.
+pub(crate) fn commands(n: usize) -> String {
+    if n == 1 {
+        "1 commande".into()
+    } else {
+        format!("{n} commandes")
+    }
+}
+
+/// `raw` masqué (`mask`, identité seulement) si `key` est une clé d'URL (`http.proxy`,
+/// `remote.*.url`, `url.*.insteadOf`) et `raw` une URL entière avec identité, sans blanc, caractère
+/// caché ni caractère du shell ; sinon `None` : montrée entière.
+fn masked_url(key: &str, raw: &str) -> Option<String> {
+    const SHELL: &str = ";|&$`<>()\\'\"*?[]{}!~#";
+    let key = key.to_ascii_lowercase();
+    let url_key = key == "http.proxy"
+        || (key.starts_with("remote.") && key.ends_with(".url"))
+        || (key.starts_with("url.") && key.ends_with(".insteadof"));
+    let plain = !raw
+        .chars()
+        .any(|c| c.is_whitespace() || SHELL.contains(c) || crate::terminal::hyperlink::hidden(c));
+    let url = url::Url::parse(raw).ok().filter(|_| url_key && plain)?;
+    (!url.username().is_empty() || url.password().is_some()).then(|| mask(raw))
+}
+
+/// Texte montré dans la confirmation : suite de 3 blancs ou plus (espaces, blancs Unicode, U+2800,
+/// remplissages hangul…) en `␠×N`, chaque autre caractère caché échappé (`\u{202e}`) : rien ne
+/// s'étend sur deux lignes, ne se fait passer pour autre chose ni ne pousse la suite hors de vue.
+pub(crate) fn shown(s: &str) -> String {
+    use crate::terminal::hyperlink::display;
+    let blank = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\u{2800}'
+                    | '\u{3164}'
+                    | '\u{115f}'
+                    | '\u{1160}'
+                    | '\u{ffa0}'
+                    | '\u{200b}'
+                    | '\u{feff}'
+            )
+    };
     let mut out = String::with_capacity(s.len());
-    let mut run = 0;
-    let flush = |out: &mut String, run: usize| match run {
-        0..3 => out.extend(std::iter::repeat_n(' ', run)),
-        n => out.push_str(&format!("␠×{n}")),
+    let mut run = String::new();
+    let flush = |out: &mut String, run: &mut String| {
+        match run.chars().count() {
+            0..3 => out.push_str(&display(run)),
+            n => out.push_str(&format!("␠×{n}")),
+        }
+        run.clear();
     };
     for c in s.chars() {
-        if c == ' ' {
-            run += 1;
+        if blank(c) {
+            run.push(c);
             continue;
         }
-        flush(&mut out, run);
-        run = 0;
-        out.push(c);
+        flush(&mut out, &mut run);
+        out.push_str(&display(&c.to_string()));
     }
-    flush(&mut out, run);
+    flush(&mut out, &mut run);
     out
 }
 
 /// « Approuver ce dépôt… » : ce que l'emplacement lance (crochets, clés), dans une liste qui
-/// défile, chaque entrée repliée dans son cadre, confirmé, puis retenu (`HookTrust` de sorte `git-checkout`). La boîte complète vient
-/// avec la tâche 11.
+/// défile sous leur nombre, chaque entrée repliée dans son cadre, confirmé, puis retenu
+/// (`HookTrust` de sorte `git-checkout`). La boîte complète vient avec la tâche 11.
 pub(crate) fn approve(space: &str, window: &mut Window, cx: &mut App) {
     let Some((ws, Some(trust))) =
         location(space, cx).filter(|(_, t)| t.as_ref().is_some_and(|t| !t.hash.is_empty()))
@@ -746,30 +796,49 @@ pub(crate) fn approve(space: &str, window: &mut Window, cx: &mut App) {
     });
     window.open_dialog(cx, move |dialog, _, cx| {
         let run = run.clone();
+        let theme = cx.theme();
         let list = v_flex()
             .id("scm-trust-lines")
             .debug_selector(|| "scm-trust-lines".into())
             .max_h(scaled(240., cx))
             .overflow_y_scroll()
-            .gap(scaled(2., cx))
+            .gap(scaled(4., cx))
             .text_sm()
-            .font_family(cx.theme().mono_font_family.clone())
-            .children(lines.iter().map(|l| {
-                // Chaque entrée passe à la ligne (mot long compris) dans son propre cadre.
-                div()
+            .font_family(theme.mono_font_family.clone())
+            .children(lines.iter().map(|(key, value)| {
+                // Chaque entrée dans son cadre : la clé, puis sa valeur, repliée (mot long compris).
+                v_flex()
                     .w_full()
                     .min_w_0()
                     .px(scaled(6., cx))
                     .py(scaled(2., cx))
                     .rounded(scaled(4., cx))
-                    .bg(cx.theme().muted)
-                    .whitespace_normal()
-                    .child(l.clone())
+                    .bg(theme.muted)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .whitespace_normal()
+                            .child(key.clone()),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(value.clone()),
+                    )
             }));
+        let intro = if lines.is_empty() {
+            "Aucune commande relevée".to_owned()
+        } else {
+            format!("Nyris lancera {} :", commands(lines.len()))
+        };
         dialog
             .title("Approuver ce dépôt ?")
             .keyboard(true)
-            .child(div().text_sm().child("Nyris lancera ses commandes :"))
+            .child(div().text_sm().child(intro))
             .child(list)
             .on_ok(enter_presses_the_button)
             .footer(
@@ -950,7 +1019,8 @@ impl ScPanel {
         let Some(space) = self.space(cx) else {
             return;
         };
-        if message.trim().is_empty() || running_op(&space, cx).is_some() {
+        let committing = self.model(cx).is_some_and(|m| m.read(cx).committing);
+        if message.trim().is_empty() || committing || running_op(&space, cx).is_some() {
             return;
         }
         commit(&space, message, self.amend, then, cx);
