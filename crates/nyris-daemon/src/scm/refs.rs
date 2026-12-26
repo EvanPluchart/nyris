@@ -318,16 +318,115 @@ async fn unmerged(ws: &Path, n: &Neutral) -> Result<bool, v1::Error> {
 
 /// Refus avant tout git qui met HEAD ou l'arbre sur un contenu venu d'ailleurs (opération de références,
 /// annulation) : une inclusion de configuration résolue dans un arbre (`remote::includes_in_tree`) →
-/// `include_in_tree`.
+/// `include_in_tree` ; un programme de la configuration dans un arbre → `use_terminal`.
 pub(crate) async fn tree_gate(ctx: &OpCtx, g: &Gesture, n: &Neutral) -> Result<(), v1::Error> {
     let main = super::undo::checkout_of(ctx, &g.checkout_id)
         .ok()
         .map(|(m, _)| m);
-    let checked = super::remote::includes_in_tree(&g.path, main.as_deref(), &g.classified, n);
+    let checked = super::remote::includes_in_tree(&g.path, main.as_deref(), &g.classified, n, true);
     checked.await.map_err(|e| match e.code.as_str() {
         "pull_include_in_tree" => err("include_in_tree", e.message),
         _ => e,
     })
+}
+
+/// Plafond d'un fichier d'état lu par `todo_gate`.
+const STATE_MAX: u64 = 1 << 20;
+
+/// Fichier d'état de git (`path`), lu sans suivre de lien ni attendre une FIFO, fichier ordinaire en UTF-8,
+/// `STATE_MAX` octets au plus. `Ok(None)` : absent.
+fn state_file(path: &Path) -> Result<Option<String>, String> {
+    use std::io::Read;
+    let failed = |why: String| format!("{}: {why}", path.display());
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = match open.open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(failed(e.to_string())),
+        Ok(file) => file,
+    };
+    if !file
+        .metadata()
+        .map_err(|e| failed(e.to_string()))?
+        .is_file()
+    {
+        return Err(failed("not a regular file".into()));
+    }
+    let mut buf = Vec::new();
+    let read = file.take(STATE_MAX + 1).read_to_end(&mut buf);
+    read.map_err(|e| failed(e.to_string()))?;
+    if buf.len() as u64 > STATE_MAX {
+        return Err(failed("too large".into()));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| failed("not UTF-8".into()))
+}
+
+/// Avant `--continue` ou `--skip` : git mènerait la liste restante (`rebase-merge/git-rebase-todo`,
+/// `sequencer/todo`) que Nyris n'a jamais montrée. Seuls les verbes qui ne lancent rien passent (`exec`,
+/// `merge`, `label`, `reset`, `update-ref` refusés, comme toute ligne inconnue), et aucune stratégie de
+/// fusion choisie hors de Nyris (un `git-merge-<nom>`). Sinon `use_terminal`. `operation` : celle en cours.
+fn todo_gate(ws: &Path, operation: Option<&str>) -> Result<(), v1::Error> {
+    const REBASE: &[&str] = &[
+        "pick", "p", "reword", "r", "edit", "e", "squash", "s", "fixup", "f", "drop", "d", "noop",
+        "break", "b",
+    ];
+    const SEQUENCER: &[&str] = &["pick", "p", "revert"];
+    const STRATEGIES: &[&str] = &["ort", "recursive"];
+    let Some(git_dir) = super::status::git_dir(ws) else {
+        return Ok(());
+    };
+    let (dir, todo, verbs) = match operation {
+        Some("rebase") => (git_dir.join("rebase-merge"), "git-rebase-todo", REBASE),
+        Some("cherry_pick" | "revert") => (git_dir.join("sequencer"), "todo", SEQUENCER),
+        _ => return Ok(()),
+    };
+    let refused = |why: String| {
+        err(
+            "use_terminal",
+            format!("operation started outside Nyris: {why}"),
+        )
+    };
+    match std::fs::symlink_metadata(&dir) {
+        // `rebase --apply` (aucune commande), un seul commit choisi ou inversé.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(refused(format!("{}: {e}", dir.display()))),
+        Ok(m) if !m.is_dir() => {
+            return Err(refused(format!("{} is not a directory", dir.display())));
+        }
+        Ok(_) => {}
+    }
+    let text = |name: &str| state_file(&dir.join(name)).map_err(refused);
+    for line in text(todo)?.unwrap_or_default().lines() {
+        let line = line.trim();
+        let verb = line.split_ascii_whitespace().next().unwrap_or_default();
+        if !line.is_empty() && !line.starts_with('#') && !verbs.contains(&verb) {
+            return Err(refused(format!("'{verb}' in the todo list")));
+        }
+    }
+    let custom = |s: &str| !STRATEGIES.contains(&s.trim());
+    if let Some(s) = text("strategy")?.filter(|s| custom(s)) {
+        return Err(refused(format!("merge strategy '{}'", s.trim())));
+    }
+    if text("strategy_opts")?.is_some_and(|s| !s.trim().is_empty()) {
+        return Err(refused("merge strategy options".into()));
+    }
+    // `sequencer/opts`, format de configuration : `strategy = <nom>`.
+    for line in text("opts")?.unwrap_or_default().lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("strategy") && custom(value) {
+            return Err(refused(format!("merge strategy '{}'", value.trim())));
+        }
+    }
+    Ok(())
 }
 
 /// `GitRefOp` : refus immédiats (sorte, noms, approbation), puis l'opération `git-ref` dans sa propre
@@ -423,6 +522,9 @@ async fn locked(
         ));
     }
     let args = ref_args(req, state.as_deref())?;
+    if matches!(kind, K::Continue | K::Skip) {
+        todo_gate(ws, state.as_deref())?;
+    }
     let conflicted = unmerged(ws, &n).await?;
     let mut pending = None;
     if let Some(j) = journal_of(kind) {
@@ -443,7 +545,10 @@ async fn locked(
     n.apply(&mut cmd);
     op.check()?;
     op.progress(&label, None, "");
-    let Err(e) = cmd.run(None, |line| op.progress(&label, None, line)).await else {
+    // Annuler tue git (`Kind::Long`) : un git bloqué (signature attendant sa phrase secrète) ne garde
+    // jamais les verrous ; le relevé est refait par `ran` avant de les rendre.
+    let run = cmd.run(None, |line| op.progress(&label, None, line));
+    let Err(e) = op.or_cancelled(run).await? else {
         return Ok(pending);
     };
     let left = unmerged(ws, &n).await.unwrap_or(false) && (!conflicted || kind == K::Skip);

@@ -228,6 +228,10 @@ fn refusal_text(e: &ClientError) -> String {
         "include_in_tree" => {
             "Ce dépôt inclut une configuration suivie dans son arbre : passez par un terminal".into()
         }
+        "use_terminal" if message.starts_with("config program ") => {
+            "Un programme de la configuration est dans l'arbre de travail : passez par un terminal".into()
+        }
+        "use_terminal" => "Opération commencée hors de Nyris avec des commandes à exécuter : continuez depuis un terminal".into(),
         "upstream_name_differs" => {
             "La branche suivie porte un autre nom ; publiez sous le même nom".into()
         }

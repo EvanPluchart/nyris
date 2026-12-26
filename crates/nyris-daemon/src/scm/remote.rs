@@ -265,13 +265,19 @@ fn same_name(t: &Target, branch: &str) -> Result<(), v1::Error> {
 /// Arbres : `git::worktrees` du checkout principal `main` (git liste le dossier git à la place de l'arbre
 /// principal d'un `--separate-git-dir` ou d'un sous-module, que `worktrees` rend à sa racine), plus `path` et
 /// `main` ; la racine de `path` (`--show-toplevel`) doit en être, sinon refus. Chaque cible : `target_in_tree`.
+///
+/// `programs` (tout geste qui change l'arbre) : aussi chaque programme de la configuration
+/// (`Classified::programs`, un filtre `./outils/x.sh`) jugé de même, `use_terminal` : git réécrirait le
+/// script puis le lancerait dans le même geste.
 pub(crate) async fn includes_in_tree(
     path: &Path,
     main: Option<&Path>,
     c: &Classified,
     n: &Neutral,
+    programs: bool,
 ) -> Result<(), v1::Error> {
-    if c.include_targets.is_empty() {
+    let programs = if programs { c.programs.as_slice() } else { &[] };
+    if c.include_targets.is_empty() && programs.is_empty() {
         return Ok(());
     }
     let refused = |why: String| err("pull_include_in_tree", format!("{why}: use a terminal"));
@@ -298,6 +304,15 @@ pub(crate) async fn includes_in_tree(
     for target in &c.include_targets {
         target_in_tree(target, &roots, git_dir)
             .map_err(|why| refused(format!("config include {}: {why}", target.display())))?;
+    }
+    for program in programs {
+        target_in_tree(program, &roots, git_dir).map_err(|why| {
+            let why = format!(
+                "config program {}: {why}: use a terminal",
+                program.display()
+            );
+            err("use_terminal", why)
+        })?;
     }
     Ok(())
 }
@@ -439,7 +454,7 @@ async fn pull(
     let main = super::undo::checkout_of(ctx, &g.checkout_id)
         .ok()
         .map(|(m, _)| m);
-    includes_in_tree(&g.path, main.as_deref(), &g.classified, &n).await?;
+    includes_in_tree(&g.path, main.as_deref(), &g.classified, &n, true).await?;
     let t = target(&g.path, &n, &req.remote).await?;
     let branch = branch_of(&t)?.to_owned();
     let full = format!("refs/heads/{branch}");

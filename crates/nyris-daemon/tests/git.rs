@@ -3035,3 +3035,165 @@ async fn conflicted_stash_pop_is_an_apply() {
     conn.git_undo(undo_req(&a.ws)).await.unwrap();
     assert_eq!(state(&repo), before);
 }
+
+/// Opération commencée au terminal avec des commandes à exécuter (`rebase --exec`, une liste du séquenceur
+/// changée, une stratégie choisie) : continuer et passer refusés (`use_terminal`), rien n'est lancé ; sans
+/// elles, continuer reprend.
+#[tokio::test]
+async fn foreign_todo_never_runs() {
+    use v1::GitRefKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let witness = root.join("exec lancé");
+    committed(&repo, "f", "base\n");
+    common::git(&repo, &["checkout", "-q", "-b", "b"]);
+    committed(&repo, "f", "entrant\n");
+    committed(&repo, "g", "g\n");
+    common::git(&repo, &["checkout", "-q", "main"]);
+    committed(&repo, "f", "actuel\n");
+    common::git(&repo, &["checkout", "-q", "b"]);
+    let exec = format!("touch '{}'", witness.display());
+    out(&repo, &["rebase", "--exec", &exec, "main"]);
+    std::fs::write(repo.join("f"), "résolu\n").unwrap();
+    out(&repo, &["add", "f"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    for kind in [K::Continue, K::Skip] {
+        let e = ref_op(&conn, &mut events, ref_req(&a.ws, kind))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "use_terminal", "{kind:?} : {}", e.message);
+        assert!(!witness.exists(), "{kind:?} : exec lancé");
+    }
+    let todo = repo.join(".git/rebase-merge/git-rebase-todo");
+    let picks: String = std::fs::read_to_string(&todo)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("exec"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(&todo, picks).unwrap();
+    ref_op(&conn, &mut events, ref_req(&a.ws, K::Continue))
+        .await
+        .unwrap();
+    assert!(!witness.exists(), "exec lancé");
+    assert_eq!(read(&repo, "g"), "g\n");
+    // Séquenceur : `cherry-pick` de deux commits arrêté au premier, liste puis stratégie changées.
+    common::git(&repo, &["checkout", "-q", "-b", "c", "main~1"]);
+    committed(&repo, "f", "autre\n");
+    committed(&repo, "h", "h\n");
+    common::git(&repo, &["checkout", "-q", "b"]);
+    out(&repo, &["cherry-pick", "c~1", "c"]);
+    std::fs::write(repo.join("f"), "résolu\n").unwrap();
+    out(&repo, &["add", "f"]);
+    let sequencer = repo.join(".git/sequencer");
+    let todo = std::fs::read_to_string(sequencer.join("todo")).unwrap();
+    std::fs::write(
+        sequencer.join("todo"),
+        format!("{todo}{exec}\n").replacen("touch", "exec touch", 1),
+    )
+    .unwrap();
+    let e = ref_op(&conn, &mut events, ref_req(&a.ws, K::Continue))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "use_terminal", "{}", e.message);
+    std::fs::write(sequencer.join("todo"), &todo).unwrap();
+    std::fs::write(sequencer.join("opts"), "[options]\n\tstrategy = maison\n").unwrap();
+    let e = ref_op(&conn, &mut events, ref_req(&a.ws, K::Continue))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "use_terminal", "{}", e.message);
+    assert!(!witness.exists(), "exec lancé");
+}
+
+/// Filtre de la configuration dont le script est suivi dans l'arbre : une extraction qui le change est
+/// refusée (`use_terminal`), le script n'est jamais lancé ; le changer au terminal retire l'approbation.
+#[tokio::test]
+async fn in_tree_filter_program_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    use v1::GitRefKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let witness = root.join("filtre lancé");
+    let smudge = repo.join("tools/smudge.sh");
+    std::fs::create_dir_all(smudge.parent().unwrap()).unwrap();
+    std::fs::write(&smudge, "#!/bin/sh\ncat\n").unwrap();
+    std::fs::set_permissions(&smudge, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(repo.join(".gitattributes"), "f filter=x\n").unwrap();
+    std::fs::write(repo.join("f"), "un\n").unwrap();
+    common::git(&repo, &["add", "."]);
+    common::git(&repo, &["commit", "-q", "-m", "filtre"]);
+    common::git(&repo, &["checkout", "-q", "-b", "autre"]);
+    script(&smudge, &witness, "cat");
+    std::fs::write(repo.join("f"), "deux\n").unwrap();
+    common::git(&repo, &["commit", "-q", "-am", "filtre changé"]);
+    common::git(&repo, &["checkout", "-q", "main"]);
+    common::git(&repo, &["config", "filter.x.smudge", "./tools/smudge.sh"]);
+    common::git(&repo, &["config", "filter.x.clean", "cat"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let checkout = v1::GitRefOp {
+        name: "autre".into(),
+        ..ref_req(&a.ws, K::Checkout)
+    };
+    let e = ref_op(&conn, &mut events, checkout).await.unwrap_err();
+    assert_eq!(e.code, "use_terminal", "{}", e.message);
+    assert!(e.message.starts_with("config program "), "{}", e.message);
+    assert_eq!(out(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    assert!(!witness.exists(), "filtre lancé");
+    std::fs::write(&smudge, "#!/bin/sh\ncat\n# changé\n").unwrap();
+    let _ = conn.git_status_get(&a.ws).await;
+    assert!(
+        !trusted(&conn, &a.project).await,
+        "script changé, emplacement approuvé"
+    );
+}
+
+/// Annuler une opération de références dont git attend (signature qui ne rend pas la main) : `cancelled`
+/// vite, et le geste suivant n'attend pas les verrous.
+#[tokio::test]
+async fn ref_op_cancelled_while_git_waits() {
+    use v1::GitRefKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "f", "base\n");
+    common::git(&repo, &["checkout", "-q", "-b", "leur"]);
+    committed(&repo, "g", "g\n");
+    common::git(&repo, &["checkout", "-q", "main"]);
+    committed(&repo, "h", "h\n");
+    let started = root.join("signature lancée");
+    let gpg = root.join("bin").join("gpg-lent");
+    script(&gpg, &started, "sleep 5");
+    common::git(&repo, &["config", "gpg.program", gpg.to_str().unwrap()]);
+    common::git(&repo, &["config", "commit.gpgSign", "true"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let merge = v1::GitRefOp {
+        target: "leur".into(),
+        ..ref_req(&a.ws, K::Merge)
+    };
+    let op = conn.git_ref_op(merge).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !started.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "signature jamais lancée"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    conn.operation_cancel(&op).await.unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(3), outcome(&mut events, &op)).await;
+    let e = done.expect("annulation attendue").unwrap_err();
+    assert_eq!(e.code, "cancelled", "{}", e.message);
+    // Git tué avant la validation de la fusion : elle reste en cours, ABANDONNER la retire.
+    let abort = ref_op(&conn, &mut events, ref_req(&a.ws, K::Abort));
+    let next = tokio::time::timeout(Duration::from_secs(3), abort);
+    next.await.expect("verrous gardés").unwrap();
+    assert!(out(&repo, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_empty());
+}

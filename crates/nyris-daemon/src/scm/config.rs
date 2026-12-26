@@ -193,6 +193,10 @@ pub(crate) struct Classified {
     /// Cibles résolues de chaque inclusion de portée `local` ou `worktree` (imbriquées et à condition inactive
     /// comprises) : un tirer refuse si l'une est dans un arbre de travail (`remote::includes_in_tree`).
     pub include_targets: Vec<PathBuf>,
+    /// Programmes que nomment les clés exécutables, de confiance comprises (`command_paths` : le premier
+    /// mot, et tout autre mot à `/` qui existe) : un geste qui change l'arbre refuse si l'un est dans un
+    /// arbre de travail (`remote::includes_in_tree`), git le réécrirait avant de le lancer.
+    pub programs: Vec<PathBuf>,
     /// Clés exécutables de confiance (`system`, `global`, et `command` : l'environnement du démon), dans
     /// l'ordre de git.
     pub global: Vec<ConfigEntry>,
@@ -344,7 +348,26 @@ pub(crate) async fn classify(workspace: &Path, queue: Queue) -> Result<Classifie
         .map(|t| t.1.clone())
         .collect();
     let targets = targets.into_iter().map(|(l, p, _)| (l, p)).collect();
-    hash_hooks(&mut c, dirs, targets).await?;
+    // Scripts des clés non de confiance hachés : un script changé redemande l'approbation.
+    let commands = c
+        .keys
+        .iter()
+        .filter(|e| is_executable(&e.key, &e.value) || is_unknown_command(&e.key, &e.value));
+    let commands = commands
+        .map(|e| (true, e))
+        .chain(c.global.iter().map(|e| (false, e)));
+    let mut scripts = Vec::new();
+    for (untrusted, e) in commands {
+        for (first, path) in command_paths(workspace, &e.value) {
+            if first || path.is_file() {
+                c.programs.push(path.clone());
+            }
+            if untrusted {
+                scripts.push((format!("program:{}={}", e.key, path.display()), path));
+            }
+        }
+    }
+    hash_hooks(&mut c, dirs, targets, scripts).await?;
     c.hooks.extend(hooks_paths);
     Ok(c)
 }
@@ -568,12 +591,32 @@ impl HookDir {
     }
 }
 
-/// Lit et hache les crochets de `dirs` et les cibles d'inclusion `includes` (`(étiquette, fichier)`) hors
-/// du runtime, `HOOKS_WAIT` au plus, sous les mêmes plafonds.
+/// Mots d'une commande de configuration (`value`, passée au shell depuis la racine de l'arbre `top`) qui
+/// nomment un chemin : ceux qui portent un `/`, relatifs à `top`, `~/` pris dans `HOME` ; vrai pour le
+/// premier mot, le programme. Un nom nu vient du `PATH`.
+/// ponytail: découpe naïve (blancs et ponctuation du shell) ; `~user`, `$VAR` ignorés. Un mot à `/` hors du
+/// premier qui n'existe pas encore (`sed s/a/b/`) n'est pas jugé : faux positifs sinon.
+pub(crate) fn command_paths(top: &Path, value: &str) -> Vec<(bool, PathBuf)> {
+    let words = value.split(|c: char| c.is_whitespace() || ";|&()<>'\"`=".contains(c));
+    let words = words.filter(|w| !w.is_empty()).enumerate();
+    words
+        .filter(|(_, w)| w.contains('/'))
+        .filter_map(|(i, w)| match w.strip_prefix("~/") {
+            Some(rest) => std::env::var_os("HOME").map(|h| (i == 0, Path::new(&h).join(rest))),
+            None if w.starts_with('~') => None,
+            None => Some((i == 0, top.join(w))),
+        })
+        .collect()
+}
+
+/// Lit et hache les crochets de `dirs`, les cibles d'inclusion `includes` et les scripts `scripts`
+/// (`(étiquette, fichier)` ; absent ou spécial : `absent`) hors du runtime, `HOOKS_WAIT` au plus, sous les
+/// mêmes plafonds.
 async fn hash_hooks(
     c: &mut Classified,
     dirs: Vec<HookDir>,
     includes: Vec<(String, PathBuf)>,
+    scripts: Vec<(String, PathBuf)>,
 ) -> Result<(), v1::Error> {
     let task = tokio::task::spawn_blocking(move || {
         let mut budget = HOOKS_MAX;
@@ -595,6 +638,13 @@ async fn hash_hooks(
                     return Err(format!("include {} is not a regular file", path.display()));
                 }
                 Ok(_) => hash_file(&path, &mut budget)?,
+            };
+            targets.push((label, sum));
+        }
+        for (label, path) in scripts {
+            let sum = match std::fs::metadata(&path) {
+                Ok(m) if m.is_file() => hash_file(&path, &mut budget)?,
+                _ => "absent".to_owned(),
             };
             targets.push((label, sum));
         }
@@ -1320,6 +1370,7 @@ local\0file:.git/config\0y.flag\0";
             hook_files: Vec::new(),
             partial: false,
             include_targets: Vec::new(),
+            programs: Vec::new(),
             global: vec![
                 entry("system", "credential.helper", "manager"),
                 entry("global", "credential.helper", "osxkeychain"),
@@ -1348,6 +1399,7 @@ local\0file:.git/config\0y.flag\0";
             hook_files: Vec::new(),
             partial: false,
             include_targets: Vec::new(),
+            programs: Vec::new(),
             global: vec![
                 entry("global", "credential.helper", "osxkeychain"),
                 entry("global", "credential.https://github.com.helper", ""),
@@ -1375,6 +1427,7 @@ local\0file:.git/config\0y.flag\0";
                 hook_files: Vec::new(),
                 partial: false,
                 include_targets: Vec::new(),
+                programs: Vec::new(),
                 global,
             };
             let env = neutralize(&c).env;
@@ -1409,6 +1462,7 @@ local\0file:.git/config\0y.flag\0";
             hook_files: Vec::new(),
             partial: false,
             include_targets: Vec::new(),
+            programs: Vec::new(),
             global: Vec::new(),
         };
         let n = neutralize(&c);
