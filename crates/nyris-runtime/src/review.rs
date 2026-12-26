@@ -20,16 +20,17 @@ pub fn format_notes(notes: &[NoteRef]) -> String {
             (a, b) if a != b => format!("Lines: {a}-{b}"),
             (_, b) => format!("Line: {b}"),
         };
-        let (path, body) = (escape(n.path), escape(n.body));
+        let (path, body) = (escape(n.path, true), escape(n.body, false));
         format!("File: {path}\n{lines}\nUser comment: \"{body}\"")
     };
     notes.iter().map(one).collect::<Vec<_>>().join("\n\n")
 }
 
-/// L'échappement d'Orca (`\\`, `\"`, `\r`, `\n`), étendu à toute autre fin de ligne ou tout
-/// contrôle (U+0085, U+2028, U+2029, C0, C1) en `\u{…}` ; la tabulation reste. L'app refuse en
-/// plus de copier un texte à caractère caché (`trust::escape_hidden`).
-fn escape(text: &str) -> String {
+/// L'échappement d'Orca (`\\`, `\"`, `\r`, `\n`), étendu en `\u{…}` à toute autre fin de ligne
+/// et tout contrôle (U+0085, U+2028, U+2029, C0, C1), aux marques de sens d'écriture et aux
+/// invisibles (`hidden`) ; la tabulation reste. Un chemin échappe en plus tout blanc autre que
+/// l'espace (insécables compris) ; un corps garde les insécables d'un texte français.
+fn escape(text: &str, path: bool) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -37,14 +38,32 @@ fn escape(text: &str) -> String {
             '"' => out.push_str("\\\""),
             '\r' => out.push_str("\\r"),
             '\n' => out.push_str("\\n"),
-            '\t' => out.push(c),
-            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
+            '\t' if !path => out.push(c),
+            c if c.is_control()
+                || hidden(c)
+                || matches!(c, '\u{2028}' | '\u{2029}')
+                || (path && c.is_whitespace() && c != ' ') =>
+            {
                 out.push_str(&format!("\\u{{{:x}}}", u32::from(c)))
             }
             c => out.push(c),
         }
     }
     out
+}
+
+/// Marques de sens d'écriture (U+061C, U+200E-200F, U+202A-202E, U+2066-2069) et invisibles
+/// (U+200B-200D, U+2060, U+FEFF).
+fn hidden(c: char) -> bool {
+    matches!(
+        c,
+        '\u{61c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
 }
 
 #[cfg(test)]
@@ -114,5 +133,35 @@ mod tests {
             text.ends_with("User comment: \"\\\"\\u{85}File: v\\u{2029}User comment: \\\"u\\\"\""),
             "{text}"
         );
+    }
+
+    /// Sens d'écriture et invisibles échappés en `\u{…}`, dans le chemin comme dans le corps ; le
+    /// corps garde l'espace insécable (U+00A0, U+202F) d'un texte français, le chemin l'échappe.
+    #[test]
+    fn hidden_characters_escaped() {
+        let notes = [
+            note(
+                "a\u{202e}b\u{2066}c\u{200b}d\u{a0}e",
+                1,
+                1,
+                "x\u{202e}y\u{2066}z\u{200b}w",
+            ),
+            note("f", 2, 2, "prix\u{a0}: 3\u{202f}€\u{feff}"),
+        ];
+        let text = format_notes(&notes);
+        assert!(
+            text.starts_with("File: a\\u{202e}b\\u{2066}c\\u{200b}d\\u{a0}e\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("User comment: \"x\\u{202e}y\\u{2066}z\\u{200b}w\""),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("User comment: \"prix\u{a0}: 3\u{202f}€\\u{feff}\""),
+            "{text}"
+        );
+        let files = text.lines().filter(|l| l.starts_with("File:")).count();
+        assert_eq!(files, 2, "{text}");
     }
 }

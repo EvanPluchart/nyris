@@ -160,6 +160,8 @@ pub(crate) struct Composer {
     at: Option<DiffLinePosition>,
     shown_path: SharedString,
     editing: Option<String>,
+    /// Envoyée, réponse attendue : un second « Ajouter la note » est ignoré.
+    saving: bool,
     _enter: Subscription,
 }
 
@@ -291,6 +293,7 @@ impl DiffTab {
             at,
             shown_path,
             editing,
+            saving: false,
             _enter: enter,
         });
         self.set_note_open(true, cx);
@@ -300,13 +303,14 @@ impl DiffTab {
     /// « Ajouter la note » / ⌘↩ : envoyée ; la saisie se ferme une fois la note gardée (refusée : elle
     /// reste, texte compris).
     pub(crate) fn save_note(&mut self, cx: &mut Context<Self>) {
-        let Some(c) = &self.composer else {
+        let Some(c) = &mut self.composer else {
             return;
         };
         let body = c.input.read(cx).value().to_string();
-        if body.trim().is_empty() {
+        if body.trim().is_empty() || c.saving {
             return;
         }
+        c.saving = true;
         let note = v1::ReviewNote {
             id: c.editing.clone().unwrap_or_default(),
             path: c.path.clone(),
@@ -323,9 +327,15 @@ impl DiffTab {
         let this = cx.entity().downgrade();
         self.notes.update(cx, |n, cx| {
             n.set(req, cx, move |ok, cx| {
-                if ok {
-                    this.update(cx, |t, cx| t.close_composer(cx)).ok();
-                }
+                this.update(cx, |t, cx| match ok {
+                    true => t.close_composer(cx),
+                    false => {
+                        if let Some(c) = &mut t.composer {
+                            c.saving = false;
+                        }
+                    }
+                })
+                .ok();
             })
         });
     }
@@ -395,8 +405,8 @@ impl DiffTab {
         );
     }
 
-    /// « Copier » : les notes ouvertes au format d'Orca, état inchangé ; refusé si un chemin ou un
-    /// corps porte un caractère caché (règle unique `escape_hidden`, comme la copie de commande).
+    /// « Copier » : les notes ouvertes au format d'Orca, état inchangé ; `format_notes` échappe déjà
+    /// sens d'écriture, invisibles et contrôles.
     pub(crate) fn copy_notes(&self, cx: &mut App) {
         let notes = self.notes.read(cx);
         let refs: Vec<NoteRef> = notes
@@ -408,14 +418,7 @@ impl DiffTab {
                 body: &n.body,
             })
             .collect();
-        let text = format_notes(&refs);
-        // Les fins de ligne du format sont gardées par `escape_hidden` ; celles d'un corps sont déjà
-        // échappées en `\n`.
-        if crate::sidebar::trust::escape_hidden(&text).1 > 0 {
-            let t = "Notes non copiées : elles portent des caractères cachés";
-            return toast(Notification::warning(t), t, cx);
-        }
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.write_to_clipboard(ClipboardItem::new_string(format_notes(&refs)));
     }
 
     /// Place d'une note dans le diff : le chemin montré de son fichier, et sa ligne (`None` : tout le
@@ -684,7 +687,6 @@ mod tests {
     use crate::diff::tests::{
         D, LEAF, click, diff_fake_with, loaded, long_patch, painted, shown, tab, text_patch,
     };
-    use crate::source_control::tests::toasts;
 
     fn note(id: &str, path: &str, side: &str, lines: (u32, u32), state: &str) -> v1::ReviewNote {
         v1::ReviewNote {
@@ -985,18 +987,50 @@ mod tests {
             )
         );
         assert!(note_sets(&d.fake).is_empty());
-        let hidden = vec![v1::ReviewNote {
-            body: "a\u{202e}b".into(),
-            ..note("n1", "src/app.rs", "new", (1, 1), "open")
-        }];
+        // Insécable d'un texte français gardé, sens d'écriture échappé : copié, jamais refusé.
+        let hidden = vec![
+            v1::ReviewNote {
+                body: "prix\u{a0}: 3".into(),
+                ..note("n1", "src/app.rs", "new", (1, 1), "open")
+            },
+            v1::ReviewNote {
+                body: "a\u{202e}b".into(),
+                ..note("n2", "src/app.rs", "new", (2, 2), "open")
+            },
+        ];
         t.update(cx, |t, cx| {
             t.notes.update(cx, |n, cx| n.take(listed_notes(hidden), cx))
         });
-        painted(cx, &d).write_to_clipboard(ClipboardItem::new_string("avant".into()));
         click(cx, &d, "diff-notes-copy-v-1");
-        let kept = painted(cx, &d).read_from_clipboard().and_then(|c| c.text());
-        assert_eq!(kept.as_deref(), Some("avant"));
-        assert!(toasts().iter().any(|t| t.contains("caractères cachés")));
+        let copied = painted(cx, &d).read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(
+            copied.as_deref(),
+            Some(
+                "File: src/app.rs\nLine: 1\nUser comment: \"prix\u{a0}: 3\"\n\n\
+                 File: src/app.rs\nLine: 2\nUser comment: \"a\\u{202e}b\""
+            )
+        );
+    }
+
+    /// « Ajouter la note » deux fois avant la réponse : une seule note envoyée.
+    #[gpui::test]
+    fn save_twice_sends_once(cx: &mut TestAppContext) {
+        let (d, t) = opened(cx, vec![]);
+        let mut vcx = painted(cx, &d);
+        vcx.update(|w, cx| {
+            t.update(cx, |t, cx| {
+                let range = DiffLineRange::new("src/app.rs", DiffSide::Modified, 48, 48);
+                t.compose(&range, w, cx)
+            })
+        });
+        vcx.simulate_input("x");
+        t.update(cx, |t, cx| {
+            t.save_note(cx);
+            t.save_note(cx);
+        });
+        until(cx, "note envoyée", |_| !note_sets(&d.fake).is_empty());
+        cx.run_until_parked();
+        assert_eq!(note_sets(&d.fake).len(), 1);
     }
 
     /// Note écrite par un autre client : `GitChanged{notes}` de l'espace la fait relire et montrer ;

@@ -1080,7 +1080,7 @@ fn note_path_ok(path: &str) -> bool {
         && path.len() <= NOTE_PATH_MAX
         && !path.contains('\0')
         && !matches!(bytes[0], b'/' | b'\\')
-        && bytes.get(1) != Some(&b':')
+        && !(bytes[0].is_ascii_alphabetic() && bytes.get(1) == Some(&b':'))
         && !path.split(['/', '\\']).any(|c| c == "..")
 }
 
@@ -1952,6 +1952,16 @@ mod tests {
             body: "  à revoir\n".into(),
             ..Default::default()
         }
+    }
+
+    /// Seul un préfixe de lecteur (lettre ASCII puis `:`) est refusé ; `1:x` ou `_:x` sont des noms
+    /// Unix légaux.
+    #[test]
+    fn note_path_drive_only() {
+        assert!(note_path_ok("1:x"));
+        assert!(note_path_ok("_:b.txt"));
+        assert!(!note_path_ok("C:x"));
+        assert!(!note_path_ok("a:b.txt"));
     }
 
     /// Bras 62 : chaque règle refuse (`invalid_argument`), sans rien écrire ; une note valide est
