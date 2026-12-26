@@ -1,0 +1,104 @@
+syntax = "proto3";
+package nyris.v1;
+
+// Entretien des espaces (capacité `workspace.upkeep.v1`) : ports à l'écoute, espace disque, nettoyage
+// automatique. Feuille sans import : `daemon.proto` l'importe, `project.proto` n'en a pas besoin (les
+// champs `Workspace.ports` et `Workspace.disk_bytes` sont scalaires). Chaînes vides : absent.
+// Codes d'erreur : ceux de `nyris.v1` (`not_found`, `invalid_argument`, `conflict`, `db`), aucun nouveau.
+
+// Ports.
+
+// `workspace_id` vide : tous les espaces. `rescan` : relit avant de répondre.
+message PortsList { string workspace_id = 1; bool rescan = 2; }
+// Un port à l'écoute, attribué à un espace. `start` : date de lancement du processus (avec `pid`, son
+// identité). `process`, `command` : textes écrits par le processus, donc non fiables. `matched_by` :
+// `cwd`, `command` ou `image`.
+message Port {
+  string workspace_id = 1;
+  uint32 port = 2;
+  string address = 3;
+  uint32 pid = 4;
+  uint64 start = 5;
+  string process = 6;
+  string command = 7;
+  string matched_by = 8;
+}
+// Seuls les ports attribués à un espace. `scanned_at`, `backoff_until` : ms depuis l'epoch ; 0 : jamais,
+// pas de recul.
+message Ports { repeated Port items = 1; int64 scanned_at = 2; int64 backoff_until = 3; }
+// Arrête le processus d'identité `(pid, start)` ; réponse `Empty`. Une identité périmée : `not_found`.
+message PortKill { uint32 pid = 1; uint64 start = 2; }
+
+// Espace disque.
+
+// `workspace_ids` vide : tous. Réponse `OperationStarted` (`kind` `space_scan`).
+message SpaceScan { repeated string workspace_ids = 1; }
+message SpaceReportGet {}
+// `incomplete` : mesure interrompue ou plafonnée, `bytes` est alors un minimum.
+message SpaceEntry {
+  string workspace_id = 1;
+  uint64 bytes = 2;
+  uint64 reclaimable_bytes = 3;
+  int64 scanned_at = 4;
+  bool incomplete = 5;
+}
+message SpaceReport { repeated SpaceEntry items = 1; uint64 total_bytes = 2; }
+
+// Nettoyage.
+
+message CleanupTimeRule { bool enabled = 1; uint32 after_days = 2; }
+// `inactive_action` : `delete` ou `sleep`. `keep_when` : `uncommitted` ou `any-local-files`.
+message CleanupPolicy {
+  bool bot_workspaces = 1;
+  bool merged = 2;
+  CleanupTimeRule unchanged = 3;
+  CleanupTimeRule inactive = 4;
+  string inactive_action = 5;
+  string keep_when = 6;
+  bool automation_runs = 7;
+  bool orchestration_workers = 8;
+}
+// Réponse `Empty`.
+message CleanupPolicySet { CleanupPolicy policy = 1; }
+// `refresh` : relit les preuves au lieu du plan en mémoire.
+message CleanupPreview { bool refresh = 1; }
+// `action` : `delete`, `sleep` ou `keep`. `keep_cause`, `blockers`, `ignored_paths` : texte du dépôt, non
+// fiable. `fingerprint` : empreinte des preuves, rendue à `CleanupRun`.
+message CleanupCandidate {
+  string workspace_id = 1;
+  string action = 2;
+  string reason = 3;
+  string keep_cause = 4;
+  repeated string blockers = 5;
+  repeated string ignored_paths = 6;
+  uint32 ignored_count = 7;
+  bool ignored_complete = 8;
+  string fingerprint = 9;
+  uint32 waiting_elapsed_days = 10;
+  uint32 waiting_after_days = 11;
+  bool dismissed = 12;
+  uint64 reclaimable_bytes = 13;
+}
+// Branche fusionnée sans espace. `proof` : `base` ou `review`.
+message KeptBranch { string project_id = 1; string branch = 2; string sha = 3; string proof = 4; }
+// `pending` : un plan attend la réponse d'un client.
+message CleanupPlan {
+  CleanupPolicy policy = 1;
+  repeated CleanupCandidate items = 2;
+  repeated KeptBranch branches = 3;
+  int64 evaluated_at = 4;
+  bool pending = 5;
+}
+message CleanupTarget { string workspace_id = 1; string fingerprint = 2; }
+// Rien ne disparaît sans ce message, envoyé par un client. Réponse `Empty`.
+message CleanupRun {
+  repeated CleanupTarget delete = 1;
+  repeated KeptBranch branches = 2;
+  repeated CleanupTarget dismiss = 3;
+  bool later = 4;
+}
+
+// Événement.
+
+// `kinds` : `ports`, `space`, `cleanup`. `workspace_ids` : les espaces touchés (vide : tous).
+message UpkeepChanged { repeated string kinds = 1; repeated string workspace_ids = 2; }

@@ -1030,6 +1030,20 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         Some(Method::ReviewNoteSet(r)) => {
             note_set(&state.projects, r).map_or_else(Error, response::Result::ReviewNotes)
         }
+        // Entretien (J5e) : contrat posé par la tâche 1, servi à partir de la tâche 2. Le démon
+        // n'annonce pas encore `workspace.upkeep.v1`, comme un démon qui ne connaît pas ces numéros.
+        Some(
+            Method::PortsList(_)
+            | Method::PortKill(_)
+            | Method::SpaceScan(_)
+            | Method::SpaceReportGet(_)
+            | Method::CleanupPolicySet(_)
+            | Method::CleanupPreview(_)
+            | Method::CleanupRun(_),
+        ) => response::Result::Error(v1::Error {
+            code: "unknown_method".into(),
+            message: "méthode inconnue".into(),
+        }),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {

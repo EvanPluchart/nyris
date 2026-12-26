@@ -200,6 +200,9 @@ impl Projects {
                     setup_state: w.setup_state.clone(),
                     setup_terminal_id: w.setup_terminal_id.clone().unwrap_or_default(),
                     git: self.scm.summary(&w.id),
+                    // Entretien (J5e) : les tâches 2 (ports) et 3 (espace disque) les branchent.
+                    ports: Vec::new(),
+                    disk_bytes: None,
                 }
             })
             .collect();
@@ -629,6 +632,9 @@ mod tests {
             ("main", "abc", true)
         );
         assert_eq!(w.links, ["https://exemple.test"]);
+        // Entretien (J5e) : ni port ni taille tant que les tâches 2 et 3 ne les branchent pas.
+        assert!(w.ports.is_empty());
+        assert_eq!(w.disk_bytes, None);
         assert_eq!(w.visibility(), Visible);
         assert_eq!(s.active_workspace_id, "w");
     }
