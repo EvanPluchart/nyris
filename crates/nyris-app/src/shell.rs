@@ -6544,12 +6544,15 @@ mod title_tests {
         let link = launched(cx, &fake);
         let a = first(cx, &link);
         show(cx, &a, "lab");
-        until(cx, "titre", |cx| system_title(cx, &a).contains("lab"));
-        let title = system_title(cx, &a);
+        // Titre complet, onglet compris : l'onglet du document arrive après l'espace, plus tard
+        // sous Windows ; « ● lab » seul est un état intermédiaire.
+        until(cx, "titre", |cx| system_title(cx, &a).contains("lab — "));
         let mut vcx = frame(cx, a.1);
         vcx.simulate_accessibility_activation();
         let mut vcx = frame(cx, a.1);
         let (nodes, _) = crate::test_support::a11y_tree(&mut vcx);
+        // Titre système de la même image que l'arbre lu.
+        let title = vcx.window_title().unwrap_or_default();
         let labels: Vec<&str> = crate::test_support::a11y_role(&nodes, "Label")
             .iter()
             .filter_map(|n| n["value"].as_str())

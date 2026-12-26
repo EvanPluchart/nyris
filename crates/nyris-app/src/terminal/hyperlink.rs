@@ -674,6 +674,12 @@ pub(crate) mod tests {
     #[cfg(not(windows))]
     pub(crate) const LOCAL: (&str, &str) = ("file:///tmp/x.command", "/tmp/x.command");
 
+    /// Racine absolue de la plateforme : préfixe d'URL `file` et de chemin.
+    #[cfg(windows)]
+    const ROOT: (&str, &str) = ("file:///C:/", "C:/");
+    #[cfg(not(windows))]
+    const ROOT: (&str, &str) = ("file:///", "/");
+
     /// Décodage, hôte ignoré ; partages réseau (`//hôte`, encodés ou non) et caractères cachés
     /// (après décodage) refusés, sur toutes les plateformes.
     #[test]
@@ -684,12 +690,15 @@ pub(crate) mod tests {
             "file:////host/share/x",
             "file://///host/share/x",
             "file:///%2Fhost/share/x",
-            "file:///tmp/%E2%80%AEtxt.exe",
-            "file:///tmp/a%00b",
-            "file:///tmp/%EF%BB%BFx",
         ] {
             assert_eq!(file_path(unc), None, "{unc}");
         }
+        // Sous une racine valable de la plateforme : seul le caractère caché fait refuser.
+        let (root, _) = ROOT;
+        for hidden in ["tmp/%E2%80%AEtxt.exe", "tmp/a%00b", "tmp/%EF%BB%BFx"] {
+            assert_eq!(file_path(&format!("{root}{hidden}")), None, "{hidden}");
+        }
+        assert!(file_path(&format!("{root}tmp/x")).is_some());
     }
 
     #[cfg(not(windows))]
@@ -855,12 +864,13 @@ pub(crate) mod tests {
         for c in ['\u{a0}', '\u{202f}', '\u{2003}', '\u{3000}', '\u{2800}'] {
             assert!(!hidden(c) && blank(c), "U+{:04X}", u32::from(c));
         }
-        let shot = "file:///tmp/Screenshot%202026-12-26%20at%203.00.00\u{202f}PM.png";
+        let (url, path) = ROOT;
+        let shot = format!("{url}tmp/Screenshot%202026-12-26%20at%203.00.00\u{202f}PM.png");
         assert_eq!(
-            target(shot),
-            Some(Target::Reveal(PathBuf::from(
-                "/tmp/Screenshot 2026-12-26 at 3.00.00\u{202f}PM.png"
-            )))
+            target(&shot),
+            Some(Target::Reveal(PathBuf::from(format!(
+                "{path}tmp/Screenshot 2026-12-26 at 3.00.00\u{202f}PM.png"
+            ))))
         );
         assert_eq!(
             display("https://e.fr/\u{202e}gpj.exe\u{200b}\u{7}"),
