@@ -6756,6 +6756,19 @@ mod right_bar_tests {
         vcx.run_until_parked();
         assert!(vcx.debug_bounds("right-bar").is_none());
         assert!(tabs.2.read_with(cx, |s, _| s.right_bar.is_none()));
+        // Valider, Modifier : pas de message ici, un toast le dit.
+        crate::source_control::tests::clear_toasts();
+        for action in [
+            Box::new(GitCommit) as Box<dyn gpui::Action>,
+            Box::new(GitAmend),
+        ] {
+            vcx.update(|window, cx| window.dispatch_action(action, cx));
+            vcx.run_until_parked();
+        }
+        assert_eq!(
+            crate::source_control::tests::toasts(),
+            [crate::source_control::FULL_WINDOW_ONLY; 2]
+        );
     }
 
     /// ⌘L (Ctrl+Maj+L hors macOS) : la barre de droite s'ouvre et prend le focus ; encore, elle se

@@ -132,6 +132,10 @@ pub(crate) fn click(vcx: &mut VisualTestContext, selector: &'static str) {
     vcx.run_until_parked();
 }
 
+pub(crate) fn clear_toasts() {
+    TOASTS.with(|t| t.borrow_mut().clear());
+}
+
 pub(crate) fn toasts() -> Vec<String> {
     TOASTS.with(|t| t.borrow().clone())
 }
@@ -871,4 +875,74 @@ fn commit_command_never_commits_another_space_draft(cx: &mut TestAppContext) {
     assert!(focused, "le message a le focus");
     let text = message.read_with(&vcx, |s, _| s.value().to_string());
     assert_ne!(text, "Brouillon de lab", "le brouillon de lab ne suit pas");
+}
+
+/// Brouillon d'`api` écrit barre ouverte ; passage sur `lab`, barre fermée, retour sur `api` :
+/// « Valider et pousser » ne valide pas ce texte, que la barre fermée cachait (constat de sécurité,
+/// `seen` de `run`) ; la barre s'ouvre, le message a le focus.
+#[gpui::test]
+fn commit_command_ignores_a_draft_not_on_screen(cx: &mut TestAppContext) {
+    use crate::commands::GitCommitAndPush;
+    let fake = git_fake(cx);
+    set_status(&fake, Vec::new());
+    let mut api = set_status(&fake, Vec::new());
+    api.workspace_id = "api".into();
+    fake.statuses.lock().unwrap().insert("api".into(), api);
+    let o = opened(cx, &fake);
+    show(cx, &o.win, "api");
+    until(cx, "statut d'api lu", |cx| {
+        cx.update(|cx| model_of("api", cx).is_some_and(|m| m.read(cx).status.is_some()))
+    });
+    let mut vcx = painted(cx, &o);
+    let message = o.panel.read_with(&vcx, |p, _| p.message.clone());
+    vcx.update(|window, cx| message.update(cx, |s, cx| s.focus(window, cx)));
+    vcx.run_until_parked();
+    vcx.simulate_input("Brouillon d'api");
+    show(cx, &o.win, "lab");
+    painted(cx, &o);
+    toggle(cx, &o.win);
+    show(cx, &o.win, "api");
+    let mut vcx = painted(cx, &o);
+    vcx.dispatch_action(GitCommitAndPush);
+    vcx.run_until_parked();
+    let mut vcx = painted(cx, &o);
+    crate::daemon_link::tests::barrier(cx, &fake.conn);
+    assert_eq!(
+        message.read_with(&vcx, |s, _| s.value().to_string()),
+        "Brouillon d'api",
+        "le brouillon revient"
+    );
+    assert_eq!(fake.asked("GitCommit"), 0, "rien de validé");
+    assert!(
+        right(cx, &o.win).read_with(cx, |b, _| b.open),
+        "barre ouverte"
+    );
+    let focused = vcx.update(|window, cx| {
+        gpui::Focusable::focus_handle(message.read(cx), cx).is_focused(window)
+    });
+    assert!(focused, "le message a le focus");
+}
+
+/// `ScPanel::commit` sur un panneau resté sur `lab` (barre fermée, rien de peint) quand la fenêtre
+/// montre `api` : refusé, le brouillon de lab ne part pas dans api.
+#[gpui::test]
+fn panel_commit_refuses_a_lagging_space(cx: &mut TestAppContext) {
+    let fake = git_fake(cx);
+    set_status(&fake, Vec::new());
+    let o = opened(cx, &fake);
+    let mut vcx = painted(cx, &o);
+    let message = o.panel.read_with(&vcx, |p, _| p.message.clone());
+    vcx.update(|window, cx| message.update(cx, |s, cx| s.focus(window, cx)));
+    vcx.run_until_parked();
+    vcx.simulate_input("Brouillon de lab");
+    toggle(cx, &o.win);
+    show(cx, &o.win, "api");
+    let mut vcx = painted(cx, &o);
+    vcx.update(|window, cx| {
+        o.panel
+            .update(cx, |p, cx| p.commit(v1::GitThen::Push, window, cx))
+    });
+    vcx.run_until_parked();
+    crate::daemon_link::tests::barrier(cx, &fake.conn);
+    assert_eq!(fake.asked("GitCommit"), 0);
 }
