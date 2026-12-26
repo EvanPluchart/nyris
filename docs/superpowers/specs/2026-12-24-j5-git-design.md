@@ -363,9 +363,10 @@ d'arrière-plan avec `-c core.fsmonitor=`, valeur vide) :
         (`git_hooks_unreadable`) pour un crochet qui n'est pas un fichier ordinaire, trop gros ou trop lent à
         lire. Un push vers un dépôt local (il lance les crochets de réception du dépôt distant) rend
         `git_trust_required`.
-      - **Empreinte approuvée.** Elle couvre, avec les clés, les noms et le contenu des crochets, chaque
-        `core.hooksPath` (dossier résolu par git) et la cible de chaque inclusion, en champs préfixés de leur
-        longueur.
+      - **Empreinte approuvée.** Elle couvre, avec les clés, les noms et le contenu des crochets du dossier git,
+        chaque `core.hooksPath` (dossier résolu par git) et la cible de chaque inclusion, en champs préfixés de
+        leur longueur. **Erratum (J5a, tâche 8)** : le contenu d'un `core.hooksPath` résolu dans l'arbre de
+        travail, hors du dossier git (`.husky/`, suivi), n'est pas haché, seul son chemin l'est.
   - **Aperçu de fusion** (`merge-tree`, §5.11) : il lance `merge.<n>.driver` et les filtres. Décision : traité comme
     `core.fsmonitor` — pourquoi : c'est une lecture sans geste d'écriture. Avec un pilote ou un filtre non approuvé,
     l'aperçu dit « Aperçu indisponible : configuration locale non approuvée » au lieu de le neutraliser (un pilote
@@ -381,9 +382,11 @@ d'arrière-plan avec `-c core.fsmonitor=`, valeur vide) :
     commandes » liste les crochets présents (noms, et `core.hooksPath` avec sa valeur) et chaque clé exécutable avec
     sa valeur exacte et son fichier d'origine. « Approuver » ou « Annuler le geste ».
   - Un emplacement créé par Nyris (clone, `git init`, J3) est approuvé dès sa création.
-  - L'approbation retient l'empreinte SHA-256 des couples clé=valeur exécutables, **pas** celle des crochets :
-    changer un crochet ou un fichier `.husky/` ne redemande rien ; une clé exécutable ajoutée ou modifiée (par un
-    agent, par exemple) redemande.
+  - L'approbation retient l'empreinte SHA-256 des couples clé=valeur exécutables, **pas** celle des crochets
+    suivis : changer un fichier `.husky/` ne redemande rien ; une clé exécutable ajoutée ou modifiée (par un
+    agent, par exemple) redemande. **Erratum (J5a, tâche 8)** : un crochet du dossier git (`.git/hooks`), non
+    suivi, invisible dans un diff et à la portée d'un agent, est haché : le changer redemande ; un fichier d'un
+    `core.hooksPath` dans l'arbre (`.husky/`) ne redemande rien.
   - Une fois approuvé, les gestes lancent les crochets comme le terminal (pas de `--no-verify`, comme Orca) et la
     configuration n'est plus neutralisée en arrière-plan, sauf le `core.hooksPath` vide de la récupération.
   - Stockage : `HookTrust` de J3c avec `kind = "git-checkout"`, `file = <checkout_id>` et `always = false` (table
@@ -1411,7 +1414,8 @@ J5 n'a pas de condition de reprise propre ; il tient celle de J4 :
   - **repli J5a** : « Marquer résolu » (= `GitStage`) refusé tant qu'un marqueur reste ;
   - **crochets et approbation** : sur un dépôt d'archive (`.git` copié, pas cloné) avec un `pre-commit` témoin, le
     premier commit rend `git_trust_required` et le témoin n'existe pas ; après approbation, il tourne ; modifier le
-    crochet ne redemande rien ; ajouter une clé exécutable redemande ; un clone fait par Nyris ne demande rien ;
+    crochet de `.git/hooks` redemande, modifier `.husky/pre-commit` ne redemande rien (erratum J5a, tâche 8) ;
+    ajouter une clé exécutable redemande ; un clone fait par Nyris ne demande rien ;
     « Toujours pour ce projet » de J3c n'approuve pas l'emplacement ; un `reference-transaction` témoin ne tourne
     **pas** pendant la récupération d'arrière-plan ;
   - **configuration non sûre** : `core.fsmonitor` (commande), `diff.x.textconv` et `filter.x.clean` locaux, dont la
