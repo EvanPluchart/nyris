@@ -1185,3 +1185,35 @@ fn commit_and_push_refused_by_hook_stays_a_commit_failure(cx: &mut TestAppContex
     );
     assert!(!toasts().iter().any(|t| t.starts_with("Annuler :")));
 }
+
+/// « Restaurer le dernier stash » sans stash (statut lu, `stashes == 0`) : refusé, aucun `GitRefOp` ;
+/// avec un stash : envoyé.
+#[gpui::test]
+fn stash_pop_refused_without_stash(cx: &mut TestAppContext) {
+    use crate::commands::GitStashPop;
+    let fake = git_fake(cx);
+    set_status(&fake, Vec::new());
+    let o = opened(cx, &fake);
+    let pops = |fake: &Fake| {
+        fake.sent(|m| match m {
+            Method::GitRefOp(r) if r.kind == v1::GitRefKind::StashPop as i32 => Some(()),
+            _ => None,
+        })
+        .len()
+    };
+    let mut vcx = painted(cx, &o);
+    vcx.dispatch_action(GitStashPop);
+    vcx.run_until_parked();
+    assert_eq!(toasts(), [NO_STASH]);
+    assert_eq!(pops(&fake), 0);
+    let mut status = set_status(&fake, Vec::new());
+    status.stashes = 1;
+    fake.statuses.lock().unwrap().insert("lab".into(), status);
+    cx.update(|cx| reread("lab", cx));
+    until(cx, "statut relu", |cx| {
+        cx.update(|cx| stash_count("lab", cx) == Some(1))
+    });
+    let mut vcx = painted(cx, &o);
+    vcx.dispatch_action(GitStashPop);
+    until(cx, "restauré", |_| pops(&fake) == 1);
+}

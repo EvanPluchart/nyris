@@ -39,7 +39,7 @@ use crate::commands::{
 };
 use crate::commands::{
     GitAbort, GitAmend, GitCommit, GitCommitAndPush, GitContinue, GitFetch, GitForcePush,
-    GitPublish, GitPull, GitPush, GitSkip, GitStash, GitStashPop, GitSync, GitUndo,
+    GitPublish, GitPull, GitPush, GitSkip, GitStash, GitStashPop, GitSync, GitUndo, OpenGitGraph,
     ShowSourceControl, ToggleRightSidebar,
 };
 use crate::daemon_link::{Link, LinkEvent};
@@ -1738,6 +1738,7 @@ impl Render for Shell {
                     bar.update(cx, |b, cx| b.show(right_bar::Panel::Changes, w, cx));
                 }
             }))
+            .on_action(cx.listener(|s, _: &OpenGitGraph, w, cx| crate::graph::open_graph(s, w, cx)))
             .map(|root| git_actions(root, cx))
             .on_action(cx.listener(|shell, _: &FocusPrevRegion, window, cx| {
                 shell.cycle_region(false, window, cx)

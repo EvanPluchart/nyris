@@ -146,7 +146,7 @@ impl ScPanel {
                         remote(&fetch, v1::GitRemoteKind::Fetch, false, None, cx)
                     }),
             )
-            .child(more_menu(space, &status.branch, busy));
+            .child(more_menu(space, &status.branch, busy, status.stashes));
         let here = status.detached.then(|| {
             let space = space.to_owned();
             h_flex().px(scaled(12., cx)).pt(scaled(4., cx)).child(
@@ -192,7 +192,7 @@ impl ScPanel {
 }
 
 /// Le menu ⋯ de l'en-tête.
-fn more_menu(space: &str, branch: &str, busy: bool) -> impl IntoElement + use<> {
+fn more_menu(space: &str, branch: &str, busy: bool, stashes: u32) -> impl IntoElement + use<> {
     let (space, branch) = (space.to_owned(), branch.to_owned());
     Button::new("scm-more")
         .icon(IconName::Ellipsis)
@@ -212,7 +212,7 @@ fn more_menu(space: &str, branch: &str, busy: bool) -> impl IntoElement + use<> 
                     as Box<MenuRun>
             };
             let (sf, sb, sr) = (space.clone(), branch.clone(), space.clone());
-            let (ss, sp) = (space.clone(), space.clone());
+            let (ss, sp, sg) = (space.clone(), space.clone(), space.clone());
             menu.item(item(
                 "Forcer la poussée",
                 Box::new(move |window, cx| force_push(&sf, &sb, window, cx)),
@@ -226,13 +226,20 @@ fn more_menu(space: &str, branch: &str, busy: bool) -> impl IntoElement + use<> 
                 "Remiser",
                 Box::new(move |_, cx| ref_op(&ss, ref_kind(v1::GitRefKind::StashPush), cx)),
             ))
-            .item(item(
-                "Restaurer le dernier stash",
-                Box::new(move |_, cx| ref_op(&sp, ref_kind(v1::GitRefKind::StashPop), cx)),
-            ))
+            .item(
+                item(
+                    "Restaurer le dernier stash",
+                    Box::new(move |_, cx| ref_op(&sp, ref_kind(v1::GitRefKind::StashPop), cx)),
+                )
+                .disabled(stashes == 0),
+            )
             .item(item(
                 "Annuler la dernière action",
                 Box::new(move |window, cx| undo(&sr, window, cx)),
+            ))
+            .item(item(
+                "Ouvrir le graphe",
+                Box::new(move |_, cx| crate::graph::open_graph_for(&sg, cx)),
             ))
         })
 }

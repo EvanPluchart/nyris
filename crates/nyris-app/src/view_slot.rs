@@ -5,16 +5,21 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext as _, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Role, SharedString, StatefulInteractiveElement as _, Styled,
-    Window, div, prelude::FluentBuilder as _,
+    AnyView, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, Role, SharedString,
+    StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{h_flex, v_flex};
 use nyris_ui::split_handle::RING;
 
+use serde_json::{Map, Value};
+
 use crate::commands::ClosePane;
+use crate::graph::GraphView;
+use crate::space_doc::SpaceDoc;
+use crate::tab_area::TabArea;
 use crate::tab_drag::{DraggedPane, Pressed, Preview, press_pane};
 use crate::terminal::header::HEADER_HEIGHT;
 
@@ -24,6 +29,7 @@ pub(crate) fn kind_label(kind: &str) -> String {
         "chat" => "Chat",
         "editor" => "Éditeur",
         "diff" => "Diff",
+        "graph" => "Graphe",
         "pr" => "PR",
         "browser" => "Navigateur",
         "plugin" => "Plugin",
@@ -46,12 +52,35 @@ pub(crate) fn slot_text(kind: &str) -> String {
     )
 }
 
-/// Place de la vue `id` : un groupe nommé de son texte, avec « Fermer », qui appelle `on_close`.
-/// `focus` : la place focalisable (clic, ⌘], Tab), contexte `ViewSlot` ; ⌘W (`ClosePane`) y ferme
-/// cette vue, même si une autre feuille est devenue active entre-temps.
+/// Fabrique des vues (C2, forme figée en J5b T5) : la vue de la feuille `id` de sorte `kind`, de clés
+/// `extra`, dans le document `doc` ; `None` pour une sorte que ce client ne sait pas montrer (la place
+/// de J4b la nomme). Chaque plan suivant n'ajoute que son bras.
+pub(crate) fn make_view(
+    kind: &str,
+    id: &str,
+    extra: &Map<String, Value>,
+    doc: &Entity<SpaceDoc>,
+    window: &mut Window,
+    cx: &mut Context<TabArea>,
+) -> Option<AnyView> {
+    let _ = window;
+    match kind {
+        "graph" => {
+            let (leaf, extra, doc) = (id.to_owned(), extra.clone(), doc.clone());
+            Some(cx.new(|cx| GraphView::new(leaf, &extra, doc, cx)).into())
+        }
+        _ => None,
+    }
+}
+
+/// Place de la vue `id` : sa vue (`view`, pleine taille), sinon un groupe nommé de son texte, avec
+/// « Fermer », qui appelle `on_close`. `focus` : la place focalisable (clic, ⌘], Tab), contexte
+/// `ViewSlot` ; ⌘W (`ClosePane`) y ferme cette vue, même si une autre feuille est devenue active
+/// entre-temps.
 pub(crate) fn render_view_slot(
     kind: &str,
     id: &str,
+    view: Option<AnyView>,
     focus: Option<FocusHandle>,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
     cx: &App,
@@ -71,9 +100,25 @@ pub(crate) fn render_view_slot(
                 .tab_index(0)
                 .focus(move |s| s.border(ring_px).border_color(ring))
         })
-        .role(Role::Group)
-        .aria_label(slot_text(kind))
+        .when(view.is_none(), |el| {
+            el.role(Role::Group).aria_label(slot_text(kind))
+        })
         .on_action(move |_: &ClosePane, window, cx| on_key(window, cx))
+        .size_full()
+        .map(|el| match view {
+            Some(view) => el.child(view),
+            None => el.child(placeholder(kind, close, on_close, cx)),
+        })
+}
+
+/// Place de J4b : le nom de la sorte et « Fermer ».
+fn placeholder(
+    kind: &str,
+    close: String,
+    on_close: Rc<impl Fn(&mut Window, &mut App) + 'static>,
+    cx: &App,
+) -> impl IntoElement {
+    v_flex()
         .size_full()
         .items_center()
         .justify_center()
@@ -324,6 +369,28 @@ pub(crate) mod daemon_tests {
             self.area
                 .read_with(self.cx, |a, cx| a.doc.read(cx).doc.clone().unwrap())
         }
+    }
+
+    /// A{a}, G{v-g (graph)} : la fabrique bâtit la vue du graphe ; l'onglet s'appelle « Graphe ».
+    const GRAPH_DOC: &str = r#"{"v":2,"tabs":[
+        {"id":"A","tree":{"terminal":"a","active":true}},
+        {"id":"G","tree":{"view":"graph","id":"v-g","active":true,"workspace":"lab","filter":{}}}
+    ],"active":"G","mru":["G","A"]}"#;
+
+    #[gpui::test]
+    fn graph_tab_titled_graphe(cx: &mut TestAppContext) {
+        assert_eq!(super::kind_label("graph"), "Graphe");
+        let mut f = fake(cx, GRAPH_DOC, &["a"]);
+        f.wait("graphe bâti", |f| {
+            f.area
+                .read_with(f.cx, |a, _| a.leaf_views.contains_key("v-g"))
+        });
+        let view = f.area.read_with(f.cx, |a, _| a.leaf_views["v-g"].clone());
+        assert!(view.downcast::<crate::graph::GraphView>().is_ok());
+        assert_eq!(
+            f.area.read_with(f.cx, |a, cx| a.tab_title("G", cx)),
+            "Graphe"
+        );
     }
 
     /// « Fermer » d'une vue : une écriture, A{a} ; aucun terminal tué.

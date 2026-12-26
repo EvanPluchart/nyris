@@ -8,12 +8,13 @@ use crate::commands::{
     GoToTab1, GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7, GoToTab8, GoToTab9,
     GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6,
     GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, MinimizeWindow, MoveTabLeft, MoveTabRight,
-    NewTerminal, NewWindow, NewWorkspace, NextTab, NextTabSameKind, NextWorkspace, OpenJumpPalette,
-    OpenKeybindings, OpenPalette, OpenSettings, PrevTab, PrevTabSameKind, PrevWorkspace, Quit,
-    RecentTab, RenameTab, RenameWorkspace, ShowSourceControl, SplitDown, SplitRight, TerminalCopy,
-    TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll,
-    TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal, ToggleFullScreen,
-    ToggleRightSidebar, ToggleSidebar, ToggleZoomPane, ZoomIn, ZoomOut, ZoomReset,
+    NewTerminal, NewWindow, NewWorkspace, NextTab, NextTabSameKind, NextWorkspace, OpenGitGraph,
+    OpenJumpPalette, OpenKeybindings, OpenPalette, OpenSettings, PrevTab, PrevTabSameKind,
+    PrevWorkspace, Quit, RecentTab, RenameTab, RenameWorkspace, ShowSourceControl, SplitDown,
+    SplitRight, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
+    TerminalSelectAll, TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal,
+    ToggleFullScreen, ToggleRightSidebar, ToggleSidebar, ToggleZoomPane, ZoomIn, ZoomOut,
+    ZoomReset,
 };
 use crate::jump::{NextFilter, PrevFilter, SelectNext as JumpNext, SelectPrev as JumpPrev};
 use crate::sidebar::nav::{
@@ -428,6 +429,23 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
     ));
     // Liste du panneau « Modifications » (J5a) : touches nues, jamais atteintes depuis le message.
     bindings.extend(crate::source_control::list::bindings(mac));
+    // Graphe (J5c, spec J5 §5.19) : ⌘⇧H sous macOS, la palette ailleurs ; sa liste reprend les
+    // déplacements de celle de J5a.
+    if mac {
+        bindings.push(("cmd-shift-h", Box::new(OpenGitGraph), None));
+    }
+    {
+        use crate::source_control::list::{
+            SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev,
+        };
+        let graph = Some("Graph");
+        bindings.push(("down", Box::new(SelectNext), graph));
+        bindings.push(("up", Box::new(SelectPrev), graph));
+        bindings.push(("pagedown", Box::new(SelectPageDown), graph));
+        bindings.push(("pageup", Box::new(SelectPageUp), graph));
+        bindings.push(("home", Box::new(SelectFirst), graph));
+        bindings.push(("end", Box::new(SelectLast), graph));
+    }
     // Champ du message, frère de la liste : ses touches n'y vont pas (comme `SidebarEdit`).
     for keys in [
         "space",
@@ -1398,6 +1416,50 @@ mod tests {
             "menu",
             "source_control::OpenEntryMenu",
             Some("SourceControlList"),
+        ),
+        // Graphe (J5c) : ⌘⇧H sous macOS seulement ; déplacements de J5a dans sa liste.
+        ("cmd-shift-h", "", "", "nyris::OpenGitGraph", None),
+        (
+            "down",
+            "down",
+            "down",
+            "source_control::SelectNext",
+            Some("Graph"),
+        ),
+        (
+            "up",
+            "up",
+            "up",
+            "source_control::SelectPrev",
+            Some("Graph"),
+        ),
+        (
+            "pagedown",
+            "pagedown",
+            "pagedown",
+            "source_control::SelectPageDown",
+            Some("Graph"),
+        ),
+        (
+            "pageup",
+            "pageup",
+            "pageup",
+            "source_control::SelectPageUp",
+            Some("Graph"),
+        ),
+        (
+            "home",
+            "home",
+            "home",
+            "source_control::SelectFirst",
+            Some("Graph"),
+        ),
+        (
+            "end",
+            "end",
+            "end",
+            "source_control::SelectLast",
+            Some("Graph"),
         ),
         // Champ du message (contexte `CommitMessage`, frère de la liste) : ses touches n'y vont pas.
         (

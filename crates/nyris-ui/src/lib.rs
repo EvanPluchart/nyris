@@ -15,7 +15,7 @@ use gpui_kit::{App, Global, SharedString};
 
 pub use appearance::{ThemeChoice, follow_system_appearance, mode_for, set_theme_choice};
 pub use assets::{MARK_PATH, NyrisAssets};
-pub use tokens::{NyrisTokens, tokens};
+pub use tokens::{NyrisTokens, TAB_TONES, hex_color, tokens};
 
 /// Thèmes « Atelier Sombre » et « Atelier Clair », au format `ThemeSet` de gpui-kit.
 pub const ATELIER_THEMES: &str = include_str!("../themes/atelier.json");
@@ -158,6 +158,9 @@ mod tests {
             assert!(theme.mode.is_dark());
             assert_eq!(theme.theme_name().as_ref(), DARK_THEME);
             assert_eq!(rgb_u8(theme.background), [0x0e, 0x0f, 0x11, 0xff]);
+            let lanes: Vec<_> = TAB_TONES[..8].iter().map(|t| hex_color(t.2)).collect();
+            assert_eq!(tokens(cx).graph_lanes.to_vec(), lanes, "tons sombres");
+            assert_eq!(tokens(cx).graph_head, theme.ring);
             let themes = ThemeRegistry::global(cx).themes();
             assert!(themes.contains_key(DARK_THEME) && themes.contains_key(LIGHT_THEME));
             set_theme_choice(ThemeChoice::Light, None, cx);
@@ -170,6 +173,8 @@ mod tests {
                 rgb_u8(theme.background),
                 atelier_color(LIGHT_THEME, "background")
             );
+            let lanes: Vec<_> = TAB_TONES[..8].iter().map(|t| hex_color(t.3)).collect();
+            assert_eq!(tokens(cx).graph_lanes.to_vec(), lanes, "tons clairs");
         });
     }
 
@@ -199,6 +204,8 @@ mod tests {
                 rgb_u8(theme.background),
                 atelier_color(LIGHT_THEME, "background")
             );
+            let lanes: Vec<_> = TAB_TONES[..8].iter().map(|t| hex_color(t.3)).collect();
+            assert_eq!(tokens(cx).graph_lanes.to_vec(), lanes, "tons clairs");
         });
     }
 

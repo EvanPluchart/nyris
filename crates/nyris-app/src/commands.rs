@@ -148,7 +148,8 @@ actions!(
         GitUndo,
         GitContinue,
         GitAbort,
-        GitSkip
+        GitSkip,
+        OpenGitGraph
     ]
 );
 
@@ -852,6 +853,11 @@ fn git_commands() -> Vec<CommandInfo> {
             &["git", "changements", "index", "panneau", "scm"],
         ),
         command(
+            Box::new(OpenGitGraph),
+            "Ouvrir le graphe",
+            &["git", "graphe", "historique", "commits", "log"],
+        ),
+        command(
             Box::new(GitFetch),
             "Récupérer",
             &["git", "fetch", "distant"],
@@ -1186,9 +1192,9 @@ mod tests {
         assert!(list.iter().all(|c| c.category != "Fenêtre"));
         // J5a : barre de droite, Modifications, récupérer, tirer, pousser, forcer, synchroniser,
         // publier, valider, valider et pousser, modifier, remiser, restaurer, annuler, continuer,
-        // abandonner, passer.
+        // abandonner, passer ; J5c : ouvrir le graphe.
         let git = list.iter().filter(|c| c.category == "Git").count();
-        assert_eq!(git, 17);
+        assert_eq!(git, 18);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

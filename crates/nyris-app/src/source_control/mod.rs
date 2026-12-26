@@ -43,6 +43,15 @@ use trust_dialog::Retry;
 #[cfg(test)]
 pub(crate) use trust_dialog::{commands, shown, trust_lines};
 
+/// « Restaurer le dernier stash » sans stash : l'entrée du menu ⋯ grisée, la commande refusée.
+pub(crate) const NO_STASH: &str = "Aucun stash à restaurer";
+
+/// Stashes de `space` d'après son dernier statut lu ; `None` : statut pas encore lu.
+fn stash_count(space: &str, cx: &App) -> Option<u32> {
+    let model = model_of(space, cx)?;
+    model.read(cx).status.as_ref().map(|s| s.stashes)
+}
+
 /// Durée du toast « Annuler : <libellé> ».
 pub(crate) const UNDO_TOAST: Duration = Duration::from_secs(8);
 
@@ -817,6 +826,9 @@ pub(crate) fn run(shell: &Shell, command: Command, window: &mut Window, cx: &mut
             force_push(&space, &branch, window, cx)
         }
         Command::Stash => ref_op(&space, ref_kind(v1::GitRefKind::StashPush), cx),
+        Command::StashPop if stash_count(&space, cx) == Some(0) => {
+            toast(Notification::info(NO_STASH), NO_STASH, cx)
+        }
         Command::StashPop => ref_op(&space, ref_kind(v1::GitRefKind::StashPop), cx),
         Command::Undo => undo(&space, window, cx),
         Command::Continue => operation_step(&space, v1::GitRefKind::Continue, window, cx),

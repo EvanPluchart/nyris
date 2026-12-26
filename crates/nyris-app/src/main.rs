@@ -6,6 +6,7 @@ mod daemon_state;
 mod dead_key;
 mod floating;
 mod gpui_tokio;
+mod graph;
 mod history;
 mod jump;
 mod keymap;

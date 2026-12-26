@@ -1,0 +1,756 @@
+//! Vue `graph` (spec J5 §5.11) : le graphe des commits d'un espace, une entité par feuille, tenue par
+//! `TabArea`. Les lignes viennent du démon par pages (`GitGraphRows`) autour de ce qui est visible ;
+//! une ligne pas encore lue se peint en squelette, jamais un écran vide.
+
+pub(crate) mod cache;
+pub(crate) mod labels;
+pub(crate) mod paint;
+
+use std::ops::Range;
+use std::time::Duration;
+
+use gpui::{
+    App, AppContext as _, Context, DragMoveEvent, EmptyView, Entity, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement, Render, ScrollEvent, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
+    UniformListScrollHandle, Window, canvas, div, prelude::*, px, uniform_list,
+};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use nyris_protocol::v1;
+use nyris_runtime::client::ClientError;
+use nyris_runtime::layout::{self, Node};
+use nyris_runtime::tabs::{Tab, tab_id_for};
+use nyris_ui::zoom::{scaled, ui_zoom};
+use serde_json::{Map, Value};
+
+use crate::daemon_link::{Link, LinkEvent};
+use crate::shell::Shell;
+use crate::source_control::list::{
+    SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev,
+};
+use crate::source_control::{error_text, toast};
+use crate::space_doc::SpaceDoc;
+use cache::{PAGE, RowCache};
+use paint::{LANE_W, MAX_LANES, Painter, ROW_H, is_here, row_shapes};
+
+/// Le graphe ouvert est rouvert (bail du démon renouvelé) à ce rythme tant que la vue vit.
+const LEASE_RENEW: Duration = Duration::from_secs(60);
+/// Lignes de squelette montrées avant les premières infos.
+const SKELETON_ROWS: usize = 12;
+/// Colonnes à 100 % : marge, écart, auteur, date, sha, étiquettes au plus.
+const PAD: f32 = 8.;
+const GAP: f32 = 8.;
+const AUTHOR_W: f32 = 140.;
+const DATE_W: f32 = 96.;
+const SHA_W: f32 = 64.;
+const LABELS_MAX_W: f32 = 280.;
+/// Texte de l'état d'un démon sans les méthodes du graphe.
+pub(crate) const OLD_DAEMON: &str = "Démon trop ancien : graphe indisponible";
+/// Espace sans dépôt.
+pub(crate) const NOT_GIT: &str = "Pas un dépôt git";
+
+/// Un onglet de graphe pour l'espace montré par `shell` (⌘⇧H, palette, menu Affichage).
+pub(crate) fn open_graph(shell: &Shell, _: &mut Window, cx: &mut App) {
+    open_graph_for(&shell.current_space(cx), cx);
+}
+
+/// Un onglet de graphe pour `space` dans le document de cet espace, activé ; un graphe de cet espace y
+/// est déjà : il est activé à la place. Espace dossier (ou aucun) : « Pas un dépôt git ».
+pub(crate) fn open_graph_for(space: &str, cx: &mut App) {
+    let Some(link) = Link::global(cx) else {
+        return;
+    };
+    let git = {
+        let projects = link.read(cx).projects.read(cx);
+        let ws = projects
+            .snapshot()
+            .and_then(|s| s.workspaces.iter().find(|w| w.id == space));
+        ws.is_some_and(|w| w.kind != "folder" && !w.checkout_id.is_empty())
+    };
+    if space.is_empty() || !git {
+        return toast(Notification::info(NOT_GIT), NOT_GIT, cx);
+    }
+    let name = layout::workspace_layout(space);
+    let Some(doc) = (link.read(cx).docs())
+        .find(|(n, _)| n.as_ref() == name)
+        .map(|(_, d)| d.clone())
+    else {
+        return;
+    };
+    let space = space.to_owned();
+    doc.update(cx, |sd, cx| {
+        let Some(d) = &sd.doc else {
+            return;
+        };
+        let same = d.tabs.iter().find_map(|t| {
+            t.tree.leaf_ids().into_iter().find(|l| {
+                t.tree.view_kind(l) == Some("graph")
+                    && t.tree
+                        .view_extra(l)
+                        .and_then(|e| e.get("workspace")?.as_str())
+                        == Some(space.as_str())
+            })
+        });
+        if let Some(leaf) = same.map(str::to_owned) {
+            return sd.activate_pane(&leaf, cx);
+        }
+        if !d.can_add_tab() {
+            let text = "200 onglets au plus";
+            return toast(Notification::warning(text), text, cx);
+        }
+        // Fin aléatoire d'un UUIDv7 : ses 12 premiers chiffres sont l'horodatage.
+        let uuid = uuid::Uuid::now_v7().simple().to_string();
+        let leaf = format!("v-{}", &uuid[20..]);
+        let mut extra = Map::new();
+        extra.insert("workspace".into(), Value::String(space.clone()));
+        extra.insert("filter".into(), Value::Object(Map::new()));
+        let node = Node::View {
+            view: "graph".into(),
+            id: leaf.clone(),
+            active: true,
+            extra,
+        };
+        sd.update(cx, |d| {
+            d.insert_tab(Tab::new(tab_id_for(&leaf), node), true);
+            true
+        });
+    });
+}
+
+/// Filtre écrit dans la feuille (`filter`) ; clé absente ou mal formée : sa valeur par défaut.
+fn filter_from(extra: &Map<String, Value>) -> v1::GraphFilter {
+    let f = extra.get("filter").and_then(Value::as_object);
+    let flag = |k: &str| f.and_then(|f| f.get(k)?.as_bool()).unwrap_or_default();
+    let list = |k: &str| -> Vec<String> {
+        (f.and_then(|f| f.get(k)?.as_array()).into_iter().flatten())
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    };
+    v1::GraphFilter {
+        remotes: flag("remotes"),
+        tags: flag("tags"),
+        first_parent: flag("first_parent"),
+        date_order: flag("date_order"),
+        branches: list("branches"),
+        authors: list("authors"),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    s.len()
+        .is_multiple_of(2)
+        .then(|| {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+                .collect()
+        })
+        .flatten()
+}
+
+/// « il y a 3 h » de l'instant `t` (secondes Unix) vu à `now`.
+fn relative(now: i64, t: i64) -> String {
+    match now.saturating_sub(t).max(0) {
+        s if s < 60 => "à l'instant".into(),
+        s if s < 3_600 => format!("il y a {} min", s / 60),
+        s if s < 86_400 => format!("il y a {} h", s / 3_600),
+        s if s < 30 * 86_400 => format!("il y a {} j", s / 86_400),
+        s if s < 365 * 86_400 => format!("il y a {} mois", s / (30 * 86_400)),
+        s => match s / (365 * 86_400) {
+            1 => "il y a 1 an".into(),
+            n => format!("il y a {n} ans"),
+        },
+    }
+}
+
+/// « 2026-12-26 14:45 UTC » de l'instant `t` (secondes Unix).
+// ponytail: en UTC, aucune base de fuseaux embarquée ; l'heure locale quand un crate de dates entre.
+fn absolute(t: i64) -> String {
+    let (days, secs) = (t.div_euclid(86_400), t.rem_euclid(86_400));
+    // Jours civils depuis 1970-01-01 (algorithme de H. Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        secs / 3_600,
+        secs % 3_600 / 60
+    )
+}
+
+/// Ce que la vue montre faute de lignes.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum State {
+    /// Infos pas encore reçues : squelette.
+    Loading,
+    Ready,
+    /// `unknown_method` : démon d'avant le graphe.
+    OldDaemon,
+    /// Refus à l'ouverture : son texte, « Réessayer ».
+    Failed(String),
+}
+
+/// Bouton d'un état sans lignes : identifiant (et sélecteur), libellé, geste.
+type NoticeButton = (
+    &'static str,
+    &'static str,
+    Box<dyn Fn(&mut Window, &mut App)>,
+);
+
+/// Poignée de la largeur de la colonne du graphe.
+struct ResizeGraph;
+
+pub(crate) struct GraphView {
+    leaf: String,
+    doc: Entity<SpaceDoc>,
+    /// Espace du document qui porte la feuille (`workspace`).
+    pub(crate) space: String,
+    filter: v1::GraphFilter,
+    pub(crate) info: Option<v1::GraphInfo>,
+    pub(crate) cache: RowCache,
+    scroll: UniformListScrollHandle,
+    /// Sha de la ligne choisie, écrit dans la feuille (`selected`).
+    pub(crate) selected: Option<Vec<u8>>,
+    /// Indice de la ligne choisie (la ligne peut ne pas être encore lue).
+    cursor: Option<usize>,
+    pub(crate) visible: Range<usize>,
+    pub(crate) state: State,
+    /// Ouverture en vol ; `again` : une autre demandée pendant.
+    opening: bool,
+    again: bool,
+    pub(crate) focus: FocusHandle,
+    /// Décalage horizontal (px à 100 %) de la colonne du graphe au-delà de `MAX_LANES` couloirs.
+    lane_offset: f32,
+    /// Largeur choisie de la colonne du graphe (px à 100 %).
+    graph_w: Option<f32>,
+    /// Lignes bâties par la liste (tests : seules les visibles le sont).
+    #[cfg(test)]
+    pub(crate) built: usize,
+    _lease: Task<()>,
+    _subs: Vec<Subscription>,
+}
+
+impl GraphView {
+    pub(crate) fn new(
+        leaf: String,
+        extra: &Map<String, Value>,
+        doc: Entity<SpaceDoc>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut subs = vec![cx.observe(&doc, |v, doc, cx| {
+            if v.state == State::Loading && doc.read(cx).conn.is_some() {
+                v.open(cx);
+            }
+        })];
+        if let Some(link) = Link::global(cx) {
+            subs.push(cx.subscribe(&link, |v, _, e: &LinkEvent, cx| v.link_event(e, cx)));
+        }
+        let lease = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(LEASE_RENEW).await;
+                if this.update(cx, |v, cx| v.open(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut view = GraphView {
+            leaf,
+            doc,
+            space: (extra.get("workspace").and_then(Value::as_str))
+                .unwrap_or_default()
+                .to_owned(),
+            filter: filter_from(extra),
+            info: None,
+            cache: RowCache::default(),
+            scroll: UniformListScrollHandle::new(),
+            selected: extra
+                .get("selected")
+                .and_then(Value::as_str)
+                .and_then(unhex),
+            cursor: None,
+            visible: 0..0,
+            state: State::Loading,
+            opening: false,
+            again: false,
+            focus: cx.focus_handle(),
+            lane_offset: 0.,
+            graph_w: None,
+            #[cfg(test)]
+            built: 0,
+            _lease: lease,
+            _subs: subs,
+        };
+        view.open(cx);
+        view
+    }
+
+    /// `GitGraphOpen` (infos à jour, bail renouvelé) ; une autre en vol : refaite après elle.
+    fn open(&mut self, cx: &mut Context<Self>) {
+        if self.opening {
+            self.again = true;
+            return;
+        }
+        let Some(conn) = self.doc.read(cx).conn.clone() else {
+            return;
+        };
+        self.opening = true;
+        let req = v1::GitGraphOpen {
+            workspace_id: self.space.clone(),
+            filter: Some(self.filter.clone()),
+        };
+        let task = crate::sidebar::call(cx, async move { conn.git_graph_open(req).await });
+        cx.spawn(async move |this, cx| {
+            let got = task.await;
+            this.update(cx, |v, cx| v.opened(got, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn opened(&mut self, got: Result<v1::GraphInfo, ClientError>, cx: &mut Context<Self>) {
+        self.opening = false;
+        match got {
+            Ok(info) => {
+                let same = (self.info.as_ref()).is_some_and(|i| i.graph_id == info.graph_id);
+                if !same || info.generation > self.cache.generation() {
+                    self.cache.renew(info.generation);
+                }
+                self.info = Some(info);
+                self.state = State::Ready;
+            }
+            Err(ClientError::Daemon(e)) if e.code == "unknown_method" => {
+                self.state = State::OldDaemon;
+            }
+            // Lignes déjà là (bail renouvelé hors ligne) : gardées.
+            Err(_) if self.info.is_some() => {}
+            Err(e) => self.state = State::Failed(error_text(&e)),
+        }
+        if std::mem::take(&mut self.again) {
+            self.open(cx);
+        }
+        cx.notify();
+    }
+
+    fn link_event(&mut self, e: &LinkEvent, cx: &mut Context<Self>) {
+        match e {
+            LinkEvent::Event(v1::Event {
+                kind: Some(v1::event::Kind::GitChanged(c)),
+                ..
+            }) if c.kinds.iter().any(|k| k == "graph")
+                && self.checkout(cx).is_some_and(|id| id == c.checkout_id) =>
+            {
+                self.open(cx)
+            }
+            LinkEvent::Connected { .. } if self.state != State::Ready => self.open(cx),
+            _ => {}
+        }
+    }
+
+    /// Emplacement de l'espace de la vue, d'après le dernier instantané.
+    fn checkout(&self, cx: &App) -> Option<String> {
+        let link = Link::global(cx)?;
+        let projects = link.read(cx).projects.read(cx);
+        let snap = projects.snapshot()?;
+        let ws = snap.workspaces.iter().find(|w| w.id == self.space)?;
+        Some(ws.checkout_id.clone())
+    }
+
+    /// Lignes `visible` montrées : les pages manquantes autour demandées.
+    fn fetch(&mut self, visible: Range<usize>, cx: &mut Context<Self>) {
+        self.visible = visible.clone();
+        let (Some(info), Some(conn)) = (&self.info, self.doc.read(cx).conn.clone()) else {
+            return;
+        };
+        for from in self.cache.wanted(visible, info.ready) {
+            let (conn, id) = (conn.clone(), info.graph_id.clone());
+            let task =
+                crate::sidebar::call(
+                    cx,
+                    async move { conn.git_graph_rows(&id, from, PAGE).await },
+                );
+            cx.spawn(async move |this, cx| {
+                let got = task.await;
+                this.update(cx, |v, cx| v.paged(from, got, cx)).ok();
+            })
+            .detach();
+        }
+    }
+
+    fn paged(
+        &mut self,
+        from: u32,
+        got: Result<v1::GraphRows, ClientError>,
+        cx: &mut Context<Self>,
+    ) {
+        let page = match got {
+            Ok(page) => page,
+            // Graphe expiré chez le démon : rouvert, la page redemandée ensuite.
+            Err(ClientError::Daemon(e)) if e.code == "not_found" => {
+                self.cache.settle(from);
+                return self.open(cx);
+            }
+            Err(_) => return self.cache.settle(from),
+        };
+        let Some(info) = self.info.as_mut().filter(|i| i.graph_id == page.graph_id) else {
+            return self.cache.settle(from);
+        };
+        if page.generation == info.generation && page.ready >= info.ready {
+            (info.ready, info.complete) = (page.ready, page.complete);
+        }
+        // Table des références (ou génération) plus récente que la nôtre : infos relues d'abord.
+        let stale = page.refs_len as usize > info.refs.len() || page.generation > info.generation;
+        self.cache.insert(page);
+        if stale {
+            self.open(cx);
+        }
+        self.sync_selected(cx);
+        cx.notify();
+    }
+
+    /// Ligne choisie arrivée dans le cache : son sha noté.
+    fn sync_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(ix) = self.cursor else {
+            return;
+        };
+        let sha = self.cache.get(ix as u32).map(|r| r.sha.clone());
+        if sha.is_some() && sha != self.selected {
+            self.selected = sha;
+            self.write_selected(cx);
+        }
+    }
+
+    /// `selected` (sha en hexadécimal) écrit dans la feuille.
+    fn write_selected(&mut self, cx: &mut Context<Self>) {
+        let (leaf, sha) = (self.leaf.clone(), self.selected.as_deref().map(hex));
+        self.doc.update(cx, |sd, cx| {
+            sd.update(cx, |d| {
+                let Some(tab) = d.tab_of(&leaf).map(str::to_owned) else {
+                    return false;
+                };
+                let Some(t) = d.tab_mut(&tab) else {
+                    return false;
+                };
+                let Some(mut extra) = t.tree.view_extra(&leaf).cloned() else {
+                    return false;
+                };
+                match sha {
+                    Some(sha) => extra.insert("selected".into(), Value::String(sha)),
+                    None => extra.remove("selected"),
+                };
+                t.tree.set_view_extra(&leaf, extra)
+            });
+        });
+    }
+
+    /// Ligne `ix` choisie (bornée), amenée dans la vue.
+    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(ready) = self.info.as_ref().map(|i| i.ready as usize) else {
+            return;
+        };
+        if ready == 0 {
+            return;
+        }
+        let ix = ix.min(ready - 1);
+        self.cursor = Some(ix);
+        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        self.sync_selected(cx);
+        cx.notify();
+    }
+
+    /// Indice de la ligne choisie : le curseur, sinon celui du sha restauré s'il est lu.
+    fn current(&self) -> Option<usize> {
+        self.cursor.or_else(|| {
+            let sha = self.selected.as_ref()?;
+            self.cache.index_of(sha).map(|i| i as usize)
+        })
+    }
+
+    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let ix = match self.current() {
+            Some(ix) => ix.saturating_add_signed(delta),
+            None => self.visible.start,
+        };
+        self.select(ix, cx);
+    }
+
+    fn page_len(&self) -> isize {
+        self.visible.len().max(1) as isize
+    }
+
+    /// Couloirs de la colonne du graphe (au moins un).
+    fn lanes(&self) -> u32 {
+        self.info.as_ref().map_or(1, |i| i.lanes.max(1))
+    }
+
+    /// Largeur de la colonne du graphe à 100 %.
+    fn graph_width(&self) -> f32 {
+        let lanes = self.lanes().min(MAX_LANES) as f32 * LANE_W;
+        self.graph_w.unwrap_or(lanes)
+    }
+
+    fn render_row(&mut self, ix: usize, focused: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
+        #[cfg(test)]
+        {
+            self.built += 1;
+        }
+        let theme = cx.theme();
+        let z = ui_zoom(cx);
+        let (fg, muted, bg) = (theme.foreground, theme.muted_foreground, theme.background);
+        let chosen = self.current() == Some(ix);
+        let focused = chosen && focused;
+        let select_bg = if focused {
+            theme.list_active
+        } else {
+            theme.accent
+        };
+        let row = h_flex()
+            .id(("graph-row", ix))
+            .debug_selector(move || format!("graph-row-{ix}"))
+            .h(scaled(ROW_H, cx))
+            .w_full()
+            .flex_none()
+            .px(scaled(PAD, cx))
+            .gap(scaled(GAP, cx))
+            .text_xs()
+            .when(chosen, |r| r.bg(select_bg))
+            .on_click(cx.listener(move |v, _, window, cx| {
+                window.focus(&v.focus, cx);
+                v.select(ix, cx);
+            }));
+        let width = scaled(self.graph_width(), cx);
+        let column = div()
+            .id(("graph-col", ix))
+            .debug_selector(move || format!("graph-col-{ix}"))
+            .flex_none()
+            .w(width)
+            .h_full()
+            .relative();
+        let Some(r) = self.cache.get(ix as u32) else {
+            // Squelette : colonne vide, barre sur le sujet.
+            return row
+                .child(column)
+                .child(
+                    div()
+                        .debug_selector(move || format!("graph-skeleton-{ix}"))
+                        .h(scaled(8., cx))
+                        .w(scaled(220., cx))
+                        .rounded_sm()
+                        .bg(theme.muted),
+                )
+                .into_any_element();
+        };
+        let info = self.info.as_ref();
+        let table = info.map_or(&[][..], |i| &i.refs[..]);
+        let tokens = nyris_ui::tokens(cx);
+        let painter = Painter {
+            shapes: row_shapes(r),
+            offset: if self.lanes() > MAX_LANES {
+                self.lane_offset
+            } else {
+                0.
+            },
+            z,
+            lanes: tokens.graph_lanes,
+            head: is_here(r, table, &self.space).then_some(tokens.graph_head),
+            bg,
+        };
+        let column = column
+            .on_scroll(cx.listener(|v, e: &ScrollEvent, _, cx| {
+                let max = v.lanes().saturating_sub(MAX_LANES) as f32 * LANE_W;
+                let dx = f32::from(e.delta.pixel_delta(px(ROW_H)).x) / ui_zoom(cx);
+                if max > 0. && dx != 0. {
+                    v.lane_offset = (v.lane_offset - dx).clamp(0., max);
+                    cx.notify();
+                }
+            }))
+            .child(canvas(|_, _, _| {}, move |b, (), w, cx| painter.paint(b, w, cx)).size_full())
+            .child(
+                div()
+                    .id(("graph-resize", ix))
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .h_full()
+                    .w(scaled(4., cx))
+                    .cursor_col_resize()
+                    .on_drag(ResizeGraph, |_, _, _, cx| cx.new(|_| EmptyView)),
+            );
+        let (shown, hidden) = labels::labels(&r.refs, table, &self.space, labels::MAX);
+        let chips = h_flex()
+            .flex_none()
+            .max_w(scaled(LABELS_MAX_W, cx))
+            .overflow_hidden()
+            .gap(scaled(4., cx))
+            .children(shown.into_iter().map(|l| {
+                div()
+                    .flex_none()
+                    .px(scaled(4., cx))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_color(fg)
+                    .when(l.bold, |d| d.font_weight(FontWeight::BOLD))
+                    .child(format!("{} {}", l.icon, l.text))
+            }))
+            .when(hidden > 0, |c| {
+                c.child(div().text_color(muted).child(format!("+{hidden}")))
+            });
+        let now = crate::source_control::banners::now_ms() / 1000;
+        let tip: SharedString = absolute(r.time).into();
+        let sha = hex(&r.sha);
+        row.child(column)
+            .child(chips)
+            .child(
+                div()
+                    .debug_selector(move || format!("graph-subject-{ix}"))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(fg)
+                    .child(r.subject.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(scaled(AUTHOR_W, cx))
+                    .truncate()
+                    .text_color(muted)
+                    .child(r.author.clone()),
+            )
+            .child(
+                div()
+                    .id(("graph-date", ix))
+                    .flex_none()
+                    .w(scaled(DATE_W, cx))
+                    .truncate()
+                    .text_color(muted)
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .child(relative(now, r.time)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(scaled(SHA_W, cx))
+                    .font_family("monospace")
+                    .text_color(muted)
+                    .child(sha[..sha.len().min(7)].to_owned()),
+            )
+            .into_any_element()
+    }
+
+    /// Texte centré, avec un bouton.
+    fn notice(
+        &self,
+        text: String,
+        button: Option<NoticeButton>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap(scaled(12., cx))
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(div().debug_selector(|| "graph-notice".into()).child(text))
+            .children(button.map(|(id, label, run)| {
+                Button::new(id)
+                    .label(label)
+                    .debug_selector(move || id.into())
+                    .on_click(move |_, window, cx| run(window, cx))
+            }))
+            .into_any_element()
+    }
+}
+
+impl Render for GraphView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = cx.entity().downgrade();
+        let retry = move |_: &mut Window, cx: &mut App| {
+            weak.update(cx, |v, cx| {
+                v.state = State::Loading;
+                v.open(cx);
+            })
+            .ok();
+        };
+        let body = match (&self.state, &self.info) {
+            (State::OldDaemon, _) => self.notice(
+                OLD_DAEMON.into(),
+                Some((
+                    "graph-restart-daemon",
+                    "Redémarrer le démon",
+                    Box::new(|_, cx| {
+                        if let Some(link) = Link::global(cx) {
+                            link.update(cx, |l, cx| l.restart_daemon(cx));
+                        }
+                    }),
+                )),
+                cx,
+            ),
+            (_, Some(info)) if info.ready == 0 && info.complete => match info.error.clone() {
+                Some(e) => self.notice(
+                    error_text(&ClientError::Daemon(e)),
+                    Some(("graph-retry", "Réessayer", Box::new(retry))),
+                    cx,
+                ),
+                None => self.notice("Aucun commit".into(), None, cx),
+            },
+            (State::Failed(text), None) => self.notice(
+                text.clone(),
+                Some(("graph-retry", "Réessayer", Box::new(retry))),
+                cx,
+            ),
+            (_, info) => {
+                let count = info.as_ref().map_or(SKELETON_ROWS, |i| i.ready as usize);
+                uniform_list(
+                    "graph-rows",
+                    count,
+                    cx.processor(|v, range: Range<usize>, window, cx| {
+                        v.fetch(range.clone(), cx);
+                        let focused = v.focus.is_focused(window);
+                        (range.map(|ix| v.render_row(ix, focused, cx))).collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&self.scroll)
+                .size_full()
+                .into_any_element()
+            }
+        };
+        let z = ui_zoom(cx);
+        div()
+            .id("graph")
+            .key_context("Graph")
+            .track_focus(&self.focus)
+            .size_full()
+            .bg(cx.theme().background)
+            .on_action(cx.listener(|v, _: &SelectNext, _, cx| v.step(1, cx)))
+            .on_action(cx.listener(|v, _: &SelectPrev, _, cx| v.step(-1, cx)))
+            .on_action(cx.listener(|v, _: &SelectPageDown, _, cx| v.step(v.page_len(), cx)))
+            .on_action(cx.listener(|v, _: &SelectPageUp, _, cx| v.step(-v.page_len(), cx)))
+            .on_action(cx.listener(|v, _: &SelectFirst, _, cx| v.select(0, cx)))
+            .on_action(cx.listener(|v, _: &SelectLast, _, cx| v.select(usize::MAX, cx)))
+            .on_drag_move(
+                cx.listener(move |v, e: &DragMoveEvent<ResizeGraph>, _, cx| {
+                    let x = f32::from(e.event.position.x - e.bounds.left()) / z - PAD;
+                    v.graph_w = Some(x.clamp(LANE_W, MAX_LANES as f32 * LANE_W * 2.));
+                    cx.notify();
+                }),
+            )
+            .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests;

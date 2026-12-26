@@ -1,0 +1,420 @@
+//! Vue `graph` sur un faux démon qui note les requêtes et rend les réponses posées.
+
+use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use nyris_protocol::graph::{SegKind, Segment, encode_segments};
+use nyris_protocol::v1::request::Method;
+use nyris_protocol::v1::response;
+
+use super::*;
+use crate::commands::OpenGitGraph;
+use crate::daemon_link::tests::{Fake, in_space, until};
+use crate::source_control::tests::{CAPS, toasts};
+use crate::windows::tests::{Win, first, frame, launched, show, tabs_json};
+
+/// Feuille de graphe restaurée, espace `lab`.
+const LEAF: &str = r#"{"view":"graph","id":"v-1","active":true,"workspace":"lab","filter":{}}"#;
+
+struct G {
+    fake: Fake,
+    link: Entity<Link>,
+    win: Win,
+}
+
+/// Fenêtre sur `lab`, dont le document a l'onglet du terminal `l1` et, si `leaf`, celui de cette
+/// feuille (actif) ; réponses `(méthode, réponse)` posées avant le lancement, dans l'ordre.
+fn graph_fake(
+    cx: &mut TestAppContext,
+    leaf: Option<&str>,
+    replies: Vec<(&str, response::Result)>,
+) -> G {
+    graph_fake_held(cx, leaf, replies, &[])
+}
+
+/// `graph_fake`, les méthodes `held` retenues dès le lancement.
+fn graph_fake_held(
+    cx: &mut TestAppContext,
+    leaf: Option<&str>,
+    replies: Vec<(&str, response::Result)>,
+    held: &[&str],
+) -> G {
+    crate::source_control::TOASTS.with(|t| t.borrow_mut().clear());
+    let lab: String = match leaf {
+        Some(leaf) => format!(
+            r#"{{"v":2,"tabs":[{{"id":"t-l1","tree":{{"terminal":"l1","active":true}}}},
+            {{"id":"t-v-1","tree":{leaf}}}],"active":"t-v-1"}}"#
+        ),
+        None => tabs_json(&["l1"]),
+    };
+    let api = tabs_json(&["a1"]);
+    let fake = Fake::with(
+        cx,
+        &CAPS,
+        &[("ws:lab", &lab), ("ws:api", &api)],
+        vec![in_space("l1", "lab"), in_space("a1", "api")],
+    );
+    for (method, r) in replies {
+        fake.reply(method, r);
+    }
+    (fake.held.lock().unwrap()).extend(held.iter().map(|m| (*m).to_owned()));
+    let link = launched(cx, &fake);
+    let win = first(cx, &link);
+    show(cx, &win, "lab");
+    G { fake, link, win }
+}
+
+/// Vue de la feuille `v-1`, attendue.
+fn view(cx: &mut TestAppContext, g: &G) -> Entity<GraphView> {
+    let area = g.win.2.read_with(cx, |s, _| s.workspace.clone().unwrap());
+    until(cx, "vue du graphe", |cx| {
+        area.read_with(cx, |a, _| a.leaf_views.contains_key("v-1"))
+    });
+    area.read_with(cx, |a, _| a.leaf_views["v-1"].clone())
+        .downcast::<GraphView>()
+        .unwrap()
+}
+
+fn info(id: &str, ready: u32) -> response::Result {
+    response::Result::GraphInfo(v1::GraphInfo {
+        graph_id: id.into(),
+        generation: 1,
+        ready,
+        lanes: 1,
+        ..Default::default()
+    })
+}
+
+/// Page de `n` lignes à partir de `from`, sujets « sujet <i> », un couloir.
+fn page(id: &str, from: u32, n: u32, ready: u32) -> v1::GraphRows {
+    let through = encode_segments(&[Segment {
+        kind: SegKind::Through,
+        from: 0,
+        to: 0,
+        color: 0,
+    }]);
+    v1::GraphRows {
+        graph_id: id.into(),
+        generation: 1,
+        from,
+        ready,
+        complete: from + n >= ready,
+        rows: (from..from + n)
+            .map(|i| v1::GraphRow {
+                sha: [i.to_be_bytes(); 5].concat(),
+                subject: format!("sujet {i}"),
+                author: "Ann".into(),
+                segments: through.clone(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn rows(id: &str, from: u32, n: u32, ready: u32) -> response::Result {
+    response::Result::GraphRows(page(id, from, n, ready))
+}
+
+fn refused(code: &str, message: &str) -> response::Result {
+    response::Result::Error(v1::Error {
+        code: code.into(),
+        message: message.into(),
+    })
+}
+
+fn opens(fake: &Fake) -> usize {
+    fake.asked("GitGraphOpen")
+}
+
+/// `(graph_id, from)` de chaque `GitGraphRows` envoyé.
+fn row_requests(fake: &Fake) -> Vec<(String, u32)> {
+    fake.sent(|m| match m {
+        Method::GitGraphRows(r) => Some((r.graph_id.clone(), r.from)),
+        _ => None,
+    })
+}
+
+/// Image peinte, fenêtre active, 1200 × 700.
+fn painted(cx: &mut TestAppContext, g: &G) -> VisualTestContext {
+    let mut vcx = frame(cx, g.win.1);
+    vcx.simulate_resize(size(px(1200.), px(700.)));
+    vcx.update(|window, _| window.activate_window());
+    vcx.run_until_parked();
+    frame(cx, g.win.1)
+}
+
+fn shown(cx: &mut TestAppContext, g: &G, selector: &str) -> bool {
+    let mut vcx = painted(cx, g);
+    vcx.debug_bounds(Box::leak(selector.to_owned().into_boxed_str()))
+        .is_some()
+}
+
+fn loaded(cx: &mut TestAppContext, v: &Entity<GraphView>, ix: u32) {
+    until(cx, "ligne lue", |cx| {
+        v.read_with(cx, |v, _| v.cache.get(ix).is_some())
+    });
+}
+
+/// Feuilles `graph` du document de `lab`, avec leurs clés.
+fn graph_leaves(cx: &mut TestAppContext, g: &G) -> Vec<Map<String, Value>> {
+    let doc = g.link.read_with(cx, |l, _| {
+        l.docs()
+            .find(|(n, _)| n.as_ref() == "ws:lab")
+            .map(|(_, d)| d.clone())
+            .unwrap()
+    });
+    doc.read_with(cx, |d, _| {
+        let doc = d.doc.as_ref().unwrap();
+        doc.tabs
+            .iter()
+            .flat_map(|t| {
+                t.tree
+                    .leaf_ids()
+                    .into_iter()
+                    .filter(|l| t.tree.view_kind(l) == Some("graph"))
+                    .filter_map(|l| t.tree.view_extra(l).cloned())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    })
+}
+
+/// ⌘⇧H deux fois : un seul onglet `graph`, de `lab`, filtre vide ; un espace dossier le refuse.
+#[gpui::test]
+fn open_graph_reuses_tab(cx: &mut TestAppContext) {
+    let g = graph_fake(cx, None, vec![]);
+    for _ in 0..2 {
+        cx.update(|cx| {
+            g.win
+                .1
+                .update(cx, |_, w, cx| w.dispatch_action(Box::new(OpenGitGraph), cx))
+                .unwrap()
+        });
+        cx.run_until_parked();
+    }
+    let leaves = graph_leaves(cx, &g);
+    assert_eq!(leaves.len(), 1, "{leaves:?}");
+    assert_eq!(leaves[0]["workspace"], "lab");
+    assert_eq!(leaves[0]["filter"], serde_json::json!({}));
+    cx.update(|cx| open_graph_for("notes", cx));
+    assert!(toasts().iter().any(|t| t == NOT_GIT), "{:?}", toasts());
+}
+
+/// 150 000 lignes prêtes : seules les lignes visibles sont bâties, pages 0 et 300 demandées.
+#[gpui::test]
+fn uniform_list_builds_visible_rows_only(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 150_000)),
+            ("GitGraphRows", rows("g1", 0, 300, 150_000)),
+            ("GitGraphRows", rows("g1", 300, 300, 150_000)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 0);
+    painted(cx, &g);
+    v.update(cx, |v, _| v.built = 0);
+    frame(cx, g.win.1);
+    let built = v.read_with(cx, |v, _| v.built);
+    assert!(built > 0 && built <= 40, "{built} lignes bâties");
+    let mut froms: Vec<u32> = row_requests(&g.fake).into_iter().map(|r| r.1).collect();
+    froms.sort_unstable();
+    froms.dedup();
+    assert_eq!(froms, [0, 300]);
+}
+
+/// Page retardée : squelette ; la réponse arrivée, le sujet.
+#[gpui::test]
+fn skeleton_then_content(cx: &mut TestAppContext) {
+    let g = graph_fake_held(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 3)),
+            ("GitGraphRows", rows("g1", 0, 3, 3)),
+        ],
+        &["GitGraphRows"],
+    );
+    let v = view(cx, &g);
+    until(cx, "infos", |cx| v.read_with(cx, |v, _| v.info.is_some()));
+    until(cx, "page demandée", |_| !row_requests(&g.fake).is_empty());
+    assert!(shown(cx, &g, "graph-skeleton-0"));
+    assert!(!shown(cx, &g, "graph-subject-0"));
+    g.fake.held.lock().unwrap().clear();
+    loaded(cx, &v, 0);
+    assert!(shown(cx, &g, "graph-subject-0"));
+    assert!(!shown(cx, &g, "graph-skeleton-0"));
+}
+
+/// `not_found` sur une page : le graphe rouvert, la page redemandée au nouveau graphe, aucun état vide.
+#[gpui::test]
+fn expired_graph_reopens(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 3)),
+            ("GitGraphOpen", info("g2", 3)),
+            ("GitGraphRows", refused("not_found", "graph expired")),
+            ("GitGraphRows", rows("g2", 0, 3, 3)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 0);
+    assert_eq!(opens(&g.fake), 2);
+    let asked = row_requests(&g.fake);
+    assert_eq!(asked[0], ("g1".into(), 0));
+    assert!(asked[1..].contains(&("g2".into(), 0)), "{asked:?}");
+    assert!(!shown(cx, &g, "graph-notice"));
+}
+
+/// `unknown_method` : « Démon trop ancien : graphe indisponible » et « Redémarrer le démon ».
+#[gpui::test]
+fn old_daemon_says_so(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![("GitGraphOpen", refused("unknown_method", "unknown method"))],
+    );
+    let v = view(cx, &g);
+    until(cx, "refus", |cx| {
+        v.read_with(cx, |v, _| v.state == State::OldDaemon)
+    });
+    assert_eq!(OLD_DAEMON, "Démon trop ancien : graphe indisponible");
+    assert!(shown(cx, &g, "graph-notice"));
+    assert!(shown(cx, &g, "graph-restart-daemon"));
+}
+
+/// Emplacement non approuvé que Nyris ne sait pas neutraliser : la raison (texte de J5a) et
+/// « Réessayer », qui rouvre.
+#[gpui::test]
+fn unapproved_include_shows_reason(cx: &mut TestAppContext) {
+    let message = "unapproved repository sets include.path, which Nyris cannot neutralize";
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![("GitGraphOpen", refused("git_config_unknown", message))],
+    );
+    let v = view(cx, &g);
+    let want = error_text(&ClientError::Daemon(v1::Error {
+        code: "git_config_unknown".into(),
+        message: message.into(),
+    }));
+    until(cx, "refus", |cx| {
+        v.read_with(cx, |v, _| v.state == State::Failed(want.clone()))
+    });
+    let mut vcx = painted(cx, &g);
+    let retry = vcx.debug_bounds("graph-retry").expect("Réessayer");
+    vcx.simulate_click(retry.center(), Modifiers::none());
+    vcx.run_until_parked();
+    until(cx, "rouvert", |_| opens(&g.fake) == 2);
+}
+
+/// Toutes les 60 s, le graphe est rouvert (bail renouvelé).
+#[gpui::test]
+fn lease_renewed_every_minute(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 0)),
+            ("GitGraphOpen", info("g1", 0)),
+        ],
+    );
+    let v = view(cx, &g);
+    until(cx, "ouvert", |cx| v.read_with(cx, |v, _| v.info.is_some()));
+    assert_eq!(opens(&g.fake), 1);
+    cx.executor().advance_clock(LEASE_RENEW);
+    until(cx, "bail renouvelé", |_| opens(&g.fake) == 2);
+}
+
+/// Une page dont la table des références dépasse la nôtre : le graphe rouvert.
+#[gpui::test]
+fn refs_len_beyond_table_reopens(cx: &mut TestAppContext) {
+    let mut first = v1::GraphInfo {
+        graph_id: "g1".into(),
+        generation: 1,
+        ready: 3,
+        lanes: 1,
+        ..Default::default()
+    };
+    first.refs = vec![v1::GraphRef::default(); 3];
+    let mut p = page("g1", 0, 3, 3);
+    p.refs_len = 5;
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", response::Result::GraphInfo(first.clone())),
+            ("GitGraphOpen", response::Result::GraphInfo(first)),
+            ("GitGraphRows", response::Result::GraphRows(p)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 0);
+    until(cx, "table relue", |_| opens(&g.fake) == 2);
+}
+
+/// Zoom à 200 % : ligne peinte à 52 px, couloir à 28 px.
+#[gpui::test]
+fn graph_rows_scale_with_zoom(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 3)),
+            ("GitGraphRows", rows("g1", 0, 3, 3)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 0);
+    cx.update(|cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
+    let mut vcx = painted(cx, &g);
+    let row = vcx.debug_bounds("graph-row-0").unwrap();
+    let col = vcx.debug_bounds("graph-col-0").unwrap();
+    assert_eq!(row.size.height, px(52.));
+    assert_eq!(col.size.width, px(28.));
+}
+
+/// Flèches dans la liste : sélection, écrite dans la feuille (`selected`, sha en hexadécimal).
+#[gpui::test]
+fn arrows_select_and_write_leaf(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 3)),
+            ("GitGraphRows", rows("g1", 0, 3, 3)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 2);
+    let mut vcx = painted(cx, &g);
+    let focus = v.read_with(&vcx, |v, _| v.focus.clone());
+    vcx.update(|window, cx| window.focus(&focus, cx));
+    vcx.dispatch_action(SelectNext);
+    vcx.dispatch_action(SelectNext);
+    vcx.run_until_parked();
+    let sha = hex(&[1u32.to_be_bytes(); 5].concat());
+    assert_eq!(
+        v.read_with(cx, |v, _| v.selected.clone().map(|s| hex(&s))),
+        Some(sha.clone())
+    );
+    let leaves = graph_leaves(cx, &g);
+    assert_eq!(leaves[0]["selected"], Value::String(sha));
+    vcx.dispatch_action(SelectLast);
+    vcx.run_until_parked();
+    assert_eq!(v.read_with(cx, |v, _| v.current()), Some(2));
+}
+
+#[test]
+fn dates_in_french() {
+    assert_eq!(relative(1_000, 990), "à l'instant");
+    assert_eq!(relative(10_000, 10_000 - 3 * 3_600), "il y a 3 h");
+    assert_eq!(relative(0, -2 * 365 * 86_400), "il y a 2 ans");
+    assert_eq!(absolute(0), "1970-01-01 00:00 UTC");
+    assert_eq!(absolute(1_798_303_500), "2026-12-26 16:45 UTC");
+    assert_eq!(unhex(&hex(&[0, 0xab, 0xff])), Some(vec![0, 0xab, 0xff]));
+    assert_eq!(unhex("zz"), None);
+}
