@@ -830,6 +830,7 @@ impl Connection {
         }
     }
 
+    /// Dernier relevé d'espace disque de chaque espace, sans relire le disque.
     pub async fn space_report_get(&self) -> Result<v1::SpaceReport, ClientError> {
         match self
             .upkeep_request(Method::SpaceReportGet(v1::SpaceReportGet {}))
@@ -840,6 +841,7 @@ impl Connection {
         }
     }
 
+    /// Remplace la règle de nettoyage automatique.
     pub async fn cleanup_policy_set(&self, p: v1::CleanupPolicy) -> Result<(), ClientError> {
         let set = v1::CleanupPolicySet { policy: Some(p) };
         self.upkeep_ok(Method::CleanupPolicySet(set)).await
@@ -1685,6 +1687,7 @@ mod tests {
                             }],
                             scanned_at: 5,
                             backoff_until: 9,
+                            truncated: true,
                         })
                     }
                     Method::PortKill(kill) => {
@@ -1756,6 +1759,7 @@ mod tests {
         let ports = conn.ports_list("w", true).await.unwrap();
         assert_eq!((ports.items[0].port, ports.items[0].pid), (3000, 4242));
         assert_eq!((ports.scanned_at, ports.backoff_until), (5, 9));
+        assert!(ports.truncated);
         conn.port_kill(4242, 7).await.unwrap();
         assert_eq!(conn.space_scan(vec!["w".into()]).await.unwrap(), "op1");
         let report = conn.space_report_get().await.unwrap();
