@@ -425,6 +425,11 @@ impl Link {
             .map(|(id, _)| id.clone())
     }
 
+    /// Enregistrement `id`, tel qu'en mémoire.
+    pub(crate) fn record(&self, id: &str) -> Option<&WinRecord> {
+        self.windows.doc.windows.iter().find(|r| r.id == id)
+    }
+
     /// Enregistrement `id` changé en mémoire tout de suite ; écrit `WINDOWS_SAVE_DELAY` après le
     /// dernier changement.
     pub(crate) fn update_record(
@@ -851,7 +856,7 @@ pub(crate) fn refuse_new_window(cx: &mut App) -> bool {
             .is_some_and(|c| !c.supports(nyris_protocol::CAP_LAYOUT_TABS))
     });
     if old {
-        old_daemon_toast(cx);
+        old_daemon_toast(ReadOnly::OldDaemon.text(), cx);
     }
     old
 }
@@ -2809,7 +2814,7 @@ pub(crate) mod tests {
 
     /// `lab` : `t-l1` (actif), `t-l2`, `t-l3` ; `api` : `t-a1`. `extra` : clés ajoutées à `t-l2`.
     fn tabs_fake(cx: &mut TestAppContext, l2: &str, windows: Option<&str>) -> Fake {
-        tabs_fake_with(cx, &crate::daemon_link::tests::J4, l2, windows)
+        tabs_fake_with(cx, &crate::daemon_link::tests::J5, l2, windows)
     }
 
     /// `tabs_fake`, capacités `caps`.
@@ -3504,7 +3509,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn cmd_n_from_tab_window_uses_its_project(cx: &mut TestAppContext) {
         use crate::sidebar::new_workspace::tests::OPEN;
-        let mut caps = crate::daemon_link::tests::J4.to_vec();
+        let mut caps = crate::daemon_link::tests::J5.to_vec();
         caps.push(nyris_protocol::CAP_WORKTREE);
         let fake = tabs_fake_with(cx, &caps, "", None);
         let (a, b, sidebar) = row_on_api(cx, &fake);

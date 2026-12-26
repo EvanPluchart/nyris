@@ -1,5 +1,5 @@
-//! Vue racine de la fenêtre principale : barre de titre, barre de gauche, zone principale et
-//! barre d'état, avec l'état du démon en direct.
+//! Vue racine de la fenêtre principale : barre de titre, barre de gauche, zone principale, barre de
+//! droite et barre d'état, avec l'état du démon en direct.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,6 +16,7 @@ use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_pane
 use gpui_kit::component::{ActiveTheme as _, TitleBar, WindowExt as _, h_flex, v_flex};
 use nyris_runtime::client::{ClientError, Connection};
 use nyris_runtime::layout::{self, Axis};
+use nyris_ui::zoom::scaled;
 
 use crate::commands::{
     AddProject, ChooseTabColor, ClearPaneTitle, ClearTabTitle, CloneRepository, CloseOtherTabs,
@@ -47,6 +48,7 @@ use crate::menus::{AppSettings, show_toast};
 use crate::palette::open_palette;
 use crate::parking::{Policy, TabKey};
 use crate::regions::Region;
+use crate::right_bar::{self, RightBar};
 use crate::sidebar::model::{self, ProjectsModel, ProjectsStatus};
 use crate::sidebar::plan::{Plan, Row};
 use crate::sidebar::state::{DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH, clamp_width};
@@ -139,7 +141,7 @@ pub struct Shell {
     /// Racine (contexte `Workspace`), qui porte les actions de la fenêtre.
     pub(crate) focus_handle: FocusHandle,
     /// Une par région, dans l'ordre de `Region::ALL`.
-    regions: [FocusHandle; 4],
+    regions: [FocusHandle; 5],
     pub(crate) sidebar_open: bool,
     /// Espace affiché (`main` ou celui d'un projet), l'une des `areas` ; `None` : l'état vide
     /// « Choisir un espace ».
@@ -155,9 +157,13 @@ pub struct Shell {
     pub(crate) history: History,
     /// Barre de projets, dans la région « Barre de gauche ».
     pub(crate) sidebar: Entity<SidebarView>,
-    /// Ligne barre | zone principale et sa poignée ; refaite quand la largeur du document change
-    /// (`sidebar_width`) : le panneau ne relit sa taille qu'à sa première image.
+    /// Barre de droite : fenêtre complète seulement ; peinte si le démon annonce `git.v1`.
+    pub(crate) right_bar: Option<Entity<RightBar>>,
+    /// Ligne barre de gauche | zone principale | barre de droite et ses poignées ; refaite quand
+    /// `painted` change (zoom, largeurs, ouverture de la barre de droite) : un panneau ne relit sa
+    /// taille qu'à sa première image.
     resizable: Entity<ResizableState>,
+    painted: (f32, f32, bool, f32),
     sidebar_width: f32,
     was_empty: bool,
     /// Lancement (`new`) : le premier panneau prendra le focus s'il est encore à la racine
@@ -183,6 +189,8 @@ pub struct Shell {
     _watch: Option<[Subscription; 2]>,
     /// Fenêtre d'onglets : sa zone vidée (`Emptied`), la fenêtre se ferme.
     _emptied: Option<Subscription>,
+    /// Barre de droite changée : la ligne suit.
+    _right: Option<Subscription>,
     /// Flottant vidé ; instantané relu ; espace choisi dans la barre ; focus perdu ; état et
     /// événements de la liaison ; focus entré dans la barre d'onglets.
     _observe: [Subscription; 7],
@@ -247,7 +255,7 @@ impl Shell {
         });
         // Avec la fenêtre : un toast d'avertissement des statuts a où paraître.
         crate::sidebar::statuses::load(&projects, cx);
-        let regions: [FocusHandle; 4] = std::array::from_fn(|_| cx.focus_handle());
+        let regions: [FocusHandle; 5] = std::array::from_fn(|_| cx.focus_handle());
         let workspace = main.map(|main| {
             let name = main.read(cx).name.clone();
             (name, Self::area(main, &regions, Scope::Full, window, cx))
@@ -269,7 +277,6 @@ impl Shell {
             let width = projects.read(cx).state().width;
             if width != shell.sidebar_width {
                 shell.sidebar_width = width;
-                shell.resizable = cx.new(|_| ResizableState::default());
                 cx.notify();
             }
             let current = shell.shown_space(cx).unwrap_or_default();
@@ -339,6 +346,15 @@ impl Shell {
             let observe = cx.observe(ws, |shell, _, cx| shell.schedule_parking(cx));
             (name.clone(), observe)
         });
+        // État relu de l'enregistrement de la fenêtre, s'il existe déjà (fenêtre restaurée).
+        let right_bar = (init.kind == WinKind::Full).then(|| {
+            let state = link.read(cx).record(&init.id).and_then(|r| r.right.clone());
+            let focus = regions[Region::RightBar as usize].clone();
+            cx.new(|_| RightBar::new(init.id.clone(), focus, state.as_ref()))
+        });
+        let right = right_bar
+            .as_ref()
+            .map(|bar| cx.observe(bar, |_, _, cx| cx.notify()));
         let mut shell = Self {
             window_id: init.id.clone(),
             kind: init.kind,
@@ -353,7 +369,9 @@ impl Shell {
             projects,
             history: History::default(),
             sidebar,
+            right_bar,
             resizable: cx.new(|_| ResizableState::default()),
+            painted: (0., 0., false, 0.),
             sidebar_width: DEFAULT_WIDTH,
             was_empty: true,
             launch_focus: false,
@@ -366,6 +384,7 @@ impl Shell {
             _areas: observe.into_iter().collect(),
             _watch: watch,
             _emptied: None,
+            _right: right,
             _observe: [emptied, gone, activate, lost, state, events, bar],
         };
         if let (WinKind::Tabs, StartSpace::Space(space)) = (init.kind, &init.space) {
@@ -500,7 +519,7 @@ impl Shell {
     /// Zone d'onglets de la portée `scope` de `doc`, sa barre dans la région « Onglets ».
     fn area(
         doc: Entity<SpaceDoc>,
-        regions: &[FocusHandle; 4],
+        regions: &[FocusHandle; 5],
         scope: Scope,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -526,7 +545,7 @@ impl Shell {
             let empty = ws.read(cx).is_empty(cx);
             let elsewhere = window.has_active_dialog(cx)
                 || shell.floating.read(cx).contains_focus(window, cx)
-                || [Region::Sidebar, Region::StatusBar]
+                || [Region::Sidebar, Region::RightBar, Region::StatusBar]
                     .into_iter()
                     .any(|r| shell.region(r).contains_focused(window, cx));
             if empty && !shell.was_empty && !elsewhere {
@@ -908,7 +927,15 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.window_id = id.clone();
-        self.sidebar.update(cx, |v, _| v.window_id = id);
+        self.sidebar.update(cx, |v, _| v.window_id = id.clone());
+        if let Some(bar) = &self.right_bar {
+            let state = self.link.read(cx).record(&id).and_then(|r| r.right.clone());
+            bar.update(cx, |b, cx| {
+                b.window_id = id;
+                b.restore(state.as_ref());
+                cx.notify();
+            });
+        }
         match space {
             Some(space) => self.activate_workspace(&space, false, window, cx),
             None => self.record_space(self.shown_space(cx).as_deref(), cx),
@@ -1201,10 +1228,11 @@ impl Shell {
         &self.regions[region as usize]
     }
 
-    /// F6 / Maj-F6 : région suivante ou précédente, en sautant la barre de gauche, celle des onglets
-    /// et la barre d'état masquées. Hors de toute région (focus sur la racine), on part du bout. Terminal
-    /// flottant montré : il tient lieu de zone principale, qu'il couvre (barre d'onglets comprise).
-    /// Barre de gauche : sa liste, si elle montre des projets ; onglets : l'onglet actif.
+    /// F6 / Maj-F6 : région suivante ou précédente, en sautant la barre de gauche, celle des onglets,
+    /// la barre de droite et la barre d'état masquées (barre de droite fermée ou absente). Hors de
+    /// toute région (focus sur la racine), on part du bout. Terminal flottant montré : il tient lieu
+    /// de zone principale, qu'il couvre (barre d'onglets comprise). Barre de gauche : sa liste, si
+    /// elle montre des projets ; onglets : l'onglet actif.
     fn cycle_region(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let step = |r: Region| if forward { r.next() } else { r.prev() };
         let floating = self.floating.read(cx);
@@ -1228,6 +1256,7 @@ impl Shell {
         let status = crate::status_bar::prefs(cx).visible;
         while (target == Region::Sidebar && !self.sidebar_open)
             || (target == Region::Tabs && !tabs)
+            || (target == Region::RightBar && self.right_open(cx).is_none())
             || (target == Region::StatusBar && !status)
         {
             target = step(target);
@@ -1248,6 +1277,52 @@ impl Shell {
             _ => window.focus(self.region(target), cx),
         }
         cx.notify();
+    }
+
+    /// La barre de droite, si elle est peinte : fenêtre complète, démon `git.v1`.
+    fn right_shown(&self, cx: &App) -> Option<&Entity<RightBar>> {
+        let git = self
+            .link
+            .read(cx)
+            .connection()
+            .is_some_and(|c| c.supports(nyris_protocol::CAP_GIT));
+        self.right_bar.as_ref().filter(|_| git)
+    }
+
+    /// La barre de droite, si elle est peinte et ouverte.
+    fn right_open(&self, cx: &App) -> Option<&Entity<RightBar>> {
+        self.right_shown(cx).filter(|bar| bar.read(cx).open)
+    }
+
+    /// Ce que la fenêtre a d'autre à côté de la barre de droite, à 100 % : la barre de gauche
+    /// ouverte, la bande.
+    fn beside_right(&self) -> f32 {
+        let left = if self.sidebar_open {
+            self.sidebar_width
+        } else {
+            0.
+        };
+        left + right_bar::BAND
+    }
+
+    /// Fin d'un glissement d'une poignée de la ligne : la largeur de chaque barre ouverte, ramenée à
+    /// 100 % et bornée, écrite si elle change (document de la barre, `ui.windows`).
+    fn resized(&mut self, sizes: &[gpui::Pixels], window: &Window, cx: &mut Context<Self>) {
+        let zoom = nyris_ui::zoom::ui_zoom(cx);
+        if let Some(w) = sizes.first().filter(|_| self.sidebar_open) {
+            let w = clamp_width((w.as_f32() / zoom).round());
+            self.projects.update(cx, |m, cx| {
+                if m.state().width != w {
+                    m.update_doc(cx, |d| d.set("width", Some(w)));
+                }
+            });
+        }
+        if let (Some(bar), Some(w)) = (self.right_open(cx).cloned(), sizes.get(2)) {
+            let window_w = window.viewport_size().width.as_f32() / zoom;
+            let w =
+                right_bar::clamp_width((w.as_f32() / zoom).round(), window_w, self.beside_right());
+            bar.update(cx, |b, cx| b.set_width(w, cx));
+        }
     }
 
     /// La liste de la barre de gauche, si elle montre des projets (sinon la région en tient lieu).
@@ -1540,11 +1615,26 @@ impl Render for Shell {
             crate::menus::title_changed(cx);
         }
         let area = self.workspace.clone();
+        // Ligne refaite quand une taille peinte change : ses panneaux relisent leur taille.
+        let zoom = nyris_ui::zoom::ui_zoom(cx);
+        let right = self.right_shown(cx).cloned();
+        let right_open = self.right_open(cx).is_some();
+        let right_width = right.as_ref().map_or(0., |bar| bar.read(cx).width);
+        let painted = (zoom, self.sidebar_width, right_open, right_width);
+        if painted != self.painted {
+            self.painted = painted;
+            self.resizable = cx.new(|_| ResizableState::default());
+        }
+        let right_max = right_bar::clamp_width(
+            f32::MAX,
+            window.viewport_size().width.as_f32() / zoom,
+            self.beside_right(),
+        );
         let empty = area.as_ref().is_some_and(|ws| ws.read(cx).is_empty(cx));
         // Espace neuf en cours de chargement : rien plutôt qu'un état vide qui clignote.
         let loading = area.as_ref().is_some_and(|ws| ws.read(cx).is_loading(cx));
         let floating = self.floating.read(cx).visible;
-        let projects = self.projects.clone();
+        let shell = cx.entity().downgrade();
         // Barre masquée (commande, autre fenêtre) : son menu ne revient pas avec elle.
         let status_visible = crate::status_bar::prefs(cx).visible;
         if !status_visible {
@@ -1725,59 +1815,91 @@ impl Render for Shell {
             }))
             .child(title_bar(&hints, &title, cx))
             .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable("shell-row")
-                        .with_state(&self.resizable)
-                        // Fin de glissement : largeur bornée, écrite au document.
-                        .on_resize(move |state, _, cx| {
-                            let Some(&w) = state.read(cx).sizes().first() else {
-                                return;
-                            };
-                            let w = clamp_width(w.as_f32().round());
-                            projects.update(cx, |m, cx| {
-                                if m.state().width != w {
-                                    m.update_doc(cx, |d| d.set("width", Some(w)));
-                                }
-                            });
-                        })
-                        .child(
-                            resizable_panel()
-                                .size(px(self.sidebar_width))
-                                .size_range(px(MIN_WIDTH)..px(MAX_WIDTH))
-                                .fixed()
-                                // ⌘B : panneau caché, sa largeur gardée pour son retour.
-                                .visible(self.sidebar_open)
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div().flex_1().min_w_0().h_full().child(
+                            h_resizable("shell-row")
+                                .with_state(&self.resizable)
+                                // Fin de glissement : largeurs bornées, écrites.
+                                .on_resize(move |state, window, cx| {
+                                    let sizes = state.read(cx).sizes().clone();
+                                    shell.update(cx, |s, cx| s.resized(&sizes, window, cx)).ok();
+                                })
                                 .child(
-                                    region(
-                                        self.region(Region::Sidebar),
-                                        "Barre de gauche",
+                                    resizable_panel()
+                                        .size(scaled(self.sidebar_width, cx))
+                                        .size_range(scaled(MIN_WIDTH, cx)..scaled(MAX_WIDTH, cx))
+                                        .fixed()
+                                        // ⌘B : panneau caché, sa largeur gardée pour son retour.
+                                        .visible(self.sidebar_open)
+                                        .child(
+                                            region(
+                                                self.region(Region::Sidebar),
+                                                "Barre de gauche",
+                                                window,
+                                                cx,
+                                            )
+                                            .debug_selector(|| "sidebar-panel".into())
+                                            .size_full()
+                                            .child(self.sidebar.clone()),
+                                        ),
+                                )
+                                .child(resizable_panel().child({
+                                    let main = region(
+                                        self.region(Region::Main),
+                                        "Zone principale",
                                         window,
                                         cx,
-                                    )
-                                    .debug_selector(|| "sidebar-panel".into())
-                                    .size_full()
-                                    .child(self.sidebar.clone()),
+                                    );
+                                    let main = match &area {
+                                        Some(area) => pane_actions(main, area),
+                                        None => main,
+                                    };
+                                    main.flex_1()
+                                        .h_full()
+                                        .min_w_0()
+                                        .when(area.is_none(), |main| {
+                                            main.child(choose_space(&self.focus_handle, window, cx))
+                                        })
+                                        .when(empty && !loading, |main| {
+                                            main.child(empty_main(&hints, cx))
+                                        })
+                                        .when_some(
+                                            area.filter(|_| !empty && !loading),
+                                            |main, area| main.child(area),
+                                        )
+                                }))
+                                // Barre de droite : son panneau, la bande à côté de la ligne.
+                                .child(
+                                    resizable_panel()
+                                        .size(scaled(right_width.max(right_bar::MIN_WIDTH), cx))
+                                        .size_range(
+                                            scaled(right_bar::MIN_WIDTH, cx)..scaled(right_max, cx),
+                                        )
+                                        .fixed()
+                                        .visible(right_open)
+                                        .child(
+                                            region(
+                                                self.region(Region::RightBar),
+                                                "Barre de droite",
+                                                window,
+                                                cx,
+                                            )
+                                            .debug_selector(|| "right-bar".into())
+                                            .size_full()
+                                            .children(
+                                                right
+                                                    .as_ref()
+                                                    .filter(|_| right_open)
+                                                    .map(|bar| right_bar::panel(bar, cx)),
+                                            ),
+                                        ),
                                 ),
-                        )
-                        .child(resizable_panel().child({
-                            let main =
-                                region(self.region(Region::Main), "Zone principale", window, cx);
-                            let main = match &area {
-                                Some(area) => pane_actions(main, area),
-                                None => main,
-                            };
-                            main.flex_1()
-                                .h_full()
-                                .min_w_0()
-                                .when(area.is_none(), |main| {
-                                    main.child(choose_space(&self.focus_handle, window, cx))
-                                })
-                                .when(empty && !loading, |main| main.child(empty_main(&hints, cx)))
-                                .when_some(area.filter(|_| !empty && !loading), |main, area| {
-                                    main.child(area)
-                                })
-                        })),
-                ),
+                        ),
+                    )
+                    .children(right.as_ref().map(|bar| right_bar::band(bar, cx))),
             )
             // Barre masquée : ni peinte ni atteinte par F6.
             .when(status_visible, |root| {
@@ -4033,8 +4155,8 @@ pub(crate) mod tests {
     fn hiding_item_writes_settings(cx: &mut TestAppContext) {
         use std::sync::atomic::Ordering::SeqCst;
 
-        use crate::daemon_link::tests::{J4, barrier, status_fake};
-        let (conn, _daemon, asked) = status_fake(cx, &J4, true);
+        use crate::daemon_link::tests::{J5, barrier, status_fake};
+        let (conn, _daemon, asked) = status_fake(cx, &J5, true);
         let (_shell, cx) = setup(cx, "[]");
         let (_dir, path) = settings_file(r#"{"status_bar":{"autre":1}}"#, cx);
         cx.update(|_, cx| crate::status_bar::install(cx));
@@ -4073,7 +4195,7 @@ pub(crate) mod tests {
     /// F6 jusqu'à la barre d'état, puis Maj-F10 : le menu de la barre ouvert.
     fn open_status_menu_by_keyboard(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
         cx.update(|window, _| window.activate_window());
-        for _ in 0..4 {
+        for _ in 0..Region::ALL.len() {
             if focused_region(shell, cx) == Some(Region::StatusBar) {
                 break;
             }
@@ -4089,9 +4211,9 @@ pub(crate) mod tests {
     /// Clavier seul : F6 jusqu'à la barre d'état, Maj-F10, ↓, Entrée : « Ressources » basculé.
     #[gpui::test]
     fn status_menu_by_keyboard(cx: &mut TestAppContext) {
-        use crate::daemon_link::tests::{J4, status_fake};
+        use crate::daemon_link::tests::{J5, status_fake};
         use crate::status_bar::{Item, prefs};
-        let (conn, _daemon, _asked) = status_fake(cx, &J4, false);
+        let (conn, _daemon, _asked) = status_fake(cx, &J5, false);
         let (shell, cx) = setup(cx, "[]");
         let (_dir, path) = settings_file("{}", cx);
         cx.update(|_, cx| crate::status_bar::install(cx));
@@ -4166,7 +4288,7 @@ pub(crate) mod tests {
         cx.simulate_keystrokes("shift-f6");
         frame(cx);
         assert_eq!(focused_region(&shell, cx), Some(Region::Main));
-        for _ in 0..4 {
+        for _ in 0..Region::ALL.len() {
             cx.simulate_keystrokes("f6");
             frame(cx);
             assert_ne!(focused_region(&shell, cx), Some(Region::StatusBar));
@@ -4177,9 +4299,9 @@ pub(crate) mod tests {
     /// affichés », infobulle « Chauds : 1 ».
     #[gpui::test]
     fn resources_counts_shown_and_warm(cx: &mut TestAppContext) {
-        use crate::daemon_link::tests::{J4, status_fake};
+        use crate::daemon_link::tests::{J5, status_fake};
         use crate::status_bar::{resources, resources_detail, resources_label};
-        let (conn, _daemon, _asked) = status_fake(cx, &J4, false);
+        let (conn, _daemon, _asked) = status_fake(cx, &J5, false);
         let (shell, cx) = setup(cx, "[]");
         let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let show = |json: &str, cx: &mut VisualTestContext| {
@@ -4218,9 +4340,9 @@ pub(crate) mod tests {
     /// agrandie : aucun terminal peint.
     #[gpui::test]
     fn resources_count_only_zoomed_pane(cx: &mut TestAppContext) {
-        use crate::daemon_link::tests::{J4, status_fake};
+        use crate::daemon_link::tests::{J5, status_fake};
         use crate::status_bar::{resources, resources_label};
-        let (conn, _daemon, _asked) = status_fake(cx, &J4, false);
+        let (conn, _daemon, _asked) = status_fake(cx, &J5, false);
         let (shell, cx) = setup(cx, "[]");
         let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         with_tabs(
@@ -6377,5 +6499,251 @@ mod title_tests {
             labels.contains(&title.as_str()),
             "{title:?} dans {labels:?}"
         );
+    }
+}
+
+/// Barre de droite (J5a, tâche 9) : fenêtres lancées sur un faux démon, `ui.windows` compris.
+#[cfg(test)]
+mod right_bar_tests {
+    use std::time::Duration;
+
+    use gpui::{Entity, Pixels, TestAppContext, VisualTestContext, px, size};
+
+    use super::*;
+    use crate::daemon_link::LinkHandle;
+    use crate::daemon_link::tests::{Fake, J4, barrier, in_space, until, wait};
+    use crate::right_bar::Panel;
+    use crate::windows::WINDOWS_SAVE_DELAY;
+    use crate::windows::doc::{RightState, parse_windows};
+    use crate::windows::tests::{Win, first, frame, launched};
+
+    fn sets(fake: &Fake) -> usize {
+        fake.asked("LayoutSet:ui.windows")
+    }
+
+    /// `right` de l'enregistrement `id` tel que le démon le tient.
+    fn stored_right(fake: &Fake, id: &str) -> Option<RightState> {
+        let json = fake.docs.lock().unwrap().get("ui.windows")?.0.clone();
+        parse_windows(&json)
+            .unwrap()
+            .windows
+            .into_iter()
+            .find(|r| r.id == id)?
+            .right
+    }
+
+    fn bar(cx: &mut TestAppContext, win: &Win) -> Entity<RightBar> {
+        win.2
+            .read_with(cx, |s, _| s.right_bar.clone())
+            .expect("barre de droite")
+    }
+
+    fn settled(cx: &mut TestAppContext, link: &Entity<Link>) {
+        let conn = link.read_with(cx, |l, _| l.connection()).unwrap();
+        barrier(cx, &conn);
+    }
+
+    /// Fenêtre lancée et branchée, sa première écriture d'`ui.windows` faite.
+    fn launched_win(cx: &mut TestAppContext, fake: &Fake) -> (Entity<Link>, Win) {
+        let link = launched(cx, fake);
+        let win = first(cx, &link);
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        until(cx, "première écriture", |_| sets(fake) >= 1);
+        settled(cx, &link);
+        (link, win)
+    }
+
+    fn width(vcx: &mut VisualTestContext, selector: &'static str) -> Pixels {
+        vcx.debug_bounds(selector).expect(selector).size.width
+    }
+
+    fn focused(shell: &Entity<Shell>, vcx: &mut VisualTestContext) -> Option<Region> {
+        vcx.update(|window, cx| {
+            let shell = shell.read(cx);
+            Region::ALL
+                .into_iter()
+                .find(|r| shell.region(*r).contains_focused(window, cx))
+        })
+    }
+
+    /// Fermée par défaut : la bande peinte, le panneau non ; rien d'écrit pour elle.
+    #[gpui::test]
+    fn right_bar_closed_by_default(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[], Vec::new());
+        let (_link, win) = launched_win(cx, &fake);
+        assert!(!bar(cx, &win).read_with(cx, |b, _| b.open));
+        let mut vcx = frame(cx, win.1);
+        assert!(vcx.debug_bounds("right-bar-band").is_some(), "bande peinte");
+        assert!(vcx.debug_bounds("right-bar").is_none(), "panneau fermé");
+        assert_eq!(stored_right(&fake, &win.0), None);
+    }
+
+    /// Ouverte, largeur 300 : `ui.windows` porte `right` 500 ms après, pas avant ; après une
+    /// relance, la barre revient ouverte, à 300 px.
+    #[gpui::test]
+    fn toggle_persists_in_windows_doc(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[], Vec::new());
+        let (link, win) = launched_win(cx, &fake);
+        let before = sets(&fake);
+        bar(cx, &win).update(cx, |b, cx| {
+            b.toggle(cx);
+            b.set_width(300., cx);
+        });
+        cx.executor()
+            .advance_clock(WINDOWS_SAVE_DELAY - Duration::from_millis(1));
+        cx.run_until_parked();
+        settled(cx, &link);
+        assert_eq!(sets(&fake), before, "rien avant 500 ms");
+        cx.executor().advance_clock(Duration::from_millis(1));
+        until(cx, "écrit", |_| sets(&fake) == before + 1);
+        let want = RightState {
+            open: true,
+            panel: "changes".into(),
+            width: 300.,
+        };
+        assert_eq!(stored_right(&fake, &win.0), Some(want));
+
+        // Relance : sortie, fenêtres fermées, liaison neuve, `launch` sur le même démon.
+        link.update(cx, |l, _| l.begin_quit());
+        let flush = link.update(cx, |l, cx| l.flush_all(cx));
+        let flush = cx.update(|cx| cx.foreground_executor().spawn(flush));
+        wait(cx, flush);
+        for (_, handle, _) in link.read_with(cx, |l, _| l.shells()) {
+            cx.update(|cx| handle.update(cx, |_, w, _| w.remove_window()))
+                .unwrap();
+        }
+        cx.run_until_parked();
+        drop(link);
+        cx.update(|cx| drop(cx.remove_global::<LinkHandle>()));
+        let link = cx.update(|cx| Link::install(fake.paths(), cx));
+        cx.update(|cx| crate::windows::launch(cx, |_, _| {}));
+        let again = first(cx, &link);
+        assert_eq!(again.0, win.0);
+        let state = bar(cx, &again).read_with(cx, |b, _| (b.open, b.panel, b.width));
+        assert_eq!(state, (true, Panel::Changes, 300.));
+        let mut vcx = frame(cx, again.1);
+        assert_eq!(width(&mut vcx, "right-bar"), px(300.));
+    }
+
+    /// F6 depuis la zone principale : barre fermée, la barre d'état ; ouverte, la barre de droite,
+    /// puis Maj-F6 rend la zone principale.
+    #[gpui::test]
+    fn f6_reaches_right_bar_when_open(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[], Vec::new());
+        let (_link, win) = launched_win(cx, &fake);
+        let shell = win.2.clone();
+        let mut vcx = frame(cx, win.1);
+        vcx.update(|window, _| window.activate_window());
+        let from_main = |vcx: &mut VisualTestContext| {
+            vcx.update(|window, cx| {
+                let main = shell.read(cx).region(Region::Main).clone();
+                window.focus(&main, cx);
+            });
+            vcx.run_until_parked();
+            vcx.simulate_keystrokes("f6");
+            vcx.run_until_parked();
+            focused(&shell, vcx)
+        };
+        assert_eq!(
+            from_main(&mut vcx),
+            Some(Region::StatusBar),
+            "fermée : sautée"
+        );
+        let right = bar(cx, &win);
+        let mut vcx = frame(cx, win.1);
+        right.update(&mut vcx, |b, cx| b.toggle(cx));
+        vcx.run_until_parked();
+        assert_eq!(from_main(&mut vcx), Some(Region::RightBar));
+        vcx.simulate_keystrokes("shift-f6");
+        vcx.run_until_parked();
+        assert_eq!(focused(&shell, &mut vcx), Some(Region::Main));
+    }
+
+    /// Fenêtre d'onglets restaurée (J4c, tâche 4) : aucune barre de droite, rien de peint ; la
+    /// complète en a une.
+    #[gpui::test]
+    fn no_right_bar_in_tab_window(cx: &mut TestAppContext) {
+        const LAB: &str = r#"{"v":2,"tabs":[{"id":"t-l1","tree":{"terminal":"l1","active":true}},
+            {"id":"t-l2","window":"w-2","tree":{"terminal":"l2","active":true}}],"active":"t-l1"}"#;
+        const DOC: &str = r#"{"windows":[{"id":"w-1","kind":"full","space":"lab",
+            "bounds":{"x":40,"y":60,"w":1000,"h":700},"state":"windowed"},
+            {"id":"w-2","kind":"tabs","space":"lab","active_tab":"t-l2",
+            "bounds":{"x":80,"y":90,"w":700,"h":500},"state":"windowed"}]}"#;
+        let fake = Fake::new(
+            cx,
+            &[("ws:lab", LAB), ("ui.windows", DOC)],
+            vec![in_space("l1", "lab"), in_space("l2", "lab")],
+        );
+        let link = launched(cx, &fake);
+        until(cx, "deux fenêtres", |cx| {
+            link.read_with(cx, |l, _| l.shells().len() == 2)
+        });
+        let wins = link.read_with(cx, |l, _| l.shells());
+        let (full, tabs) = (&wins[0], &wins[1]);
+        assert_eq!(tabs.2.read_with(cx, |s, _| s.kind), WinKind::Tabs);
+        assert!(full.2.read_with(cx, |s, _| s.right_bar.is_some()));
+        assert!(tabs.2.read_with(cx, |s, _| s.right_bar.is_none()));
+        let mut vcx = frame(cx, tabs.1);
+        assert!(vcx.debug_bounds("right-bar-band").is_none());
+        // ⌘L (tâche 12) n'y fait rien.
+        vcx.simulate_keystrokes("cmd-l");
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("right-bar").is_none());
+        assert!(tabs.2.read_with(cx, |s, _| s.right_bar.is_none()));
+    }
+
+    /// À 200 % : bande peinte 80 px, largeur enregistrée 320 peinte 640, barre de gauche 280
+    /// peinte 560 ; `ui.windows` non réécrit par le zoom.
+    #[gpui::test]
+    fn right_bar_scales_with_zoom(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[], Vec::new());
+        let (link, win) = launched_win(cx, &fake);
+        cx.simulate_window_resize(win.1, size(px(2000.), px(1000.)));
+        bar(cx, &win).update(cx, |b, cx| b.toggle(cx));
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        cx.run_until_parked();
+        settled(cx, &link);
+        let written = sets(&fake);
+        let mut vcx = frame(cx, win.1);
+        assert_eq!(width(&mut vcx, "right-bar-band"), px(40.));
+        assert_eq!(width(&mut vcx, "right-bar"), px(320.));
+        assert_eq!(width(&mut vcx, "sidebar-panel"), px(280.));
+        vcx.update(|_, cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
+        let mut vcx = frame(cx, win.1);
+        assert_eq!(width(&mut vcx, "right-bar-band"), px(80.));
+        assert_eq!(width(&mut vcx, "right-bar"), px(640.));
+        assert_eq!(width(&mut vcx, "sidebar-panel"), px(560.));
+        assert_eq!(bar(cx, &win).read_with(cx, |b, _| b.width), 320.);
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY * 2);
+        cx.run_until_parked();
+        settled(cx, &link);
+        assert_eq!(sets(&fake), written, "ui.windows non réécrit");
+    }
+
+    /// Démon J4 (`layout.tabs.v1` sans `git.v1`) : barre absente, même ouverte ; un toast « Démon
+    /// trop ancien : git indisponible » avec « Redémarrer le démon ».
+    #[gpui::test]
+    fn old_daemon_hides_right_bar(cx: &mut TestAppContext) {
+        let fake = Fake::with(cx, &J4, &[], Vec::new());
+        let (shell, cx) = super::tests::setup(cx, "[]");
+        let link = cx.update(|_, cx| Link::global(cx)).unwrap();
+        link.update(cx, |l, cx| {
+            for load in l.connected(fake.conn.clone(), false, cx) {
+                load.detach();
+            }
+        });
+        until(cx, "prête", |cx| link.read_with(cx, |l, _| l.ready()));
+        super::tests::frame(cx);
+        assert!(cx.debug_bounds("right-bar-band").is_none());
+        crate::daemon_link::OLD_DAEMON_TOASTS.with(|t| {
+            assert_eq!(*t.borrow(), [crate::daemon_link::NO_GIT]);
+        });
+        // D'autres toasts peuvent paraître (harnais sans réglages) : seul celui-ci compte.
+        assert!(cx.debug_bounds("restart-daemon").is_some());
+        let right = shell.read_with(cx, |s, _| s.right_bar.clone()).unwrap();
+        right.update(cx, |b, cx| b.toggle(cx));
+        super::tests::frame(cx);
+        assert!(cx.debug_bounds("right-bar").is_none());
+        assert!(cx.debug_bounds("right-bar-band").is_none());
     }
 }

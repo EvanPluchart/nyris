@@ -3,8 +3,9 @@
 //!
 //! Format : `{"windows": [{"id": "w-…", "kind": "full" | "tabs", "space": "<id>" | "" | null,
 //! "bounds": {"x", "y", "w", "h"}, "state": "windowed" | "maximized" | "fullscreen",
-//! "display"?: "<uuid>", "active_tab"?: "t-…"}], "focused"?: "w-…"}`. Les autres clés sont
-//! gardées ; un enregistrement d'une sorte inconnue est gardé tel quel, jamais ouvert.
+//! "display"?: "<uuid>", "active_tab"?: "t-…", "right"?: {"open", "panel", "width"}}],
+//! "focused"?: "w-…"}`. Les autres clés sont gardées ; un enregistrement d'une sorte inconnue est
+//! gardé tel quel, jamais ouvert.
 
 use gpui::{Bounds, Pixels, point, px, size};
 use nyris_runtime::layout::{LayoutError, doc_version};
@@ -25,6 +26,14 @@ pub(crate) enum WinState {
     Fullscreen,
 }
 
+/// Barre de droite d'une fenêtre complète (spec J5 §5.6) ; `width` à 100 %.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RightState {
+    pub open: bool,
+    pub panel: String,
+    pub width: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct WinRecord {
     pub id: String,
@@ -38,6 +47,8 @@ pub(crate) struct WinRecord {
     /// UUID de l'écran.
     pub display: Option<String>,
     pub active_tab: Option<String>,
+    /// Barre de droite ; `None` : jamais touchée, ou illisible.
+    pub right: Option<RightState>,
     extra: Map<String, Value>,
 }
 
@@ -51,6 +62,7 @@ impl WinRecord {
             state: WinState::Windowed,
             display: None,
             active_tab: None,
+            right: None,
             extra: Map::new(),
         }
     }
@@ -156,6 +168,7 @@ fn record_from(record: Value, kind: WinKind) -> Result<WinRecord, LayoutError> {
             .ok_or_else(|| unreadable("bounds"))
     };
     let bounds = Bounds::new(point(n("x")?, n("y")?), size(n("w")?, n("h")?));
+    let right = extra.remove("right").as_ref().and_then(right_from);
     Ok(WinRecord {
         id,
         kind,
@@ -164,7 +177,17 @@ fn record_from(record: Value, kind: WinKind) -> Result<WinRecord, LayoutError> {
         state,
         display,
         active_tab,
+        right,
         extra,
+    })
+}
+
+/// `right` lu ; illisible : `None` (la fenêtre reste lisible, la barre reprend son défaut).
+fn right_from(value: &Value) -> Option<RightState> {
+    Some(RightState {
+        open: value.get("open")?.as_bool()?,
+        panel: value.get("panel")?.as_str()?.to_owned(),
+        width: value.get("width")?.as_f64()? as f32,
     })
 }
 
@@ -210,6 +233,12 @@ fn record_json(rec: &WinRecord) -> Value {
     }
     if let Some(tab) = &rec.active_tab {
         out.insert("active_tab".into(), tab.clone().into());
+    }
+    if let Some(right) = &rec.right {
+        out.insert(
+            "right".into(),
+            json!({"open": right.open, "panel": right.panel, "width": right.width}),
+        );
     }
     Value::Object(out)
 }
@@ -290,6 +319,38 @@ mod tests {
             parse_windows(no_w),
             Err(LayoutError::Unreadable(_))
         ));
+    }
+
+    /// `right` relu à l'identique, jamais gardé dans `extra` (écrit une seule fois) ; illisible :
+    /// `None`, le document reste lisible et ses autres clés sont gardées.
+    #[test]
+    fn right_round_trip() {
+        let json = r#"{"windows":[{"id":"w-1","kind":"full","space":"","state":"windowed",
+            "bounds":{"x":0,"y":0,"w":900,"h":600},
+            "right":{"open":true,"panel":"changes","width":300},"x":1}]}"#;
+        let doc = parse_windows(json).unwrap();
+        let rec = &doc.windows[0];
+        let want = RightState {
+            open: true,
+            panel: "changes".into(),
+            width: 300.,
+        };
+        assert_eq!(rec.right.as_ref(), Some(&want));
+        assert!(!rec.extra.contains_key("right"), "{:?}", rec.extra);
+        assert_eq!(rec.extra["x"], 1);
+        let written = to_json_windows(&doc);
+        assert_eq!(written.matches(r#""right""#).count(), 1, "{written}");
+        assert_eq!(parse_windows(&written).unwrap(), doc);
+        let value: Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(value["windows"][0]["x"], 1);
+        assert_eq!(value["windows"][0]["right"]["width"], 300.0);
+
+        let bad = json.replace(r#"{"open":true,"panel":"changes","width":300}"#, "5");
+        let doc = parse_windows(&bad).unwrap();
+        assert_eq!(doc.windows[0].right, None);
+        assert_eq!(doc.windows[0].extra["x"], 1);
+        let written = to_json_windows(&doc);
+        assert!(!written.contains(r#""right""#), "{written}");
     }
 
     #[test]

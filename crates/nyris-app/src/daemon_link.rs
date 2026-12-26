@@ -91,12 +91,24 @@ fn serves(conn: &Connection, name: &str) -> bool {
     }
 }
 
-/// Toast « Démon trop ancien », avec « Redémarrer le démon » : à chaque connexion à un démon sans
-/// `layout.tabs.v1`, et à chaque geste qu'il fait refuser. Un seul à la fois (même identifiant).
-pub(crate) fn old_daemon_toast(cx: &mut App) {
+/// Texte du toast « Démon trop ancien » d'un démon sans `git.v1` (barre de droite absente).
+pub(crate) const NO_GIT: &str = "Démon trop ancien : git indisponible";
+
+#[cfg(test)]
+thread_local! {
+    /// Textes des toasts « Démon trop ancien » montrés.
+    pub(crate) static OLD_DAEMON_TOASTS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Toast « Démon trop ancien » (`text`), avec « Redémarrer le démon » : à chaque connexion à un
+/// démon sans `layout.tabs.v1` ou sans `git.v1`, et à chaque geste qu'il fait refuser. Un seul à la
+/// fois (même identifiant).
+pub(crate) fn old_daemon_toast(text: &str, cx: &mut App) {
     struct OldDaemon;
-    let text = crate::space_doc::ReadOnly::OldDaemon.text();
-    let toast = Notification::warning(text)
+    #[cfg(test)]
+    OLD_DAEMON_TOASTS.with(|t| t.borrow_mut().push(text.to_owned()));
+    let toast = Notification::warning(text.to_owned())
         .id::<OldDaemon>()
         .action(|_, _, cx| {
             let note = cx.entity().downgrade();
@@ -538,7 +550,8 @@ impl Link {
 
     /// Connexion faite : projets relus d'abord (5 s au plus), pour que la coquille sache quel espace
     /// brancher (`LinkEvent::Connected`) ; puis les autres documents s'y rattachent. Démon sans
-    /// `layout.tabs.v1` : le toast « Démon trop ancien ». Rend les chargements, que la boucle attend.
+    /// `layout.tabs.v1` : le toast « Démon trop ancien » de J4 ; sinon, sans `git.v1` : celui de git.
+    /// Rend les chargements, que la boucle attend.
     pub(crate) fn connected(
         &mut self,
         conn: Arc<Connection>,
@@ -550,7 +563,9 @@ impl Link {
         self.restarting = false;
         self.sync_status_poll(cx);
         if !conn.supports(nyris_protocol::CAP_LAYOUT_TABS) {
-            old_daemon_toast(cx);
+            old_daemon_toast(crate::space_doc::ReadOnly::OldDaemon.text(), cx);
+        } else if !conn.supports(nyris_protocol::CAP_GIT) {
+            old_daemon_toast(NO_GIT, cx);
         }
         // Leur relecture continue au-delà du délai : seule l'attente s'arrête.
         let projects = self
@@ -976,6 +991,16 @@ pub(crate) mod tests {
             cx.update(|window, cx| window.notifications(cx).len())
         };
         assert_eq!(toasts(cx), 1, "un seul toast à la connexion");
+        // Sans `layout.tabs.v1` ni `git.v1` : le texte de J4, prioritaire (celui des documents refusés
+        // aussi, sous le même identifiant).
+        OLD_DAEMON_TOASTS.with(|t| {
+            let texts = t.borrow();
+            assert!(!texts.is_empty());
+            assert!(
+                texts.iter().all(|t| t == ReadOnly::OldDaemon.text()),
+                "{texts:?}"
+            );
+        });
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
         assert!(
@@ -1062,8 +1087,16 @@ pub(crate) mod tests {
         assert!(cx.debug_bounds("restart-daemon").is_some());
     }
 
-    /// Capacités d'un démon J4.
-    pub(crate) const J4: [&str; 5] = [
+    /// Capacités d'un démon J4 (sans `git.v1`).
+    pub(crate) const J4: [&str; 4] = [
+        nyris_protocol::CAP_PROJECT,
+        nyris_protocol::CAP_LAYOUT_NAMED,
+        nyris_protocol::CAP_LAYOUT_WORKSPACE,
+        nyris_protocol::CAP_LAYOUT_TABS,
+    ];
+
+    /// Capacités d'un démon J5 : `J4` et `git.v1`.
+    pub(crate) const J5: [&str; 5] = [
         nyris_protocol::CAP_PROJECT,
         nyris_protocol::CAP_LAYOUT_NAMED,
         nyris_protocol::CAP_LAYOUT_WORKSPACE,
@@ -1077,7 +1110,7 @@ pub(crate) mod tests {
     pub(crate) const HOLD: u8 = 1;
     pub(crate) const NEVER: u8 = 2;
 
-    /// Faux démon J4 qui garde ses dispositions (version comprise, `conflict` sur une version
+    /// Faux démon J5 qui garde ses dispositions (version comprise, `conflict` sur une version
     /// périmée) et ses terminaux, et note chaque requête : `LayoutGet:<nom>`, `LayoutSet:<nom>`, ou
     /// le nom de la méthode. Instantané : `plan::fixture()`. Il répond aussi aux connexions que la
     /// liaison ouvre par `paths()`.
@@ -1096,7 +1129,7 @@ pub(crate) mod tests {
             docs: &[(&str, &str)],
             terminals: Vec<v1::TerminalInfo>,
         ) -> Self {
-            Self::with(cx, &J4, docs, terminals)
+            Self::with(cx, &J5, docs, terminals)
         }
 
         /// `new`, capacités `caps`.
@@ -1259,7 +1292,7 @@ pub(crate) mod tests {
     }
 
     /// Faux démon qui compte `GetStatus` : sa `n`-ième réponse dit `n` terminaux vivants ; sans
-    /// `reply`, il ne répond jamais. Capacités `caps` (`J4` d'ordinaire). Projets et dispositions
+    /// `reply`, il ne répond jamais. Capacités `caps` (`J5` d'ordinaire). Projets et dispositions
     /// vides.
     pub(crate) fn status_fake(
         cx: &mut TestAppContext,
@@ -1351,7 +1384,7 @@ pub(crate) mod tests {
         use std::sync::atomic::Ordering::SeqCst;
 
         use crate::status_bar::{Prefs, STATUS_POLL, StatusPrefs};
-        let (conn, dir, asked) = status_fake(cx, &J4, true);
+        let (conn, dir, asked) = status_fake(cx, &J5, true);
         let link = polled_link(cx, &conn, &dir);
         until(cx, "premier relevé posé", |cx| live(&link, cx) == Some(1));
         for n in 2..=3 {
@@ -1396,7 +1429,7 @@ pub(crate) mod tests {
         use std::sync::atomic::Ordering::SeqCst;
 
         use crate::status_bar::STATUS_POLL;
-        let (conn, dir, asked) = status_fake(cx, &J4, false);
+        let (conn, dir, asked) = status_fake(cx, &J5, false);
         let _link = polled_link(cx, &conn, &dir);
         until(cx, "premier relevé demandé", |_| asked.load(SeqCst) == 1);
         let settle = |cx: &mut TestAppContext| {
