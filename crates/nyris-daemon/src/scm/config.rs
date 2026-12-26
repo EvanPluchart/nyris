@@ -26,8 +26,8 @@ pub(crate) struct ConfigEntry {
 
 /// `scope\0origin\0key\nvalue\0`… (une clé sans `=` n'a pas de `\n`). `None` : sortie qui n'a pas
 /// exactement cette forme, ou clé ou valeur hors UTF-8 ; le relevé est alors refusé, jamais lu à moitié ni
-/// réécrit (`hook."\xff".command` lu `lossy` échapperait à la neutralisation). `origin`, pour l'affichage
-/// seul, est lu `lossy`.
+/// réécrit (`hook."\xff".command` lu `lossy` échapperait à la neutralisation). `origin` est lu `lossy`
+/// (affichage seul), sauf celle d'une inclusion, d'où sa cible se résout : hors UTF-8, `None`.
 pub(crate) fn parse_config_list(z: &[u8]) -> Option<Vec<ConfigEntry>> {
     if z.is_empty() {
         return Some(Vec::new());
@@ -51,10 +51,16 @@ pub(crate) fn parse_config_list(z: &[u8]) -> Option<Vec<ConfigEntry>> {
                 None => (f[2], &b""[..]),
             };
             (!key.is_empty()).then_some(())?;
+            let key = strict(key)?;
+            // Origine d'une inclusion : sa cible se résout depuis elle (`classify`), jamais lue `lossy`.
+            let origin = match is_include(&key) {
+                true => strict(f[1])?,
+                false => String::from_utf8_lossy(f[1]).into_owned(),
+            };
             Some(ConfigEntry {
                 scope: scope.to_owned(),
-                origin: String::from_utf8_lossy(f[1]).into_owned(),
-                key: strict(key)?,
+                origin,
+                key,
                 value: strict(value)?,
             })
         })
@@ -672,15 +678,23 @@ async fn own_config(cmd: GitCmd, what: &Path) -> Result<Vec<ConfigEntry>, v1::Er
     let own = all
         .into_iter()
         .filter(|e| matches!(e.scope.as_str(), "local" | "worktree"));
-    Ok(own
-        .map(|mut e| {
-            e.scope = "submodule".into();
-            if let Some(file) = e.origin.strip_prefix("file:") {
-                e.origin = format!("file:{}", cwd.join(file).display());
-            }
-            e
-        })
-        .collect())
+    own.map(|e| absolute_origin(&cwd, e)).collect()
+}
+
+/// `e`, de portée `submodule`, origine rendue absolue depuis `cwd`.
+fn absolute_origin(cwd: &Path, mut e: ConfigEntry) -> Result<ConfigEntry, v1::Error> {
+    e.scope = "submodule".into();
+    if let Some(file) = e.origin.strip_prefix("file:") {
+        let path = cwd.join(file);
+        // Une inclusion se résout depuis son origine : hors UTF-8, sa cible serait cherchée sous un dossier
+        // déformé (fichier absent, jamais haché).
+        if path.to_str().is_none() && is_include(&e.key) {
+            let message = format!("config include under a non-UTF-8 path {}", path.display());
+            return Err(err("git_hooks_unreadable", message));
+        }
+        e.origin = format!("file:{}", path.display());
+    }
+    Ok(e)
 }
 
 /// Disposition d'un sous-module peuplé, d'après git : dossier git, dossier commun, haut de l'arbre.
@@ -855,10 +869,8 @@ async fn survey_submodules(
             "--path-format=absolute",
             "--show-toplevel",
         ]));
-        let top = match offline(&m, queue, args, false).run(None, |_| {}).await {
-            Ok(out) => path_lines(&out.stdout, 1, &m)?.remove(0),
-            Err(_) => m.clone(),
-        };
+        let ran = offline(&m, queue, args, false).run(None, |_| {}).await;
+        let top = module_top(ran.map(|out| out.stdout), &m)?;
         let cwd = if top.is_dir() { top } else { m.clone() };
         let mut args = vec![git_dir_arg(&m)];
         let rest = [
@@ -883,6 +895,20 @@ async fn survey_submodules(
             let rel = label(&m, common, workspace);
             dirs.push(HookDir::files(dir, format!("{rel}:core.hooksPath/")));
         }
+    }
+}
+
+/// Haut de l'arbre du module sans lien `m`, d'après son `rev-parse --show-toplevel`.
+fn module_top(ran: Result<Vec<u8>, v1::Error>, m: &Path) -> Result<PathBuf, v1::Error> {
+    match ran {
+        Ok(out) => Ok(path_lines(&out, 1, m)?.remove(0)),
+        // Module nu : ses crochets se lisent depuis lui (`warning:` possible avant, d'où `contains`).
+        Err(e) if e.message.contains("must be run in a work tree") => Ok(m.to_path_buf()),
+        // Toute autre panne refuse : une panne passagère ferait lire les crochets depuis la mauvaise base.
+        Err(e) => Err(err(
+            "git_hooks_unreadable",
+            format!("{}: {}", m.display(), e.message),
+        )),
     }
 }
 
@@ -1907,6 +1933,80 @@ local\0file:.git/config\0y.flag\0";
             "{:?}",
             c.hooks
         );
+    }
+
+    /// G2 : le même sous-module hors UTF-8 avec une inclusion relative : refusé, jamais haché sous un
+    /// dossier déformé (Linux : macOS refuse ces noms).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn non_utf8_submodule_include_refuses() {
+        use crate::projects::git::set_env;
+        use crate::projects::test_git::{isolated_env, repo, sh_git};
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let outer = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let sub = outer.join(std::ffi::OsStr::from_bytes(b"n\xff"));
+        std::fs::create_dir(&sub).unwrap();
+        sh_git(&sub, &["init", "-q", "-b", "main"]);
+        sh_git(&sub, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        sh_git(&sub, &["config", "include.path", "x.cfg"]);
+        sh_git(&outer, &["add", "-A"]);
+        let e = classify(&outer, Queue::Status).await.unwrap_err();
+        assert_eq!(e.code, "git_hooks_unreadable", "{}", e.message);
+    }
+
+    /// G1 : seul un module nu (« must be run in a work tree », même après un `warning:`) retombe sur `m` ;
+    /// toute autre panne de `--show-toplevel` refuse (une panne passagère ferait lire les crochets depuis
+    /// la mauvaise base).
+    #[test]
+    fn module_top_fails_closed() {
+        let m = Path::new("/d/modules/m");
+        let bare = "warning: core.bare and core.worktree do not make sense\n\
+                    fatal: this operation must be run in a work tree";
+        assert_eq!(module_top(Err(err("git_failed", bare)), m).unwrap(), m);
+        for other in [
+            "fatal: Invalid path '/w': Permission denied",
+            "git timed out",
+        ] {
+            let e = module_top(Err(err("git_failed", other)), m).unwrap_err();
+            assert_eq!(e.code, "git_hooks_unreadable", "{other}");
+            assert!(e.message.contains(other), "{}", e.message);
+        }
+        assert_eq!(
+            module_top(Ok(b"/w\n".to_vec()), m).unwrap(),
+            Path::new("/w")
+        );
+    }
+
+    /// G2 : l'origine d'une inclusion se lit strictement (sa cible se résout depuis elle) ; celle d'une
+    /// autre clé reste affichée `lossy`.
+    #[test]
+    fn include_origin_must_be_utf8() {
+        let include = b"local\0file:n\xff/.git/config\0include.path\nx.cfg\0";
+        assert!(parse_config_list(include).is_none());
+        let other = b"local\0file:n\xff/.git/config\0core.editor\nvi\0";
+        let list = parse_config_list(other).unwrap();
+        assert_eq!(list[0].origin, "file:n\u{fffd}/.git/config");
+    }
+
+    /// G2 : un sous-module à un chemin hors UTF-8 (origine relative de git, rendue absolue ici) : une
+    /// inclusion refuse, une autre clé passe.
+    #[cfg(unix)]
+    #[test]
+    fn include_under_non_utf8_dir_refuses() {
+        use std::os::unix::ffi::OsStrExt;
+        let cwd = Path::new(std::ffi::OsStr::from_bytes(b"/top/n\xff"));
+        let e = absolute_origin(
+            cwd,
+            entry_at("local", "file:.git/config", "include.path", "x"),
+        );
+        assert_eq!(e.unwrap_err().code, "git_hooks_unreadable");
+        let e = absolute_origin(
+            cwd,
+            entry_at("local", "file:.git/config", "core.editor", "vi"),
+        );
+        assert_eq!(e.unwrap().scope, "submodule");
     }
 
     /// Chemin d'index pris octet pour octet.
