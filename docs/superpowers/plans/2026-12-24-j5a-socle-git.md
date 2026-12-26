@@ -858,8 +858,9 @@ ci-dessous sont ceux de `j4c-fenetres` (`3038792`), à relire sur `main` après 
     à `None`.
   - `right_bar.rs` (en-tête : Orca `right-sidebar-width.ts`) : `pub(crate) const BAND: f32 = 40.; DEFAULT_WIDTH: f32 =
     320.; MIN_WIDTH: f32 = 220.;` (px à 100 %) ; `pub(crate) fn clamp_width(w: f32, window: f32, left: f32) -> f32`
-    (`max(MIN, min(w, window − 320 − left))`, toutes valeurs à 100 % : l'appelant divise la largeur de la fenêtre et
-    celle de la barre de gauche par `ui_zoom(cx)`) ; `pub(crate) enum Panel { Changes }` (`id()` `"changes"`,
+    (`max(MIN, min(w, window − 320 − left))`, `left` = barre de gauche + `BAND`, soit fenêtre − 320
+    − barre de gauche − bande de 40 px (Orca : `occupiedWidth`) ; toutes valeurs à 100 % : l'appelant divise la largeur de la
+    fenêtre et celle de la barre de gauche par `ui_zoom(cx)`) ; `pub(crate) enum Panel { Changes }` (`id()` `"changes"`,
     `label()` « Modifications ») ; `pub(crate) struct RightBar { open, panel, width, focus }` (entité par fenêtre
     `WinKind::Full`, aucune dans une fenêtre `WinKind::Tabs`) ; `RightBar::{toggle(cx), show(panel, window, cx)}` ;
     rendu : bande verticale (`TabList`, un `Tab` par panneau, icône + libellé AccessKit), zone du panneau (`TabPanel`

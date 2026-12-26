@@ -512,9 +512,9 @@ contenu ; les opérations longues rendent `OperationStarted` (réponse 16).
   clic droit, comme les éléments de la barre d'état de J4.
 - **Panneaux absents.** Décision : aucune entrée pour l'explorateur (J9), le coffre de sessions (J6) ou les plugins
   (J8) — pourquoi : pas de bouton mort (J4).
-- **Taille.** Fermée par défaut. Largeur 320 px, minimum 220 px. Le maximum est la largeur de la fenêtre moins 320 px
-  et moins la barre de gauche (Orca : 280 par défaut, 350 à l'hydratation ; 320 tient l'arbre et les boutons du
-  commit à notre densité de 13 px).
+- **Taille.** Fermée par défaut. Largeur 320 px, minimum 220 px. Le maximum est la largeur de la fenêtre moins 320 px,
+  moins la barre de gauche et moins la bande de 40 px (Orca : `occupiedWidth`, barre de gauche et bande ; 280 par
+  défaut, 350 à l'hydratation ; 320 tient l'arbre et les boutons du commit à notre densité de 13 px).
 - **Persistance.** Ouverture, panneau et largeur vont dans l'entrée de la fenêtre d'`ui.windows` (J4c), clé
   `right: {open, panel, width}`.
 - **Région F6** ajoutée : Barre de gauche → Onglets → Zone → **Barre de droite** → Barre d'état.
