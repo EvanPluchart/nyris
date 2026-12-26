@@ -313,15 +313,18 @@ mod tests {
                     launched,
                     Some(vec!["/usr/bin/open".into(), "-t".into(), want])
                 );
+                assert_eq!(
+                    vcx.opened_path(),
+                    None,
+                    "{file} : jamais l'ouvreur par défaut"
+                );
             } else {
+                // Ailleurs, la règle de T10 : a.md (inerte) s'ouvre, b.rs (source) est montré.
                 let revealed = crate::terminal::hyperlink::tests::REVEALED.with(|r| r.take());
-                assert_eq!(revealed, Some(want));
+                let md = root.join("a.md").canonicalize().unwrap();
+                assert_eq!(revealed, (file == "b.rs").then_some(want), "{file}");
+                assert_eq!(vcx.opened_path(), Some(md), "{file} : seul a.md s'ouvre");
             }
-            assert_eq!(
-                vcx.opened_path(),
-                None,
-                "{file} : jamais l'ouvreur par défaut"
-            );
         }
 
         fake.reply(

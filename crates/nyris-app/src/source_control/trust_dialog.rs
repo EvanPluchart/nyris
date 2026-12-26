@@ -402,7 +402,8 @@ fn scroll_key(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let (line, page) = (px(20.), scroll.bounds().size.height - px(20.));
+    let step = scaled(20., cx);
+    let (line, page) = (step, scroll.bounds().size.height - step);
     let at = scroll.offset();
     let bottom = -scroll.max_offset().y;
     let to = match e.keystroke.key.as_str() {
@@ -908,8 +909,14 @@ mod tests {
         );
         let scroll = offset();
         assert!(scroll.max_offset().y > gpui::px(0.), "défilable");
+        // Le pas suit le zoom : 20 px à 100 %, 40 à 200 %.
+        cx.update(|cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
         frame(cx, o.win.1).simulate_keystrokes("down");
-        assert!(scroll.offset().y < gpui::px(0.), "↓ défile");
+        assert_eq!(
+            scroll.offset().y,
+            gpui::px(-40.),
+            "↓ défile d'un pas mis à l'échelle"
+        );
         frame(cx, o.win.1).simulate_keystrokes("end");
         assert_eq!(scroll.offset().y, -scroll.max_offset().y, "Fin : le bout");
         let after = tabs(cx);

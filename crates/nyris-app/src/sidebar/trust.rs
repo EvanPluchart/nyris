@@ -369,7 +369,8 @@ impl Script {
             summary,
             text: text.into(),
             hidden,
-            focus: cx.focus_handle(),
+            // Avec `track_focus`, gpui lit l'arrêt de tabulation sur la poignée, pas sur le div.
+            focus: cx.focus_handle().tab_stop(true).tab_index(0),
             scroll: ScrollHandle::new(),
             focus_now: true,
         });
@@ -427,7 +428,6 @@ impl Render for Script {
                     .role(Role::Document)
                     .aria_label(self.text.clone())
                     .track_focus(&self.focus)
-                    .tab_index(0)
                     .on_key_down(cx.listener(Self::key))
                     .track_scroll(&self.scroll)
                     .overflow_y_scroll()
@@ -798,6 +798,24 @@ pub(crate) mod tests {
         cx.simulate_keystrokes("home");
         frame(cx);
         view.read_with(cx, |v, _| assert_eq!(v.scroll.offset().y, px(0.)));
+    }
+
+    /// Le script est un arrêt de tabulation : quitté par Tab, il revient dans le cycle.
+    #[gpui::test]
+    fn script_is_reachable_by_tab(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        prompted(cx, "setup", "make");
+        let on_script = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| shown().read(cx).focus.is_focused(window))
+        };
+        assert!(on_script(cx), "le script a le focus à l'ouverture");
+        press(cx, "tab");
+        assert!(!on_script(cx), "Tab quitte le script");
+        let back = (0..8).any(|_| {
+            press(cx, "tab");
+            on_script(cx)
+        });
+        assert!(back, "le script, atteint par Tab");
     }
 
     /// Une ligne très longue passe à la ligne : rien hors du cadre.
