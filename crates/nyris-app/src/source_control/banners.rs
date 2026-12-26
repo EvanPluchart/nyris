@@ -201,7 +201,7 @@ mod tests {
     use nyris_protocol::v1::response;
 
     use super::super::tests::{
-        click, entry, git_fake, opened, painted, refused, set_snapshot, set_status, toasts,
+        click, entry, git_fake, opened, painted, refused, select, set_snapshot, set_status, toasts,
     };
     use super::*;
     use crate::daemon_link::tests::until;
@@ -282,19 +282,47 @@ mod tests {
         let root = dir.path().join("lab");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("a.md"), "<<<<<<< ours\n").unwrap();
+        std::fs::write(root.join("b.rs"), "<<<<<<< ours\n").unwrap();
         let fake = git_fake(cx);
         set_snapshot(&fake, |snap| {
             let lab = snap.workspaces.iter_mut().find(|w| w.id == "lab").unwrap();
             lab.path = root.to_string_lossy().into_owned();
         });
-        let mut status = set_status(&fake, vec![conflict("a.md")]);
+        let mut status = set_status(&fake, vec![conflict("a.md"), conflict("b.rs")]);
         status.operation = Some(op("merge", 0, 0));
         fake.statuses.lock().unwrap().insert("lab".into(), status);
         let o = opened(cx, &fake);
-        let mut vcx = painted(cx, &o);
-        click(&mut vcx, "scm-open:conflicts:a.md");
-        let want = root.join("a.md").canonicalize().unwrap();
-        assert_eq!(vcx.opened_path(), Some(want));
+        let _ = painted(cx, &o);
+        // « Ouvrir » d'un conflit : l'éditeur de texte du système (`open -t`, jamais lancé), source
+        // comprise ; ailleurs que sur macOS, montré.
+        super::super::list::LAUNCHED.with(|l| l.borrow_mut().clear());
+        // a.md par son bouton ; b.rs (source) par Entrée sur sa ligne.
+        for file in ["a.md", "b.rs"] {
+            let mut vcx = frame(cx, o.win.1);
+            if file == "a.md" {
+                click(&mut vcx, "scm-open:conflicts:a.md");
+            } else {
+                select(&mut vcx, &o, "conflicts:b.rs");
+                vcx.simulate_keystrokes("enter");
+            }
+            let want = root.join(file).canonicalize().unwrap();
+            if cfg!(target_os = "macos") {
+                let launched = super::super::list::LAUNCHED.with(|l| l.borrow_mut().pop());
+                let want = want.to_string_lossy().into_owned();
+                assert_eq!(
+                    launched,
+                    Some(vec!["/usr/bin/open".into(), "-t".into(), want])
+                );
+            } else {
+                let revealed = crate::terminal::hyperlink::tests::REVEALED.with(|r| r.take());
+                assert_eq!(revealed, Some(want));
+            }
+            assert_eq!(
+                vcx.opened_path(),
+                None,
+                "{file} : jamais l'ouvreur par défaut"
+            );
+        }
 
         fake.reply(
             "GitStage",

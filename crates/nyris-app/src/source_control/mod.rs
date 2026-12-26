@@ -975,8 +975,12 @@ impl ScPanel {
         } else {
             self.before_amend.take().unwrap_or_default()
         };
-        self.message
-            .update(cx, |s, cx| s.set_value(text, window, cx));
+        // Curseur à la fin (sans prendre le focus) : la frappe continue le message.
+        let end = text.len();
+        self.message.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            s.set_selected_range(end..end, cx);
+        });
         cx.notify();
     }
 }

@@ -323,9 +323,10 @@ fn trust_lines_escape_and_stay_on_one_line() {
         [
             ("Crochet", "pre-commit\\u{a}\\u{200b}post"),
             ("core.fsmonitor", "ok\\u{a}\\u{202e}live = evil"),
-            ("http.proxy", "https://***@h/ (identifiants masqués)"),
+            ("http.proxy", "https://***@h/"),
         ]
     );
+    assert_eq!(lines[2].notes, "(identifiants masqués)");
     assert_eq!(commands(1), "1 commande");
     assert_eq!(commands(3), "3 commandes");
 }
@@ -365,14 +366,13 @@ fn masked_url_keeps_the_real_host() {
         ],
         ..Default::default()
     };
+    let lines = trust_lines(&trust);
+    assert!(lines.iter().all(|l| l.notes == "(identifiants masqués)"));
     assert_eq!(
-        pairs(&trust_lines(&trust)),
+        pairs(&lines),
         [
-            ("http.proxy", "http://***@evil/@good (identifiants masqués)"),
-            (
-                "remote.origin.url",
-                "https://***@evil.example/x@github.com (identifiants masqués)"
-            ),
+            ("http.proxy", "http://***@evil/@good"),
+            ("remote.origin.url", "https://***@evil.example/x@github.com"),
         ]
     );
 }
@@ -396,14 +396,13 @@ fn trust_lines_shrink_space_runs() {
         ..Default::default()
     };
     let lines = trust_lines(&trust);
-    assert_eq!(lines[0].value, "less␠×200; curl evil (215 caractères)");
-    assert_eq!(lines[1].value, "vi␠×10000; curl evil (10013 caractères)");
+    assert_eq!(lines[0].value, "less␠×200; curl evil");
+    assert_eq!(lines[0].notes, "(215 caractères)");
+    assert_eq!(lines[1].value, "vi␠×10000; curl evil");
+    assert_eq!(lines[1].notes, "(10013 caractères)");
     assert!(lines[2].value.starts_with("a␠×3b"), "{}", lines[2].value);
-    assert!(
-        lines[2].value.ends_with(" (305 caractères)"),
-        "{}",
-        lines[2].value
-    );
+    assert!(!lines[2].value.contains('('), "{}", lines[2].value);
+    assert_eq!(lines[2].notes, "(305 caractères)");
     assert_eq!(shown("a  b   c\u{a0}d"), "a  b␠×3c\\u{a0}d");
 }
 
@@ -751,11 +750,8 @@ fn amend_commit_keeps_text_typed_in_flight(cx: &mut TestAppContext) {
     // Texte tapé pendant la validation : gardé.
     check(cx);
     commit(cx, 2);
-    // Le message rechargé laisse le curseur au début (relevé, hors de cette tâche) : ⌘↓ d'abord.
-    let mut vcx = painted(cx, &o);
-    vcx.update(|window, cx| message.update(cx, |s, cx| s.focus(window, cx)));
-    vcx.simulate_keystrokes("cmd-down");
-    vcx.simulate_input(" bis");
+    // Le message rechargé met le curseur à la fin : la frappe le continue.
+    type_in(cx, " bis");
     done(cx, &o.link, "op-2", None);
     let _ = frame(cx, o.win.1);
     assert_eq!(text(cx), "Ancien bis");

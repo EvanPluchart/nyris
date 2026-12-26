@@ -7,18 +7,20 @@
 //! dans trois textes à part, caractères cachés échappés, suites de blancs comptées, hôte
 //! international en punycode ; Entrée ne décide rien d'elle-même.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui::{App, Role, Window, div, prelude::*};
+use gpui::{App, Role, Window, div, prelude::*, px};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, v_flex};
+use nyris_protocol::git_config::{is_transport, parts};
 use nyris_protocol::v1;
 use nyris_ui::zoom::scaled;
 
 use super::{conn, location, model_of, reread, send, toast};
-use crate::sidebar::trust::enter_presses_the_button;
+use crate::sidebar::trust::{enter_presses_the_button, first_focus};
 
 /// Geste à relancer une fois le dépôt approuvé.
 pub(crate) type Retry = Rc<dyn Fn(&mut App)>;
@@ -28,12 +30,18 @@ thread_local! {
     /// Boîtes ouvertes : leurs entrées (`TrustLine::text`), et si un geste attend.
     pub(crate) static DIALOGS: std::cell::RefCell<Vec<(Vec<String>, bool)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Défilement de la liste de la dernière boîte ouverte.
+    pub(crate) static SCROLL: std::cell::RefCell<Option<gpui::ScrollHandle>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Une entrée de la boîte : un crochet (`key` vide) ou une clé, sa valeur montrée et son origine.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TrustLine {
     pub key: String,
+    /// Avertissements (hôte international, identifiants masqués, longueur), sur leur ligne au-dessus
+    /// de la valeur : une valeur longue ne les pousse pas hors de vue.
+    pub notes: String,
     pub value: String,
     pub origin: String,
 }
@@ -60,8 +68,8 @@ impl TrustLine {
 /// origine. Seule exception : l'identité d'une valeur d'une clé d'URL qui est une URL entière, sans
 /// caractère du shell (`masked_url`), et c'est dit. Au-delà de 200 caractères, la longueur suit.
 pub(crate) fn trust_lines(trust: &v1::GitTrust) -> Vec<TrustLine> {
-    let value = |raw: &str, key: &str| {
-        let (text, note) = match masked_url(key, raw) {
+    let line = |key: &str, raw: &str, origin: &str| {
+        let (value, masked) = match masked_url(key, raw) {
             Some(masked) => (shown(&masked), " (identifiants masqués)"),
             None => (shown(raw), ""),
         };
@@ -71,18 +79,20 @@ pub(crate) fn trust_lines(trust: &v1::GitTrust) -> Vec<TrustLine> {
         } else {
             String::new()
         };
-        format!("{text}{note}{length}{}", host_note(key, raw))
+        // Hôte d'abord (de la clé, puis de la valeur) : le plus grave en tête.
+        let notes = format!("{}{}{masked}{length}", key_note(key), host_note(key, raw));
+        TrustLine {
+            key: shown(key),
+            notes: notes.trim_start().to_owned(),
+            value,
+            origin: shown(origin),
+        }
     };
     let hooks = trust.hooks.iter().map(|h| TrustLine {
         key: "Crochet".into(),
-        value: value(h, ""),
-        origin: String::new(),
+        ..line("", h, "")
     });
-    let keys = trust.keys.iter().map(|k| TrustLine {
-        key: format!("{}{}", shown(&k.key), key_note(&k.key)),
-        value: value(&k.value, &k.key),
-        origin: shown(&k.origin),
-    });
+    let keys = trust.keys.iter().map(|k| line(&k.key, &k.value, &k.origin));
     hooks.chain(keys).collect()
 }
 
@@ -178,26 +188,11 @@ fn host_text(raw: &str, bare: bool) -> String {
     }
 }
 
-/// Section, sous-section et nom d'une clé, comme le démon (`scm::config::parts`).
-fn parts(key: &str) -> (String, Option<&str>, String) {
-    let (section, rest) = key.split_once('.').unwrap_or((key, ""));
-    let (sub, name) = match rest.rsplit_once('.') {
-        Some((sub, name)) => (Some(sub), name),
-        None => (None, rest),
-    };
-    (section.to_ascii_lowercase(), sub, name.to_ascii_lowercase())
-}
-
-/// Clé de transport, la liste du démon (`scm::config::is_transport`, à tenir identique) : `http.*`,
-/// `remote.<n>.proxy*`, `url.<base>.*` ; plus `remote.<n>.url`, dont la valeur est une URL.
+/// Clé de transport (`git_config::is_transport`, la liste du démon), plus `remote.<n>.url`, dont
+/// la valeur est une URL.
 fn url_key(key: &str) -> bool {
     let (section, sub, name) = parts(key);
-    match section.as_str() {
-        "http" => true,
-        "remote" => sub.is_some() && (name.starts_with("proxy") || name == "url"),
-        "url" => sub.is_some(),
-        _ => false,
-    }
+    is_transport(key) || (section == "remote" && sub.is_some() && name == "url")
 }
 
 /// Texte montré dans la boîte : suite de 3 blancs ou plus (espaces, blancs Unicode, U+2800,
@@ -269,6 +264,16 @@ pub(crate) fn open(space: &str, retry: Option<Retry>, window: &mut Window, cx: &
         d.borrow_mut().push((texts, retry.is_some()))
     });
     let can_approve = conn(cx).is_some_and(|c| c.supports(nyris_protocol::CAP_WORKTREE));
+    // La liste : focalisable, défile au clavier, focus à l'ouverture (comme le script d'un setup,
+    // `sidebar::trust::Script`). « Approuver » n'est un arrêt de tabulation qu'une fois lue au bout.
+    // Arrêt de tabulation porté par la poignée : avec `track_focus`, gpui lit le sien, pas celui du div.
+    let focus = cx.focus_handle().tab_stop(true).tab_index(0);
+    let scroll = gpui::ScrollHandle::new();
+    // `read` : lue au bout ; `measured` : une image redemandée après la première mise en page.
+    let (read, measured) = (Rc::new(Cell::new(false)), Cell::new(false));
+    let first = first_focus(&focus);
+    #[cfg(test)]
+    SCROLL.with(|s| *s.borrow_mut() = Some(scroll.clone()));
     let cancel = if retry.is_some() {
         "Annuler le geste"
     } else {
@@ -306,13 +311,38 @@ pub(crate) fn open(space: &str, retry: Option<Retry>, window: &mut Window, cx: &
             },
         );
     });
-    window.open_dialog(cx, move |dialog, _, cx| {
+    window.open_dialog(cx, move |dialog, window, cx| {
+        first(window, cx);
+        // Lue au bout : mesurée (une image après l'ouverture), puis tout en bas.
+        if scroll.bounds().size.height > px(0.) {
+            if scroll.offset().y <= -scroll.max_offset().y + px(1.) {
+                read.set(true);
+            }
+        } else if !measured.replace(true) {
+            window.on_next_frame(|window, _| window.refresh());
+        }
         let theme = cx.theme();
         let list = v_flex()
             .id("scm-trust-lines")
             .debug_selector(|| "scm-trust-lines".into())
+            .role(Role::List)
+            .aria_label("Commandes à approuver")
+            .track_focus(&focus)
+            .on_key_down({
+                let scroll = scroll.clone();
+                move |e, window, cx| scroll_key(&scroll, e, window, cx)
+            })
+            .track_scroll(&scroll)
             .max_h(scaled(240., cx))
             .overflow_y_scroll()
+            .p(scaled(2., cx))
+            .rounded(scaled(4., cx))
+            .border_1()
+            .border_color(if focus.is_focused(window) {
+                theme.ring
+            } else {
+                theme.border
+            })
             .gap(scaled(4., cx))
             .text_sm()
             .font_family(theme.mono_font_family.clone())
@@ -334,6 +364,7 @@ pub(crate) fn open(space: &str, retry: Option<Retry>, window: &mut Window, cx: &
                 Button::new("scm-trust-ok")
                     .label("Approuver")
                     .danger()
+                    .tab_stop(read.get())
                     .debug_selector(|| "scm-trust-ok".into())
                     .on_click(move |_, window, cx| {
                         window.close_dialog(cx);
@@ -364,6 +395,30 @@ pub(crate) fn open(space: &str, retry: Option<Retry>, window: &mut Window, cx: &
     });
 }
 
+/// ↑/↓, PgPréc/PgSuiv, Début/Fin dans la liste de la boîte.
+fn scroll_key(
+    scroll: &gpui::ScrollHandle,
+    e: &gpui::KeyDownEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (line, page) = (px(20.), scroll.bounds().size.height - px(20.));
+    let at = scroll.offset();
+    let bottom = -scroll.max_offset().y;
+    let to = match e.keystroke.key.as_str() {
+        "up" => at.y + line,
+        "down" => at.y - line,
+        "pageup" => at.y + page,
+        "pagedown" => at.y - page,
+        "home" => px(0.),
+        "end" => bottom,
+        _ => return,
+    };
+    cx.stop_propagation();
+    scroll.set_offset(gpui::point(at.x, to.max(bottom).min(px(0.))));
+    window.refresh();
+}
+
 /// Une entrée dans son cadre : la clé (ou « Crochet »), sa valeur repliée (mot long compris), son
 /// origine ; trois textes à part, et un libellé AccessKit qui les dit dans l'ordre.
 fn entry(i: usize, line: &TrustLine, cx: &App) -> impl IntoElement {
@@ -375,10 +430,15 @@ fn entry(i: usize, line: &TrustLine, cx: &App) -> impl IntoElement {
             .whitespace_normal()
             .child(text)
     };
-    let aria = match line.origin.as_str() {
-        "" => format!("{}, {}", line.key, line.value),
-        origin => format!("{}, {}, depuis {origin}", line.key, line.value),
-    };
+    let mut aria = line.key.clone();
+    for part in [&line.notes, &line.value] {
+        if !part.is_empty() {
+            aria.push_str(&format!(", {part}"));
+        }
+    }
+    if !line.origin.is_empty() {
+        aria.push_str(&format!(", depuis {}", line.origin));
+    }
     v_flex()
         .id(("scm-trust-line", i))
         .role(Role::Group)
@@ -390,6 +450,18 @@ fn entry(i: usize, line: &TrustLine, cx: &App) -> impl IntoElement {
         .rounded(scaled(4., cx))
         .bg(theme.muted)
         .child(small(line.key.clone()).font_weight(gpui::FontWeight::SEMIBOLD))
+        // Les avertissements au-dessus de la valeur, jamais après elle.
+        .when(!line.notes.is_empty(), |el| {
+            el.child(
+                div()
+                    .id(("scm-trust-notes", i))
+                    .debug_selector(move || format!("scm-trust-notes:{i}"))
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .whitespace_normal()
+                    .child(line.notes.clone()),
+            )
+        })
         .child(
             div()
                 .w_full()
@@ -625,18 +697,26 @@ mod tests {
         let lines = trust_lines(&trust);
         let host = url::quirks::domain_to_ascii("g\u{456}thub.com");
         assert!(host.starts_with("xn--"), "{host}");
-        let note = format!(" (hôte : {host} ; Unicode : g\u{456}thub.com)");
-        assert_eq!(lines[0].value, format!("https://g\u{456}thub.com/x{note}"));
+        let note = format!("(hôte : {host} ; Unicode : g\u{456}thub.com)");
+        assert_eq!(lines[0].value, "https://g\u{456}thub.com/x");
+        assert_eq!(lines[0].notes, note);
         // `git@` est une identité (masquée par T10) ; l'hôte d'un schéma non spécial reste encodé
         // par `url`, la note dit le punycode.
         assert_eq!(
-            lines[1].value,
-            format!("ssh://***@g%D1%96thub.com/x (identifiants masqués){note}")
+            (lines[1].value.as_str(), lines[1].notes.clone()),
+            (
+                "ssh://***@g%D1%96thub.com/x",
+                format!("{note} (identifiants masqués)")
+            )
         );
-        assert_eq!(lines[2].value, format!("git@g\u{456}thub.com:x{note}"));
-        assert!(lines[3].value.ends_with(&note), "{}", lines[3].value);
-        assert!(lines[3].value.contains("(identifiants masqués)"));
-        assert_eq!(lines[4].value, "https://github.com/x");
+        assert_eq!(lines[2].value, "git@g\u{456}thub.com:x");
+        assert_eq!(lines[2].notes, note);
+        assert_eq!(lines[3].notes, format!("{note} (identifiants masqués)"));
+        assert!(!lines[3].value.contains('('), "{}", lines[3].value);
+        assert_eq!(
+            (lines[4].value.as_str(), lines[4].notes.as_str()),
+            ("https://github.com/x", "")
+        );
         // Clé, valeur et origine à part : une valeur ne forge pas d'origine.
         assert_eq!(lines[0].origin, "file:.git/config");
         assert_eq!(lines[0].key, "remote.origin.url");
@@ -675,23 +755,168 @@ mod tests {
         };
         let lines = trust_lines(&trust);
         let host = url::quirks::domain_to_ascii(evil);
-        let note = format!(" (hôte : {host} ; Unicode : {evil})");
-        let flag = " (caractères non ASCII)";
-        assert_eq!(lines[0].key, format!("url.https://{evil}/.insteadOf{note}"));
-        assert_eq!(lines[0].value, "https://github.com/");
-        assert_eq!(lines[1].key, format!("url.git@{evil}:.pushInsteadOf{note}"));
-        assert_eq!(lines[2].key, format!("http.https://{evil}.proxy{note}"));
-        assert_eq!(lines[2].value, "http://proxy.local:3128");
-        assert_eq!(lines[3].value, format!("{evil}{note}"));
-        assert_eq!(lines[4].value, format!("{evil}{note}"));
-        assert_eq!(lines[5].value, format!("{evil}:8080{note}"));
-        assert_eq!(lines[5].key, "http.https://example.com/.proxy");
-        assert_eq!(lines[6].key, format!("remote.r\u{456}.proxy{flag}"));
-        assert_eq!(lines[7].value, format!("/tmp/\u{456}{flag}"));
-        // Hors transport : rien d'ajouté.
+        let note = format!("(hôte : {host} ; Unicode : {evil})");
+        let flag = "(caractères non ASCII)";
+        let got: Vec<(&str, &str, &str)> = lines
+            .iter()
+            .map(|l| (l.key.as_str(), l.notes.as_str(), l.value.as_str()))
+            .collect();
+        let (k0, k1, k2) = (
+            format!("url.https://{evil}/.insteadOf"),
+            format!("url.git@{evil}:.pushInsteadOf"),
+            format!("http.https://{evil}.proxy"),
+        );
+        let (bare, port) = (evil.to_owned(), format!("{evil}:8080"));
+        let k6 = "remote.r\u{456}.proxy".to_owned();
         assert_eq!(
-            (lines[8].key.as_str(), lines[8].value.as_str()),
-            ("core.editor", evil)
+            got,
+            vec![
+                (k0.as_str(), note.as_str(), "https://github.com/"),
+                (k1.as_str(), note.as_str(), "x"),
+                (k2.as_str(), note.as_str(), "http://proxy.local:3128"),
+                ("remote.origin.proxy", note.as_str(), bare.as_str()),
+                ("http.proxy", note.as_str(), bare.as_str()),
+                (
+                    "http.https://example.com/.proxy",
+                    note.as_str(),
+                    port.as_str()
+                ),
+                (k6.as_str(), flag, "proxy.local"),
+                ("http.cookieFile", flag, "/tmp/\u{456}"),
+                // Hors transport : rien d'ajouté.
+                ("core.editor", "", evil),
+            ]
+        );
+    }
+
+    /// Une valeur très longue ne pousse pas ses avertissements hors de vue : ils ont leur ligne,
+    /// au-dessus d'elle, et AccessKit les lit avant elle.
+    #[gpui::test]
+    fn notes_sit_above_a_long_value(cx: &mut TestAppContext) {
+        use crate::test_support::a11y_tree;
+        let long = format!("https://g\u{456}thub.com/{}", "a".repeat(5_000));
+        let trust = v1::GitTrust {
+            keys: vec![v1::GitTrustKey {
+                key: "http.proxy".into(),
+                value: long.clone(),
+                origin: "file:.git/config".into(),
+            }],
+            hash: "h1".into(),
+            ..Default::default()
+        };
+        let lines = trust_lines(&trust);
+        let host = url::quirks::domain_to_ascii("g\u{456}thub.com");
+        let notes = format!("(hôte : {host} ; Unicode : g\u{456}thub.com) (5019 caractères)");
+        assert_eq!(lines[0].notes, notes);
+        assert_eq!(lines[0].value, long);
+
+        let fake = git_fake(cx);
+        set_snapshot(&fake, |snap| {
+            let lab = snap
+                .projects
+                .iter_mut()
+                .flat_map(|p| p.checkouts.iter_mut())
+                .find(|c| c.id == "c-lab")
+                .unwrap();
+            lab.git_trust = Some(trust.clone());
+        });
+        let o = opened(cx, &fake);
+        let mut vcx = painted(cx, &o);
+        vcx.simulate_accessibility_activation();
+        vcx.update(|window, cx| open("lab", None, window, cx));
+        let mut f = frame(cx, o.win.1);
+        let (nodes, _) = a11y_tree(&mut f);
+        let label = nodes
+            .values()
+            .filter_map(|n| n["aria"]["label"].as_str())
+            .find(|l| l.starts_with("http.proxy, "))
+            .map(str::to_owned)
+            .expect("entrée http.proxy");
+        assert!(
+            label.starts_with(&format!("http.proxy, {notes}, https://")),
+            "{}",
+            &label[..120]
+        );
+    }
+
+    /// La liste prend le focus à l'ouverture et défile au clavier (↓, Fin) ; « Approuver » n'est
+    /// un arrêt de tabulation qu'une fois la liste lue jusqu'au bout.
+    #[gpui::test]
+    fn trust_list_scrolls_from_keyboard(cx: &mut TestAppContext) {
+        use crate::test_support::a11y_tree;
+        let fake = git_fake(cx);
+        set_snapshot(&fake, |snap| {
+            let lab = snap
+                .projects
+                .iter_mut()
+                .flat_map(|p| p.checkouts.iter_mut())
+                .find(|c| c.id == "c-lab")
+                .unwrap();
+            lab.git_trust = Some(v1::GitTrust {
+                keys: (0..40)
+                    .map(|n| v1::GitTrustKey {
+                        key: format!("diff.d{n}.textconv"),
+                        value: format!("./tc{n}"),
+                        origin: "file:.git/config".into(),
+                    })
+                    .collect(),
+                hash: "h1".into(),
+                ..Default::default()
+            });
+        });
+        let o = opened(cx, &fake);
+        let mut vcx = painted(cx, &o);
+        vcx.simulate_accessibility_activation();
+        vcx.update(|window, cx| open("lab", None, window, cx));
+        let focused = |cx: &mut TestAppContext| {
+            let mut f = frame(cx, o.win.1);
+            let (nodes, focus) = a11y_tree(&mut f);
+            focus
+                .and_then(|k| nodes.get(&k).cloned())
+                .and_then(|n| n["aria"]["label"].as_str().map(str::to_owned))
+                .unwrap_or_default()
+        };
+        let tabs = |cx: &mut TestAppContext| {
+            (0..4)
+                .map(|_| {
+                    frame(cx, o.win.1).simulate_keystrokes("tab");
+                    focused(cx)
+                })
+                .collect::<Vec<_>>()
+        };
+        let list = "Commandes à approuver";
+        assert_eq!(focused(cx), list, "la liste a le focus à l'ouverture");
+        let offset = || SCROLL.with(|s| s.borrow().clone().unwrap());
+        let before = tabs(cx);
+        assert!(before.iter().any(|l| l == "Annuler"), "{before:?}");
+        assert!(
+            !before.iter().any(|l| l == "Approuver"),
+            "pas d'Approuver avant la fin : {before:?}"
+        );
+        let mut seen = vec![];
+        for _ in 0..8 {
+            if focused(cx) == list {
+                break;
+            }
+            seen.push(focused(cx));
+            frame(cx, o.win.1).simulate_keystrokes("tab");
+        }
+        assert_eq!(
+            focused(cx),
+            list,
+            "la liste, atteinte par Tab : {before:?} puis {seen:?}"
+        );
+        let scroll = offset();
+        assert!(scroll.max_offset().y > gpui::px(0.), "défilable");
+        frame(cx, o.win.1).simulate_keystrokes("down");
+        assert!(scroll.offset().y < gpui::px(0.), "↓ défile");
+        frame(cx, o.win.1).simulate_keystrokes("end");
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y, "Fin : le bout");
+        let after = tabs(cx);
+        assert!(after.iter().any(|l| l == "Approuver"), "{after:?}");
+        assert!(
+            trusts(&fake).is_empty(),
+            "rien d'approuvé au clavier sans le vouloir"
         );
     }
 }

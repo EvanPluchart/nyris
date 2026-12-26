@@ -239,7 +239,8 @@ impl ScPanel {
     }
 
     /// Le fichier dans l'éditeur du système, s'il est sûr et inerte (`safe_target`) ; un autre type, montré
-    /// dans le gestionnaire de fichiers ; sinon refusé (toast).
+    /// dans le gestionnaire de fichiers ; sinon refusé (toast). Un fichier en conflit (des marqueurs :
+    /// du texte), sûr, va à l'éditeur de texte du système (`text_editor`), quel que soit son type.
     fn open_in_system(&self, row: &Row, cx: &mut Context<Self>) {
         let Some(space) = self.space(cx) else {
             return;
@@ -247,7 +248,14 @@ impl ScPanel {
         let Some((ws, _)) = super::location(&space, cx) else {
             return;
         };
-        match safe_target(Path::new(&ws.path), &row.entry.path) {
+        let target = safe_target(Path::new(&ws.path), &row.entry.path);
+        if row.section == Section::Conflicts
+            && let Some(Opened::File(path) | Opened::Reveal(path)) = &target
+            && let Some(command) = text_editor(path)
+        {
+            return launch(command, cx);
+        }
+        match target {
             Some(Opened::File(path)) => cx.open_with_system(&path),
             Some(Opened::Reveal(path)) => crate::terminal::hyperlink::reveal(path, cx),
             None => {
@@ -547,6 +555,60 @@ impl ScPanel {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Commandes lancées par « Ouvrir » d'un conflit : programme puis arguments.
+    pub(crate) static LAUNCHED: std::cell::RefCell<Vec<Vec<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Commande qui ouvre `path` dans l'éditeur de texte par défaut sans jamais l'exécuter : `open -t`
+/// sur macOS (LaunchServices, rôle « texte »). Ailleurs, pas d'ouvreur portable limité au texte :
+/// `None`, le fichier est montré. `path` vient de `safe_target` : absolu, il ne peut pas passer pour
+/// une option.
+// ponytail: remplacé par l'éditeur de conflits intégré (backlog l.215).
+pub(crate) fn text_editor(path: &Path) -> Option<std::process::Command> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = std::process::Command::new("/usr/bin/open");
+        command.arg("-t").arg(path);
+        Some(command)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// `command` lancé, attendu à part (pas de zombie) ; un échec : toast.
+#[cfg_attr(test, allow(unused_mut))]
+fn launch(mut command: std::process::Command, cx: &mut App) {
+    #[cfg(test)]
+    {
+        let _ = &cx;
+        let line = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        LAUNCHED.with(|l| l.borrow_mut().push(line));
+    }
+    #[cfg(not(test))]
+    match command.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(e) => {
+            let text = format!("Ouverture impossible : {e}");
+            super::toast(
+                gpui_kit::component::notification::Notification::warning(text.clone()),
+                &text,
+                cx,
+            );
+        }
+    }
+}
+
 /// Ce que l'éditeur du système reçoit d'une ligne.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Opened {
@@ -706,6 +768,21 @@ mod tests {
 
     /// Fichier ordinaire dans l'espace : ouvert ; sortie par `..` ou par un lien, dossier, caractère
     /// caché : refusé ; exécutable ou script : montré.
+    /// L'éditeur de texte d'un conflit : `open -t <chemin>` sur macOS, rien d'autre ; ailleurs, aucun.
+    #[test]
+    fn text_editor_command_never_runs_the_file() {
+        let path = std::path::Path::new("/r/lab/-x.rs");
+        let command = super::text_editor(path);
+        if cfg!(target_os = "macos") {
+            let command = command.expect("open -t");
+            assert_eq!(command.get_program(), "/usr/bin/open");
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(args, ["-t", "/r/lab/-x.rs"]);
+        } else {
+            assert!(command.is_none());
+        }
+    }
+
     #[test]
     fn safe_target_stays_inside_and_never_runs() {
         const SHOT: &str = "Screenshot 2026-12-26 at 3.00.00\u{202f}PM.png";
