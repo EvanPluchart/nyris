@@ -312,20 +312,34 @@ pub(crate) async fn classify(workspace: &Path, queue: Queue) -> Result<Classifie
         }
     }
     // Dans un dossier git que rien n'a relevé (dépôt nu de fixtures, dossier git séparé d'un dépôt
-    // imbriqué) : git le dit. Gardent le chemin seul : `false`, ou aucun dépôt au-dessus (arbre d'un
-    // `core.worktree` sans `.git`) ; toute autre erreur de git (propriété douteuse,
-    // `safe.bareRepository`) fait hacher le contenu. Dossier absent : rien à lancer ni à lire.
+    // imbriqué) : chemin seul seulement si git dit `false` ou ne trouve aucun dépôt au-dessus (« or any of
+    // the parent directories » : arbre d'un `core.worktree` sans `.git`), ET si aucun dossier, du dossier de
+    // crochets au haut de l'arbre exclu, n'a d'entrée `.git` ni n'est un dossier git (un `.git` imbriqué
+    // arrête la découverte de git, un fichier `.git` cassé la fait échouer autrement). Sinon (autre erreur,
+    // propriété douteuse, `safe.bareRepository`) : contenu haché. Dossier absent : rien à lancer ni à lire.
     for d in dirs
         .iter_mut()
         .filter(|d| d.in_tree.is_some() && d.dir.is_dir())
     {
         let args = os_args(&["rev-parse", "--is-inside-git-dir"]);
         let ran = offline(&d.dir, queue, args, false).run(None, |_| {}).await;
-        let tree = match ran {
+        let git_says_tree = match ran {
             Ok(out) => out.stdout.trim_ascii() == b"false",
-            Err(e) => e.code == "not_a_git_repository",
+            Err(e) => e.message.contains("or any of the parent directories"),
         };
-        if !tree {
+        let at = canonical(&d.dir);
+        let below_top = d.in_tree.as_ref().map_or(0, |rel| rel.components().count());
+        let clean = at.ancestors().take(below_top).all(|a| {
+            let git_dir =
+                a.join("HEAD").is_file() && a.join("objects").is_dir() && a.join("refs").is_dir();
+            // Entrée illisible : comptée présente.
+            let no_dot_git = matches!(
+                std::fs::symlink_metadata(a.join(".git")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+            no_dot_git && !git_dir
+        });
+        if !(git_says_tree && clean) {
             d.in_tree = None;
         }
     }
@@ -2278,6 +2292,14 @@ local\0file:.git/config\0y.flag\0";
         let before = hash().await;
         std::fs::write(r.join(".husky/pre-commit"), "npm run lint\n").unwrap();
         assert_eq!(hash().await, before, ".husky/pre-commit changé : redemandé");
+        // husky v9 : `.husky/_`, ignoré, chemin seul aussi.
+        std::fs::create_dir_all(r.join(".husky/_")).unwrap();
+        std::fs::write(r.join(".husky/_/pre-commit"), "a\n").unwrap();
+        sh_git(&r, &["config", "core.hooksPath", ".husky/_"]);
+        let v9 = hash().await;
+        std::fs::write(r.join(".husky/_/pre-commit"), "b\n").unwrap();
+        assert_eq!(hash().await, v9, ".husky/_/pre-commit changé : redemandé");
+        sh_git(&r, &["config", "core.hooksPath", ".husky"]);
         std::fs::write(r.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
         let with_git_hook = hash().await;
         assert_ne!(with_git_hook, before, ".git/hooks/pre-commit ajouté");
@@ -2364,16 +2386,32 @@ local\0file:.git/config\0y.flag\0";
         let sep = format!("--separate-git-dir={}", r.join("store2").display());
         sh_git(&r, &["init", "-q", &sep, "nested"]);
         sh_git(&r, &["init", "-q", "--bare", "fixtures/remote.git"]);
-        for path in ["store2/x", "fixtures/remote.git/x"] {
+        // Fichier `.git` cassé dans un ancêtre (git : « not a git repository: (null) ») ; dépôt imbriqué
+        // réel au-dessus du dossier de crochets (git : `false`, sa découverte s'arrête à son `.git`).
+        std::fs::create_dir_all(r.join("store2/a")).unwrap();
+        std::fs::write(r.join("store2/a/.git"), "gitdir: /nonexistent/zz\n").unwrap();
+        sh_git(&r, &["init", "-q", "store2/z"]);
+        let mut silent = Vec::new();
+        for path in [
+            "store2/x",
+            "fixtures/remote.git/x",
+            "store2/a/x",
+            "store2/z",
+        ] {
             std::fs::create_dir_all(r.join(path)).unwrap();
             let hook = r.join(path).join("pre-commit");
             std::fs::write(&hook, "a\n").unwrap();
             sh_git(&r, &["config", "core.hooksPath", path]);
             let before = classify(&r, Queue::Status).await.unwrap().hash();
             std::fs::write(&hook, "b\n").unwrap();
-            let after = classify(&r, Queue::Status).await.unwrap().hash();
-            assert_ne!(after, before, "{path} : crochet changé, non redemandé");
+            if classify(&r, Queue::Status).await.unwrap().hash() == before {
+                silent.push(path);
+            }
         }
+        assert!(
+            silent.is_empty(),
+            "crochet changé, non redemandé : {silent:?}"
+        );
     }
 
     /// Une entrée liée d'un `core.hooksPath` dans l'arbre est hachée par contenu, quelle que soit sa cible
