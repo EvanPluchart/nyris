@@ -4649,6 +4649,43 @@ async fn hunk_unstage() {
     assert_eq!(read(&repo, "a.txt"), changed);
 }
 
+/// Nom que git cite dans l'en-tête du diff (`"`, `\\`, tabulation) : un bloc s'indexe puis s'abandonne.
+#[tokio::test]
+async fn hunk_of_quoted_path() {
+    use v1::DiffSourceKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let lines: Vec<String> = (1..=20).map(|n| format!("l{n}\n")).collect();
+    let mut changed = lines.clone();
+    changed[1] = "deux\n".into();
+    changed[17] = "dix-huit\n".into();
+    let names = ["a\"b\\c.txt", "t\tab.txt"];
+    for name in names {
+        committed(&repo, name, &lines.concat());
+        std::fs::write(repo.join(name), changed.concat()).unwrap();
+    }
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    for name in names {
+        let p = patch_of(&conn, &a.ws, K::DiffSourceUnstaged, name).await;
+        assert_eq!(p.hunks.len(), 2, "{name}");
+        conn.git_stage(hunk_stage(&a.ws, name, hunk_of(&p, 0), false))
+            .await
+            .unwrap_or_else(|e| panic!("{name} : {e:?}"));
+        let cached = out(&repo, &["diff", "--cached", "--", name]);
+        assert!(
+            cached.contains("+deux") && !cached.contains("+dix-huit"),
+            "{cached}"
+        );
+        let p = patch_of(&conn, &a.ws, K::DiffSourceUnstaged, name).await;
+        conn.git_discard(hunk_discard(&a.ws, name, hunk_of(&p, 0)))
+            .await
+            .unwrap_or_else(|e| panic!("{name} : {e:?}"));
+        assert!(!read(&repo, name).contains("dix-huit"), "{name}");
+    }
+}
+
 /// windows-1252 et fins CRLF : le bloc indexé arrive dans l'index octet pour octet.
 #[tokio::test]
 async fn hunk_bytes_exact_windows1252_crlf() {

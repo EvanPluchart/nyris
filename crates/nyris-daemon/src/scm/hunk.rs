@@ -21,6 +21,34 @@ pub(crate) enum HunkMode {
     Discard,
 }
 
+/// `name` tel que git l'écrit dans un en-tête de diff (`quote_c_style`, `core.quotePath=false` posé par
+/// `GitCmd`) : entre `"` dès qu'il porte un `"`, un `\` ou un caractère de contrôle, échappés en `\"`,
+/// `\\`, `\t`… ou en octal ; les octets non ASCII restent tels quels.
+fn git_quoted(name: &str) -> String {
+    let control = |c: char| c < ' ' || c == '\x7f';
+    if !name.chars().any(|c| control(c) || c == '"' || c == '\\') {
+        return name.to_owned();
+    }
+    let mut q = String::from("\"");
+    for c in name.chars() {
+        match c {
+            '"' => q.push_str("\\\""),
+            '\\' => q.push_str("\\\\"),
+            '\x07' => q.push_str("\\a"),
+            '\x08' => q.push_str("\\b"),
+            '\t' => q.push_str("\\t"),
+            '\n' => q.push_str("\\n"),
+            '\x0b' => q.push_str("\\v"),
+            '\x0c' => q.push_str("\\f"),
+            '\r' => q.push_str("\\r"),
+            c if control(c) => q.push_str(&format!("\\{:03o}", c as u32)),
+            c => q.push(c),
+        }
+    }
+    q.push('"');
+    q
+}
+
 /// Patch du seul bloc `h` du diff `raw` d'un fichier : un seul fichier, `path` ; ligne `index` aux blobs de
 /// la référence (sha nul ou `""` : côté absent) et bloc `@@` de mêmes plages, sinon `stale_diff`. Rend
 /// l'en-tête du fichier plus les octets bruts du bloc, sans décodage.
@@ -29,9 +57,11 @@ pub(crate) fn hunk_patch(raw: &[u8], path: &str, h: &v1::HunkRef) -> Result<Vec<
     if raw.is_empty() {
         return Err(stale());
     }
-    // ponytail: un chemin que git cite (`"`, `\`, caractère de contrôle) est refusé ici ; citer comme git
-    // si un tel nom doit un jour avoir ses blocs.
-    let header = format!("diff --git a/{path} b/{path}");
+    let header = format!(
+        "diff --git {} {}",
+        git_quoted(&format!("a/{path}")),
+        git_quoted(&format!("b/{path}"))
+    );
     let mut lines = raw.split(|&b| b == b'\n');
     let files = raw
         .split(|&b| b == b'\n')
@@ -210,6 +240,18 @@ index 0000000000000000000000000000000000000000..22222222222222222222222222222222
         let mut h = href(1, 1);
         h.old_lines = 12;
         assert_eq!(code(hunk_patch(RAW, "f", &h)), "stale_diff");
+    }
+
+    /// En-tête cité comme git (`core.quotePath=false`) : `"`, `\\`, tabulation, autre contrôle en octal.
+    #[test]
+    fn quoted_path_header() {
+        let raw = [
+            b"diff --git \"a/q\\\"b\\\\c\\t\\001\xc3\xa9\" \"b/q\\\"b\\\\c\\t\\001\xc3\xa9\"\n"
+                .as_slice(),
+            &RAW[RAW.iter().position(|&b| b == b'\n').unwrap() + 1..],
+        ]
+        .concat();
+        assert!(hunk_patch(&raw, "q\"b\\c\t\x01é", &href(1, 1)).is_ok());
     }
 
     #[test]
