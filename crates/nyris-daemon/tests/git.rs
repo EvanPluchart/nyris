@@ -4175,6 +4175,28 @@ async fn diff_file_windows1252() {
     assert_eq!(p.hunks.len(), 1);
 }
 
+/// `color.ui=always` de l'utilisateur : la liste et le patch restent lisibles, sans séquence d'échappement.
+#[tokio::test]
+async fn diff_color_always_still_parses() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    two_hunks(&repo);
+    common::git(&repo, &["config", "color.ui", "always"]);
+    common::git(&repo, &["config", "color.diff", "always"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let src = source(&a.ws, v1::DiffSourceKind::DiffSourceUnstaged, "", "");
+    let s = conn.git_diff_list(src.clone()).await.unwrap();
+    assert_eq!(listed(&s), [("a.txt", "M", false)]);
+    assert_eq!((s.files[0].additions, s.files[0].deletions), (2, 2));
+    let p = conn.git_diff_file(diff_req(src, "a.txt")).await.unwrap();
+    let text = text_of(&p);
+    assert!(!text.contains('\x1b'), "{text:?}");
+    assert_eq!(p.hunks.len(), 2, "{text:?}");
+    assert_eq!(p.old_blob.len(), 40);
+}
+
 #[tokio::test]
 async fn diff_file_too_large() {
     let mut home = Home::new().await;

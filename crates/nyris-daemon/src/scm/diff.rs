@@ -501,9 +501,10 @@ pub(crate) async fn read(
     Ok(cmd.run(None, |_| {}).await?.stdout)
 }
 
-/// `git diff --no-ext-diff --no-textconv <opts>` (`--ignore-submodules=all` non approuvé), puis la source.
+/// `git diff --no-color --no-ext-diff --no-textconv <opts>` (`--ignore-submodules=all` non approuvé), puis la
+/// source. `--no-color` : un `color.ui=always` de l'utilisateur casserait l'analyse.
 fn diff_args(r: &Reader, opts: &[&str], sa: &SourceArgs) -> Vec<OsString> {
-    let mut base = vec!["diff", "--no-ext-diff", "--no-textconv"];
+    let mut base = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
     base.extend_from_slice(opts);
     let mut args: Vec<OsString> = git::status_args(&base, &r.neutral.env)
         .into_iter()
