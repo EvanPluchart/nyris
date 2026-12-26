@@ -30,10 +30,6 @@ pub(crate) enum Capture {
     /// `gh` / `glab` : stdout dans son propre fichier, rendu en entier jusqu'à `stdout_max` octets ; au-delà,
     /// `TooLarge` (jamais un JSON tronqué) et le fichier est vidé en route (le disque reste borné). stderr
     /// comme `Merged`.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "gh / glab (forge::exec), branchés par la tâche 3")
-    )]
     Split { stdout_max: u64 },
 }
 

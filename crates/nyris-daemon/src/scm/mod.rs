@@ -210,6 +210,13 @@ impl Scm {
         std::mem::take(&mut self.live().resumed)
     }
 
+    /// Un résumé de l'instantané a changé hors de git (`Project.forge`) : republié par la cadence, au plus
+    /// une fois par 2 s.
+    pub(crate) fn summary_changed(&self) {
+        self.live().summary_dirty = true;
+        self.wake.notify_one();
+    }
+
     pub(crate) fn take_summary_dirty(&self) -> bool {
         std::mem::take(&mut self.live().summary_dirty)
     }

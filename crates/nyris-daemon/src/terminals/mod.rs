@@ -486,13 +486,6 @@ impl Terminals {
 
     /// `PATH` de l'environnement de connexion, attendu comme dans `command()` (au plus `LOGIN_ENV_TIMEOUT`
     /// après le démarrage du démon) ; `None` si `NYRIS_LOGIN_ENV=0`, en échec ou délai dépassé.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "appelé par forge::exec::locate, branché par la tâche 3"
-        )
-    )]
     pub(crate) async fn login_path(&self) -> Option<String> {
         let mut login = self.login_env.clone();
         let settled = |e: &LoginEnv| !matches!(e, LoginEnv::Pending);

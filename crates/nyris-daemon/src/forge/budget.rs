@@ -20,6 +20,7 @@ pub(crate) enum Bucket {
 }
 
 impl Bucket {
+    #[allow(dead_code, reason = "lu par update_github, branché par la tâche 4")]
     const ALL: [Bucket; 3] = [Bucket::Core, Bucket::Graphql, Bucket::Search];
 
     fn name(self) -> &'static str {
@@ -66,6 +67,7 @@ pub(crate) struct Budget {
 impl Budget {
     /// `gh api rate_limit` : `resources.<seau>.{limit, remaining, reset}` (`reset` en secondes) ; une
     /// fenêtre déjà échue ou mal formée est ignorée.
+    #[allow(dead_code, reason = "`gh api rate_limit`, lu par la tâche 4 (cadence)")]
     pub(crate) fn update_github(&mut self, json: &Value, now: i64) {
         for bucket in Bucket::ALL {
             let w = &json["resources"][bucket.name()];
@@ -137,6 +139,31 @@ impl Budget {
         self.tripped[bucket as usize] = now.saturating_add(bucket.breaker_ms());
     }
 
+    /// Disjoncteur d'un seau ouvert à `now`.
+    pub(crate) fn breaker_open(&self, now: i64) -> bool {
+        self.tripped.iter().any(|&until| now < until)
+    }
+
+    /// Chiffres du budget pour `ForgeHost` : restes et limite connus (0 : inconnu), prochaine remise
+    /// (`core`), fin du disjoncteur le plus lointain (0 : fermé).
+    pub(crate) fn fill(&self, host: &mut v1::ForgeHost, now: i64) {
+        let w = |b: Bucket| self.windows[b as usize].filter(|w| w.reset_ms > now);
+        let remaining =
+            |b: Bucket| w(b).map_or(0, |w| u32::try_from(w.remaining).unwrap_or(u32::MAX));
+        host.core_remaining = remaining(Bucket::Core);
+        host.core_limit = w(Bucket::Core).map_or(0, |w| u32::try_from(w.limit).unwrap_or(u32::MAX));
+        host.graphql_remaining = remaining(Bucket::Graphql);
+        host.search_remaining = remaining(Bucket::Search);
+        host.reset_at = w(Bucket::Core).map_or(0, |w| w.reset_ms);
+        host.breaker_until = self
+            .tripped
+            .iter()
+            .copied()
+            .filter(|&t| now < t)
+            .max()
+            .unwrap_or(0);
+    }
+
     /// `ok`, `low` (moins de 25 % restants) ou `critical` (moins de 10 %), d'après le seau le plus bas de
     /// `core` et `graphql` (`search`, 30 par minute, ne dit rien du reste).
     pub(crate) fn level(&self) -> &'static str {
@@ -155,21 +182,26 @@ impl Budget {
 }
 
 /// Entrées gardées par `Etags`.
+#[allow(dead_code, reason = "cache d'ETag, branché par la tâche 4 (cadence)")]
 const ETAGS_MAX: usize = 512;
 /// Octets gardés par `Etags`, tous corps confondus.
+#[allow(dead_code, reason = "cache d'ETag, branché par la tâche 4 (cadence)")]
 const ETAGS_BYTES: usize = 32 * 1024 * 1024;
 /// Corps plus gros : jamais gardé.
+#[allow(dead_code, reason = "cache d'ETag, branché par la tâche 4 (cadence)")]
 const ETAG_BODY_MAX: usize = 1024 * 1024;
 
 /// Cache LRU des réponses à ETag : clé = hôte + chemin, valeur = ETag + corps. Borné en entrées et en octets
 /// (la sortie de l'hébergeur n'est pas fiable).
 // ponytail: recherche linéaire sur 512 entrées au plus ; un index si le cache grossit.
+#[allow(dead_code, reason = "cache d'ETag, branché par la tâche 4 (cadence)")]
 #[derive(Debug, Default)]
 pub(crate) struct Etags {
     entries: VecDeque<(String, String, Vec<u8>)>,
     bytes: usize,
 }
 
+#[allow(dead_code, reason = "cache d'ETag, branché par la tâche 4 (cadence)")]
 impl Etags {
     /// ETag et corps gardés pour `host` + `path`, remontés en tête.
     pub(crate) fn get(&mut self, host: &str, path: &str) -> Option<(&str, &[u8])> {
@@ -205,10 +237,12 @@ impl Etags {
     }
 }
 
+#[allow(dead_code, reason = "cache d'ETag, branché par la tâche 4 (cadence)")]
 fn etag_key(host: &str, path: &str) -> String {
     format!("{host}\n{path}")
 }
 
+#[allow(dead_code, reason = "cache d'ETag, branché par la tâche 4 (cadence)")]
 fn entry_bytes((key, etag, body): &(String, String, Vec<u8>)) -> usize {
     key.len() + etag.len() + body.len()
 }
@@ -304,6 +338,34 @@ mod tests {
         assert!(b.allow(Bucket::Graphql, false, NOW).is_ok());
         assert!(b.allow(Bucket::Search, false, NOW + 70_000).is_ok());
         assert!(b.allow(Bucket::Core, false, NOW + 300_000).is_ok());
+    }
+
+    /// Chiffres de `ForgeHost` : restes connus, remise de `core`, disjoncteur ouvert le plus lointain.
+    #[test]
+    fn fills_forge_host() {
+        let mut b = Budget::default();
+        let mut h = v1::ForgeHost::default();
+        b.fill(&mut h, NOW);
+        assert_eq!(
+            (h.core_limit, h.reset_at, h.breaker_until),
+            (0, 0, 0),
+            "inconnu"
+        );
+        b.update_github(&github((5000, 1250), (5000, 4000), (30, 7)), NOW);
+        b.trip(Bucket::Search, NOW);
+        assert!(b.breaker_open(NOW + 69_999) && !b.breaker_open(NOW + 70_000));
+        b.fill(&mut h, NOW);
+        assert_eq!(
+            (
+                h.core_remaining,
+                h.core_limit,
+                h.graphql_remaining,
+                h.search_remaining
+            ),
+            (1250, 5000, 4000, 7)
+        );
+        assert!(h.reset_at > NOW);
+        assert_eq!(h.breaker_until, NOW + 70_000);
     }
 
     #[test]

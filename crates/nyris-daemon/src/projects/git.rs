@@ -945,11 +945,77 @@ pub(crate) fn test_env(key: &str) -> Option<String> {
     })
 }
 
+/// Distants lus au plus.
+const REMOTES_MAX: usize = 64;
+
+/// `(nom, URL)` des distants de `root` (`remote.<n>.url`, la première valeur de chaque nom, dans l'ordre de
+/// git), lus en `-z` : une valeur à saut de ligne ne fabrique pas un second distant. Lecture de J3 (aucun
+/// transport). Aucun distant : vide. Les URL sont écrites par le dépôt : à valider (`forge::detect`).
+pub(crate) async fn remote_urls(root: &Path) -> Result<Vec<(String, String)>, v1::Error> {
+    let args = ["config", "-z", "--get-regexp", r"^remote\..*\.url$"];
+    let out = match git(root, &args, &[], Mode::Read).await {
+        Ok(out) => out,
+        // Aucune clé trouvée.
+        Err(e) if e.code == "git_failed" => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut remotes: Vec<(String, String)> = Vec::new();
+    for entry in out.split('\0') {
+        let Some((key, url)) = entry.split_once('\n') else {
+            continue;
+        };
+        let name = key
+            .strip_prefix("remote.")
+            .and_then(|k| k.strip_suffix(".url"));
+        let Some(name) = name else { continue };
+        if !remotes.iter().any(|(n, _)| n == name) {
+            remotes.push((name.to_owned(), url.to_owned()));
+        }
+        if remotes.len() == REMOTES_MAX {
+            break;
+        }
+    }
+    Ok(remotes)
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
 
     use super::*;
+
+    /// Distants lus en `-z` : une URL à saut de ligne ne fabrique pas un second distant ; la première URL
+    /// d'un nom vaut ; aucun distant : vide.
+    #[tokio::test]
+    async fn remote_urls_null_separated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = crate::projects::test_git::repo(tmp.path());
+        assert!(remote_urls(&repo).await.unwrap().is_empty());
+        let sh = |args: &[&str]| crate::projects::test_git::sh_git(&repo, args);
+        sh(&[
+            "config",
+            "remote.x.url",
+            "a\nremote.origin.url https://evil.com/o/r",
+        ]);
+        sh(&["config", "remote.origin.url", "https://github.com/o/r"]);
+        sh(&[
+            "config",
+            "--add",
+            "remote.origin.url",
+            "https://second.com/o/r",
+        ]);
+        let got = remote_urls(&repo).await.unwrap();
+        assert_eq!(
+            got,
+            [
+                (
+                    "x".to_owned(),
+                    "a\nremote.origin.url https://evil.com/o/r".to_owned()
+                ),
+                ("origin".to_owned(), "https://github.com/o/r".to_owned()),
+            ]
+        );
+    }
     use crate::projects::path_key;
     use crate::projects::test_git::{IDENTITY_VARS, isolated_env, repo, sh_git};
     use crate::scm::admission::Queue;

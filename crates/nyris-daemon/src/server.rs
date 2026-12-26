@@ -51,6 +51,7 @@ const CAPABILITIES: &[&str] = &[
     nyris_protocol::CAP_LAYOUT_TABS,
     nyris_protocol::CAP_SETUP_TRUST_ONLY,
     nyris_protocol::CAP_GIT,
+    nyris_protocol::CAP_FORGE,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -161,6 +162,8 @@ pub(crate) async fn run_with(
         terminals.clone(),
         terminals.settings_path().to_path_buf(),
     );
+    // Hébergeur de chaque projet (`Project.forge`), en arrière-plan sans sonde ni `ssh`.
+    let forge_detect = crate::forge::spawn(projects.clone(), terminals.clone());
     // Historiques du shell des espaces oubliés ou disparus depuis 30 jours : au démarrage, puis toutes
     // les 24 h, hors du runtime.
     let history = {
@@ -254,7 +257,15 @@ pub(crate) async fn run_with(
     state.writes.close().await;
     operations::abandon_launches(&ctx).await;
     state.terminals.wait_restored().await;
-    for task in [supervisor, watch, git_status, history, activity, setups] {
+    for task in [
+        supervisor,
+        watch,
+        git_status,
+        forge_detect,
+        history,
+        activity,
+        setups,
+    ] {
         task.abort();
         let _ = task.await;
     }
@@ -312,6 +323,7 @@ pub(crate) struct ClientCaps {
     pub(crate) worktree: bool,
     pub(crate) layout_tabs: bool,
     pub(crate) git: bool,
+    pub(crate) forge: bool,
 }
 
 impl ClientCaps {
@@ -324,6 +336,7 @@ impl ClientCaps {
             worktree: has(nyris_protocol::CAP_WORKTREE),
             layout_tabs: has(nyris_protocol::CAP_LAYOUT_TABS),
             git: has(nyris_protocol::CAP_GIT),
+            forge: has(nyris_protocol::CAP_FORGE),
         }
     }
 
@@ -340,6 +353,12 @@ impl ClientCaps {
             Some(v1::event::Kind::ProjectsChanged(_)) => self.project,
             Some(v1::event::Kind::OperationProgress(_) | v1::event::Kind::OperationDone(_)) => {
                 self.worktree
+            }
+            // PR et vérifications (J5d) : aux seuls clients `forge.v1`.
+            Some(v1::event::Kind::GitChanged(c))
+                if c.kinds.iter().any(|k| k == "review" || k == "checks") =>
+            {
+                self.forge
             }
             Some(v1::event::Kind::GitChanged(_)) => self.git,
             Some(v1::event::Kind::LayoutChanged(l)) => {
@@ -1011,10 +1030,12 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             };
             previewed.map_or_else(Error, response::Result::MergePreview)
         }
+        Some(Method::ForgeStatus(r)) => crate::forge::status(&state.projects, &state.terminals, r)
+            .await
+            .map_or_else(Error, response::Result::ForgeState),
         // `forge.v1` : contrat posé, servi tâche par tâche.
         Some(
-            Method::ForgeStatus(_)
-            | Method::ReviewGet(_)
+            Method::ReviewGet(_)
             | Method::ReviewAction(_)
             | Method::ReviewCreate(_)
             | Method::ChecksGet(_)
@@ -1288,6 +1309,7 @@ mod tests {
             worktree: true,
             layout_tabs: true,
             git: true,
+            forge: true,
         };
         let none = ClientCaps::default();
         for event in [
@@ -1618,9 +1640,70 @@ mod tests {
             worktree: true,
             layout_tabs: true,
             git: false,
+            forge: true,
         };
         assert!(!others.forwards(&changed));
         assert!(ClientCaps::from_hello(&[nyris_protocol::CAP_GIT.into()]).git);
+    }
+
+    /// `GitChanged{review|checks}` ne part qu'aux clients `forge.v1` ; les autres genres, aux clients
+    /// `git.v1`.
+    #[test]
+    fn review_changed_only_to_forge_clients() {
+        let of = |kind: &str| v1::Event {
+            kind: Some(v1::event::Kind::GitChanged(v1::GitChanged {
+                kinds: vec![kind.into()],
+                ..Default::default()
+            })),
+        };
+        let git = ClientCaps {
+            git: true,
+            ..ClientCaps::default()
+        };
+        let forge = ClientCaps {
+            git: true,
+            forge: true,
+            ..ClientCaps::default()
+        };
+        for kind in ["review", "checks"] {
+            assert!(!git.forwards(&of(kind)), "{kind}");
+            assert!(forge.forwards(&of(kind)), "{kind}");
+        }
+        assert!(git.forwards(&of("refs")) && forge.forwards(&of("refs")));
+        assert!(ClientCaps::from_hello(&[nyris_protocol::CAP_FORGE.into()]).forge);
+    }
+
+    /// `forge.v1` est annoncé, `ForgeStatus` étant servi (tâche 3).
+    #[tokio::test]
+    async fn hello_announces_forge_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (_client, ack, _phase) = accepted(&state, &[]).await;
+        assert!(
+            ack.capabilities
+                .iter()
+                .any(|c| c == nyris_protocol::CAP_FORGE),
+            "{:?}",
+            ack.capabilities
+        );
+    }
+
+    /// `ForgeStatus` est servi hors de la barrière d'écriture ; un projet inconnu est refusé avant tout appel
+    /// (aucun `gh` lancé ici).
+    #[tokio::test]
+    async fn forge_status_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let method = Method::ForgeStatus(v1::ForgeStatus {
+            project_id: "absent".into(),
+        });
+        assert!(!mutates(Some(&method)));
+        let (request, mut rx) = request_of(&state, method).await;
+        request.await;
+        assert_eq!(
+            error_code(reply(rx.recv().await.unwrap())),
+            "unknown_project"
+        );
     }
 
     /// `GitWatch` et `GitStatusGet` sont servis, hors de la barrière d'écriture : un ensemble suivi
@@ -1676,7 +1759,7 @@ mod tests {
         }
     }
 
-    /// Méthodes 70–77 de `forge.v1` : routées, chacune `unsupported` tant que sa tâche ne la sert pas ;
+    /// Méthodes 71–77 de `forge.v1` : routées, chacune `unsupported` tant que sa tâche ne la sert pas ;
     /// seule `ReviewCreate` passe par la barrière d'écriture (`ReviewAction` attend `gh` hors d'elle).
     /// Un `WorkspaceCreate` depuis une PR ou un ticket aussi, jusqu'à la tâche 11.
     #[tokio::test]
@@ -1684,7 +1767,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = bare_state(dir.path());
         let methods = [
-            (Method::ForgeStatus(Default::default()), false),
             (Method::ReviewGet(Default::default()), false),
             (Method::ReviewAction(Default::default()), false),
             (Method::ReviewCreate(Default::default()), true),

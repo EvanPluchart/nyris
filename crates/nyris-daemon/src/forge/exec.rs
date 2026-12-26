@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use nyris_protocol::v1;
@@ -17,6 +17,7 @@ use regex::Regex;
 use tokio::sync::Semaphore;
 
 use super::budget::{Bucket, Budget};
+use super::detect::Hosts;
 use crate::db::now_ms;
 use crate::detached::{Capture, RunError, run_detached};
 use crate::projects::err;
@@ -57,21 +58,27 @@ impl Cli {
 /// Le programme `cli` : cherché dans le `PATH` de l'environnement de connexion (Homebrew hors du `PATH` de
 /// launchd), puis dans celui du démon.
 pub(crate) async fn locate(cli: Cli, terminals: &Terminals) -> Option<PathBuf> {
-    let login = terminals.login_path().await;
-    let daemon = std::env::var("PATH").ok();
-    locate_in(cli, login.as_deref(), daemon.as_deref())
+    locate_named(cli.name(), terminals).await
 }
 
-fn locate_in(cli: Cli, login: Option<&str>, daemon: Option<&str>) -> Option<PathBuf> {
+/// `locate` d'un programme nommé (`ssh`).
+pub(crate) async fn locate_named(name: &str, terminals: &Terminals) -> Option<PathBuf> {
+    let login = terminals.login_path().await;
+    let daemon = std::env::var("PATH").ok();
+    locate_in(name, login.as_deref(), daemon.as_deref())
+}
+
+fn locate_in(name: &str, login: Option<&str>, daemon: Option<&str>) -> Option<PathBuf> {
     let pathext = std::env::var("PATHEXT").ok();
     [login, daemon]
         .into_iter()
         .flatten()
-        .find_map(|path| find_executable(cli.name(), Some(path), pathext.as_deref()))
+        .find_map(|path| find_executable(name, Some(path), pathext.as_deref()))
 }
 
 /// Un appel. `args` commence par la sous-commande (`api`, `pr`…) ; `--hostname=` (`api`) ou `--repo=` est
 /// ajouté par `run`. `stdin` : le corps (`--input -`, `-F body=@-`), jamais sur la ligne de commande.
+/// `host` vide : appel sans hôte (`auth status`, `--version`), argv constant, hors budget.
 #[derive(Debug, Clone)]
 pub(crate) struct ForgeCall {
     pub cli: Cli,
@@ -95,6 +102,7 @@ pub(crate) struct ForgeCall {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Intent {
     Read,
+    #[allow(dead_code, reason = "écritures de la tâche 5 (page de PR)")]
     Write,
 }
 
@@ -113,6 +121,8 @@ pub(crate) struct Forge {
     /// `<données>/forge` : `cwd` (vide, dossier courant de chaque appel) et `out` (sorties).
     dir: PathBuf,
     budgets: Mutex<HashMap<String, Budget>>,
+    /// Hôtes connus de `gh` et `glab`, alias SSH, versions (`detect.rs`).
+    hosts: Mutex<Hosts>,
     /// Environnement hérité ajouté (tests : `FAKE_FORGE_DIR`, variables à retirer).
     #[cfg(test)]
     env: Vec<(String, String)>,
@@ -129,10 +139,14 @@ pub(crate) fn init(data_dir: &Path) {
     }
 }
 
+/// L'exécuteur du démon (posé par `init`).
+pub(crate) fn forge() -> &'static Forge {
+    FORGE.get_or_init(|| Forge::new(std::env::temp_dir().join("nyris-forge")))
+}
+
 /// Un appel, par l'exécuteur du démon.
 pub(crate) async fn run(call: ForgeCall) -> Result<CliOutput, v1::Error> {
-    let forge = FORGE.get_or_init(|| Forge::new(std::env::temp_dir().join("nyris-forge")));
-    forge.run(call).await
+    forge().run(call).await
 }
 
 impl Forge {
@@ -141,14 +155,28 @@ impl Forge {
             slots: Arc::new(Semaphore::new(SLOTS)),
             dir,
             budgets: Mutex::default(),
+            hosts: Mutex::default(),
             #[cfg(test)]
             env: Vec::new(),
         }
     }
 
-    fn budget<T>(&self, host: &str, f: impl FnOnce(&mut Budget) -> T) -> T {
+    /// `f` sur le budget de `host` (en minuscules, comme `run`).
+    pub(crate) fn budget<T>(&self, host: &str, f: impl FnOnce(&mut Budget) -> T) -> T {
         let mut budgets = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
-        f(budgets.entry(host.to_owned()).or_default())
+        f(budgets.entry(host.to_ascii_lowercase()).or_default())
+    }
+
+    /// Hôtes connus, alias, versions. Jamais tenu à travers un `await`.
+    pub(crate) fn hosts(&self) -> MutexGuard<'_, Hosts> {
+        self.hosts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Dossier courant neutre des appels (et de `ssh -G`), créé au besoin.
+    pub(crate) fn cwd(&self) -> std::io::Result<PathBuf> {
+        let cwd = self.dir.join("cwd");
+        crate::private::dir(&cwd)?;
+        Ok(cwd)
     }
 
     async fn run(&self, mut call: ForgeCall) -> Result<CliOutput, v1::Error> {
@@ -212,8 +240,8 @@ impl Forge {
             )));
         };
         let cli = call.cli.name();
-        let cwd = self.dir.join("cwd");
-        crate::private::dir(&cwd)
+        let cwd = self
+            .cwd()
             .map_err(|e| fail(err("forge_failed", format!("{cli} working folder: {e}"))))?;
         let mut cmd = tokio::process::Command::new(&call.bin);
         #[cfg(not(test))]
@@ -345,6 +373,20 @@ fn looks_like_write(args: &[OsString]) -> bool {
 /// un éventuel `--`.
 fn argv(call: &ForgeCall) -> Result<Vec<OsString>, v1::Error> {
     let host = &call.host;
+    if host.is_empty() {
+        // Sans hôte : seulement `auth status …` et `--version`, tels quels.
+        let first: Vec<&str> = call
+            .args
+            .iter()
+            .take(2)
+            .filter_map(|a| a.to_str())
+            .collect();
+        let global = first == ["auth", "status"] || first == ["--version"];
+        return match global && !call.include {
+            true => Ok(call.args.clone()),
+            false => Err(err("invalid_argument", "forge call without host refused")),
+        };
+    }
     if !host_ok(host) {
         return Err(err("invalid_argument", "forge host refused"));
     }
@@ -402,6 +444,7 @@ pub(crate) fn login_ok(login: &str) -> bool {
 }
 
 /// Numéro de PR, MR, ticket ou exécution passé en argument : entier décimal positif sans zéro de tête.
+#[allow(dead_code, reason = "numéros venus du client, tâche 5")]
 pub(crate) fn number_ok(number: &str) -> bool {
     !number.starts_with('0')
         && number.bytes().all(|b| b.is_ascii_digit())
@@ -416,7 +459,8 @@ fn forge_env(
 ) -> Vec<(OsString, OsString)> {
     let host = host.to_ascii_lowercase();
     let gitlab_com = host == "gitlab.com";
-    let github = host == "github.com" || host.ends_with(".ghe.com");
+    // Sans hôte (`auth status`) : gh n'appelle que les hôtes de sa configuration et github.com.
+    let github = host.is_empty() || host == "github.com" || host.ends_with(".ghe.com");
     let mut env: Vec<(OsString, OsString)> = inherited
         .filter(|(k, _)| {
             let Some(k) = k.to_str() else { return true };
@@ -777,6 +821,30 @@ mod tests {
             let e = argv(&call(cli, host, repo, &["pr", "list"])).unwrap_err();
             assert_eq!(e.code, "invalid_argument", "{host:?} {repo:?}");
         }
+        // Sans hôte : `auth status` et `--version` seulement, tels quels.
+        assert_eq!(
+            args(&call(
+                Cli::Gh,
+                "",
+                None,
+                &["auth", "status", "--no-refresh"]
+            ))
+            .unwrap(),
+            ["auth", "status", "--no-refresh"]
+        );
+        assert_eq!(
+            args(&call(Cli::Glab, "", None, &["--version"])).unwrap(),
+            ["--version"]
+        );
+        for bare in [
+            &["api", "user"][..],
+            &["auth", "token"],
+            &["pr", "list"],
+            &[],
+        ] {
+            let e = argv(&call(Cli::Gh, "", None, bare)).unwrap_err();
+            assert_eq!(e.code, "invalid_argument", "{bare:?}");
+        }
         assert!(login_ok("octo-cat") && login_ok("jean.dupont_2"));
         for bad in ["", "-x", "a b", "a/b", "é", &"a".repeat(256)] {
             assert!(!login_ok(bad), "{bad:?}");
@@ -956,11 +1024,12 @@ mod tests {
         let glab_daemon = exe(&daemon, "glab");
         let s = |p: &Path| p.to_str().unwrap().to_owned();
         // Sans extension : sous Windows, `find_executable` rend la casse de `PATHEXT` (`gh.EXE`).
-        let found =
-            |cli| locate_in(cli, Some(&s(&login)), Some(&s(&daemon))).map(|p| p.with_extension(""));
+        let found = |cli: Cli| {
+            locate_in(cli.name(), Some(&s(&login)), Some(&s(&daemon))).map(|p| p.with_extension(""))
+        };
         assert_eq!(found(Cli::Gh), Some(gh_login.with_extension("")));
         assert_eq!(found(Cli::Glab), Some(glab_daemon.with_extension("")));
-        assert_eq!(locate_in(Cli::Glab, None, Some(&s(&empty))), None);
+        assert_eq!(locate_in("glab", None, Some(&s(&empty))), None);
     }
 
     // --- Avec le faux CLI (`nyris-fake-forge`) ---
@@ -1370,7 +1439,7 @@ mod tests {
     async fn cli_missing_state() {
         let tmp = tempfile::tempdir().unwrap();
         let empty = tmp.path().to_str().unwrap();
-        assert_eq!(locate_in(Cli::Gh, Some(empty), Some(empty)), None);
+        assert_eq!(locate_in("gh", Some(empty), Some(empty)), None);
         let forge = Forge::new(tmp.path().join("forge"));
         let mut c = call(Cli::Gh, "github.com", None, &["api", "user"]);
         c.bin = tmp.path().join("gh");

@@ -77,6 +77,8 @@ pub(crate) struct Projects {
     pub(crate) operations: operations::Operations,
     /// Git de J5 : relevés des emplacements, version.
     pub(crate) scm: crate::scm::Scm,
+    /// Hébergeur détecté de chaque projet (`Project.forge`, `forge::detect_project`).
+    forge: Mutex<HashMap<String, v1::ForgeRef>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -94,7 +96,30 @@ impl Projects {
             active: Mutex::default(),
             operations: operations::Operations::default(),
             scm: crate::scm::Scm::default(),
+            forge: Mutex::default(),
         })
+    }
+
+    /// Hébergeur retenu pour le projet.
+    pub(crate) fn forge_of(&self, project_id: &str) -> Option<v1::ForgeRef> {
+        lock(&self.forge).get(project_id).cloned()
+    }
+
+    /// Retient l'hébergeur du projet (`None` : aucun) ; changé, l'instantané est republié par la cadence (au
+    /// plus une fois par 2 s).
+    pub(crate) fn set_forge(&self, project_id: &str, forge: Option<v1::ForgeRef>) {
+        let changed = {
+            let mut map = lock(&self.forge);
+            let changed = map.get(project_id) != forge.as_ref();
+            match forge {
+                Some(f) => map.insert(project_id.to_owned(), f),
+                None => map.remove(project_id),
+            };
+            changed
+        };
+        if changed {
+            self.scm.summary_changed();
+        }
     }
 
     pub(crate) fn db(&self) -> MutexGuard<'_, Db> {
@@ -148,6 +173,7 @@ impl Projects {
         };
         // Hors du verrou de la base : `path_key` et `is_dir` touchent le disque.
         let git = lock(&self.git).clone();
+        let forges = lock(&self.forge).clone();
         let project_of: HashMap<&str, &ProjectRow> =
             projects.iter().map(|p| (p.id.as_str(), p)).collect();
         let checkout_of: HashMap<&str, &CheckoutRow> =
@@ -224,7 +250,7 @@ impl Projects {
                 agent_trust: p.agent_trust.clone().unwrap_or_default(),
                 orca_id: p.orca_id.clone().unwrap_or_default(),
                 created_at: p.created_at,
-                forge: None,
+                forge: forges.get(&p.id).cloned(),
                 checkouts: checkouts
                     .iter()
                     .filter(|c| c.project_id == p.id)
