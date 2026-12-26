@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use nyris_protocol::v1;
 
-use super::{catfile, diff, snapshot};
+use super::{catfile, diff, snapshot, stage};
 use crate::projects::err;
 use crate::projects::operations::OpCtx;
 
@@ -77,6 +77,18 @@ fn blob(data: Vec<u8>, sha: String) -> v1::Blob {
     }
 }
 
+/// `path` est un lien de sous-module (mode 160000) à l'étape ou à la révision `spec`.
+async fn gitlink(r: &super::Reader, spec: &str, path: &str) -> bool {
+    let literal = stage::literal(path);
+    let args: Vec<&str> = match spec.strip_prefix(':') {
+        Some(_) => vec!["ls-files", "-s", "-z", "--", &literal],
+        None => vec!["ls-tree", "-z", "--end-of-options", spec, "--", &literal],
+    };
+    diff::read(r, &args, None)
+        .await
+        .is_ok_and(|out| out.starts_with(b"160000 "))
+}
+
 /// `GitBlobGet`.
 pub(crate) async fn get(ctx: &OpCtx, req: v1::GitBlobGet) -> Result<v1::Blob, v1::Error> {
     let max = match req.max_bytes {
@@ -113,8 +125,9 @@ pub(crate) async fn get(ctx: &OpCtx, req: v1::GitBlobGet) -> Result<v1::Blob, v1
     let gone = || err("stale_diff", "blob gone since the diff was listed");
     let size = match sizes.get(&sha) {
         Some(Some(size)) => *size,
-        Some(None) => return Err(gone()),
-        None => return Err(err("invalid_argument", format!("{object} is not a file"))),
+        // Un lien de sous-module désigne un commit d'un autre dépôt : absent d'ici, jamais élagué.
+        Some(None) if !gitlink(&r, spec, &req.path).await => return Err(gone()),
+        _ => return Err(err("invalid_argument", format!("{object} is not a file"))),
     };
     if size > max {
         return Ok(too_large(size, sha));

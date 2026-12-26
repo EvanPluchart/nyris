@@ -4052,6 +4052,18 @@ async fn diff_list_sources() {
         "invalid_argument"
     );
     assert_eq!(code(list(K::DiffSourceReview, "", "").await), "unsupported");
+    // Historique sans ancêtre commun : `invalid_argument`, jamais un `git_failed` muet.
+    let tree = out(&repo, &["rev-parse", "HEAD^{tree}"]);
+    let lone = out(&repo, &["commit-tree", "-m", "seul", &tree]);
+    let mut sym = source(&a.ws, K::DiffSourceRange, "main", &lone);
+    sym.symmetric = true;
+    match conn.git_diff_list(sym).await {
+        Err(ClientError::Daemon(e)) => {
+            assert_eq!(e.code, "invalid_argument");
+            assert!(e.message.contains("no common ancestor"), "{}", e.message);
+        }
+        other => panic!("invalid_argument attendu : {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -4176,6 +4188,59 @@ async fn diff_file_too_large() {
             assert_eq!(t.command, "git diff -- big.txt");
         }
         other => panic!("too_large attendu : {other:?}"),
+    }
+    // Non suivi : la commande copiée montre le fichier entier.
+    std::fs::write(repo.join("neuf.txt"), line.repeat(9 * 1024 * 1024 / 100)).unwrap();
+    let src = source(&a.ws, v1::DiffSourceKind::DiffSourceUnstaged, "", "");
+    let p = conn.git_diff_file(diff_req(src, "neuf.txt")).await.unwrap();
+    match p.body {
+        Some(v1::diff_patch::Body::TooLarge(t)) => {
+            assert_eq!(t.command, "git diff --no-index -- /dev/null neuf.txt");
+        }
+        other => panic!("too_large attendu : {other:?}"),
+    }
+}
+
+/// UTF-16 sans un seul NUL (git le rend en texte) : `binary` avec son encodage (décision 9), côté worktree et
+/// côté index.
+#[tokio::test]
+async fn diff_file_utf16_without_nul() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    std::fs::write(repo.join("u.txt"), b"\xff\xfe\x2d\x4e\x87\x65").unwrap();
+    common::git(&repo, &["add", "u.txt"]);
+    common::git(&repo, &["commit", "-q", "-m", "u"]);
+    std::fs::write(repo.join("u.txt"), b"\xff\xfe\x2d\x4e\x88\x65").unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let check = |p: v1::DiffPatch| match p.body {
+        Some(v1::diff_patch::Body::Binary(b)) => assert_eq!(b.encoding, "utf-16le"),
+        other => panic!("binaire attendu : {other:?}"),
+    };
+    let src = |k| source(&a.ws, k, "", "");
+    let p = conn.git_diff_file(diff_req(
+        src(v1::DiffSourceKind::DiffSourceUnstaged),
+        "u.txt",
+    ));
+    check(p.await.unwrap());
+    common::git(&repo, &["add", "u.txt"]);
+    let p = conn.git_diff_file(diff_req(src(v1::DiffSourceKind::DiffSourceStaged), "u.txt"));
+    check(p.await.unwrap());
+}
+
+/// Lien de sous-module : ni `missing`, ni `stale_diff`.
+#[tokio::test]
+async fn blob_get_submodule_link() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    embedded_submodule(&root, &repo, "d/sub");
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    for rev in ["HEAD", ":0"] {
+        let r = conn.git_blob_get(blob_req(&a.ws, rev, "d/sub")).await;
+        assert_eq!(code(r), "invalid_argument", "{rev}");
     }
 }
 
@@ -4320,6 +4385,10 @@ async fn diff_reads_never_run_local_commands() {
     set(&r1, "core.fsmonitor", &bin.join("fsm"));
     set(&r1, "diff.x.textconv", &bin.join("tc"));
     set(&r1, "filter.x.clean", &bin.join("cl"));
+    script(&bin.join("ext"), &w("ext"), "exit 0");
+    script(&bin.join("dcmd"), &w("dcmd"), "exit 0");
+    set(&r1, "diff.external", &bin.join("ext"));
+    set(&r1, "diff.x.command", &bin.join("dcmd"));
     std::fs::write(
         r1.join(".git/info/attributes"),
         "*.txt diff=x\n*.dat filter=x\n",
@@ -4345,7 +4414,7 @@ async fn diff_reads_never_run_local_commands() {
 
     let conn = home.desktop_git().await;
     let none = |what: &str| {
-        for n in ["fsm", "tc", "cl", "cl-sub", "cl-inc"] {
+        for n in ["fsm", "tc", "cl", "cl-sub", "cl-inc", "ext", "dcmd"] {
             assert!(!w(n).exists(), "{what} : témoin {n} écrit");
         }
     };

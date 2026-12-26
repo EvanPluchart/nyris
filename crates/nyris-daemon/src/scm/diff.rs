@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -263,7 +264,8 @@ pub(crate) fn bom(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// Texte de `raw` : UTF-8 valide (marque retirée) → encodage `""` ; sinon windows-1252, un caractère par
-/// octet (nombre de lignes et en-têtes `@@` inchangés).
+/// octet (nombre de lignes et en-têtes `@@` inchangés). La marque n'est retirée qu'en tête : un contenu nu ;
+/// un patch commence par `diff --git` et garde celle de ses lignes (T3 le réapplique tel quel).
 pub(crate) fn decode(raw: &[u8]) -> (String, &'static str) {
     let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
     match std::str::from_utf8(raw) {
@@ -333,6 +335,30 @@ pub(crate) fn diff_command(sa: &SourceArgs, path: &str) -> String {
     c.push_str(" -- ");
     c.push_str(&quoted(path));
     c
+}
+
+/// Lignes d'un texte lu en flux, rien gardé ; `None` : binaire (NUL dans les `BINARY_PROBE` premiers octets),
+/// lu jusque-là seulement.
+fn text_lines(r: &mut impl std::io::Read) -> std::io::Result<Option<u64>> {
+    let mut head = Vec::with_capacity(BINARY_PROBE);
+    r.by_ref()
+        .take(BINARY_PROBE as u64)
+        .read_to_end(&mut head)?;
+    if looks_binary(&head) {
+        return Ok(None);
+    }
+    let newlines = |b: &[u8]| b.iter().filter(|&&c| c == b'\n').count() as u64;
+    let (mut lines, mut last) = (newlines(&head), head.last().copied());
+    let mut buf = vec![0; 64 << 10];
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        lines += newlines(&buf[..n]);
+        last = Some(buf[n - 1]);
+    }
+    Ok(Some(lines + u64::from(last.is_some_and(|b| b != b'\n'))))
 }
 
 /// Lignes de `bytes` (une dernière sans fin de ligne compte).
@@ -408,8 +434,15 @@ async fn branch_base(ctx: &OpCtx, src: &v1::DiffSource) -> Result<Option<String>
 
 /// `merge-base --end-of-options <a> <b>`.
 async fn merge_base(r: &Reader, a: &str, b: &str) -> Result<String, v1::Error> {
-    let out = read(r, &["merge-base", "--end-of-options", a, b], None).await?;
-    Ok(String::from_utf8_lossy(&out).trim().to_owned())
+    match read(r, &["merge-base", "--end-of-options", a, b], None).await {
+        Ok(out) => Ok(String::from_utf8_lossy(&out).trim().to_owned()),
+        // Sortie 1, muette : aucun ancêtre commun.
+        Err(e) if e.code == "git_failed" && e.message.trim().is_empty() => Err(err(
+            "invalid_argument",
+            format!("no common ancestor between {a} and {b}"),
+        )),
+        Err(e) => Err(e),
+    }
 }
 
 /// Commit que désigne `rev`, ou `None`.
@@ -526,20 +559,40 @@ fn disk_size(root: &Path, rel: &str) -> u64 {
         .map_or(0, |m| m.len())
 }
 
-/// Entrée d'un fichier non suivi : lignes comptées pour un texte de `blob::BLOB_MAX` octets au plus.
+/// Entrée d'un fichier non suivi : taille par `metadata`, binaire reniflé sur `BINARY_PROBE` octets, lignes
+/// comptées en flux pour un texte de `blob::BLOB_MAX` octets au plus (rien gardé). Lien : sa cible en texte.
 fn untracked_entry(root: &Path, path: String) -> v1::DiffFileEntry {
     let mut e = v1::DiffFileEntry {
         status: "A".into(),
         untracked: true,
         ..Default::default()
     };
-    if let Ok(b) = blob::read_worktree(root, &path, blob::BLOB_MAX) {
-        e.binary = b.binary;
-        if b.binary {
-            e.new_size = b.size;
-        } else if !b.too_large {
-            e.additions = count_lines(&b.data) as u32;
+    let full = blob::worktree_file(root, &path).ok();
+    let meta = full
+        .as_ref()
+        .and_then(|f| std::fs::symlink_metadata(f).ok());
+    let lines = match (&full, &meta) {
+        (Some(f), Some(m)) if m.is_symlink() => {
+            snapshot::link_target(f).ok().map(|t| Some(count_lines(&t)))
         }
+        (Some(f), Some(m)) => snapshot::open_regular(f).ok().and_then(|file| {
+            // Au-delà de `BLOB_MAX`, seul le reniflage est lu.
+            let cap = if m.len() > blob::BLOB_MAX {
+                BINARY_PROBE as u64
+            } else {
+                u64::MAX
+            };
+            text_lines(&mut file.take(cap)).ok()
+        }),
+        _ => None,
+    };
+    match lines {
+        Some(None) => {
+            e.binary = true;
+            e.new_size = meta.map_or(0, |m| m.len());
+        }
+        Some(Some(n)) if meta.is_some_and(|m| m.len() <= blob::BLOB_MAX) => e.additions = n as u32,
+        _ => {}
     }
     e.path = path;
     e
@@ -597,7 +650,16 @@ pub(crate) async fn list(ctx: &OpCtx, src: v1::DiffSource) -> Result<v1::DiffSum
             false => size(&f.new_blob),
         };
     }
-    files.extend(untracked.into_iter().map(|p| untracked_entry(&r.path, p)));
+    let root = r.path.clone();
+    let entries = tokio::task::spawn_blocking(move || {
+        let entries = untracked.into_iter().map(|p| untracked_entry(&root, p));
+        entries.collect::<Vec<_>>()
+    });
+    files.extend(
+        entries
+            .await
+            .map_err(|e| err("io", format!("untracked files: {e}")))?,
+    );
     Ok(v1::DiffSummary {
         additions: files.iter().map(|f| f.additions).sum(),
         deletions: files.iter().map(|f| f.deletions).sum(),
@@ -607,6 +669,43 @@ pub(crate) async fn list(ctx: &OpCtx, src: v1::DiffSource) -> Result<v1::DiffSum
         old_rev: sa.old_rev,
         new_rev: sa.new_rev,
     })
+}
+
+/// Premiers octets (marque d'encodage) du côté qui existe, le nouveau d'abord : non suivi, worktree, ou blob par
+/// `cat-file blob` dont 4 octets seulement sont gardés.
+async fn side_head(
+    r: &Reader,
+    patch: &v1::DiffPatch,
+    on_disk: bool,
+    untracked: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    if let Some(b) = untracked {
+        return Some(b[..b.len().min(4)].to_vec());
+    }
+    if on_disk && let Some(head) = blob::worktree_prefix(&r.path, &patch.path, 4) {
+        return Some(head);
+    }
+    let new = (!on_disk).then_some(patch.new_blob.as_str());
+    for sha in new.into_iter().chain([patch.old_blob.as_str()]) {
+        if sha.is_empty() {
+            continue;
+        }
+        let args = ["cat-file", "blob", sha].map(OsString::from).to_vec();
+        if let Ok((out, _)) = read_cmd(r, args).run_capped(4).await {
+            return Some(out.stdout);
+        }
+    }
+    None
+}
+
+/// Commande à copier pour un non suivi : `git diff` seul n'en montre rien.
+fn untracked_command(path: &str) -> String {
+    let sa = SourceArgs {
+        args: vec!["--no-index".into()],
+        old_rev: String::new(),
+        new_rev: String::new(),
+    };
+    diff_command(&sa, path).replace(" -- ", " -- /dev/null ")
 }
 
 /// `GitDiffFile`.
@@ -653,7 +752,10 @@ pub(crate) async fn file(ctx: &OpCtx, req: v1::GitDiffFile) -> Result<v1::DiffPa
             untracked = Some(blob::read_worktree(&r.path, &req.path, PATCH_MAX)?);
         }
     }
-    let command = diff_command(&sa, &req.path);
+    let command = match &untracked {
+        Some(_) => untracked_command(&req.path),
+        None => diff_command(&sa, &req.path),
+    };
     let mut patch = v1::DiffPatch {
         path: req.path.clone(),
         old_rev: sa.old_rev.clone(),
@@ -691,35 +793,25 @@ pub(crate) async fn file(ctx: &OpCtx, req: v1::GitDiffFile) -> Result<v1::DiffPa
     patch.new_blob = zero(new_blob);
     let body = &raw[parts.header.end.min(raw.len())..];
     let wide = |b: &[u8]| matches!(bom(b), Some(e) if e != "utf-8");
-    if parts.binary || looks_binary(body) || new_bytes.as_deref().is_some_and(wide) {
+    // Côté worktree : `index` porte le sha calculé du contenu, absent de la base d'objets.
+    let on_disk = sa.new_rev.is_empty();
+    let mut head = None;
+    let mut binary = parts.binary || looks_binary(body) || new_bytes.as_deref().is_some_and(wide);
+    // Un texte qui n'est pas de l'UTF-8 peut être de l'UTF-16 sans NUL (décision 9) : la marque est lue dans le
+    // contenu du côté, jamais dans le patch (un bloc loin de la ligne 1 ne la porte pas).
+    if !binary && std::str::from_utf8(&raw).is_err() {
+        head = side_head(&r, &patch, on_disk, new_bytes.as_deref()).await;
+        binary = head.as_deref().is_some_and(wide);
+    }
+    if binary {
         let shas: Vec<&str> = [patch.old_blob.as_str(), patch.new_blob.as_str()]
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect();
         let sizes = blob_sizes(&r, &shas).await?;
         let size = |sha: &str| sizes.get(sha).copied().flatten().unwrap_or(0);
-        // Côté worktree : `index` porte le sha calculé du contenu, absent de la base d'objets.
-        let on_disk = sa.new_rev.is_empty();
-        // Début du côté qui existe (le nouveau d'abord), pour sa marque d'encodage.
-        let mut head = match (&new_bytes, on_disk) {
-            (Some(b), _) => Some(b[..b.len().min(4)].to_vec()),
-            (None, true) => blob::worktree_prefix(&r.path, &req.path, 4),
-            (None, false) => None,
-        };
         if head.is_none() {
-            let side = [&patch.new_blob, &patch.old_blob].into_iter().find(|s| {
-                !s.is_empty()
-                    && sizes
-                        .get(s.as_str())
-                        .copied()
-                        .flatten()
-                        .is_some_and(|n| n <= blob::BLOB_MAX)
-            });
-            if let Some(sha) = side {
-                head = super::catfile::read_blob(&r.path, sha, blob::BLOB_MAX as usize)
-                    .await
-                    .ok();
-            }
+            head = side_head(&r, &patch, on_disk, new_bytes.as_deref()).await;
         }
         drop(held);
         patch.body = Some(v1::diff_patch::Body::Binary(v1::DiffBinary {
@@ -956,6 +1048,35 @@ index 1111111111111111111111111111111111111111..22222222222222222222222222222222
         );
         let empty = String::from_utf8(added_file_patch("e", b"")).unwrap();
         assert!(!empty.contains("@@") && empty.ends_with("+++ b/e\n"));
+    }
+
+    /// Lecteur qui compte les octets rendus.
+    struct Counted<R>(R, u64);
+
+    impl<R: std::io::Read> std::io::Read for Counted<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1 += n as u64;
+            Ok(n)
+        }
+    }
+
+    /// Non suivi de la liste : un binaire de 10 Mio n'est lu que sur `BINARY_PROBE` octets ; un texte est
+    /// compté en flux.
+    #[test]
+    fn untracked_binary_read_by_prefix() {
+        let mut big = vec![b'a'; 10 << 20];
+        big[10] = 0;
+        let mut r = Counted(std::io::Cursor::new(big), 0);
+        assert_eq!(text_lines(&mut r).unwrap(), None);
+        assert!(r.1 <= BINARY_PROBE as u64, "{} octets lus", r.1);
+        let text = "l\n".repeat(5 << 20);
+        let mut r = Counted(std::io::Cursor::new(text.into_bytes()), 0);
+        assert_eq!(text_lines(&mut r).unwrap(), Some(5 << 20));
+        assert_eq!(r.1, 10 << 20);
+        for (t, n) in [(&b""[..], 0), (b"a", 1), (b"a\nb", 2), (b"a\n", 1)] {
+            assert_eq!(text_lines(&mut &t[..]).unwrap(), Some(n), "{t:?}");
+        }
     }
 
     #[test]
