@@ -5,14 +5,15 @@
 pub(crate) mod cache;
 pub(crate) mod labels;
 pub(crate) mod paint;
+pub(crate) mod toolbar;
 
 use std::ops::Range;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, Context, DragMoveEvent, EmptyView, Entity, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement, Render, ScrollEvent, ScrollStrategy,
-    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
+    App, AppContext as _, Context, DragMoveEvent, EmptyView, Entity, FocusHandle, Focusable as _,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement, Render, ScrollEvent,
+    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
     UniformListScrollHandle, Window, canvas, div, prelude::*, px, uniform_list,
 };
 use gpui_kit::component::button::Button;
@@ -229,11 +230,15 @@ pub(crate) struct GraphView {
     /// Indice de la ligne choisie (la ligne peut ne pas être encore lue).
     cursor: Option<usize>,
     pub(crate) visible: Range<usize>,
+    /// Sha de la ligne du haut à la dernière image où elle était lue (ancre d'un échange).
+    top: Option<Vec<u8>>,
     pub(crate) state: State,
     /// Ouverture en vol ; `again` : une autre demandée pendant.
     opening: bool,
     again: bool,
     pub(crate) focus: FocusHandle,
+    /// Barre d'outils : recherche, filtres.
+    pub(crate) bar: toolbar::Bar,
     /// Décalage horizontal (px à 100 %) de la colonne du graphe au-delà de `MAX_LANES` couloirs.
     lane_offset: f32,
     /// Largeur choisie de la colonne du graphe (px à 100 %).
@@ -255,6 +260,7 @@ impl GraphView {
         leaf: String,
         extra: &Map<String, Value>,
         doc: Entity<SpaceDoc>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut subs = vec![cx.observe(&doc, |v, doc, cx| {
@@ -289,10 +295,12 @@ impl GraphView {
                 .and_then(unhex),
             cursor: None,
             visible: 0..0,
+            top: None,
             state: State::Loading,
             opening: false,
             again: false,
             focus: cx.focus_handle(),
+            bar: toolbar::Bar::new(window, cx),
             lane_offset: 0.,
             graph_w: None,
             #[cfg(test)]
@@ -334,11 +342,19 @@ impl GraphView {
         match got {
             Ok(info) => {
                 let same = (self.info.as_ref()).is_some_and(|i| i.graph_id == info.graph_id);
+                // Autre graphe (filtre) ou génération plus récente : indices d'avant caducs.
+                let swapped =
+                    (self.info.as_ref()).is_none_or(|i| !same || info.generation > i.generation);
                 if !same || info.generation > self.cache.generation() {
                     self.cache.renew(info.generation);
                 }
                 self.info = Some(info);
                 self.state = State::Ready;
+                if swapped {
+                    self.cursor = None;
+                    self.bar.forget();
+                    self.anchor(cx);
+                }
             }
             Err(ClientError::Daemon(e)) if e.code == "unknown_method" => {
                 self.state = State::OldDaemon;
@@ -386,6 +402,9 @@ impl GraphView {
     /// Lignes `visible` montrées : les pages manquantes autour demandées.
     fn fetch(&mut self, visible: Range<usize>, cx: &mut Context<Self>) {
         self.visible = visible.clone();
+        if let Some(r) = self.cache.get(visible.start as u32) {
+            self.top = Some(r.sha.clone());
+        }
         let (Some(info), Some(conn)) = (&self.info, self.doc.read(cx).conn.clone()) else {
             return;
         };
@@ -499,17 +518,22 @@ impl GraphView {
 
     /// Ligne `ix` choisie (bornée), amenée dans la vue.
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(ready) = self.info.as_ref().map(|i| i.ready as usize) else {
-            return;
-        };
+        if let Some(ix) = self.choose(ix, cx) {
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// Ligne `ix` choisie, bornée aux lignes prêtes : son indice, sans défilement.
+    fn choose(&mut self, ix: usize, cx: &mut Context<Self>) -> Option<usize> {
+        let ready = self.info.as_ref().map(|i| i.ready as usize)?;
         if ready == 0 {
-            return;
+            return None;
         }
         let ix = ix.min(ready - 1);
         self.cursor = Some(ix);
-        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
         self.sync_selected(cx);
         cx.notify();
+        Some(ix)
     }
 
     /// Indice de la ligne choisie : le curseur, sinon celui du sha restauré s'il est lu.
@@ -810,12 +834,20 @@ impl Render for GraphView {
             }
         };
         let z = ui_zoom(cx);
-        div()
+        let toolbar = self.render_toolbar(cx);
+        let authors = self.render_authors(cx);
+        let banners = self.render_banners(cx);
+        v_flex()
             .id("graph")
             .key_context("Graph")
             .track_focus(&self.focus)
             .size_full()
             .bg(cx.theme().background)
+            .on_action(cx.listener(|v, _: &toolbar::GraphFind, window, cx| {
+                let input = v.bar.input.clone();
+                window.focus(&input.focus_handle(cx), cx);
+                input.update(cx, |s, cx| s.select_all(window, cx));
+            }))
             .on_action(cx.listener(|v, _: &SelectNext, _, cx| v.step(1, cx)))
             .on_action(cx.listener(|v, _: &SelectPrev, _, cx| v.step(-1, cx)))
             .on_action(cx.listener(|v, _: &SelectPageDown, _, cx| v.step(v.page_len(), cx)))
@@ -829,7 +861,10 @@ impl Render for GraphView {
                     cx.notify();
                 }),
             )
-            .child(body)
+            .child(toolbar)
+            .children(authors)
+            .children(banners)
+            .child(div().flex_1().min_h_0().child(body))
     }
 }
 

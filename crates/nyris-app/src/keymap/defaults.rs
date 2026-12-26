@@ -445,6 +445,12 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         bindings.push(("pageup", Box::new(SelectPageUp), graph));
         bindings.push(("home", Box::new(SelectFirst), graph));
         bindings.push(("end", Box::new(SelectLast), graph));
+        // Rechercher (spec §5.19, exception Ctrl+lettre : aucun terminal dans `Graph`).
+        bindings.push((
+            pick("cmd-f", "ctrl-f"),
+            Box::new(crate::graph::toolbar::GraphFind),
+            graph,
+        ));
     }
     // Champ du message, frère de la liste : ses touches n'y vont pas (comme `SidebarEdit`).
     for keys in [
@@ -1461,6 +1467,14 @@ mod tests {
             "source_control::SelectLast",
             Some("Graph"),
         ),
+        // Rechercher dans le graphe (exception Ctrl+lettre de la spec §5.19 : aucun terminal dans `Graph`).
+        (
+            "cmd-f",
+            "ctrl-f",
+            "ctrl-f",
+            "graph::GraphFind",
+            Some("Graph"),
+        ),
         // Champ du message (contexte `CommitMessage`, frère de la liste) : ses touches n'y vont pas.
         (
             "space",
@@ -1561,7 +1575,10 @@ mod tests {
         for os in [Os::Linux, Os::Windows] {
             for (keys, action, context) in default_bindings(os) {
                 let name = action.name();
-                if !(git.contains(&name) || name.starts_with("source_control::")) {
+                if !(git.contains(&name)
+                    || name.starts_with("source_control::")
+                    || name.starts_with("graph::"))
+                {
                     continue;
                 }
                 let stroke = Keystroke::parse(keys).unwrap();

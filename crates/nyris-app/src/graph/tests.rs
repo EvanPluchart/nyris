@@ -1,6 +1,7 @@
 //! Vue `graph` sur un faux démon qui note les requêtes et rend les réponses posées.
 
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui_kit::component::input::InputState;
 use nyris_protocol::graph::{SegKind, Segment, encode_segments};
 use nyris_protocol::v1::request::Method;
 use nyris_protocol::v1::response;
@@ -523,4 +524,376 @@ fn cut_page_shows_marker(cx: &mut TestAppContext) {
     assert_eq!(row_requests(&g.fake).len(), 1, "page coupée redemandée");
     assert!(shown(cx, &g, "graph-cut-2"));
     assert!(!shown(cx, &g, "graph-skeleton-2"));
+}
+
+// T6 : barre d'outils.
+
+/// Page de la génération `generation`, lignes décalées de `shift` (la ligne i porte le sha de i - shift),
+/// sujets « g<generation> sujet <i> ».
+fn shifted(id: &str, generation: u64, n: u32, shift: u32) -> response::Result {
+    let mut p = page(id, 0, n, n);
+    p.generation = generation;
+    for (i, r) in p.rows.iter_mut().enumerate() {
+        let i = i as u32;
+        r.sha = [i.saturating_sub(shift).to_be_bytes(); 5].concat();
+        r.subject = format!("g{generation} sujet {i}");
+    }
+    response::Result::GraphRows(p)
+}
+
+fn sha(i: u32) -> Vec<u8> {
+    [i.to_be_bytes(); 5].concat()
+}
+
+fn matches(id: &str, generation: u64, rows: &[u32]) -> response::Result {
+    response::Result::GraphMatches(v1::GraphMatches {
+        graph_id: id.into(),
+        generation,
+        rows: rows.to_vec(),
+        ..Default::default()
+    })
+}
+
+/// `(kind, query)` de chaque `GitGraphSearch` envoyé.
+fn searches(fake: &Fake) -> Vec<(v1::GraphSearchKind, String)> {
+    fake.sent(|m| match m {
+        Method::GitGraphSearch(s) => Some((s.kind(), s.query.clone())),
+        _ => None,
+    })
+}
+
+fn graph_opens(fake: &Fake) -> Vec<v1::GraphFilter> {
+    fake.sent(|m| match m {
+        Method::GitGraphOpen(o) => o.filter.clone(),
+        _ => None,
+    })
+}
+
+fn leaf_with(filter: &str, selected: Option<&[u8]>) -> String {
+    let selected = selected.map_or(String::new(), |s| format!(r#","selected":"{}""#, hex(s)));
+    format!(
+        r#"{{"view":"graph","id":"v-1","active":true,"workspace":"lab","filter":{filter}{selected}}}"#
+    )
+}
+
+fn type_in(vcx: &mut VisualTestContext, input: &Entity<InputState>, text: &str) {
+    let text = text.to_owned();
+    vcx.update(|window, cx| input.update(cx, |s, cx| s.set_value(text, window, cx)));
+    vcx.update(|window, cx| window.focus(&input.focus_handle(cx), cx));
+    vcx.run_until_parked();
+}
+
+fn count_text(cx: &mut TestAppContext, v: &Entity<GraphView>) -> Option<String> {
+    v.read_with(cx, |v, _| v.bar.count())
+}
+
+/// Entrée : `TEXT` envoyé, première correspondance (ligne 2) choisie ; Entrée : la suivante sans
+/// relancer ; Maj-Entrée : la précédente, « 1 / 2 ».
+#[gpui::test]
+fn search_next_prev(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 10)),
+            ("GitGraphRows", rows("g1", 0, 10, 10)),
+            ("GitGraphSearch", matches("g1", 1, &[2, 5])),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 9);
+    let mut vcx = painted(cx, &g);
+    let input = v.read_with(&vcx, |v, _| v.bar.input.clone());
+    type_in(&mut vcx, &input, "sujet");
+    vcx.simulate_keystrokes("enter");
+    until(cx, "première", |cx| {
+        v.read_with(cx, |v, _| v.current() == Some(2))
+    });
+    assert_eq!(
+        searches(&g.fake),
+        [(v1::GraphSearchKind::Text, "sujet".into())]
+    );
+    assert_eq!(count_text(cx, &v).as_deref(), Some("1 / 2"));
+    let mut vcx = frame(cx, g.win.1);
+    vcx.simulate_keystrokes("enter");
+    until(cx, "suivante", |cx| {
+        v.read_with(cx, |v, _| v.current() == Some(5))
+    });
+    assert_eq!(count_text(cx, &v).as_deref(), Some("2 / 2"));
+    let mut vcx = frame(cx, g.win.1);
+    vcx.simulate_keystrokes("shift-enter");
+    until(cx, "précédente", |cx| {
+        v.read_with(cx, |v, _| v.current() == Some(2))
+    });
+    assert_eq!(count_text(cx, &v).as_deref(), Some("1 / 2"));
+    assert_eq!(searches(&g.fake).len(), 1, "relancée sans changement");
+    assert!(shown(cx, &g, "graph-search-count"));
+}
+
+/// « Chercher dans le code (-S) » : `CODE` ; « Annuler » : `CODE` à requête vide.
+#[gpui::test]
+fn code_search_cancel(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 3)),
+            ("GitGraphRows", rows("g1", 0, 3, 3)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 0);
+    let mut vcx = painted(cx, &g);
+    let input = v.read_with(&vcx, |v, _| v.bar.input.clone());
+    type_in(&mut vcx, &input, "needle");
+    g.fake.held.lock().unwrap().insert("GitGraphSearch".into());
+    let mut vcx = painted(cx, &g);
+    crate::source_control::tests::click(&mut vcx, "graph-code-search");
+    until(cx, "-S envoyé", |_| !searches(&g.fake).is_empty());
+    let mut vcx = painted(cx, &g);
+    crate::source_control::tests::click(&mut vcx, "graph-code-cancel");
+    g.fake.held.lock().unwrap().clear();
+    let code = v1::GraphSearchKind::Code;
+    until(cx, "annulée", |_| {
+        searches(&g.fake) == [(code, "needle".into()), (code, String::new())]
+    });
+    assert!(shown(cx, &g, "graph-code-search"));
+}
+
+/// « Premier parent » : `GitGraphOpen { first_parent }`, filtre écrit, sélection retrouvée par `SHA`.
+#[gpui::test]
+fn filter_change_reopens_and_keeps_selection(cx: &mut TestAppContext) {
+    let leaf = leaf_with("{}", Some(&sha(0)));
+    let g = graph_fake(
+        cx,
+        Some(&leaf),
+        vec![
+            ("GitGraphOpen", info("g1", 3)),
+            ("GitGraphOpen", info("g2", 3)),
+            ("GitGraphRows", shifted("g1", 1, 3, 0)),
+            ("GitGraphRows", shifted("g2", 1, 3, 1)),
+            ("GitGraphSearch", matches("g1", 1, &[0])),
+            ("GitGraphSearch", matches("g2", 1, &[1])),
+            ("GitGraphSearch", matches("g2", 1, &[1])),
+        ],
+    );
+    let v = view(cx, &g);
+    until(cx, "sélection restaurée", |cx| {
+        v.read_with(cx, |v, _| v.cursor == Some(0))
+    });
+    let mut vcx = painted(cx, &g);
+    crate::source_control::tests::click(&mut vcx, "graph-first-parent");
+    until(cx, "rouvert", |_| graph_opens(&g.fake).len() == 2);
+    assert!(graph_opens(&g.fake)[1].first_parent);
+    until(cx, "resélectionnée", |cx| {
+        v.read_with(cx, |v, _| {
+            v.info.as_ref().is_some_and(|i| i.graph_id == "g2") && v.cursor == Some(1)
+        })
+    });
+    let sha0 = hex(&sha(0));
+    let asked = searches(&g.fake);
+    assert!(
+        asked[1..].contains(&(v1::GraphSearchKind::Sha, sha0.clone())),
+        "{asked:?}"
+    );
+    assert_eq!(graph_leaves(cx, &g)[0]["filter"]["first_parent"], true);
+    assert_eq!(v.read_with(cx, |v, _| v.selected.clone()), Some(sha(0)));
+}
+
+/// Génération 2 où la ligne du haut a glissé de 1 : la liste la suit, aucune page de la 1 gardée.
+#[gpui::test]
+fn swap_keeps_top_row(cx: &mut TestAppContext) {
+    let mut second = v1::GraphInfo {
+        graph_id: "g1".into(),
+        generation: 2,
+        ready: 300,
+        lanes: 1,
+        ..Default::default()
+    };
+    second.complete = true;
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 300)),
+            ("GitGraphOpen", response::Result::GraphInfo(second)),
+            ("GitGraphRows", shifted("g1", 1, 300, 0)),
+            ("GitGraphRows", shifted("g1", 2, 300, 1)),
+            ("GitGraphSearch", matches("g1", 2, &[11])),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 20);
+    v.update(cx, |v, _| {
+        v.scroll.scroll_to_item_strict(10, ScrollStrategy::Top)
+    });
+    painted(cx, &g);
+    assert_eq!(v.read_with(cx, |v, _| v.visible.start), 10);
+    cx.executor().advance_clock(LEASE_RENEW);
+    until(cx, "haut suivi", |cx| {
+        painted(cx, &g);
+        v.read_with(cx, |v, _| v.visible.start == 11)
+    });
+    assert_eq!(
+        searches(&g.fake),
+        [(v1::GraphSearchKind::Sha, hex(&sha(10)))]
+    );
+    loaded(cx, &v, 11);
+    v.read_with(cx, |v, _| {
+        assert_eq!(v.cache.generation(), 2);
+        assert_eq!(v.cache.get(11).unwrap().subject, "g2 sujet 11");
+    });
+}
+
+fn info_with(f: impl FnOnce(&mut v1::GraphInfo)) -> response::Result {
+    let mut i = v1::GraphInfo {
+        graph_id: "g1".into(),
+        generation: 1,
+        ready: 3,
+        lanes: 1,
+        complete: true,
+        commit_graph: true,
+        ..Default::default()
+    };
+    f(&mut i);
+    response::Result::GraphInfo(i)
+}
+
+/// Plus de 2 000 pointes cochées : « Graphe lent : 28 228 références », la liste reste là.
+#[gpui::test]
+fn slow_warning_shown(cx: &mut TestAppContext) {
+    let leaf = leaf_with(r#"{"remotes":true}"#, None);
+    let g = graph_fake(
+        cx,
+        Some(&leaf),
+        vec![
+            (
+                "GitGraphOpen",
+                info_with(|i| {
+                    i.slow = true;
+                    i.remote_refs = 28_228;
+                    i.tags = 7;
+                }),
+            ),
+            ("GitGraphRows", rows("g1", 0, 3, 3)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 0);
+    assert!(shown(cx, &g, "graph-slow"));
+    assert!(shown(cx, &g, "graph-subject-0"));
+    v.read_with(cx, |v, _| {
+        let text = toolbar::slow_text(v.info.as_ref().unwrap(), &v.filter);
+        assert_eq!(text, "Graphe lent : 28 228 références");
+    });
+}
+
+/// Commit-graph absent, flux en cours : « Lecture de l'historique… » et « Accélérer le graphe »,
+/// dont le clic envoie `GitRefOp` 22 dans l'espace de la vue.
+#[gpui::test]
+fn accelerate_button_when_no_commit_graph(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            (
+                "GitGraphOpen",
+                info_with(|i| {
+                    i.commit_graph = false;
+                    i.complete = false;
+                }),
+            ),
+            ("GitGraphRows", {
+                let mut p = page("g1", 0, 3, 3);
+                p.complete = false;
+                response::Result::GraphRows(p)
+            }),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 0);
+    assert!(shown(cx, &g, "graph-reading"));
+    let mut vcx = painted(cx, &g);
+    crate::source_control::tests::click(&mut vcx, "graph-accelerate");
+    let ops = |fake: &Fake| {
+        fake.sent(|m| match m {
+            Method::GitRefOp(r) => Some((r.workspace_id.clone(), r.kind)),
+            _ => None,
+        })
+    };
+    until(cx, "GitRefOp", |_| !ops(&g.fake).is_empty());
+    assert_eq!(ops(&g.fake), [("lab".to_owned(), 22)]);
+}
+
+/// Filtre d'auteur : « Filtré par auteur : liste sans couloirs », filtre envoyé.
+#[gpui::test]
+fn author_filter_flat_notice(cx: &mut TestAppContext) {
+    let leaf = leaf_with(r#"{"authors":["Ann"]}"#, None);
+    let g = graph_fake(
+        cx,
+        Some(&leaf),
+        vec![
+            ("GitGraphOpen", info_with(|i| i.flat = true)),
+            ("GitGraphRows", rows("g1", 0, 3, 3)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 0);
+    assert!(shown(cx, &g, "graph-flat-notice"));
+    assert_eq!(graph_opens(&g.fake)[0].authors, ["Ann"]);
+    assert_eq!(
+        toolbar::FLAT_NOTICE,
+        "Filtré par auteur : liste sans couloirs"
+    );
+}
+
+/// Zoom à 200 % : la barre deux fois plus haute.
+#[gpui::test]
+fn toolbar_scales_with_zoom(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 3)),
+            ("GitGraphRows", rows("g1", 0, 3, 3)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 0);
+    let mut vcx = painted(cx, &g);
+    let at_100 = vcx
+        .debug_bounds("graph-toolbar")
+        .expect("barre")
+        .size
+        .height;
+    cx.update(|cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
+    let mut vcx = painted(cx, &g);
+    let at_200 = vcx.debug_bounds("graph-toolbar").unwrap().size.height;
+    assert_eq!(at_100, px(toolbar::TOOLBAR_H));
+    assert_eq!(at_200, at_100 * 2.);
+}
+
+/// ⌘F (Ctrl-F ailleurs) dans le graphe : le champ prend le focus ; Échap le rend à la liste.
+#[gpui::test]
+fn find_focuses_field_escape_returns(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 3)),
+            ("GitGraphRows", rows("g1", 0, 3, 3)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 0);
+    let mut vcx = painted(cx, &g);
+    let (focus, input) = v.read_with(&vcx, |v, _| (v.focus.clone(), v.bar.input.clone()));
+    vcx.update(|window, cx| window.focus(&focus, cx));
+    vcx.dispatch_action(toolbar::GraphFind);
+    vcx.run_until_parked();
+    let field = vcx.update(|window, cx| input.focus_handle(cx).is_focused(window));
+    assert!(field, "champ sans focus");
+    vcx.simulate_keystrokes("escape");
+    let list = vcx.update(|window, _| focus.is_focused(window));
+    assert!(list, "liste sans focus");
 }

@@ -266,6 +266,8 @@ mod tests {
         assert!(fires("cmd-l", "cmd-l", &fr));
         assert!(fires("cmd-shift-g", "cmd-shift-g", &fr));
         assert!(fires("cmd-z", "cmd-z", &fr));
+        // J5c : rechercher dans le graphe ; une lettre, même touche en AZERTY.
+        assert!(fires("cmd-f", "cmd-f", &fr));
         assert!(!fires("cmd-*", "cmd-shift-]", &fr));
         let us = gpui::DummyKeyboardMapper;
         assert!(!fires("cmd-}", "cmd-shift-]", &us));

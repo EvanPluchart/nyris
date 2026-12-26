@@ -67,7 +67,10 @@ pub(crate) fn make_view(
     match kind {
         "graph" => {
             let (leaf, extra, doc) = (id.to_owned(), extra.clone(), doc.clone());
-            Some(cx.new(|cx| GraphView::new(leaf, &extra, doc, cx)).into())
+            Some(
+                cx.new(|cx| GraphView::new(leaf, &extra, doc, window, cx))
+                    .into(),
+            )
         }
         _ => None,
     }
