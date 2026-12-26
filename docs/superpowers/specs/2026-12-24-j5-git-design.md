@@ -366,7 +366,9 @@ d'arrière-plan avec `-c core.fsmonitor=`, valeur vide) :
       - **Empreinte approuvée.** Elle couvre, avec les clés, les noms et le contenu des crochets du dossier git,
         chaque `core.hooksPath` (dossier résolu par git) et la cible de chaque inclusion, en champs préfixés de
         leur longueur. **Erratum (J5a, tâche 8)** : le contenu d'un `core.hooksPath` résolu dans l'arbre de
-        travail, hors du dossier git (`.husky/`, suivi), n'est pas haché, seul son chemin l'est.
+        travail, hors du dossier git (`.husky/`, suivi ou ignoré), n'est pas haché, seul son chemin, relatif au
+        haut de l'arbre, l'est ; une de ses entrées liée hors de l'arbre ou sous le dossier git est hachée
+        par contenu.
   - **Aperçu de fusion** (`merge-tree`, §5.11) : il lance `merge.<n>.driver` et les filtres. Décision : traité comme
     `core.fsmonitor` — pourquoi : c'est une lecture sans geste d'écriture. Avec un pilote ou un filtre non approuvé,
     l'aperçu dit « Aperçu indisponible : configuration locale non approuvée » au lieu de le neutraliser (un pilote
@@ -383,7 +385,7 @@ d'arrière-plan avec `-c core.fsmonitor=`, valeur vide) :
     sa valeur exacte et son fichier d'origine. « Approuver » ou « Annuler le geste ».
   - Un emplacement créé par Nyris (clone, `git init`, J3) est approuvé dès sa création.
   - L'approbation retient l'empreinte SHA-256 des couples clé=valeur exécutables, **pas** celle des crochets
-    suivis : changer un fichier `.husky/` ne redemande rien ; une clé exécutable ajoutée ou modifiée (par un
+    de l'arbre : changer un fichier `.husky/` ne redemande rien ; une clé exécutable ajoutée ou modifiée (par un
     agent, par exemple) redemande. **Erratum (J5a, tâche 8)** : un crochet du dossier git (`.git/hooks`), non
     suivi, invisible dans un diff et à la portée d'un agent, est haché : le changer redemande ; un fichier d'un
     `core.hooksPath` dans l'arbre (`.husky/`) ne redemande rien.
