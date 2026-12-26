@@ -17,9 +17,9 @@ use nyris_ui::split_handle::RING;
 use serde_json::{Map, Value};
 
 use crate::commands::ClosePane;
-use crate::graph::GraphView;
 use crate::conflict::ConflictTab;
 use crate::diff::DiffTab;
+use crate::graph::GraphView;
 use crate::space_doc::SpaceDoc;
 use crate::tab_area::TabArea;
 use crate::tab_drag::{DraggedPane, Pressed, Preview, press_pane};

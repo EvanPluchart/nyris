@@ -161,6 +161,24 @@ pub(crate) fn parents_more(count: usize, truncated: bool) -> Option<String> {
     }
 }
 
+/// Diff de `sha` (`COMMIT`, contre son premier parent) dans `space` : le fichier `file`, ancien nom
+/// compris ; `None` : tout le commit (« Voir le diff » d'un stash).
+pub(crate) fn commit_diff(
+    space: &str,
+    sha: &str,
+    file: Option<&v1::CommitDetailFile>,
+) -> crate::diff::model::DiffSpec {
+    let mut spec = crate::diff::model::DiffSpec::file(
+        space,
+        v1::DiffSourceKind::DiffSourceCommit,
+        file.map_or("", |f| f.path.as_str()),
+    );
+    spec.source.a = sha.to_owned();
+    spec.path = file.map(|f| f.path.clone());
+    spec.old_path = file.map(|f| f.old_path.clone()).filter(|o| !o.is_empty());
+    spec
+}
+
 /// Taille du volet (px réels) : au plus `total - min`, au moins `min` (trop étroit pour deux minimums :
 /// le volet garde le sien).
 pub(crate) fn clamp_pane(wanted: f32, total: f32, min: f32) -> f32 {
@@ -231,6 +249,15 @@ impl GraphView {
     }
 
     /// Un parent cliqué : retrouvé par `SHA` dans le graphe, puis choisi et centré ; absent (filtre), dit.
+    /// Diff du fichier `ix` du détail montré, en onglet (J5b).
+    fn open_file_diff(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(d) = &self.detail.shown else {
+            return;
+        };
+        let spec = commit_diff(&self.space, &d.sha, d.files.get(ix));
+        crate::diff::open_diff(spec, cx);
+    }
+
     pub(crate) fn select_sha(&mut self, sha: String, cx: &mut Context<Self>) {
         let (Some(info), Some(conn)) = (&self.info, self.doc.read(cx).conn.clone()) else {
             return;
@@ -555,7 +582,12 @@ impl GraphView {
                             .next()
                             .map_or("?".into(), |c| c.to_string());
                         h_flex()
+                            .id(("graph-detail-file", ix))
                             .debug_selector(move || format!("graph-detail-file-{ix}"))
+                            .role(Role::Button)
+                            .aria_label(format!("Ouvrir le diff de {}", file_label(f)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |v, _, _, cx| v.open_file_diff(ix, cx)))
                             .h(scaled(FILE_H, cx))
                             .w_full()
                             .flex_none()

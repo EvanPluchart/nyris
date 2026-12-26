@@ -391,6 +391,17 @@ mod tests {
         })
     }
 
+    /// Chemin du dépôt dans « Marqueurs de conflit encore présents dans … » : échappé, jamais brut
+    /// (`refusal_text` échappe chaque ligne du message ; guide de rebase J5b, §4.3).
+    #[test]
+    fn conflict_path_escaped() {
+        let text = error_text(&refused("conflicts", "conflict markers left in a\u{202e}b"));
+        assert!(
+            text.contains("a\\u{202e}b") && !text.contains('\u{202e}'),
+            "{text}"
+        );
+    }
+
     /// `conflicts` et `too_large` des gestes git : texte selon le message, pas celui d'un autre refus.
     #[test]
     fn git_gesture_texts_follow_the_message() {

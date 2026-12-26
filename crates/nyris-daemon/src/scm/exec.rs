@@ -174,12 +174,14 @@ impl GitCmd {
         let mut tally = Tally::default();
         let out = match kind {
             // `lock` et le créneau tenus jusqu'à la fin.
-            Kind::Read(limit) => git::run_capped(cmd, limit, stdin, max, on_chunk)
-                .await
-                .map(|(out, t)| {
-                    tally = t;
-                    out
-                }),
+            Kind::Read(limit) => {
+                git::run_capped(cmd, limit, stdin, max, on_chunk)
+                    .await
+                    .map(|(out, t)| {
+                        tally = t;
+                        out
+                    })
+            }
             Kind::Write => git::run(cmd, GIT_TIMEOUT, stdin).await,
             Kind::Long => git::run_lines(cmd, lock, stdin, masked).await,
             Kind::Net => git::run_net(cmd, lock.take(), permit, masked).await,

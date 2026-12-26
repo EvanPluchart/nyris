@@ -157,6 +157,11 @@ fn loaded(cx: &mut TestAppContext, v: &Entity<GraphView>, ix: u32) {
 
 /// Feuilles `graph` du document de `lab`, avec leurs clés.
 fn graph_leaves(cx: &mut TestAppContext, g: &G) -> Vec<Map<String, Value>> {
+    leaves_of(cx, g, "graph")
+}
+
+/// Feuilles de sorte `kind` du document de `lab`, avec leurs clés.
+fn leaves_of(cx: &mut TestAppContext, g: &G, kind: &str) -> Vec<Map<String, Value>> {
     let doc = g.link.read_with(cx, |l, _| {
         l.docs()
             .find(|(n, _)| n.as_ref() == "ws:lab")
@@ -171,7 +176,7 @@ fn graph_leaves(cx: &mut TestAppContext, g: &G) -> Vec<Map<String, Value>> {
                 t.tree
                     .leaf_ids()
                     .into_iter()
-                    .filter(|l| t.tree.view_kind(l) == Some("graph"))
+                    .filter(|l| t.tree.view_kind(l) == Some(kind))
                     .filter_map(|l| t.tree.view_extra(l).cloned())
                     .collect::<Vec<_>>()
             })
@@ -1210,6 +1215,39 @@ fn files_and_truncation(cx: &mut TestAppContext) {
     );
 }
 
+/// Clic sur un fichier du détail : un onglet de diff du commit (`COMMIT`, sha du détail, premier
+/// parent) sur ce fichier, ancien nom compris (J5b, branché à la fusion avec J5c).
+#[gpui::test]
+fn detail_file_opens_commit_diff(cx: &mut TestAppContext) {
+    let file = |path: &str, old: &str, status: &str| v1::CommitDetailFile {
+        path: path.into(),
+        old_path: old.into(),
+        status: status.into(),
+        ..Default::default()
+    };
+    let mut d = commit_detail(2);
+    d.files = vec![
+        file("src/a.rs", "", "M"),
+        file("src/new.rs", "src/old.rs", "R"),
+    ];
+    let (g, v) = picked(cx, 2, vec![("GitCommitGet", detail_reply(d))]);
+    cx.executor().advance_clock(detail::DETAIL_DEBOUNCE);
+    until(cx, "détail lu", |cx| shown_sha(cx, &v).is_some());
+    let mut vcx = painted(cx, &g);
+    let row = vcx.debug_bounds("graph-detail-file-1").expect("fichier");
+    vcx.simulate_click(row.center(), Modifiers::none());
+    vcx.run_until_parked();
+    let diffs = leaves_of(cx, &g, "diff");
+    assert_eq!(diffs.len(), 1, "{diffs:?}");
+    assert_eq!(diffs[0]["workspace"], "lab");
+    assert_eq!(
+        diffs[0]["source"],
+        serde_json::json!({"kind": "commit", "a": hex(&sha(2))})
+    );
+    assert_eq!(diffs[0]["path"], "src/new.rs");
+    assert_eq!(diffs[0]["old_path"], "src/old.rs");
+}
+
 /// Signature connue : une ligne ; `N` : aucune.
 #[gpui::test]
 fn no_signature_line_without_signature(cx: &mut TestAppContext) {
@@ -1451,7 +1489,7 @@ fn ref_ops(fake: &Fake) -> Vec<v1::GitRefOp> {
 /// ligne de stash : ses entrées seules, « Supprimer » hors de la tête masqué.
 #[gpui::test]
 fn context_menu_entries(cx: &mut TestAppContext) {
-    let (_g, v) = menu_fake(cx, 2);
+    let (g, v) = menu_fake(cx, 2);
     let entries = cx.update(|cx| v.read(cx).menu_entries(cx));
     let reset = "Réinitialiser la branche courante ici";
     assert_eq!(
@@ -1489,12 +1527,26 @@ fn context_menu_entries(cx: &mut TestAppContext) {
     );
     v.update(cx, |v, cx| v.choose(3, cx));
     let entries = cx.update(|cx| v.read(cx).menu_entries(cx));
-    assert_eq!(actions::flat(&entries), ["Appliquer", "Restaurer"]);
+    assert_eq!(
+        actions::flat(&entries),
+        ["Appliquer", "Restaurer", "Voir le diff"]
+    );
     // Le sha de la ligne vue, pas un rang qui glisse.
     assert_eq!(
         act_of(cx, &v, "Restaurer"),
         actions::Act::Do(actions::GraphAction::StashPop(hex(&sha(3))))
     );
+    // « Voir le diff » : le diff combiné du stash contre sa base (premier parent), en onglet.
+    let act = act_of(cx, &v, "Voir le diff");
+    assert_eq!(act, actions::Act::Diff(hex(&sha(3))));
+    run_act(cx, &g, &v, act);
+    let diffs = leaves_of(cx, &g, "diff");
+    assert_eq!(diffs.len(), 1, "{diffs:?}");
+    assert_eq!(
+        diffs[0]["source"],
+        serde_json::json!({"kind": "commit", "a": hex(&sha(3))})
+    );
+    assert!(!diffs[0].contains_key("path"), "{diffs:?}");
 }
 
 /// Cherry-pick au clavier (Maj-F10, 4e entrée) : `GitRefOp CHERRY_PICK` du sha de la ligne dans `lab` ;
