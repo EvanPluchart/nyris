@@ -43,6 +43,8 @@ pub enum Outbound {
     Relaunch,
     Clear,
     Reset,
+    /// Marque derrière un envoi : `Inbound::Delivered` quand les octets d'avant ont reçu leur accusé.
+    Mark(u64),
     /// Recherche dans l'écran et l'historique ; une seule en vol par vue (sa réponse est
     /// `Inbound::Search`, sans ticket : l'ordre suit celui des envois).
     Search(SearchQuery),
@@ -76,6 +78,11 @@ pub enum Inbound {
     /// Relance refusée, ou shell jamais lancé (raison, affichée) : le bandeau reste, Entrée la
     /// redemande.
     RelaunchFailed(Option<String>),
+    /// Accusé de `Outbound::Mark` : `ok` faux si une entrée d'avant s'est perdue.
+    Delivered {
+        ticket: u64,
+        ok: bool,
+    },
     /// Réponse à `Outbound::Search` ; l'erreur est le message affiché par la barre.
     Search(Result<v1::SearchResult, String>),
 }
@@ -176,6 +183,13 @@ async fn commands(
     loop {
         let delay = queue.delay();
         if let Some(op) = queue.next_request() {
+            if let QueuedOp::Mark(ticket) = op {
+                let ok = queue.delivered();
+                if in_tx.send(Inbound::Delivered { ticket, ok }).await.is_err() {
+                    return;
+                }
+                continue;
+            }
             let (conn, id, in_tx) = (conn.clone(), id.to_owned(), in_tx.clone());
             sending.spawn(async move {
                 if let Some(delay) = delay {
@@ -189,6 +203,7 @@ async fn commands(
                     QueuedOp::Relaunch => relaunch(&conn, &id, &in_tx).await,
                     QueuedOp::Clear => classify(conn.terminal_clear(&id).await),
                     QueuedOp::Reset => classify(conn.terminal_reset(&id).await),
+                    QueuedOp::Mark(_) => unreachable!("marque passée sans requête"),
                 }
             });
         }
@@ -244,6 +259,7 @@ fn request(
         // Dans la file aussi : frappes d'avant effacées avec l'écran, celles d'après sur l'écran neuf.
         Outbound::Clear => queue.push(QueuedOp::Clear),
         Outbound::Reset => queue.push(QueuedOp::Reset),
+        Outbound::Mark(ticket) => queue.push(QueuedOp::Mark(ticket)),
         Outbound::Search(q) => {
             tasks.spawn(async move {
                 let got = conn

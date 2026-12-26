@@ -38,7 +38,19 @@ const NOT_BRACKETED: &str =
     "Ce programme n'accepte pas le collage encadré : texte copié dans le presse-papiers";
 const MARK_MODE: &str = "Terminal en mode sélection : rien envoyé";
 const NOT_SYNCED: &str = "Le terminal ne répond pas : rien envoyé";
+const EXITED: &str = "Programme terminé : rien envoyé";
 const NO_NOTE: &str = "Aucune note ouverte";
+/// Collage parti, perdu avant l'accusé du démon.
+const LOST: &str = "Envoi interrompu : rien de marqué";
+/// Octets d'un envoi au plus (`MAX_INPUT` du démon) ; au-delà, refusé, « Copier » offert.
+pub(crate) const SEND_MAX: usize = 1 << 20;
+
+fn too_long_text(len: usize) -> String {
+    format!(
+        "Trop long pour le terminal ({}) : rien envoyé",
+        crate::source_control::size_text(len as u64)
+    )
+}
 /// `SendNotesToTerminal` hors d'un espace (terminal flottant) : il n'a pas de notes.
 pub(crate) const FLOATING: &str =
     "Le terminal flottant n'appartient à aucun espace : envoyez les notes depuis l'espace";
@@ -93,10 +105,42 @@ pub(crate) fn targets(window: &Window, workspace: &str, cx: &App) -> Vec<(String
                 true => tab_title.clone(),
                 false => doc.pane_name(pane).unwrap_or_else(|| tab_title.clone()),
             };
-            out.push((pane.to_owned(), sanitize_title(&title).into()));
+            out.push((pane.to_owned(), sanitize_title(&title)));
         }
     }
-    out
+    // Titres venus des programmes : deux « claude » se distinguent par leur rang.
+    let mut seen: std::collections::HashMap<String, usize> = Default::default();
+    let ranks: Vec<usize> = out
+        .iter()
+        .map(|(_, t)| {
+            let n = seen.entry(t.clone()).or_default();
+            *n += 1;
+            *n
+        })
+        .collect();
+    out.into_iter()
+        .zip(ranks)
+        .map(|((id, t), rank)| match seen[&t] {
+            1 => (id, t.into()),
+            _ => (id, format!("{t} ({rank})").into()),
+        })
+        .collect()
+}
+
+/// `text` trop long pour un collage : rien n'est tapé, l'avis offre « Copier ».
+fn too_long(text: String, cx: &mut App) {
+    let shown = too_long_text(text.len());
+    let note = Notification::warning(shown.clone()).action(move |_, _, cx| {
+        let (note, text) = (cx.entity().downgrade(), text.clone());
+        Button::new("send-too-long-copy")
+            .label("Copier")
+            .debug_selector(|| "send-too-long-copy".into())
+            .on_click(move |_, window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                note.update(cx, |n, cx| n.dismiss(window, cx)).ok();
+            })
+    });
+    toast(note, &shown, cx);
 }
 
 fn warn(text: &str, cx: &mut App) {
@@ -114,6 +158,9 @@ pub(crate) fn send_text(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if text.len() > SEND_MAX {
+        return too_long(text, cx);
+    }
     let mut found = targets(window, workspace, cx);
     let on_sent: OnSent = Box::new(on_sent);
     match found.len() {
@@ -192,8 +239,12 @@ fn deliver(
                 let Some((text, on_sent)) = waiting.borrow_mut().take() else {
                     return;
                 };
-                match v.send_bracketed(&text, cx) {
-                    Ok(()) => on_sent(&title, cx),
+                let done = move |ok, cx: &mut App| match ok {
+                    true => on_sent(&title, cx),
+                    false => warn(LOST, cx),
+                };
+                match v.send_bracketed(&text, done, cx) {
+                    Ok(()) => {}
                     Err(SendRefused::NotBracketed) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                         warn(NOT_BRACKETED, cx);
@@ -201,6 +252,7 @@ fn deliver(
                     Err(SendRefused::MarkMode) => warn(MARK_MODE, cx),
                     Err(SendRefused::Offline) => offline_hint(cx),
                     Err(SendRefused::NotReady) => warn(NOT_SYNCED, cx),
+                    Err(SendRefused::Exited) => warn(EXITED, cx),
                 }
             },
             cx,
@@ -284,7 +336,7 @@ mod tests {
     use super::*;
     use crate::daemon_link::tests::{Fake, until};
     use crate::diff::tests::{D, LEAF, click, diff_fake_doc, long_patch, painted, tab};
-    use crate::source_control::tests::toasts;
+    use crate::source_control::tests::{refused, toasts};
     use crate::terminal::clipboard::paste_bytes;
     use nyris_protocol::term::modes;
 
@@ -472,6 +524,65 @@ mod tests {
         area.read_with(cx, |a, _| {
             assert!(a.views.contains_key("l1") && a.hidden.contains_key("t-l1"));
         });
+    }
+
+    /// Notes marquées « envoyées » à l'accusé du démon, jamais à la mise en file : un collage
+    /// refusé par le démon ne marque rien, un avis le dit.
+    #[gpui::test]
+    fn marked_only_after_input_acknowledged(cx: &mut TestAppContext) {
+        let notes = [note("n1", "à revoir", "open")];
+        let d = opened(cx, &notes, true);
+        d.fake
+            .reply("TerminalInput", refused("invalid_argument", "x"));
+        click(cx, &d, "diff-notes-send-v-1");
+        until(cx, "avis", |_| toasts().iter().any(|t| t == LOST));
+        assert!(note_sets(&d.fake).is_empty(), "refusé : rien de marqué");
+        d.fake.reply("ReviewNoteList", listed(&notes));
+        d.fake.reply("ReviewNoteSet", listed(&notes));
+        click(cx, &d, "diff-notes-send-v-1");
+        until(cx, "notes marquées", |_| note_sets(&d.fake).len() == 1);
+    }
+
+    /// Au-delà de `SEND_MAX` octets : rien n'est tapé, un avis le dit et offre « Copier ».
+    #[gpui::test]
+    fn too_long_offers_copy(cx: &mut TestAppContext) {
+        let d = opened(cx, &[note("n1", "à revoir", "open")], true);
+        let big = "x".repeat(SEND_MAX + 1);
+        let mut vcx = painted(cx, &d);
+        vcx.update(|w, cx| send_text("lab", big.clone(), |_, _| {}, w, cx));
+        vcx.run_until_parked();
+        let text = too_long_text(big.len());
+        assert!(toasts().contains(&text), "{:?}", toasts());
+        assert!(inputs(&d.fake).is_empty());
+        // Avis glissé en place d'abord.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
+        click(cx, &d, "send-too-long-copy");
+        let copied = painted(cx, &d).read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied.map(|c| c.len()), Some(big.len()));
+    }
+
+    /// Deux terminaux de même titre : numérotés dans « Envoyer à ».
+    #[gpui::test]
+    fn same_titles_numbered(cx: &mut TestAppContext) {
+        let lab = format!(
+            r#"{{"v":2,"tabs":[{{"id":"t-l1","tree":{{"terminal":"l1","active":true}}}},
+            {{"id":"t-l2","tree":{{"terminal":"l2","active":true}}}},
+            {{"id":"t-v-1","tree":{LEAF}}}],"active":"t-v-1","mru":["t-l1","t-l2","t-v-1"]}}"#
+        );
+        let d = diff_fake_doc(cx, &lab, &["l1", "l2"], |fake| {
+            fake.reply("GitDiffFile", long_patch("neuf"));
+            for t in fake.terminals.lock().unwrap().iter_mut() {
+                t.title = Some("claude".into());
+            }
+        });
+        tab(cx, &d);
+        let titles: Vec<SharedString> = painted(cx, &d)
+            .update(|w, cx| targets(w, "lab", cx))
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
+        assert_eq!(titles, ["claude (1)", "claude (2)"]);
     }
 
     /// `SendNotesToTerminal` depuis le terminal flottant (aucun espace) : refusé, un avis dit

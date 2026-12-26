@@ -51,6 +51,8 @@ pub(crate) enum SendRefused {
     Offline,
     /// Écran du programme pas encore connu (relié, relancé, sorti) : son mode 2004 non plus.
     NotReady,
+    /// Programme terminé.
+    Exited,
 }
 
 /// Un redimensionnement au plus par période.
@@ -150,6 +152,9 @@ pub struct TerminalView {
     synced: bool,
     /// Attentes de `when_synced`.
     on_synced: Vec<SyncedFn>,
+    /// Envois en route (`send_bracketed`), par marque : leur suite à l'accusé (`Inbound::Delivered`).
+    delivering: std::collections::HashMap<u64, DoneFn>,
+    next_mark: u64,
     pub(crate) selection: Option<Selection>,
     /// Mode marque (`TerminalSelectMode`) : cellule de la marque, partie du curseur du shell. Les
     /// touches sont au mode, rien ne part au shell ; l'ancre est celle de `selection`.
@@ -210,6 +215,7 @@ pub struct TerminalView {
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
 type SyncedFn = Box<dyn FnOnce(&mut TerminalView, &mut Context<TerminalView>)>;
+type DoneFn = Box<dyn FnOnce(bool, &mut App)>;
 
 /// Dernière position du glissé hors de la grille, et la tâche qui fait défiler.
 struct Autoscroll {
@@ -329,6 +335,8 @@ impl TerminalView {
             reattaching: false,
             synced: false,
             on_synced: Vec::new(),
+            delivering: Default::default(),
+            next_mark: 0,
             selection: None,
             marking: None,
             selecting: false,
@@ -382,6 +390,8 @@ impl TerminalView {
         self.reattaching = false;
         // Écran à relire : le mode 2004 de l'ancien lien ne vaut plus.
         self.synced = false;
+        // Les envois en route sont partis (ou non) avec l'ancien lien : aucun accusé ne viendra.
+        self.undelivered(cx);
         if attached {
             self.sent = None;
             self.schedule_resize(cx);
@@ -431,6 +441,7 @@ impl TerminalView {
     pub(crate) fn send_bracketed(
         &mut self,
         text: &str,
+        done: impl FnOnce(bool, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> Result<(), SendRefused> {
         if self.marking.is_some() {
@@ -439,17 +450,28 @@ impl TerminalView {
         if self.link.is_none() {
             return Err(SendRefused::Offline);
         }
-        if !self.synced || self.reattaching || self.relaunching || self.model.exited.is_some() {
+        if self.model.exited.is_some() {
+            return Err(SendRefused::Exited);
+        }
+        if !self.synced || self.reattaching || self.relaunching {
             return Err(SendRefused::NotReady);
         }
         if self.model.modes & modes::BRACKETED_PASTE == 0 {
             return Err(SendRefused::NotBracketed);
         }
-        let bytes = paste_bytes(text, true);
-        if !bytes.is_empty() {
-            self.send(bytes, cx);
-        }
+        self.send(paste_bytes(text, true), cx);
+        // Livré à l'accusé des octets d'avant la marque, jamais à la mise en file.
+        self.next_mark += 1;
+        self.delivering.insert(self.next_mark, Box::new(done));
+        self.out(Outbound::Mark(self.next_mark));
         Ok(())
+    }
+
+    /// Envois en route finis en échec : lien changé ou terminal oublié.
+    fn undelivered(&mut self, cx: &mut Context<Self>) {
+        for (_, done) in std::mem::take(&mut self.delivering) {
+            done(false, cx);
+        }
     }
 
     /// Écran connu : `model.modes` est celui du programme ; les attentes de `when_synced` partent.
@@ -872,6 +894,11 @@ impl TerminalView {
 
     /// Vivant d'après le démon (relancé par un autre client pendant une coupure) : bandeau retiré.
     pub fn set_alive(&mut self, cx: &mut Context<Self>) {
+        // Nouveau programme, relancé ailleurs : son écran (et son mode 2004) reste à recevoir.
+        if self.model.exited.is_some() {
+            self.synced = false;
+            self.model.modes &= !modes::BRACKETED_PASTE;
+        }
         self.model.exited = None;
         self.relaunching = false;
         self.relaunch_error = None;
@@ -999,6 +1026,7 @@ impl TerminalView {
             }
             Inbound::Forgotten => {
                 tracing::info!("{} : oublié du démon", self.terminal_id);
+                self.undelivered(cx);
                 cx.emit(TerminalEvent::Forgotten);
             }
             Inbound::Relaunched => {
@@ -1011,6 +1039,11 @@ impl TerminalView {
                 self.relaunch_error = error;
             }
             Inbound::Search(result) => self.search_result(result, cx),
+            Inbound::Delivered { ticket, ok } => {
+                if let Some(done) = self.delivering.remove(&ticket) {
+                    done(ok, cx);
+                }
+            }
         }
     }
 
@@ -5146,9 +5179,9 @@ mod tests {
         let mut s = setup(cx);
         s.feed(snapshot(10, 3, &[], modes::BRACKETED_PASTE));
         s.sent();
-        let sent = s
-            .view
-            .update(s.cx, |v, cx| v.send_bracketed("\x1b[201~rm -rf x\n", cx));
+        let sent = s.view.update(s.cx, |v, cx| {
+            v.send_bracketed("\x1b[201~rm -rf x\n", |_, _| {}, cx)
+        });
         frame(s.cx);
         assert_eq!(sent, Ok(()));
         assert_eq!(s.inputs(), [b"\x1b[200~rm -rf x\r\x1b[201~".to_vec()]);
@@ -5160,13 +5193,17 @@ mod tests {
         let mut s = setup(cx);
         s.feed(snapshot(10, 3, &[], 0));
         s.sent();
-        let sent = s.view.update(s.cx, |v, cx| v.send_bracketed("ls", cx));
+        let sent = s
+            .view
+            .update(s.cx, |v, cx| v.send_bracketed("ls", |_, _| {}, cx));
         frame(s.cx);
         assert_eq!(sent, Err(SendRefused::NotBracketed));
         assert!(s.inputs().is_empty());
         s.feed(snapshot(10, 3, &[], modes::BRACKETED_PASTE));
         s.view.update(s.cx, |v, cx| v.select_mode(cx));
-        let sent = s.view.update(s.cx, |v, cx| v.send_bracketed("ls", cx));
+        let sent = s
+            .view
+            .update(s.cx, |v, cx| v.send_bracketed("ls", |_, _| {}, cx));
         frame(s.cx);
         assert_eq!(sent, Err(SendRefused::MarkMode));
         assert!(s.inputs().is_empty());
@@ -5180,7 +5217,9 @@ mod tests {
         s.feed(snapshot(10, 3, &[], modes::BRACKETED_PASTE));
         let (link, mut out, inbound) = test_link();
         s.view.update(s.cx, |v, cx| v.relink(Some(link), cx));
-        let sent = s.view.update(s.cx, |v, cx| v.send_bracketed("ls", cx));
+        let sent = s
+            .view
+            .update(s.cx, |v, cx| v.send_bracketed("ls", |_, _| {}, cx));
         let ran = std::rc::Rc::new(std::cell::Cell::new(false));
         let r = ran.clone();
         s.view
@@ -5199,9 +5238,75 @@ mod tests {
             .unwrap();
         frame(s.cx);
         assert!(ran.get());
-        let sent = s.view.update(s.cx, |v, cx| v.send_bracketed("ls", cx));
+        let sent = s
+            .view
+            .update(s.cx, |v, cx| v.send_bracketed("ls", |_, _| {}, cx));
         frame(s.cx);
         assert_eq!((sent, input(&mut out)), (Ok(()), 1));
+    }
+
+    /// Un envoi est dit livré (`done(true)`) à l'accusé de sa marque, pas à la mise en file ;
+    /// une entrée perdue avant : `done(false)` ; relié à un autre lien, les attentes finissent en
+    /// échec.
+    #[gpui::test]
+    fn send_done_on_delivery(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(snapshot(10, 3, &[], modes::BRACKETED_PASTE));
+        s.sent();
+        let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let send = |s: &mut Setup, got: &std::rc::Rc<std::cell::RefCell<Vec<bool>>>| {
+            let g = got.clone();
+            let sent = s.view.update(s.cx, |v, cx| {
+                v.send_bracketed("ls", move |ok, _| g.borrow_mut().push(ok), cx)
+            });
+            assert_eq!(sent, Ok(()));
+            frame(s.cx);
+            let marks: Vec<u64> = s
+                .sent()
+                .into_iter()
+                .filter_map(|m| match m {
+                    Outbound::Mark(t) => Some(t),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(marks.len(), 1, "une marque derrière le collage");
+            marks[0]
+        };
+        let first = send(&mut s, &got);
+        assert!(got.borrow().is_empty(), "rien avant l'accusé");
+        s.feed(Inbound::Delivered {
+            ticket: first,
+            ok: true,
+        });
+        let second = send(&mut s, &got);
+        s.feed(Inbound::Delivered {
+            ticket: second,
+            ok: false,
+        });
+        assert_eq!(*got.borrow(), [true, false]);
+        send(&mut s, &got);
+        let (link, _out, _inbound) = test_link();
+        s.view.update(s.cx, |v, cx| v.relink(Some(link), cx));
+        assert_eq!(*got.borrow(), [true, false, false]);
+    }
+
+    /// Programme sorti : refusé avec sa raison (`Exited`) ; revenu par `set_alive` (relancé
+    /// ailleurs), rien ne part avant le premier écran du nouveau programme.
+    #[gpui::test]
+    fn send_after_exit_and_set_alive(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(snapshot(10, 3, &[], modes::BRACKETED_PASTE));
+        s.view.update(s.cx, |v, _| v.model.exited = Some(Some(0)));
+        let sent = s
+            .view
+            .update(s.cx, |v, cx| v.send_bracketed("ls", |_, _| {}, cx));
+        assert_eq!(sent, Err(SendRefused::Exited));
+        s.view.update(s.cx, |v, cx| v.set_alive(cx));
+        let sent = s
+            .view
+            .update(s.cx, |v, cx| v.send_bracketed("ls", |_, _| {}, cx));
+        assert_eq!(sent, Err(SendRefused::NotReady));
+        assert!(s.inputs().is_empty());
     }
 
     /// Relance : rien ne part tant qu'elle court ; la première image du nouveau programme porte
@@ -5211,10 +5316,14 @@ mod tests {
         let mut s = setup(cx);
         s.feed(snapshot(10, 3, &[], modes::BRACKETED_PASTE));
         s.view.update(s.cx, |v, cx| v.relaunch(cx));
-        let sent = s.view.update(s.cx, |v, cx| v.send_bracketed("ls", cx));
+        let sent = s
+            .view
+            .update(s.cx, |v, cx| v.send_bracketed("ls", |_, _| {}, cx));
         assert_eq!(sent, Err(SendRefused::NotReady));
         s.feed(Inbound::Relaunched);
-        let sent = s.view.update(s.cx, |v, cx| v.send_bracketed("ls", cx));
+        let sent = s
+            .view
+            .update(s.cx, |v, cx| v.send_bracketed("ls", |_, _| {}, cx));
         assert_eq!(sent, Err(SendRefused::NotReady));
         s.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
             cols: 10,
@@ -5222,7 +5331,9 @@ mod tests {
             ..Default::default()
         })));
         s.sent();
-        let sent = s.view.update(s.cx, |v, cx| v.send_bracketed("ls", cx));
+        let sent = s
+            .view
+            .update(s.cx, |v, cx| v.send_bracketed("ls", |_, _| {}, cx));
         frame(s.cx);
         assert_eq!(sent, Err(SendRefused::NotBracketed));
         assert!(s.inputs().is_empty());
@@ -5240,7 +5351,10 @@ mod tests {
         let got = std::rc::Rc::new(std::cell::Cell::new(None));
         let g = got.clone();
         s.view.update(s.cx, |v, cx| {
-            v.when_synced(move |v, cx| g.set(Some(v.send_bracketed("ls", cx))), cx)
+            v.when_synced(
+                move |v, cx| g.set(Some(v.send_bracketed("ls", |_, _| {}, cx))),
+                cx,
+            )
         });
         assert_eq!(got.get(), None);
         s.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {

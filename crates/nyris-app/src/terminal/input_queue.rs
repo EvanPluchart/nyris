@@ -18,6 +18,8 @@ pub enum QueuedOp {
     /// Effacement (écran et historique) et réinitialisation : à leur place parmi les frappes.
     Clear,
     Reset,
+    /// Marque d'un envoi (`Outbound::Mark`) : rien ne part, la vue apprend s'il est livré.
+    Mark(u64),
 }
 
 /// Réponse du démon à la requête en vol.
@@ -45,6 +47,8 @@ pub struct InputQueue {
     retry: Option<QueuedOp>,
     /// Attente avant de renvoyer `retry`.
     backoff: Option<Duration>,
+    /// Une entrée s'est perdue (refusée, programme sorti) depuis la dernière marque.
+    lost: bool,
 }
 
 impl InputQueue {
@@ -90,8 +94,24 @@ impl InputQueue {
         self.backoff.filter(|_| self.retry.is_some())
     }
 
+    /// La marque en vol (`QueuedOp::Mark`) passée sans requête : vrai si aucune entrée ne s'est
+    /// perdue depuis la précédente.
+    pub fn delivered(&mut self) -> bool {
+        self.in_flight = None;
+        !std::mem::take(&mut self.lost)
+    }
+
     pub fn on_result(&mut self, r: SendResult) {
         let op = self.in_flight.take();
+        let input = matches!(op, Some(QueuedOp::Input(_)));
+        if input
+            && matches!(
+                r,
+                SendResult::Failed | SendResult::Exited | SendResult::Gone
+            )
+        {
+            self.lost = true;
+        }
         match r {
             SendResult::Ok => self.backoff = None,
             SendResult::Busy => {
@@ -163,6 +183,26 @@ mod tests {
         q.on_result(SendResult::Ok);
         assert_eq!(q.next_request(), Some(input("e")));
         q.on_result(SendResult::Ok);
+        assert_eq!(q.next_request(), None);
+    }
+
+    /// Marque d'un envoi : jamais recollée à une entrée ; elle dit si une entrée d'avant s'est
+    /// perdue (refusée, programme sorti), puis repart de zéro.
+    #[test]
+    fn mark_reports_lost_input() {
+        let mut q = InputQueue::default();
+        q.push(input("a"));
+        q.push(QueuedOp::Mark(1));
+        q.push(input("b"));
+        assert_eq!(q.next_request(), Some(input("a")));
+        q.on_result(SendResult::Failed);
+        assert_eq!(q.next_request(), Some(QueuedOp::Mark(1)));
+        assert!(!q.delivered(), "« a » perdu");
+        assert_eq!(q.next_request(), Some(input("b")));
+        q.on_result(SendResult::Ok);
+        q.push(QueuedOp::Mark(2));
+        assert_eq!(q.next_request(), Some(QueuedOp::Mark(2)));
+        assert!(q.delivered());
         assert_eq!(q.next_request(), None);
     }
 
