@@ -36,6 +36,9 @@ use crate::space_doc::SpaceDoc;
 use crate::terminal::hyperlink::display;
 use model::{DiffSpec, merge_spec, spec_from_extra};
 
+/// Longueur de ligne (caractères) au-delà de laquelle le diff n'est ni coloré ni découpé en mots.
+const LINE_BUDGET: usize = 1000;
+
 /// Hauteur de la barre d'outils, de la barre du bloc courant et des bandeaux.
 const BAR_HEIGHT: f32 = 28.;
 
@@ -251,6 +254,9 @@ impl DiffTab {
                 .with_mode(mode)
                 .with_context_lines(Some(3))
                 .with_inline_unit(Some(DiffInlineUnit::Word))
+                // Budget §5.8 : ni coloration ni mots changés sur une ligne de plus de 1 000 caractères.
+                .with_syntax_max_line_length(LINE_BUDGET)
+                .with_inline_max_line_length(LINE_BUDGET)
         });
         if expand {
             state.update(cx, |s, cx| s.expand_unchanged(cx));
@@ -653,6 +659,7 @@ impl DiffTab {
         let (pick, click) = (cx.entity().downgrade(), cx.entity().downgrade());
         let leaf = self.leaf.clone();
         Diff::new(state)
+            .syntax_highlight(true)
             .sticky_header(true)
             .change_indicator(DiffChangeIndicator::Signs)
             .soft_wrap(self.spec.wrap)
@@ -988,6 +995,91 @@ pub(crate) mod tests {
         click(cx, &d, "diff-copy-command-v-1");
         let copied = cx.read_from_clipboard().and_then(|c| c.text());
         assert_eq!(copied.as_deref(), Some("git diff -- src/app.rs"));
+    }
+
+    /// Les 13 langues du §3 (12 features gpui-kit, JSON dans la feature de base) : la langue vient de
+    /// `DiffFile::language()` (détectée sur le chemin), le surligneur du kit rend au moins deux styles
+    /// distincts sur un extrait typique. Aucun surligneur Nyris.
+    #[test]
+    fn thirteen_languages_highlight() {
+        use gpui_kit::component::Rope;
+        use gpui_kit::component::highlighter::{HighlightTheme, SyntaxHighlighter};
+        let samples = [
+            ("a.rs", "fn main() {\n    let x = \"hi\"; // c\n}\n"),
+            (
+                "a.ts",
+                "const x: number = 1; // c\nfunction f(a: string) { return \"s\"; }\n",
+            ),
+            ("a.tsx", "const A = () => <div className=\"x\">{1}</div>;\n"),
+            (
+                "a.js",
+                "const x = 1; // c\nfunction f() { return \"s\"; }\n",
+            ),
+            ("a.toml", "[package]\nname = \"x\"\nversion = 1 # c\n"),
+            ("a.yaml", "key: value\nlist:\n  - 1\n  - \"two\" # c\n"),
+            ("a.md", "# Titre\n\n`code` et **gras**\n\n- item\n"),
+            ("a.sh", "if [ -f x ]; then echo \"hi\"; fi # c\n"),
+            ("a.css", "a { color: #fff; margin: 0 } /* c */\n"),
+            ("a.html", "<div class=\"a\">texte</div>\n"),
+            ("a.py", "def f(x):\n    return \"s\"  # c\n"),
+            ("a.go", "package main\n\nfunc main() { x := 1 }\n"),
+            ("a.json", "{\"a\": 1, \"b\": \"x\", \"c\": true}\n"),
+        ];
+        let theme = HighlightTheme::default_dark();
+        for (path, code) in samples {
+            let patch = format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+x\n"
+            );
+            let file = DiffFile::parse(&patch).unwrap().remove(0);
+            let language = file.language();
+            let mut highlighter = SyntaxHighlighter::new(&language);
+            highlighter.update(None, &Rope::from_str(code), None);
+            let styles = highlighter.styles(&(0..code.len()), &*theme);
+            let mut distinct = Vec::new();
+            for (_, style) in &styles {
+                if !distinct.contains(style) {
+                    distinct.push(*style);
+                }
+            }
+            assert!(distinct.len() >= 2, "{path} ({language}) : {styles:?}");
+        }
+    }
+
+    /// Une autre extension (ou aucune) : langue `text`, aucun style, jamais d'erreur.
+    #[test]
+    fn unknown_extension_is_plain() {
+        use gpui_kit::component::Rope;
+        use gpui_kit::component::highlighter::{HighlightTheme, SyntaxHighlighter};
+        let theme = HighlightTheme::default_dark();
+        for path in ["a.xyz", "LICENSE", "a.rs.bak", "a."] {
+            let patch = format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+x\n"
+            );
+            let file = DiffFile::parse(&patch).unwrap().remove(0);
+            let language = file.language();
+            assert_eq!(language.as_str(), "text", "{path}");
+            let code = "fn main() { let x = \"hi\"; }\n";
+            let mut highlighter = SyntaxHighlighter::new(&language);
+            highlighter.update(None, &Rope::from_str(code), None);
+            let styles = highlighter.styles(&(0..code.len()), &*theme);
+            assert_eq!(styles.len(), 1, "{path} : {styles:?}");
+            assert_eq!(styles[0].1, Default::default(), "{path}");
+        }
+    }
+
+    /// Coloration bornée : jamais sur un patch trop volumineux (aucun `DiffState`, voir
+    /// `too_large_never_rendered`), jamais sur une ligne de plus de 1 000 caractères (§5.8) ; le
+    /// plafond est posé par l'app, pas laissé au défaut du kit.
+    #[gpui::test]
+    fn highlight_line_budget_is_pinned(cx: &mut TestAppContext) {
+        let d = diff_fake(cx, LEAF, vec![response::Result::DiffPatch(text_patch())]);
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        let state = t.read_with(cx, |t, _| t.state.clone().unwrap());
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.syntax_max_line_length(), 1000);
+            assert_eq!(s.inline_max_line_length(), 1000);
+        });
     }
 
     #[gpui::test]
