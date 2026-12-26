@@ -301,9 +301,16 @@ pub(crate) async fn classify(workspace: &Path, queue: Queue) -> Result<Classifie
             &[&git_dir, &common],
         ));
     }
-    let (sub_entries, sub_dirs) = survey_submodules(workspace, queue, &common).await?;
+    let (sub_entries, sub_dirs, git_dirs) = survey_submodules(workspace, queue, &common).await?;
     entries.extend(sub_entries);
     dirs.extend(sub_dirs);
+    // Dans un dossier git relevé (sous-module, dossier commun, même au nom inhabituel) : pas l'arbre.
+    for d in dirs.iter_mut().filter(|d| d.in_tree.is_some()) {
+        let at = canonical(&d.dir);
+        if git_dirs.iter().any(|g| at.starts_with(g)) {
+            d.in_tree = None;
+        }
+    }
     let mut c = Classified::default();
     let mut includes = Vec::new();
     let untrusted =
@@ -582,9 +589,14 @@ impl HookDir {
     /// `.husky` lié au dehors) : contenus hachés.
     fn files(dir: PathBuf, prefix: String, top: Option<&Path>, git_dirs: &[&Path]) -> Self {
         let at = canonical(&dir);
+        // Un composant `.git` (dépôt imbriqué, quelle que soit la casse) n'est pas l'arbre.
+        let git = |rel: &Path| {
+            rel.components()
+                .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+        };
         let in_tree = top
             .and_then(|t| at.strip_prefix(canonical(t)).ok())
-            .filter(|_| !git_dirs.iter().any(|g| at.starts_with(canonical(g))))
+            .filter(|rel| !git(rel) && !git_dirs.iter().any(|g| at.starts_with(canonical(g))))
             .map(Path::to_path_buf);
         HookDir {
             dir,
@@ -881,13 +893,13 @@ fn label(dir: &Path, common: &Path, workspace: &Path) -> String {
 ///   l'arbre (`--git-path hooks`), une fois par couple (dossier git, arbre) ;
 /// - puis les `<commun>/modules/**` qu'aucun lien n'a atteints (`--git-dir`).
 ///
-/// `SUBMODULES_MAX` relevés au plus. Tout git hors ligne et inerte (`offline`). Reste : un lien sous un
+/// Rend aussi les dossiers git et communs relevés (canoniques). `SUBMODULES_MAX` relevés au plus. Tout git hors ligne et inerte (`offline`). Reste : un lien sous un
 /// dossier clairsemé n'est pas listé ; git ne peuple ni ne parcourt ces chemins.
 async fn survey_submodules(
     workspace: &Path,
     queue: Queue,
     common: &Path,
-) -> Result<(Vec<ConfigEntry>, Vec<HookDir>), v1::Error> {
+) -> Result<(Vec<ConfigEntry>, Vec<HookDir>, Vec<PathBuf>), v1::Error> {
     use std::collections::HashSet;
     let (mut entries, mut dirs) = (Vec::new(), Vec::new());
     let (mut configs, mut commons, mut hooks) = (HashSet::new(), HashSet::new(), HashSet::new());
@@ -966,7 +978,8 @@ async fn survey_submodules(
             continue;
         }
         let Some(m) = modules.pop() else {
-            return Ok((entries, dirs));
+            let git_dirs = configs.into_iter().chain(commons).collect();
+            return Ok((entries, dirs, git_dirs));
         };
         if !configs.insert(canonical(&m)) {
             continue;
@@ -2252,6 +2265,33 @@ local\0file:.git/config\0y.flag\0";
         assert_ne!(with_git_hook, before, ".git/hooks/pre-commit ajouté");
         std::fs::write(r.join(".git/hooks/pre-commit"), "#!/bin/sh\nexit 1\n").unwrap();
         assert_ne!(hash().await, with_git_hook, ".git/hooks/pre-commit changé");
+    }
+
+    /// Un `core.hooksPath` dans un dossier git imbriqué (composant `.git`, atteint directement ou par un
+    /// lien) n'est pas l'arbre : son contenu est haché comme celui de `.git/hooks`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nested_git_hooks_path_hashed() {
+        use crate::projects::git::set_env;
+        use crate::projects::test_git::{isolated_env, repo, sh_git};
+        let dir = tempfile::tempdir().unwrap();
+        let r = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        for d in ["sub/.git/hooks", "sub/.git/x"] {
+            std::fs::create_dir_all(r.join(d)).unwrap();
+        }
+        std::os::unix::fs::symlink("sub/.git/x", r.join(".husky")).unwrap();
+        for (path, hook) in [
+            ("sub/.git/hooks", "sub/.git/hooks/pre-commit"),
+            (".husky", "sub/.git/x/pre-commit"),
+        ] {
+            sh_git(&r, &["config", "core.hooksPath", path]);
+            std::fs::write(r.join(hook), "a\n").unwrap();
+            let before = classify(&r, Queue::Status).await.unwrap().hash();
+            std::fs::write(r.join(hook), "b\n").unwrap();
+            let after = classify(&r, Queue::Status).await.unwrap().hash();
+            assert_ne!(after, before, "{path} : crochet changé, non redemandé");
+        }
     }
 
     /// Une entrée liée d'un `core.hooksPath` dans l'arbre est hachée par contenu, quelle que soit sa cible
