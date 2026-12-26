@@ -296,9 +296,6 @@ mod tests {
 
     use super::*;
 
-    /// Une trame au-delà de `MAX_FRAME_LEN` : la requête échoue, la connexion se ferme (`closed`
-    /// rend une erreur, le lien se reconnecte) et les requêtes suivantes échouent tout de suite,
-    /// jamais une écriture muette.
     /// T9 tour 5 : l'écrivain qui ferme la connexion ferme aussi son côté du socket : le démon voit la
     /// fin du flux (EOF) tout de suite, sans attendre que le dernier `Arc<Connection>` parte.
     #[test]
@@ -327,6 +324,9 @@ mod tests {
             });
     }
 
+    /// Une trame au-delà de `MAX_FRAME_LEN` : la requête échoue, la connexion se ferme (`closed`
+    /// rend une erreur, le lien se reconnecte) et les requêtes suivantes échouent tout de suite,
+    /// jamais une écriture muette.
     #[test]
     fn oversized_frame_closes_connection() {
         tokio::runtime::Builder::new_current_thread()
