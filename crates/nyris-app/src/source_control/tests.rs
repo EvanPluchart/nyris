@@ -292,6 +292,11 @@ fn error_texts_are_french() {
 fn shared_codes_use_panel_text() {
     let text = |c: &str, m: &str| error_text(&daemon_refusal(c, m));
     let sidebar = |c: &str, m: &str| crate::sidebar::error_text(&daemon_refusal(c, m));
+    // Démon J5a : une sorte de geste qu'il ne connaît pas (« Accélérer le graphe ») lui arrive vide.
+    assert_eq!(
+        text("invalid_argument", "unknown ref operation"),
+        crate::daemon_link::NO_GIT
+    );
     for (code, french) in [
         ("unknown_method", "Démon trop ancien : git indisponible"),
         ("unsupported", "Pas encore pris en charge par ce démon"),

@@ -80,13 +80,7 @@ pub(crate) fn preview_text(got: &Result<v1::MergePreview, ClientError>) -> Strin
             (1, false) => "1 fichier en conflit probable".into(),
             (n, false) => format!("{n} fichiers en conflit probable"),
         },
-        Err(ClientError::Daemon(e)) if e.code == "merge_preview_unavailable" => {
-            if e.message.ends_with("timed out") {
-                "Aperçu indisponible".into()
-            } else {
-                "Aperçu indisponible : configuration locale non approuvée".into()
-            }
-        }
+        // `merge_preview_unavailable` compris : un seul texte par code, celui de `error_text`.
         Err(e) => error_text(e),
     }
 }
@@ -299,6 +293,17 @@ mod tests {
             ),
             "Aperçu indisponible"
         );
+        // Un seul texte par code : le toast d'une autre vue dit la même chose que la ligne d'aperçu.
+        for message in [
+            "Preview unavailable: timed out",
+            "Preview unavailable: local configuration not approved",
+        ] {
+            let e = ClientError::Daemon(v1::Error {
+                code: "merge_preview_unavailable".into(),
+                message: message.into(),
+            });
+            assert_eq!(error_text(&e), refused("merge_preview_unavailable", message));
+        }
         let other = ClientError::Daemon(v1::Error {
             code: "git_config_unknown".into(),
             message: String::new(),

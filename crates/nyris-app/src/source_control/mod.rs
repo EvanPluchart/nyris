@@ -83,6 +83,10 @@ pub(crate) fn error_text(e: &ClientError) -> String {
     match d.code.as_str() {
         // `Connection::require` : capacité `git.v1` absente, rien d'envoyé.
         "unknown_method" => crate::daemon_link::NO_GIT.into(),
+        // Démon J5a : une sorte de geste plus récente que lui (« Accélérer le graphe ») lui arrive vide.
+        "invalid_argument" if message == "unknown ref operation" => {
+            crate::daemon_link::NO_GIT.into()
+        }
         "unsupported" => "Pas encore pris en charge par ce démon".into(),
         "too_large" => "Trop volumineux".into(),
         "not_a_git_repository" => "Pas un dépôt git".into(),
