@@ -110,7 +110,7 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 - [x] External palette watcher (follow OS/terminal palette changes) — orca:src/main/theme — J2c2 : palette « Externe », choisie par son nom dans `terminal.theme_dark` ou `terminal.theme_light` plutôt qu'appliquée d'office ; lue dans `$XDG_CONFIG_HOME/nyris/theme.toml`, sinon dans le thème courant d'Omarchy, relue 150 ms après le dernier changement ; un fichier invalide garde la dernière bonne palette
 - [~] Quick Commands: saved terminal commands and agent-prompt presets, global or per project, synced to mobile — orca:src/renderer/src/components/terminal-quick-commands — J2c1 : liste globale dans `settings.json`, relue à chaque ouverture du menu (palette et clic droit) ; liste vide : l'entrée « Aucune commande rapide — modifier les réglages » ouvre `settings.json` ; type « invite d'agent » → J6, synchronisation vers le mobile → J11 (spec J2 §8) ; par projet fait en J3c (voir « Quick Commands par projet »)
 - [~] Floating terminal / Floating Workspace (global terminal, browser, markdown tabs not tied to a repo) — orca:src/renderer/src/components/floating-terminal — J2c2 : terminal flottant superposé à la fenêtre principale (comme Orca), ⌘⌥A / Ctrl+Alt+A ou la palette, ses panneaux dans la disposition `floating`, position non gardée d'un lancement à l'autre ; sous Windows, avec une disposition de clavier où AltGr+A tape un caractère (« ą » en polonais), Ctrl+Alt+A ne fait rien tant qu'un terminal a le focus : passer par la palette ou changer le raccourci ; onglets navigateur et Markdown du « Floating Workspace » → J12 et J9 (spec J2 §8)
-- [~] Shell history scoped per worktree — orca:src/renderer/src/components/terminal-pane — déplacé en J5 (spec J2 §8)
+- [x] Shell history scoped per worktree — orca:src/renderer/src/components/terminal-pane — déplacé en J5 (spec J2 §8) ; J5a : un historique par espace (`HISTFILE` de zsh et bash, session de fish), `terminal.history_scope` (`workspace` par défaut, ou `global`) ; un terminal hors projet garde l'historique global
 - [x] Hidden-terminal parking (save memory from inactive tabs), hidden output replay — orca:src/renderer/src/components/terminal-pane — J2c2 : le terminal flottant caché lâche ses vues (rien n'est peint ni gardé côté app), son écran revient de l'instantané du démon ; J4a : stationnement des onglets cachés (voir J4, « Stationnement des terminaux des onglets cachés »)
 - [~] Standalone terminal window — orca:src/renderer/src/components/standalone-terminal — déplacé en J10 : chez Orca, `standalone-terminal` est un terminal miroir pour les cartes du tableau de bord (`open-standalone-terminal.ts`), pas une fenêtre ; la vue de terminal est déjà autonome ; une vraie fenêtre système de terminal, si elle est demandée, viendra avec les fenêtres (J4) (spec J2 §8) ; J4c : une fenêtre d'onglets la donne (un onglet de terminal dans sa propre fenêtre système)
 - [~] Terminal process caps on Linux servers (process ceiling, memory/swap max) — orca:src/main/server [platform] — déplacé en J11 : Orca les range sous `src/main/server`, pour les machines distantes qui font tourner beaucoup d'agents ; le poste de bureau n'en a pas besoin (spec J2 §8)
@@ -180,8 +180,8 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 - [~] Worktree Jump Palette (Cmd-J) across all repos and hosts, filters, quick actions, create-worktree row — orca:src/renderer/src/components/cmd-j — J4d : espaces, projets, groupes, onglets, création, actions locales ; hôtes → J11, PR et git → J5, « needs you » → J6, fichiers → J9
 - [ ] New-tab omnibox (tabs, history, URLs, search engine) — orca:src/renderer/src/components/browser-pane
 - [ ] App rail (left icon rail) with customize, overflow, auto-hide — orca:src/renderer/src/components/app-rail
-- [ ] Right sidebar: file explorer, source control, checks, hosted review, ports, AI vault (session history), plugin panels — orca:src/renderer/src/components/right-sidebar
-- [~] Status bar: accounts/usage roster, git blame, caffeinate, host connections, resources, workspace storage, updates, plugins — orca:src/renderer/src/components/status-bar — J4d : cadre à éléments et Ressources ; comptes et usage → J6, git blame → J9, caffeinate → J6, connexions d'hôtes → J11, espace disque → J5, mises à jour → J14, plugins → J8
+- [~] Right sidebar: file explorer, source control, checks, hosted review, ports, AI vault (session history), plugin panels — orca:src/renderer/src/components/right-sidebar — J5a : barre de droite par fenêtre complète (⌘L, région F6, largeur gardée dans `ui.windows`) et panneau Modifications ; vérifications et revue (panneau Revue) → J5d, ports → J5e, explorateur de fichiers → J9, historique des sessions → J7, panneaux de plugins → J8
+- [~] Status bar: accounts/usage roster, git blame, caffeinate, host connections, resources, workspace storage, updates, plugins — orca:src/renderer/src/components/status-bar — J4d : cadre à éléments et Ressources ; comptes et usage → J6, git blame → J9, caffeinate → J6, connexions d'hôtes → J11, espace disque → J5, mises à jour → J14, plugins → J8 ; J5a : élément « Branche » (branche, ↑ ↓ de l'amont, ouvre Modifications)
 - [x] Ctrl-Tab recent-tab order, next/prev tab across all types / same type — orca:src/main/keybindings — J4a : onglet suivant / précédent (⌘⇧] ⌘⇧[ sous macOS, Ctrl-PgSuiv / PgPréc partout) ; J4b : Ctrl-Tab (surcouche des onglets récents, `tabs.ctrl_tab_order`) et onglet de même sorte (⌘⌥] ⌘⌥[ sous macOS)
 - [~] Application menu (macOS dead-key handling, reload/devtools items, GPU acceleration about panel) — orca:src/main/menu — J4d : Fichier / Affichage / Fenêtre ; J4c : « Nouvelle fenêtre » dans Fichier ; dans Fenêtre, déplacer l'espace ou l'onglet vers une nouvelle fenêtre, « Revenir à la fenêtre principale » et la liste des fenêtres (titre, coche sur l'active) ; touche morte : garde sur `NSMenu` posée sans condition de version (la sonde plante sans elle sous macOS 27.0.1), ^ puis e dans l'app à vérifier à la main ; Recharger / DevTools et panneau GPU écartés
 - [~] macOS two-finger history swipe — orca:native/macos-history-swipe [platform] — J4d : historique des espaces sur `MouseButton::Navigate` ; geste à deux doigts → J14
@@ -192,7 +192,7 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 
 ### Reporté de J2 (spec J2 §8)
 
-- [ ] Historique du shell par worktree
+- [x] Historique du shell par worktree — J5a : par espace, voir J2
 
 ### Nouveau (hors Orca et T3Code)
 
@@ -201,11 +201,11 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 - [ ] Graph : actions au clic droit (checkout, branche, tag, cherry-pick, revert, reset, rebase) et glisser-déposer pour merge / rebase
 - [ ] Graph : stashes, worktrees et PR affichés sur le graphe
 - [ ] Résolution de conflits à 3 volets
-- [ ] Annuler la dernière opération git (via le reflog)
+- [x] Annuler la dernière opération git (via le reflog) — J5a : opérations faites depuis Nyris (commit, modification, extraction, branches, tags, réinitialisation, fusion, rebase, cherry-pick, revert, stash, abandon, tirer), journal du démon recoupé par le reflog ; toast « Annuler » de 8 s, ⌘Z dans Modifications, menu « Git » et palette ; plan montré puis confirmé ; jamais un push ni une opération du terminal ; annulation depuis le graphe → J5c
 
 ### Orca : git, source control et revue
 
-- [ ] Source control panel: stage/unstage, commit, amend, push (force-with-lease), pull, branch state, upstream compare, tree/list view — orca:src/main/source-control
+- [~] Source control panel: stage/unstage, commit, amend, push (force-with-lease), pull, branch state, upstream compare, tree/list view — orca:src/main/source-control — J5a : Modifications (Conflits, Indexés, Modifiés, Non suivis ; arbre ou liste), indexer, retirer, abandonner (Espace, Suppr, menu de la ligne), valider et modifier le dernier commit (⌘↩), pousser (forcer : `--force-with-lease --force-if-includes`), tirer, récupérer, publier, synchroniser, branche et amont (↑ ↓) dans l'en-tête ; diff et indexation par bloc → J5b
 - [ ] AI commit message / PR title+body / branch name generation via your agent, per-repo AI action recipes — orca:src/main/text-generation
 - [ ] Diff viewer: combined diff, side-by-side, image compare, HTML preview, whitespace, collapse unchanged, word wrap, file tree, encodings — orca:src/renderer/src/components/editor
 - [ ] Annotate AI diff: inline line/multi-line review notes, send batch to agent, reply/resolve — orca:src/renderer/src/components/diff-comments
@@ -214,9 +214,9 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 - [ ] Git Graph view — orca:src/renderer/src/components/editor
 - [ ] Merge conflict review/resolution — orca:src/renderer/src/components/editor
 - [ ] Inline git blame (editor + status bar) — orca:src/renderer/src/components/editor
-- [ ] Detached HEAD badge, base ref picker — orca:src/renderer/src/components/source-control
-- [ ] Commit signing (incl. SSH signing), git username per host — orca:src/main/git
-- [ ] Git command runner with worktree mutation state, partial-clone/object quarantine — orca:src/main/git
+- [x] Detached HEAD badge, base ref picker — orca:src/renderer/src/components/source-control — J5a : badge « Détachée à <sha> » avec « Créer une branche ici », « Base : <réf> ▾ » dans l'en-tête de Modifications
+- [x] Commit signing (incl. SSH signing), git username per host — orca:src/main/git — J5a : commits signés selon la configuration git (GPG ou SSH), échec de signature dit en clair (`signing_failed`) ; identité absente dite (`git_identity_missing`) ; nom d'utilisateur git pour le préfixe des branches depuis J3c
+- [~] Git command runner with worktree mutation state, partial-clone/object quarantine — orca:src/main/git — J5a : exécuteur (git ≥ 2.38, files d'admission, réseau jamais tué, secrets masqués, configuration neutralisée tant que l'emplacement n'est pas approuvé), état de mutation (opération en cours lue dans le dossier git, verrou par espace), aucun téléchargement paresseux d'un clone partiel ; quarantaine des objets → J5c
 - [ ] Stacked PRs and task-folder multi-repo reviews, PR templates, linked issues — orca:src/main/source-control
 - [ ] Hosted review (PR/MR) page in a tab: conversation, files, checks, comments, reviewers, edit, mentions, auto-merge — orca:src/renderer/src/components/pull-request-page
 - [ ] Checks panel: CI status, send failing check / review comment back to agent — orca:src/renderer/src/components/right-sidebar

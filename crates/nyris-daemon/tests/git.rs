@@ -3672,3 +3672,174 @@ async fn tree_moves_leave_dirty_submodule() {
     conn.git_undo(undo_req(&a.ws)).await.unwrap();
     intact("annulation de la réinitialisation");
 }
+
+// Tâche 14 : bout en bout.
+
+/// Reprise (spec §5.21) : un tirer arrêté en conflit de rebase, puis le démon tué (`kill -9`) et relancé.
+/// `GitStatus.operation` revient de l'état de git sur le disque ; Continuer (conflit encore là) et Abandonner
+/// répondent, et Abandonner rend l'état d'avant le tirer.
+#[tokio::test]
+async fn operation_survives_daemon_kill() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "f", "base\n");
+    let bare = bare_origin(&root, &repo);
+    common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let second = other_clone(&root, &bare, "second");
+    committed(&second, "f", "amont\n");
+    common::git(&second, &["push", "-q"]);
+    committed(&repo, "f", "ici\n");
+    common::git(&repo, &["config", "pull.rebase", "true"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let before = state(&repo);
+    let _ = remote(
+        &conn,
+        &mut events,
+        remote_req(&a.ws, v1::GitRemoteKind::Pull),
+    )
+    .await;
+    let s = conn.git_status_get(&a.ws).await.unwrap();
+    assert_eq!(s.operation.map(|o| o.kind).as_deref(), Some("rebase"));
+    drop(conn);
+    // `Child::kill` : SIGKILL sous Unix, le démon n'a rien pu ranger.
+    let mut daemon = home.daemon.take().unwrap();
+    daemon.0.kill().unwrap();
+    daemon.exited().await;
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let s = conn.git_status_get(&a.ws).await.unwrap();
+    assert_eq!(
+        s.operation.as_ref().map(|o| o.kind.as_str()),
+        Some("rebase"),
+        "{s:?}"
+    );
+    assert!(
+        s.entries
+            .iter()
+            .any(|e| e.path == "f" && !e.conflict.is_empty()),
+        "{s:?}"
+    );
+    let resumed = ref_op(&conn, &mut events, ref_req(&a.ws, v1::GitRefKind::Continue)).await;
+    let e = resumed.expect_err("continuer avec un conflit restant");
+    assert_eq!(e.code, "git_failed", "{e:?}");
+    assert!(e.message.contains("needs merge"), "{e:?}");
+    ref_op(&conn, &mut events, ref_req(&a.ws, v1::GitRefKind::Abort))
+        .await
+        .unwrap();
+    let s = conn.git_status_get(&a.ws).await.unwrap();
+    assert!(s.operation.is_none(), "{s:?}");
+    // `refs/remotes/origin/main` a avancé (le tirer a récupéré) : seul écart admis.
+    let strip = |s: &str| {
+        s.lines()
+            .filter(|l| !l.starts_with("refs/remotes/"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(strip(&state(&repo)), strip(&before));
+}
+
+/// Secrets (spec §6) : un crochet `pre-commit` approuvé écrit un faux jeton `ghp_` sur stderr, deux fois à
+/// plus de 250 ms d'écart (la seconde ligne passe le filtre d'`OperationProgress`), puis échoue. Le jeton
+/// n'est ni dans les `OperationProgress`, ni dans l'erreur, ni dans le journal du démon ; la ligne, elle, y
+/// est (masquée) : ce qu'on cherche a bien été capturé.
+#[tokio::test]
+async fn secrets_never_logged() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let token = format!("ghp_{}", "Zx9Q".repeat(9));
+    let witness = root.join("témoin");
+    let say = format!("echo 'jeton {token} refusé' >&2");
+    script(
+        &repo.join(".git/hooks/pre-commit"),
+        &witness,
+        &format!("{say}\nsleep 0.6\n{say}\nexit 1"),
+    );
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    std::fs::write(repo.join("f"), "un\n").unwrap();
+    conn.git_stage(stage_req(&a.ws, &["f"])).await.unwrap();
+    let op = conn
+        .git_commit(commit_req(&a.ws, "un", false))
+        .await
+        .unwrap();
+    let mut progress = Vec::new();
+    let error = timeout(WAIT, async {
+        loop {
+            match events.recv().await.unwrap().kind {
+                Some(v1::event::Kind::OperationProgress(p)) if p.op_id == op => {
+                    progress.push(p.message)
+                }
+                Some(v1::event::Kind::OperationDone(d)) if d.op_id == op => return d.outcome,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("opération jamais finie");
+    let Some(v1::operation_done::Outcome::Error(e)) = error else {
+        panic!("échec du crochet attendu : {error:?}");
+    };
+    assert!(witness.exists(), "crochet approuvé jamais lancé");
+    assert_eq!(e.code, "hook_failed", "{e:?}");
+    assert!(e.message.contains("jeton"), "{e:?}");
+    assert!(!e.message.contains(&token), "{e:?}");
+    assert!(
+        progress.iter().any(|m| m.contains("jeton")),
+        "ligne du crochet jamais publiée : {progress:?}"
+    );
+    assert!(progress.iter().all(|m| !m.contains(&token)), "{progress:?}");
+    // Arrêté : le journal (écrit à part, par paquets) est vidé sur le disque.
+    conn.shutdown().await.unwrap();
+    home.daemon.take().unwrap().exited().await;
+    let mut log = String::new();
+    for f in std::fs::read_dir(&home.paths.logs_dir).unwrap() {
+        log.push_str(&std::fs::read_to_string(f.unwrap().path()).unwrap_or_default());
+    }
+    assert!(
+        log.contains("hook_failed") && log.contains("jeton"),
+        "{log}"
+    );
+    assert!(!log.contains(&token), "{log}");
+}
+
+/// Banc (spec §5.21) : `GitStatusGet` sur un dépôt de 10 000 fichiers suivis, sans changement ; budget
+/// 150 ms (p50 de 21 lectures, après une première qui chauffe le cache des fichiers).
+#[tokio::test]
+#[ignore = "banc : chiffres au rapport, jamais en CI"]
+async fn bench_status_10k_clean() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    for d in 0..100 {
+        let dir = repo.join(format!("d{d:02}"));
+        std::fs::create_dir(&dir).unwrap();
+        for f in 0..100 {
+            std::fs::write(dir.join(format!("f{f:02}.txt")), format!("{d} {f}\n")).unwrap();
+        }
+    }
+    common::git(&repo, &["add", "-A"]);
+    common::git(&repo, &["commit", "-q", "-m", "10 000 fichiers"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let s = conn.git_status_get(&a.ws).await.unwrap();
+    assert!(s.entries.is_empty(), "{s:?}");
+    let mut times = Vec::new();
+    for _ in 0..21 {
+        let start = Instant::now();
+        conn.git_status_get(&a.ws).await.unwrap();
+        times.push(start.elapsed());
+    }
+    times.sort();
+    let p50 = times[times.len() / 2];
+    eprintln!(
+        "BANC statut 10 000 fichiers : p50 {p50:?}, min {:?}, max {:?} (budget 150 ms)",
+        times[0],
+        times[times.len() - 1]
+    );
+    assert!(p50 <= Duration::from_millis(150));
+}

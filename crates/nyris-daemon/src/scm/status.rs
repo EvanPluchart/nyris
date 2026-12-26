@@ -1,6 +1,6 @@
 //! Statut d'un espace (spec J5 §5.3, §5.9). Valeurs et règles d'Orca (MIT, commit `aa011193` :
 //! `src/shared/git/status/git-status-limit.ts`, `src/main/git/source-control/mutations/git-conflict-operation.ts:34-53`,
-//! `src/main/git/status/status-index-lock-wait.ts`), code écrit pour Nyris.
+//! `src/main/git/source-control/status/status-index-lock-wait.ts`), code écrit pour Nyris.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
