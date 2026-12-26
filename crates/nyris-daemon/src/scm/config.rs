@@ -266,8 +266,9 @@ fn unreadable(what: &Path) -> v1::Error {
 }
 
 /// Relève la configuration exécutable et les crochets de l'espace `workspace` : `git config --list
-/// --show-origin --show-scope -z` dans l'espace, puis la configuration de chaque sous-module
-/// (`<common>/modules/**/config`, par `--file`, inclusions suivies). Crochets illisibles, pas des fichiers
+/// --show-origin --show-scope -z` dans l'espace, puis la configuration de chaque sous-module peuplé
+/// (`submodule_dirs` : `<common>/modules/**`, `.git` embarqué ou fichier `.git` d'un lien de sous-module ;
+/// par `--file`, inclusions suivies). Crochets illisibles, pas des fichiers
 /// ordinaires, trop gros ou trop lents à lire : `git_hooks_unreadable`, l'emplacement ne peut pas être
 /// approuvé.
 pub(crate) async fn classify(workspace: &Path, queue: Queue) -> Result<Classified, v1::Error> {
@@ -285,9 +286,11 @@ pub(crate) async fn classify(workspace: &Path, queue: Queue) -> Result<Classifie
         let dir = read_path(workspace, queue, &args).await?;
         dirs.push(HookDir::files(dir, format!("core.hooksPath={}/", e.value)));
     }
-    let mut modules = Vec::new();
-    module_dirs(&common.join("modules"), &mut modules);
-    for dir in modules {
+    for Survey {
+        dir,
+        worktree_config,
+    } in submodule_dirs(workspace, queue, &common).await?
+    {
         let config = dir.join("config");
         let file = |rest: &[&str]| {
             let mut args: Vec<OsString> = vec!["config".into(), "--file".into(), (&config).into()];
@@ -302,11 +305,28 @@ pub(crate) async fn classify(workspace: &Path, queue: Queue) -> Result<Classifie
         )
         .await?;
         let mut sub = parse_config_list(&out).ok_or_else(|| unreadable(&dir))?;
+        // `config.worktree` (`extensions.worktreeConfig`) : relevé dès qu'il existe.
+        if let Some(wt) = &worktree_config {
+            let list = [
+                "--includes",
+                "--list",
+                "--show-origin",
+                "--show-scope",
+                "-z",
+            ];
+            let mut args: Vec<OsString> = vec!["config".into(), "--file".into(), wt.into()];
+            args.extend(list.iter().map(OsString::from));
+            let out = read(workspace, queue, args).await?;
+            sub.extend(parse_config_list(&out).ok_or_else(|| unreadable(wt))?);
+        }
         // `--file` rend la portée `command` : ici, la configuration locale d'un sous-module.
         for e in &mut sub {
             e.scope = "submodule".into();
         }
-        let rel = dir.strip_prefix(&common).unwrap_or(&dir);
+        let rel = dir
+            .strip_prefix(&common)
+            .or_else(|_| dir.strip_prefix(workspace));
+        let rel = rel.unwrap_or(&dir);
         let rel = rel.to_string_lossy().replace('\\', "/");
         dirs.push(HookDir::named(dir.join("hooks"), format!("{rel}/hooks/")));
         if let Some(e) = sub.iter().rfind(|e| is_hooks_path(&e.key)) {
@@ -634,6 +654,175 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Profondeur de sous-modules imbriqués lue, et dossiers git de sous-modules relevés au plus : au-delà,
+/// `git_hooks_unreadable` (jamais approuvé sans avoir tout lu).
+const SUBMODULE_DEPTH: usize = 4;
+const SUBMODULES_MAX: usize = 64;
+
+/// Dossier à relever d'un sous-module : `config`, `hooks/`, `modules/` de `dir` (le dossier commun si son
+/// dossier git a un `commondir`), et le `config.worktree` de son dossier git s'il existe.
+pub(crate) struct Survey {
+    pub dir: PathBuf,
+    pub worktree_config: Option<PathBuf>,
+}
+
+/// Dossiers de tous les sous-modules peuplés de `workspace`, sans doublon : ceux de `<common>/modules/**`,
+/// puis, pour chaque lien de sous-module (mode 160000) de l'index, son `.git` (dossier embarqué, ou fichier
+/// `gitdir:` qui pointe ailleurs) et, de là, les siens (`modules/**`, ses liens), sur `SUBMODULE_DEPTH`
+/// niveaux. Chemins lus en octets : un lien illisible fait refuser, jamais sauter. `ls-files` sans
+/// `core.fsmonitor` (il le lance en lisant l'index) ni crochets.
+async fn submodule_dirs(
+    workspace: &Path,
+    queue: Queue,
+    common: &Path,
+) -> Result<Vec<Survey>, v1::Error> {
+    let mut found: Vec<Survey> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut modules = Vec::new();
+    module_dirs(&common.join("modules"), &mut modules);
+    let mut trees = vec![(workspace.to_path_buf(), 0)];
+    let mut gitdirs: Vec<PathBuf> = modules;
+    loop {
+        // Chaque dossier git : son dossier commun, ses `modules/**` à leur tour.
+        while let Some(gitdir) = gitdirs.pop() {
+            let survey = resolve_common(&gitdir)?;
+            let key = std::fs::canonicalize(&survey.dir).unwrap_or(survey.dir.clone());
+            if !seen.insert(key) {
+                continue;
+            }
+            module_dirs(&survey.dir.join("modules"), &mut gitdirs);
+            found.push(survey);
+            if found.len() > SUBMODULES_MAX {
+                return Err(too_many_submodules());
+            }
+        }
+        let Some((tree, depth)) = trees.pop() else {
+            return Ok(found);
+        };
+        let args = ["ls-files", "-s", "-z"];
+        let mut cmd = GitCmd::new(&tree, queue, Kind::Read(GIT_TIMEOUT), &args);
+        cmd.config.push(("core.fsmonitor".into(), "false".into()));
+        let no_hooks = git::no_hooks_dir().to_string_lossy().into_owned();
+        cmd.config.push(("core.hooksPath".into(), no_hooks));
+        let out = cmd.run(None, |_| {}).await?.stdout;
+        for record in out.split(|b| *b == 0) {
+            let Some(rest) = record.strip_prefix(b"160000 ") else {
+                continue;
+            };
+            let tab = rest.iter().position(|b| *b == b'\t');
+            let tab = tab.ok_or_else(|| unreadable(&tree))?;
+            let sub = tree.join(path_of(&rest[tab + 1..])?);
+            let Some(gitdir) = embedded_git_dir(&sub)? else {
+                continue;
+            };
+            if depth + 1 > SUBMODULE_DEPTH {
+                return Err(too_many_submodules());
+            }
+            gitdirs.push(gitdir);
+            trees.push((sub, depth + 1));
+        }
+    }
+}
+
+fn too_many_submodules() -> v1::Error {
+    err("git_hooks_unreadable", "too many submodules to check")
+}
+
+/// Chemin d'index en octets : tel quel sous Unix ; ailleurs, UTF-8 ou refus.
+fn path_of(bytes: &[u8]) -> Result<PathBuf, v1::Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = std::str::from_utf8(bytes);
+        let text = text.map_err(|_| err("git_hooks_unreadable", "submodule path is not UTF-8"))?;
+        Ok(PathBuf::from(text))
+    }
+}
+
+/// Premier ligne d'un petit fichier ordinaire (`.git`, `commondir`) : lien, autre chose qu'un fichier,
+/// plus de 4 Kio ou illisible : refus.
+fn small_file_line(path: &Path) -> Result<String, v1::Error> {
+    let unreadable = |e: &str| err("git_hooks_unreadable", format!("{}: {e}", path.display()));
+    let meta = std::fs::symlink_metadata(path).map_err(|e| unreadable(&e.to_string()))?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return Err(unreadable("not a small regular file"));
+    }
+    let text = std::fs::read(path).map_err(|e| unreadable(&e.to_string()))?;
+    let line = text.split(|b| *b == b'\n').next().unwrap_or_default();
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    String::from_utf8(line.to_vec()).map_err(|_| unreadable("not UTF-8"))
+}
+
+/// Ce que git lit pour le dossier git `gitdir` : `commondir` (relatif à `gitdir`) donne le dossier de
+/// `config`, `hooks` et `modules` ; `config.worktree` reste dans `gitdir`.
+fn resolve_common(gitdir: &Path) -> Result<Survey, v1::Error> {
+    let marker = gitdir.join("commondir");
+    let dir = match std::fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => gitdir.to_path_buf(),
+        Err(e) => {
+            return Err(err(
+                "git_hooks_unreadable",
+                format!("{}: {e}", marker.display()),
+            ));
+        }
+        Ok(_) => {
+            let common = gitdir.join(small_file_line(&marker)?);
+            if !common.is_dir() {
+                let message = format!("{}: common dir not found", marker.display());
+                return Err(err("git_hooks_unreadable", message));
+            }
+            common
+        }
+    };
+    let worktree = gitdir.join("config.worktree");
+    let worktree_config = match std::fs::symlink_metadata(&worktree) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(err(
+                "git_hooks_unreadable",
+                format!("{}: {e}", worktree.display()),
+            ));
+        }
+        Ok(_) => Some(worktree),
+    };
+    Ok(Survey {
+        dir,
+        worktree_config,
+    })
+}
+
+/// Dossier git du sous-module peuplé `sub` : `sub/.git` dossier, ou la cible d'un fichier `sub/.git`
+/// (`gitdir: <chemin>`, relatif à `sub`). Absent : sous-module non peuplé. Illisible : refus.
+fn embedded_git_dir(sub: &Path) -> Result<Option<PathBuf>, v1::Error> {
+    let dot = sub.join(".git");
+    let meta = match std::fs::symlink_metadata(&dot) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(err(
+                "git_hooks_unreadable",
+                format!("{}: {e}", dot.display()),
+            ));
+        }
+        Ok(m) => m,
+    };
+    if meta.is_dir() {
+        return Ok(Some(dot));
+    }
+    let line = small_file_line(&dot)?;
+    let target = line.strip_prefix("gitdir: ");
+    let target = target.ok_or_else(|| {
+        err(
+            "git_hooks_unreadable",
+            format!("{}: not a gitdir file", dot.display()),
+        )
+    })?;
+    Ok(Some(sub.join(target)))
+}
+
 /// Dossiers git des sous-modules sous `dir` (`<common>/modules`) : un dossier qui a `HEAD` et `config` en
 /// est un, et ses propres sous-modules sont sous son `modules/` ; sinon, un nom de sous-module à `/`. Liens
 /// jamais suivis.
@@ -733,6 +922,8 @@ pub(crate) fn neutralize(c: &Classified) -> Neutral {
         pair("maintenance.auto", "false"),
         // `status` parcourt un sous-module (un dépôt embarqué, jamais relevé) et lance sa configuration.
         pair("diff.ignoreSubmodules", "all"),
+        // Aussi pour un sous-module : `core.fsmonitor` est lancé en lisant l'index.
+        pair("core.fsmonitor", "false"),
     ];
     // Une récupération à la demande d'un clone partiel ne passe ni par `--upload-pack` ni par le relevé.
     let mut env = vec![("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned())];
@@ -1152,6 +1343,153 @@ local\0file:.git/config\0y.flag\0";
         );
         assert_eq!(c.hooks.last().unwrap(), "core.hooksPath=.husky");
         assert!(!c.hooks.iter().any(|h| h.ends_with(".sample")));
+    }
+
+    /// Dépôt `<dir>/<name>` (un commit), hors de tout autre dépôt.
+    #[cfg(unix)]
+    fn plain_repo(dir: &Path, name: &str) -> PathBuf {
+        use crate::projects::test_git::sh_git;
+        let r = dir.join(name);
+        std::fs::create_dir_all(&r).unwrap();
+        sh_git(&r, &["init", "-q", "-b", "main"]);
+        sh_git(&r, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        r
+    }
+
+    #[cfg(unix)]
+    fn submodule_keys(c: &Classified) -> Vec<String> {
+        let keys = c.keys.iter().filter(|e| e.scope == "submodule");
+        keys.map(|e| e.key.clone()).collect()
+    }
+
+    /// Sous-modules peuplés hors de `<common>/modules` : `.git` embarqué et fichier `.git` qui pointe
+    /// ailleurs ; leur configuration et leurs crochets sont relevés.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn embedded_and_gitfile_submodules_are_read() {
+        use crate::projects::git::set_env;
+        use crate::projects::test_git::{isolated_env, repo, sh_git};
+        let dir = tempfile::tempdir().unwrap();
+        let outer = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let src = plain_repo(dir.path(), "src");
+        let s = src.to_str().unwrap();
+        sh_git(&outer, &["clone", "-q", s, "emb"]);
+        let elsewhere = dir.path().join("ailleurs");
+        let sep = format!("--separate-git-dir={}", elsewhere.display());
+        sh_git(&outer, &["clone", "-q", &sep, s, "gf"]);
+        sh_git(&outer, &["add", "emb", "gf"]);
+        sh_git(
+            &outer.join("emb"),
+            &["config", "core.fsmonitor", "/x/marque"],
+        );
+        sh_git(&outer.join("gf"), &["config", "core.editor", "vi"]);
+        std::fs::write(outer.join("emb/.git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        let c = classify(&outer, Queue::Status).await.unwrap();
+        let keys = submodule_keys(&c);
+        assert!(keys.contains(&"core.fsmonitor".to_owned()), "{keys:?}");
+        assert!(keys.contains(&"core.editor".to_owned()), "{keys:?}");
+        let hook = c
+            .hooks
+            .iter()
+            .any(|h| h.ends_with("emb/.git/hooks/pre-commit"));
+        assert!(hook, "{:?}", c.hooks);
+    }
+
+    /// Un dossier git de sous-module à `commondir` : configuration, crochets et `modules` lus dans le dossier
+    /// commun, `config.worktree` dans le dossier git ; le `core.fsmonitor` hostile n'est jamais lancé.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn commondir_and_worktree_config_are_read() {
+        use crate::projects::git::set_env;
+        use crate::projects::test_git::{isolated_env, repo, sh_git};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let outer = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let src = plain_repo(dir.path(), "src");
+        sh_git(&outer, &["clone", "-q", src.to_str().unwrap(), "emb"]);
+        sh_git(&outer, &["add", "emb"]);
+        let shared = plain_repo(dir.path(), "commun");
+        let witness = dir.path().join("témoin");
+        let mark = dir.path().join("marque.sh");
+        std::fs::write(&mark, format!("#!/bin/sh\ntouch '{}'\n", witness.display())).unwrap();
+        std::fs::set_permissions(&mark, std::fs::Permissions::from_mode(0o755)).unwrap();
+        sh_git(
+            &shared,
+            &["config", "core.fsmonitor", mark.to_str().unwrap()],
+        );
+        std::fs::write(shared.join(".git/hooks/post-checkout"), "#!/bin/sh\n").unwrap();
+        let gitdir = outer.join("emb/.git");
+        std::fs::write(gitdir.join("commondir"), "../../../commun/.git\n").unwrap();
+        std::fs::write(gitdir.join("config.worktree"), "[core]\n\teditor = vi\n").unwrap();
+        let c = classify(&outer, Queue::Status).await.unwrap();
+        let keys = submodule_keys(&c);
+        assert!(keys.contains(&"core.fsmonitor".to_owned()), "{keys:?}");
+        assert!(keys.contains(&"core.editor".to_owned()), "{keys:?}");
+        let hook = c.hooks.iter().any(|h| h.ends_with("hooks/post-checkout"));
+        assert!(hook, "{:?}", c.hooks);
+        assert!(!witness.exists(), "core.fsmonitor lancé");
+        // Dossier commun introuvable : refus.
+        std::fs::write(gitdir.join("commondir"), "../nulle-part\n").unwrap();
+        let e = classify(&outer, Queue::Status).await.unwrap_err();
+        assert_eq!(e.code, "git_hooks_unreadable");
+    }
+
+    /// Plus de `SUBMODULES_MAX` sous-modules peuplés : l'emplacement ne peut pas être approuvé.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn too_many_submodules_fail_closed() {
+        use crate::projects::git::set_env;
+        use crate::projects::test_git::{isolated_env, repo, sh_git};
+        let dir = tempfile::tempdir().unwrap();
+        let outer = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let head = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        for i in 0..=SUBMODULES_MAX {
+            let name = format!("m{i:02}");
+            std::fs::create_dir_all(outer.join(&name).join(".git")).unwrap();
+            let info = format!("160000,{head},{name}");
+            sh_git(&outer, &["update-index", "--add", "--cacheinfo", &info]);
+        }
+        let e = classify(&outer, Queue::Status).await.unwrap_err();
+        assert_eq!(e.code, "git_hooks_unreadable");
+        assert!(e.message.contains("too many"), "{}", e.message);
+    }
+
+    /// Un lien de sous-module au nom hors UTF-8 est relevé, jamais sauté (Linux : macOS refuse ces noms).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn non_utf8_submodule_is_read() {
+        use crate::projects::git::set_env;
+        use crate::projects::test_git::{isolated_env, repo, sh_git};
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let outer = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let sub = outer.join(std::ffi::OsStr::from_bytes(b"n\xff"));
+        std::fs::create_dir(&sub).unwrap();
+        sh_git(&sub, &["init", "-q", "-b", "main"]);
+        sh_git(&sub, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        sh_git(&sub, &["config", "core.fsmonitor", "/x/marque"]);
+        std::fs::write(sub.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        sh_git(&outer, &["add", "-A"]);
+        let c = classify(&outer, Queue::Status).await.unwrap();
+        assert!(submodule_keys(&c).contains(&"core.fsmonitor".to_owned()));
+        assert!(
+            c.hooks.iter().any(|h| h.ends_with("hooks/pre-commit")),
+            "{:?}",
+            c.hooks
+        );
+    }
+
+    /// Chemin d'index pris octet pour octet.
+    #[cfg(unix)]
+    #[test]
+    fn path_of_keeps_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let p = path_of(b"a/n\xff").unwrap();
+        assert_eq!(p.as_os_str().as_bytes(), b"a/n\xff");
     }
 
     #[test]

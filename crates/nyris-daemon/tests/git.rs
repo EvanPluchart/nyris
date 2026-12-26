@@ -491,3 +491,611 @@ async fn git_too_old_blocks_j5_only() {
         Err(e) => panic!("réponse attendue : {e:?}"),
     }
 }
+
+// Tâche 6 : indexer, marquer résolu, abandonner, valider, modifier.
+
+/// `git <args>` dans `dir` (configuration du test), sortie coupée, quel que soit son code.
+fn out(dir: &Path, args: &[&str]) -> String {
+    let config = dir
+        .ancestors()
+        .map(|a| a.join("gitconfig"))
+        .find(|c| c.is_file())
+        .unwrap();
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", config)
+        .env_remove("GIT_AUTHOR_DATE")
+        .env_remove("GIT_COMMITTER_DATE")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Code d'erreur du démon.
+fn code<T: std::fmt::Debug>(r: Result<T, ClientError>) -> String {
+    match r {
+        Err(ClientError::Daemon(e)) => e.code,
+        other => panic!("erreur du démon attendue : {other:?}"),
+    }
+}
+
+/// Fichier `name` de `repo` écrit, indexé et validé.
+fn committed(repo: &Path, name: &str, text: &str) {
+    std::fs::write(repo.join(name), text).unwrap();
+    common::git(repo, &["add", name]);
+    common::git(repo, &["commit", "-q", "-m", name]);
+}
+
+fn read(repo: &Path, name: &str) -> String {
+    std::fs::read_to_string(repo.join(name)).unwrap()
+}
+
+fn stage_req(ws: &str, paths: &[&str]) -> v1::GitStage {
+    v1::GitStage {
+        workspace_id: ws.into(),
+        paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+        ..Default::default()
+    }
+}
+
+fn discard_req(ws: &str, paths: &[&str]) -> v1::GitDiscard {
+    v1::GitDiscard {
+        workspace_id: ws.into(),
+        paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+        ..Default::default()
+    }
+}
+
+fn commit_req(ws: &str, message: &str, amend: bool) -> v1::GitCommit {
+    v1::GitCommit {
+        workspace_id: ws.into(),
+        message: message.into(),
+        amend,
+        ..Default::default()
+    }
+}
+
+fn undo_req(ws: &str) -> v1::GitUndo {
+    v1::GitUndo {
+        workspace_id: ws.into(),
+        dry_run: false,
+    }
+}
+
+/// Issue de l'opération `op`.
+async fn outcome(
+    events: &mut broadcast::Receiver<v1::Event>,
+    op: &str,
+) -> Result<v1::OperationResult, v1::Error> {
+    let done = timeout(WAIT, async {
+        loop {
+            if let Some(v1::event::Kind::OperationDone(d)) = events.recv().await.unwrap().kind
+                && d.op_id == op
+            {
+                return d.outcome;
+            }
+        }
+    });
+    match done.await.expect("opération jamais finie") {
+        Some(v1::operation_done::Outcome::Result(r)) => Ok(r),
+        Some(v1::operation_done::Outcome::Error(e)) => Err(e),
+        None => panic!("issue vide"),
+    }
+}
+
+/// Commit lancé et fini.
+async fn commit(
+    conn: &Connection,
+    events: &mut broadcast::Receiver<v1::Event>,
+    req: v1::GitCommit,
+) -> Result<v1::OperationResult, v1::Error> {
+    let op = conn.git_commit(req).await.unwrap();
+    outcome(events, &op).await
+}
+
+#[tokio::test]
+async fn stage_unstage_round_trip() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "f", "un\n");
+    std::fs::write(repo.join("f"), "deux\n").unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    conn.git_stage(stage_req(&a.ws, &["f"])).await.unwrap();
+    assert_eq!(out(&repo, &["diff", "--cached", "--name-only"]), "f");
+    let mut unstage = stage_req(&a.ws, &["f"]);
+    unstage.unstage = true;
+    conn.git_stage(unstage).await.unwrap();
+    assert_eq!(out(&repo, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(read(&repo, "f"), "deux\n");
+    // 60 chemins : par l'entrée de git ; un nom qui ressemble à un motif reste littéral.
+    let names: Vec<String> = (0..60).map(|i| format!("n{i:02}*")).collect();
+    for n in &names {
+        std::fs::write(repo.join(n), "x").unwrap();
+    }
+    std::fs::write(repo.join("n00-autre"), "x").unwrap();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    conn.git_stage(stage_req(&a.ws, &names)).await.unwrap();
+    let cached = out(&repo, &["diff", "--cached", "--name-only"]);
+    assert_eq!(cached.lines().count(), 60, "{cached}");
+    assert!(!cached.contains("n00-autre"), "{cached}");
+    let mut unstage = stage_req(&a.ws, &names);
+    unstage.unstage = true;
+    conn.git_stage(unstage).await.unwrap();
+    assert_eq!(out(&repo, &["diff", "--cached", "--name-only"]), "");
+    // Un chemin qui ressemble à une option, ou qui sort de l'arbre : refusé.
+    for bad in ["-f", "../x", ".git/config"] {
+        let r = conn.git_stage(stage_req(&a.ws, &[bad])).await;
+        assert_eq!(code(r), "invalid_argument", "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn unstage_on_unborn_head() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    common::git_repo(&root);
+    let repo = root.join("vide");
+    std::fs::create_dir(&repo).unwrap();
+    common::git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("f"), "un\n").unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    conn.git_stage(stage_req(&a.ws, &["f"])).await.unwrap();
+    assert_eq!(out(&repo, &["ls-files"]), "f");
+    let mut unstage = stage_req(&a.ws, &["f"]);
+    unstage.unstage = true;
+    conn.git_stage(unstage).await.unwrap();
+    assert_eq!(out(&repo, &["ls-files"]), "");
+    assert_eq!(read(&repo, "f"), "un\n");
+}
+
+/// Fusion de `b` dans `main` en conflit : `f` modifié des deux côtés, `h` modifié ici et supprimé là-bas.
+fn merge_conflict(repo: &Path) {
+    committed(repo, "f", "base\n");
+    committed(repo, "h", "h\n");
+    common::git(repo, &["checkout", "-q", "-b", "b"]);
+    committed(repo, "f", "entrant\n");
+    common::git(repo, &["rm", "-q", "h"]);
+    common::git(repo, &["commit", "-q", "-m", "h retiré"]);
+    common::git(repo, &["checkout", "-q", "main"]);
+    committed(repo, "f", "actuel\n");
+    committed(repo, "h", "h modifié\n");
+    out(repo, &["merge", "b"]);
+    assert!(!out(repo, &["ls-files", "-u"]).is_empty(), "pas de conflit");
+}
+
+#[tokio::test]
+async fn mark_resolved_refuses_markers() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    merge_conflict(&repo);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    match conn.git_stage(stage_req(&a.ws, &["f"])).await {
+        Err(ClientError::Daemon(e)) => {
+            assert_eq!(e.code, "conflicts");
+            assert_eq!(e.message, "conflict markers left in f");
+        }
+        other => panic!("conflicts attendu : {other:?}"),
+    }
+    assert!(out(&repo, &["ls-files", "-u", "f"]).contains("\tf"));
+    std::fs::write(repo.join("f"), "résolu\n").unwrap();
+    conn.git_stage(stage_req(&a.ws, &["f"])).await.unwrap();
+    assert_eq!(out(&repo, &["ls-files", "-u", "f"]), "");
+    assert_eq!(out(&repo, &["show", ":f"]), "résolu");
+}
+
+#[tokio::test]
+async fn take_current_and_incoming() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    merge_conflict(&repo);
+    // Rebase : `g` réécrit par l'amont et par le commit de l'utilisateur.
+    let other = root.join("rebase");
+    common::git(&root, &["clone", "-q", "repo", "rebase"]);
+    common::git(&other, &["reset", "-q", "--hard", "HEAD~2"]);
+    committed(&other, "g", "base\n");
+    common::git(&other, &["checkout", "-q", "-b", "amont"]);
+    committed(&other, "g", "amont\n");
+    common::git(&other, &["checkout", "-q", "main"]);
+    committed(&other, "g", "le mien\n");
+    out(&other, &["rebase", "amont"]);
+    assert!(
+        !out(&other, &["ls-files", "-u"]).is_empty(),
+        "pas de conflit"
+    );
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let r = added(&conn, &other).await;
+    let take = |ws: &str, path: &str, side| v1::GitStage {
+        take: side as i32,
+        ..stage_req(ws, &[path])
+    };
+    // Fusion : garder l'actuel (`:2:`).
+    let current = v1::ConflictSide::Current;
+    conn.git_stage(take(&a.ws, "f", current)).await.unwrap();
+    assert_eq!(read(&repo, "f"), "actuel\n");
+    assert_eq!(out(&repo, &["ls-files", "-u", "f"]), "");
+    // Modifié ici, supprimé là-bas : garder l'entrant retire le fichier de l'index.
+    let incoming = v1::ConflictSide::Incoming;
+    conn.git_stage(take(&a.ws, "h", incoming)).await.unwrap();
+    assert_eq!(out(&repo, &["ls-files", "--", "h"]), "");
+    assert!(!repo.join("h").exists());
+    // Rebase : l'entrant est le commit de l'utilisateur.
+    conn.git_stage(take(&r.ws, "g", incoming)).await.unwrap();
+    assert_eq!(read(&other, "g"), "le mien\n");
+    assert_eq!(out(&other, &["ls-files", "-u"]), "");
+    // Hors conflit : refusé.
+    let r = conn.git_stage(take(&a.ws, "f", current)).await;
+    assert_eq!(code(r), "invalid_argument");
+}
+
+#[tokio::test]
+async fn undo_discard_restores_only_discarded() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let names = ["a", "b", "c", "d", "e", "f", "g"];
+    for n in names {
+        std::fs::write(repo.join(n), "suivi\n").unwrap();
+    }
+    common::git(&repo, &["add", "."]);
+    common::git(&repo, &["commit", "-q", "-m", "sept"]);
+    for n in names {
+        std::fs::write(repo.join(n), format!("modifié {n}\n")).unwrap();
+    }
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    conn.git_discard(discard_req(&a.ws, &["a"])).await.unwrap();
+    assert_eq!(read(&repo, "a"), "suivi\n");
+    let plan = conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert!(plan.done && plan.refused_paths.is_empty(), "{plan:?}");
+    for n in names {
+        assert_eq!(read(&repo, n), format!("modifié {n}\n"), "{n}");
+    }
+    // Deux abandonnés, l'un réécrit ensuite par un agent : lui refusé, l'autre remis.
+    conn.git_discard(discard_req(&a.ws, &["b", "c"]))
+        .await
+        .unwrap();
+    std::fs::write(repo.join("b"), "agent\n").unwrap();
+    let plan = conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert_eq!(plan.refused_paths, ["b"]);
+    assert_eq!(read(&repo, "b"), "agent\n");
+    assert_eq!(read(&repo, "c"), "modifié c\n");
+    // Un non suivi (dans un dossier) supprimé, puis rendu.
+    std::fs::create_dir(repo.join("neuf")).unwrap();
+    std::fs::write(repo.join("neuf/x"), "jamais suivi\n").unwrap();
+    conn.git_discard(discard_req(&a.ws, &["neuf"]))
+        .await
+        .unwrap();
+    assert!(!repo.join("neuf").exists());
+    conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert_eq!(read(&repo, "neuf/x"), "jamais suivi\n");
+}
+
+#[tokio::test]
+async fn large_untracked_discard_needs_permission() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let big = std::fs::File::create(repo.join("gros")).unwrap();
+    big.set_len(101 << 20).unwrap();
+    drop(big);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    match conn.git_discard(discard_req(&a.ws, &["gros"])).await {
+        Err(ClientError::Daemon(e)) => {
+            assert_eq!(e.code, "too_large");
+            assert!(
+                e.message.ends_with("bytes of untracked files"),
+                "{}",
+                e.message
+            );
+        }
+        other => panic!("too_large attendu : {other:?}"),
+    }
+    assert!(repo.join("gros").exists());
+    let mut req = discard_req(&a.ws, &["gros"]);
+    req.allow_permanent = true;
+    conn.git_discard(req).await.unwrap();
+    assert!(!repo.join("gros").exists());
+    assert_eq!(
+        code(conn.git_undo(undo_req(&a.ws)).await),
+        "nothing_to_undo"
+    );
+}
+
+#[tokio::test]
+async fn commit_and_amend() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let argv = root.join("argv");
+    script(
+        &repo.join(".git/hooks/pre-commit"),
+        &root.join("témoin"),
+        &format!("ps -o args= $PPID >> '{}'", argv.display()),
+    );
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = added(&conn, &repo).await;
+    conn.git_status_get(&a.ws).await.unwrap();
+    approve(&conn, &a).await;
+    let init = out(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("f"), "un\n").unwrap();
+    conn.git_stage(stage_req(&a.ws, &["f"])).await.unwrap();
+    let message = "Titre secret\n\nCorps ; $(touch '/tmp/x') `id`\n- ligne \"3\"\n";
+    let done = commit(&conn, &mut events, commit_req(&a.ws, message, false)).await;
+    assert_eq!(done.unwrap().workspace_id, a.ws);
+    assert_eq!(
+        out(&repo, &["log", "-1", "--format=%B"]),
+        message.trim_end()
+    );
+    let seen = std::fs::read_to_string(&argv).unwrap();
+    assert!(seen.contains("commit"), "{seen}");
+    assert!(
+        !seen.contains("secret") && !seen.contains("Corps"),
+        "{seen}"
+    );
+    let first = out(&repo, &["rev-parse", "HEAD"]);
+    // Modifier le dernier commit : même parent.
+    std::fs::write(repo.join("f"), "deux\n").unwrap();
+    conn.git_stage(stage_req(&a.ws, &["f"])).await.unwrap();
+    let done = commit(&conn, &mut events, commit_req(&a.ws, "Titre 2", true)).await;
+    done.unwrap();
+    assert_eq!(out(&repo, &["rev-parse", "HEAD~1"]), init);
+    assert_ne!(out(&repo, &["rev-parse", "HEAD"]), first);
+    assert_eq!(out(&repo, &["log", "-1", "--format=%s"]), "Titre 2");
+    // Annuler : `reset --soft` au commit d'avant la modification, changements indexés gardés.
+    let plan = conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert_eq!(plan.label, "Modification du dernier commit");
+    assert_eq!(out(&repo, &["rev-parse", "HEAD"]), first);
+    assert_eq!(out(&repo, &["diff", "--cached", "--name-only"]), "f");
+    assert_eq!(read(&repo, "f"), "deux\n");
+}
+
+#[tokio::test]
+async fn first_gesture_asks_once() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    common::git_repo(&root);
+    common::git(&root, &["clone", "-q", "repo", "archive"]);
+    let repo = root.join("archive");
+    let witness = root.join("témoin");
+    let hook = repo.join(".git/hooks/pre-commit");
+    script(&hook, &witness, "");
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = added(&conn, &repo).await;
+    let staged = |n: &str| {
+        std::fs::write(repo.join(n), n).unwrap();
+        common::git(&repo, &["add", n]);
+    };
+    staged("un");
+    let r = conn.git_commit(commit_req(&a.ws, "un", false)).await;
+    assert_eq!(code(r), "git_trust_required");
+    assert!(!witness.exists(), "crochet lancé sans approbation");
+    approve(&conn, &a).await;
+    commit(&conn, &mut events, commit_req(&a.ws, "un", false))
+        .await
+        .unwrap();
+    assert!(witness.exists(), "crochet approuvé jamais lancé");
+    // Approuvé une fois : le commit suivant ne redemande rien.
+    staged("deux");
+    commit(&conn, &mut events, commit_req(&a.ws, "deux", false))
+        .await
+        .unwrap();
+    // Crochet modifié : son contenu fait partie de l'empreinte (tâche 3), l'approbation est redemandée.
+    script(&hook, &witness, "true");
+    staged("trois");
+    let r = conn.git_commit(commit_req(&a.ws, "trois", false)).await;
+    assert_eq!(code(r), "git_trust_required");
+    approve(&conn, &a).await;
+    // Clé locale qui lance une commande : redemande.
+    common::git(&repo, &["config", "diff.x.textconv", "cat"]);
+    let r = conn.git_commit(commit_req(&a.ws, "trois", false)).await;
+    assert_eq!(code(r), "git_trust_required");
+}
+
+#[tokio::test]
+async fn hook_and_signing_errors() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let hook = repo.join(".git/hooks/pre-commit");
+    script(&hook, &root.join("témoin"), "exit 1");
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = added(&conn, &repo).await;
+    conn.git_status_get(&a.ws).await.unwrap();
+    approve(&conn, &a).await;
+    std::fs::write(repo.join("f"), "un\n").unwrap();
+    common::git(&repo, &["add", "f"]);
+    let e = commit(&conn, &mut events, commit_req(&a.ws, "x", false))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "hook_failed");
+    // Un échec de git n'est pas gardé dans l'instantané.
+    let s = snapshot(&conn).await;
+    assert!(
+        !s.operations.iter().any(|o| o.kind == "git-commit"),
+        "{:?}",
+        s.operations
+    );
+    std::fs::remove_file(&hook).unwrap();
+    common::git(&repo, &["config", "commit.gpgsign", "true"]);
+    common::git(&repo, &["config", "gpg.program", "false"]);
+    let r = conn.git_commit(commit_req(&a.ws, "x", false)).await;
+    assert_eq!(code(r), "git_trust_required");
+    approve(&conn, &a).await;
+    let e = commit(&conn, &mut events, commit_req(&a.ws, "x", false))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "signing_failed", "{}", e.message);
+}
+
+/// Dépôt `<root>/<name>` (un commit `s`), puis cloné dans `repo/sub` et ajouté comme sous-module embarqué.
+fn embedded_submodule(root: &Path, repo: &Path, at: &str) -> std::path::PathBuf {
+    let src = root.join("source-sm");
+    std::fs::create_dir(&src).unwrap();
+    common::git(&src, &["init", "-q", "-b", "main"]);
+    committed(&src, "s", "s\n");
+    common::git(repo, &["clone", "-q", src.to_str().unwrap(), at]);
+    common::git(repo, &["add", at]);
+    common::git(repo, &["commit", "-q", "-m", "sub"]);
+    repo.join(at)
+}
+
+/// Sous-module peuplé hostile (`core.fsmonitor`, filtre, crochet) : tant que l'emplacement n'est pas
+/// approuvé, indexer, valider, abandonner et désindexer sont refusés, et rien du sous-module ne tourne.
+#[tokio::test]
+async fn hostile_submodule_never_runs() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let sub = embedded_submodule(&root, &repo, "sub");
+    let witness = root.join("témoin");
+    let mark = root.join("marque.sh");
+    script(&mark, &witness, "exit 1");
+    let m = mark.to_str().unwrap();
+    common::git(&sub, &["config", "core.fsmonitor", m]);
+    common::git(&sub, &["config", "filter.m.clean", m]);
+    std::fs::write(sub.join(".git/info/attributes"), "* filter=m\n").unwrap();
+    script(&sub.join(".git/hooks/pre-commit"), &witness, "exit 1");
+    std::fs::write(sub.join("s"), "modifié\n").unwrap();
+    committed(&repo, "f", "un\n");
+    std::fs::write(repo.join("f"), "deux\n").unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let r = conn.git_stage(stage_req(&a.ws, &["f", "sub"])).await;
+    assert_eq!(code(r), "git_trust_required");
+    let r = conn.git_commit(commit_req(&a.ws, "x", false)).await;
+    assert_eq!(code(r), "git_trust_required");
+    let r = conn.git_discard(discard_req(&a.ws, &["f", "sub"])).await;
+    assert_eq!(code(r), "git_trust_required");
+    let mut unstage = stage_req(&a.ws, &["sub"]);
+    unstage.unstage = true;
+    assert_eq!(code(conn.git_stage(unstage).await), "git_trust_required");
+    assert!(!witness.exists(), "le sous-module a lancé une commande");
+    assert_eq!(read(&repo, "f"), "deux\n");
+}
+
+/// Sous-module sans configuration, emplacement non approuvé : jamais indexé (exclu d'un dossier, refusé
+/// nommé), `nothing to commit` sans lancer `git commit`, jamais abandonné (approuvé non plus).
+#[tokio::test]
+async fn submodule_left_alone_unapproved() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let sub = embedded_submodule(&root, &repo, "d/sub");
+    committed(&sub, "t", "nouveau\n");
+    let moved = out(&sub, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("d/f"), "un\n").unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let mut events = conn.events();
+    conn.git_stage(stage_req(&a.ws, &["d"])).await.unwrap();
+    assert_eq!(out(&repo, &["diff", "--cached", "--name-only"]), "d/f");
+    let r = conn.git_stage(stage_req(&a.ws, &["d/sub"])).await;
+    assert_eq!(code(r), "git_trust_required");
+    commit(&conn, &mut events, commit_req(&a.ws, "f", false))
+        .await
+        .unwrap();
+    // Seul le sous-module a bougé : refus avant `git commit` (son message à lui est plus long).
+    let e = commit(&conn, &mut events, commit_req(&a.ws, "x", false))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (e.code.as_str(), e.message.as_str()),
+        ("git_failed", "nothing to commit")
+    );
+    std::fs::write(repo.join("d/f"), "deux\n").unwrap();
+    conn.git_discard(discard_req(&a.ws, &["d"])).await.unwrap();
+    assert_eq!(read(&repo, "d/f"), "un\n");
+    approve(&conn, &a).await;
+    std::fs::write(repo.join("d/f"), "trois\n").unwrap();
+    conn.git_discard(discard_req(&a.ws, &["d"])).await.unwrap();
+    assert_eq!(read(&repo, "d/f"), "un\n");
+    assert_eq!(out(&sub, &["rev-parse", "HEAD"]), moved);
+    assert_eq!(read(&sub, "t"), "nouveau\n");
+}
+
+/// Désindexer sans commit (`update-index --force-remove`) : dossier, fichier et lien de sous-module.
+#[tokio::test]
+async fn unstage_unborn_with_submodule() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    common::git_repo(&root);
+    let repo = root.join("vide");
+    std::fs::create_dir(&repo).unwrap();
+    common::git(&repo, &["init", "-q", "-b", "main"]);
+    let src = root.join("source-sm");
+    std::fs::create_dir(&src).unwrap();
+    common::git(&src, &["init", "-q", "-b", "main"]);
+    committed(&src, "s", "s\n");
+    common::git(&repo, &["clone", "-q", src.to_str().unwrap(), "d/sub"]);
+    std::fs::write(repo.join("d/f"), "un\n").unwrap();
+    std::fs::write(repo.join("g"), "g\n").unwrap();
+    common::git(&repo, &["add", "d", "g"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let mut unstage = stage_req(&a.ws, &["d", "g"]);
+    unstage.unstage = true;
+    conn.git_stage(unstage).await.unwrap();
+    assert_eq!(out(&repo, &["ls-files"]), "");
+    assert_eq!(read(&repo, "d/f"), "un\n");
+}
+
+/// Abandon raté en route (un non suivi dans un dossier en lecture seule) : ce qui a déjà été écrit reste
+/// annulable.
+#[tokio::test]
+async fn failed_discard_stays_undoable() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "a", "suivi\n");
+    std::fs::write(repo.join("a"), "modifié\n").unwrap();
+    let ro = repo.join("ro");
+    std::fs::create_dir(&ro).unwrap();
+    std::fs::write(ro.join("x"), "x\n").unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let r = conn.git_discard(discard_req(&a.ws, &["a", "ro"])).await;
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(read(&repo, "a"), "suivi\n");
+    conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert_eq!(read(&repo, "a"), "modifié\n");
+}
+
+/// Premier commit fait par le démon puis annulé : la branche notée au journal est vidée, l'index gardé.
+#[tokio::test]
+async fn first_commit_undone() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    common::git_repo(&root);
+    let repo = root.join("vide");
+    std::fs::create_dir(&repo).unwrap();
+    common::git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("f"), "un\n").unwrap();
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = added(&conn, &repo).await;
+    conn.git_stage(stage_req(&a.ws, &["f"])).await.unwrap();
+    commit(&conn, &mut events, commit_req(&a.ws, "premier", false))
+        .await
+        .unwrap();
+    assert_eq!(out(&repo, &["log", "--format=%s"]), "premier");
+    conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert_eq!(out(&repo, &["rev-parse", "--verify", "-q", "HEAD"]), "");
+    assert_eq!(out(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    assert_eq!(out(&repo, &["ls-files"]), "f");
+}

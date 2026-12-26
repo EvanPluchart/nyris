@@ -921,13 +921,19 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             };
             ran.map_or_else(Error, response::Result::UndoPlan)
         }
-        Some(
-            Method::GitStage(_)
-            | Method::GitDiscard(_)
-            | Method::GitCommit(_)
-            | Method::GitRemoteOp(_)
-            | Method::GitRefOp(_),
-        ) => match crate::scm::version::require_git(state.projects.scm.git_version()) {
+        Some(Method::GitStage(r)) => ok(match git_ready(&state) {
+            Ok(()) => crate::scm::stage::stage(&state.op_ctx(), r).await,
+            Err(e) => Err(e),
+        }),
+        Some(Method::GitDiscard(r)) => ok(match git_ready(&state) {
+            Ok(()) => crate::scm::stage::discard(&state.op_ctx(), r).await,
+            Err(e) => Err(e),
+        }),
+        Some(Method::GitCommit(r)) => op(match git_ready(&state) {
+            Ok(()) => crate::scm::commit::commit(&state.op_ctx(), r).await,
+            Err(e) => Err(e),
+        }),
+        Some(Method::GitRemoteOp(_) | Method::GitRefOp(_)) => match git_ready(&state) {
             Err(e) => Error(e),
             Ok(()) => Error(v1::Error {
                 code: "unsupported".into(),
@@ -1037,13 +1043,36 @@ async fn import_orca(
     Ok(report)
 }
 
+/// Requêtes de `git.v1` : git trop ancien, refusées d'abord.
+fn git_ready(state: &State) -> Result<(), v1::Error> {
+    crate::scm::version::require_git(state.projects.scm.git_version())
+}
+
 /// Mutations en cours (`mutates`) et écritures des opérations : chacune tient une lecture ; l'arrêt
 /// prend l'écriture, qui attend celles en cours, et ferme. Les entrées suivantes, et celles qui
 /// attendaient derrière, sont refusées.
 #[derive(Default, Clone)]
-pub(crate) struct WriteGate(Arc<tokio::sync::RwLock<bool>>);
+pub(crate) struct WriteGate(Arc<tokio::sync::RwLock<bool>>, Arc<Closing>);
+
+/// `true` dès que `close` commence (`WriteGate::closing`).
+struct Closing(tokio::sync::watch::Sender<bool>);
+
+impl Default for Closing {
+    fn default() -> Self {
+        Closing(tokio::sync::watch::Sender::new(false))
+    }
+}
 
 impl WriteGate {
+    /// Prêt dès que l'arrêt commence à fermer la barrière, avant même que les entrées en cours finissent :
+    /// une requête qui la tient et attend un verrou (qu'un git abandonné peut garder) s'arrête là (`db`).
+    pub(crate) fn closing(&self) -> impl Future<Output = ()> + use<> {
+        let mut closing = self.1.0.subscribe();
+        async move {
+            let _ = closing.wait_for(|c| *c).await;
+        }
+    }
+
     /// Entre : la barrière est tenue tant que la garde vit. Arrêt commencé : `db` (le démon lâche sa
     /// base ; aucun code stable ne nomme l'arrêt).
     pub(crate) async fn enter(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<bool>, v1::Error> {
@@ -1076,7 +1105,8 @@ impl WriteGate {
     }
 
     /// Attend les mutations en cours, puis ferme.
-    async fn close(&self) {
+    pub(crate) async fn close(&self) {
+        self.1.0.send_replace(true);
         *self.0.write().await = true;
     }
 }
@@ -1221,6 +1251,25 @@ mod tests {
             assert!(!all.forwards(&tree(name, r#"{"v":3,"tabs":[]}"#)));
         }
         assert_eq!((all.layout_level(), j3.layout_level()), (2, 1));
+    }
+
+    /// `closing()` est prêt dès que `close` commence, alors qu'une entrée tient encore la barrière.
+    #[tokio::test]
+    async fn closing_ready_while_an_entry_holds_the_gate() {
+        let gate = WriteGate::default();
+        let held = gate.enter().await.unwrap();
+        let closing = gate.closing();
+        let close = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.close().await }
+        });
+        timeout(Duration::from_secs(5), closing).await.unwrap();
+        assert!(!close.is_finished());
+        drop(held);
+        close.await.unwrap();
+        timeout(Duration::from_secs(1), gate.closing())
+            .await
+            .unwrap();
     }
 
     /// Une mutation en cours retient l'arrêt ; une entrée qui arrive pendant l'attente, ou après, est
@@ -1523,16 +1572,60 @@ mod tests {
         );
     }
 
-    /// Méthodes 49–53 de `git.v1` : routées, chacune `unsupported` tant que sa tâche ne la sert pas ;
+    /// `GitStage`, `GitDiscard` et `GitCommit` sont servis sous la barrière d'écriture : un espace inconnu
+    /// est refusé (`unknown_workspace`), un bloc pas encore (`unsupported`, J5b).
+    #[tokio::test]
+    async fn git_stage_discard_commit_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let paths = vec!["f".to_owned()];
+        let hunk = Some(v1::HunkRef::default());
+        let methods = [
+            (
+                Method::GitStage(v1::GitStage {
+                    paths: paths.clone(),
+                    ..Default::default()
+                }),
+                "unknown_workspace",
+            ),
+            (
+                Method::GitDiscard(v1::GitDiscard {
+                    paths: paths.clone(),
+                    ..Default::default()
+                }),
+                "unknown_workspace",
+            ),
+            (
+                Method::GitCommit(v1::GitCommit {
+                    message: "m".into(),
+                    ..Default::default()
+                }),
+                "unknown_workspace",
+            ),
+            (
+                Method::GitStage(v1::GitStage {
+                    paths,
+                    hunk,
+                    ..Default::default()
+                }),
+                "unsupported",
+            ),
+        ];
+        for (method, code) in methods {
+            assert!(mutates(Some(&method)), "{method:?}");
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            assert_eq!(error_code(reply(rx.recv().await.unwrap())), code);
+        }
+    }
+
+    /// Méthodes 52–53 de `git.v1` : routées, chacune `unsupported` tant que sa tâche ne la sert pas ;
     /// elles passent par la barrière d'écriture.
     #[tokio::test]
     async fn git_requests_routed_but_unsupported() {
         let dir = tempfile::tempdir().unwrap();
         let state = bare_state(dir.path());
         let methods = [
-            (Method::GitStage(Default::default()), true),
-            (Method::GitDiscard(Default::default()), true),
-            (Method::GitCommit(Default::default()), true),
             (Method::GitRemoteOp(Default::default()), true),
             (Method::GitRefOp(Default::default()), true),
         ];

@@ -82,9 +82,21 @@ pub(crate) struct OpHandle {
     open: bool,
 }
 
+/// Opération git d'un espace (`git-commit`, `git-push`…) : les `git-*` d'un même espace se laissent passer
+/// (le `write_lock` les sérialise) ; finie en erreur, elle n'est pas gardée.
+fn is_git(kind: &str) -> bool {
+    kind.starts_with("git-")
+}
+
 /// Inscrit une opération et l'annonce. `op` : `kind`, `project_id`, `workspace_id`, `label` et `retry` ;
-/// `op_id` est posé ici. Arrêt commencé : `db` ; une autre en cours sur le même espace : `conflict`.
+/// `op_id` est posé ici. Arrêt commencé : `db` ; une autre en cours sur le même espace : `conflict`, sauf
+/// entre deux `git-*` (une création, un clonage ou une suppression restent en conflit avec un `git-*`,
+/// dans les deux sens) ; un `git-*` sans espace : `invalid_argument`.
 pub(crate) fn start(projects: &Arc<Projects>, op: v1::Operation) -> Result<OpHandle, v1::Error> {
+    if is_git(&op.kind) && op.workspace_id.is_empty() {
+        let message = format!("{} needs a workspace", op.kind);
+        return Err(err("invalid_argument", message));
+    }
     let op_id = uuid::Uuid::now_v7().to_string();
     let (cancel, cancelled) = watch::channel(false);
     {
@@ -93,8 +105,13 @@ pub(crate) fn start(projects: &Arc<Projects>, op: v1::Operation) -> Result<OpHan
         if ops.closing {
             return Err(err("db", "daemon shutting down"));
         }
-        // Une seule en cours par espace (suppression) : vérifié et inscrit sous le même verrou.
-        let running = |e: &Entry| e.op.workspace_id == op.workspace_id && e.op.error.is_none();
+        // Une seule en cours par espace (suppression), `git-*` entre eux exceptés : vérifié et inscrit sous
+        // le même verrou. Une opération abandonnée reste en cours jusqu'à sa vraie fin.
+        let running = |e: &Entry| {
+            e.op.workspace_id == op.workspace_id
+                && e.op.error.is_none()
+                && !(is_git(&e.op.kind) && is_git(&op.kind))
+        };
         if !op.workspace_id.is_empty() && ops.list.iter().any(running) {
             let message = format!("workspace {} is already being changed", op.workspace_id);
             return Err(err("conflict", message));
@@ -187,7 +204,8 @@ impl OpHandle {
         }
     }
 
-    /// Fin : retirée de la liste, ou gardée avec son erreur jusqu'à `cancel`.
+    /// Fin : retirée de la liste, ou gardée avec son erreur jusqu'à `cancel` (jamais un `git-*` : son
+    /// `OperationDone` suffit au panneau).
     pub(crate) fn done(mut self, outcome: Result<v1::OperationResult, v1::Error>) {
         self.finish(outcome);
     }
@@ -205,7 +223,13 @@ impl OpHandle {
             Err(mut e) => {
                 let cut = e.message.len().saturating_sub(MAX_MESSAGE);
                 e.message.drain(..e.message.ceil_char_boundary(cut));
-                self.with(|entry| entry.op.error = Some(e.clone()));
+                let mut ops = lock(&operations.ops);
+                let at = ops.list.iter().position(|e| e.op.op_id == self.op_id);
+                match at {
+                    Some(at) if is_git(&ops.list[at].op.kind) => drop(ops.list.remove(at)),
+                    Some(at) => ops.list[at].op.error = Some(e.clone()),
+                    None => {}
+                }
                 v1::operation_done::Outcome::Error(e)
             }
         };
@@ -437,6 +461,72 @@ mod tests {
         first.done(Err(err("archive_hook_failed", "boom")));
         let again = start(&projects, delete("w")).unwrap();
         drop((other, again, a, b));
+    }
+
+    fn on(kind: &str, ws: &str) -> v1::Operation {
+        v1::Operation {
+            kind: kind.into(),
+            workspace_id: ws.into(),
+            ..op("x")
+        }
+    }
+
+    /// Règle des opérations git : un `git-*` ignore les autres `git-*` du même espace (le `write_lock`
+    /// les sérialise).
+    #[test]
+    fn git_ops_ignore_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = projects_in(dir.path());
+        let push = start(&projects, on("git-push", "w")).unwrap();
+        let commit = start(&projects, on("git-commit", "w")).unwrap();
+        drop((push, commit));
+    }
+
+    /// … mais une suppression reste refusée tant qu'un git vit sur l'espace.
+    #[test]
+    fn delete_refused_while_git_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = projects_in(dir.path());
+        let fetch = start(&projects, on("git-fetch", "w")).unwrap();
+        let e = start(&projects, on("delete", "w")).err().unwrap();
+        assert_eq!(e.code, "conflict");
+        drop(fetch);
+    }
+
+    /// … et un git est refusé tant qu'une suppression est en cours.
+    #[test]
+    fn git_refused_while_delete_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = projects_in(dir.path());
+        let delete = start(&projects, on("delete", "w")).unwrap();
+        let e = start(&projects, on("git-commit", "w")).err().unwrap();
+        assert_eq!(e.code, "conflict");
+        drop(delete);
+    }
+
+    /// Jamais de `git-*` sans espace : `start` ne vérifierait plus rien.
+    #[test]
+    fn git_op_needs_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = projects_in(dir.path());
+        let e = start(&projects, on("git-commit", "")).err().unwrap();
+        assert_eq!(e.code, "invalid_argument");
+        assert!(projects.operations.list().is_empty());
+    }
+
+    /// Un `git-*` fini en erreur n'est pas gardé (son `OperationDone` part quand même) ; une création l'est.
+    #[test]
+    fn failed_git_op_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = projects_in(dir.path());
+        let push = start(&projects, on("git-push", "w")).unwrap();
+        let mut events = projects.events();
+        push.done(Err(err("git_failed", "rejected")));
+        assert!(projects.operations.list().is_empty());
+        assert_eq!(count(&mut events), [0, 1, 1]);
+        let create = start(&projects, op("a")).unwrap();
+        create.done(Err(err("git_failed", "boom")));
+        assert_eq!(projects.operations.list().len(), 1);
     }
 
     /// Arrêt : opération annulée et attendue, les suivantes refusées.

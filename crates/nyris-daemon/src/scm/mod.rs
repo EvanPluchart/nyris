@@ -3,6 +3,7 @@
 
 pub(crate) mod admission;
 pub(crate) mod catfile;
+pub(crate) mod commit;
 pub(crate) mod config;
 // ponytail: en partie sans appelant hors des tests jusqu'aux tâches 4 à 7 de J5a, qui le consomment ;
 // retirer alors.
@@ -10,6 +11,7 @@ pub(crate) mod config;
 pub(crate) mod exec;
 pub(crate) mod journal;
 pub(crate) mod snapshot;
+pub(crate) mod stage;
 pub(crate) mod status;
 pub(crate) mod undo;
 pub(crate) mod version;
@@ -23,9 +25,12 @@ use admission::{Admission, Queue};
 use config::{Classified, Neutral};
 use nyris_protocol::v1;
 
+use tokio::sync::OwnedMutexGuard;
+
 use crate::db::now_ms;
 use crate::projects::discovery::db_err;
-use crate::projects::operations::OpCtx;
+use crate::projects::git;
+use crate::projects::operations::{OpCtx, OpHandle};
 use crate::projects::{Projects, err, path_key, trust};
 
 /// Sorte de `HookTrust` d'une approbation d'emplacement : `file` = identifiant du checkout.
@@ -178,6 +183,12 @@ impl Scm {
     pub(crate) fn poke(&self, workspace_id: &str) {
         self.live().pokes.insert(workspace_id.to_owned());
         self.wake.notify_one();
+    }
+
+    /// Geste fait dans l'espace : relu, et sa relecture automatique reprend (`Cadence::resume`).
+    pub(crate) fn gesture_done(&self, workspace_id: &str) {
+        self.live().resumed.insert(workspace_id.to_owned());
+        self.poke(workspace_id);
     }
 
     pub(crate) fn take_pokes(&self) -> HashSet<String> {
@@ -452,6 +463,34 @@ pub(crate) async fn gesture_guard(ctx: &OpCtx, workspace_id: &str) -> Result<Ges
         approved: r.approved,
         neutral: r.neutral,
     })
+}
+
+/// `write_lock` de `first.path` (relevé d'avant, refus précoce), puis `gesture_guard` refait sous lui :
+/// le relevé a pu changer pendant l'attente, seul celui-là sert. L'attente est lâchée dès que l'arrêt
+/// commence (`WriteGate::closing`, `db`) ou que l'opération `op` est annulée (`cancelled`) : un git
+/// abandonné qui garde le verrou ne retient jamais l'arrêt.
+pub(crate) async fn lock_gesture(
+    ctx: &OpCtx,
+    workspace_id: &str,
+    first: &Gesture,
+    op: Option<&OpHandle>,
+) -> Result<(Gesture, OwnedMutexGuard<()>), v1::Error> {
+    let wait = async {
+        tokio::select! {
+            biased;
+            () = ctx.writes.closing() => Err(err("db", "daemon shutting down")),
+            lock = git::write_lock(&first.path) => Ok(lock),
+        }
+    };
+    let lock = match op {
+        Some(op) => op.or_cancelled(wait).await??,
+        None => wait.await?,
+    };
+    let g = gesture_guard(ctx, workspace_id).await?;
+    if path_key(&g.path) != path_key(&first.path) {
+        return Err(err("conflict", format!("workspace {workspace_id} moved")));
+    }
+    Ok((g, lock))
 }
 
 /// Emplacement créé par Nyris (clone, `git init`) : approuvé dès sa création, relevé `c` pris avant. Sous
