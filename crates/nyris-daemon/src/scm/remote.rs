@@ -310,14 +310,41 @@ pub(crate) async fn includes_in_tree(
 /// `target` hors de tout arbre `roots` (identités `(dev, ino)`), ou dans le dossier git `git_dir` : par
 /// identité, jamais par chaîne (casse et NFD d'APFS, firmlinks, montages liés). Suivi lien par lien
 /// (`config::walk_include`, qui refuse `/proc`, `/dev/fd`, `..` sous un absent et plus de 40 liens) : le
-/// dossier qui porte chaque lien rencontré, puis le chemin résolu, sont jugés (`judged`). Un lien suivi dans
+/// dossier qui porte chaque lien rencontré, chaque dossier quitté par `..` (`left_judged`), puis le chemin
+/// résolu, sont jugés. Un lien suivi dans
 /// un arbre refuse même s'il mène dehors : un tirer pourrait le rediriger.
 fn target_in_tree(target: &Path, roots: &[(u64, u64)], git_dir: (u64, u64)) -> Result<(), String> {
     let walk = walk_include(target)?;
     for holder in &walk.holders {
         judged(holder, false, roots, git_dir).map_err(|e| format!("symlink {e}"))?;
     }
+    for dir in &walk.left {
+        left_judged(dir, roots, git_dir).map_err(|e| format!("'..' {e}"))?;
+    }
     judged(&walk.path, walk.missing, roots, git_dir)
+}
+
+/// Dossier `dir` quitté par un `..` : depuis lui-même, le dossier git le plus proche l'exempte, une racine
+/// d'arbre elle-même passe (`.git/../../dehors`), tout dossier strictement dans un arbre refuse (un tirer
+/// pourrait le remplacer par un lien).
+fn left_judged(dir: &Path, roots: &[(u64, u64)], git_dir: (u64, u64)) -> Result<(), String> {
+    for (i, up) in dir.ancestors().enumerate() {
+        let here = identity(up).map_err(|e| format!("{}: {e}", up.display()))?;
+        if here == git_dir {
+            return Ok(());
+        }
+        if roots.contains(&here) {
+            return match i {
+                0 => Ok(()),
+                _ => Err(format!(
+                    "leaves {} inside worktree {}",
+                    dir.display(),
+                    up.display()
+                )),
+            };
+        }
+    }
+    Ok(())
 }
 
 /// Ancêtres de `path` du plus proche au plus lointain : le dossier git d'abord atteint l'exempte, une racine
@@ -594,7 +621,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let (tree, lie, out) = (base.join("arbre"), base.join("lie"), base.join("dehors"));
-        for d in [tree.join(".git"), lie.clone(), out.join("d")] {
+        for d in [
+            tree.join(".git"),
+            tree.join("dir"),
+            lie.join("sub"),
+            out.join("d"),
+        ] {
             std::fs::create_dir_all(d).unwrap();
         }
         for f in [
@@ -623,7 +655,8 @@ mod tests {
         symlink(out.join("real.cfg"), out.join("b")).unwrap();
         symlink(tree.join("sub"), out.join("m")).unwrap();
         symlink("/dev/fd", out.join("fd")).unwrap();
-        let cases: [(&str, std::path::PathBuf, bool); 14] = [
+        symlink(tree.join("dir"), out.join("L")).unwrap();
+        let cases: [(&str, std::path::PathBuf, bool); 19] = [
             (
                 "a lien de fichier dans l'arbre",
                 tree.join("trk.cfg"),
@@ -650,6 +683,31 @@ mod tests {
             ("j .. sous un saut absent", out.join("m/../x.cfg"), false),
             ("/dev/fd par un lien", out.join("fd/0"), false),
             ("fichier hors des arbres", out.join("real.cfg"), true),
+            (
+                "C1 .. quitte un dossier de l'arbre",
+                tree.join("dir/../../dehors/real.cfg"),
+                false,
+            ),
+            (
+                "C1 .. quitte le dossier git",
+                tree.join(".git/../../dehors/real.cfg"),
+                true,
+            ),
+            (
+                "C1 .. quitte la racine",
+                tree.join("../dehors/real.cfg"),
+                true,
+            ),
+            (
+                "C1 .. quitte un dossier du lié",
+                lie.join("sub/../../dehors/real.cfg"),
+                false,
+            ),
+            (
+                "C1 .. dans un lien développé",
+                out.join("L/../../../dehors/real.cfg"),
+                false,
+            ),
         ];
         for (name, target, ok) in cases {
             let got = target_in_tree(&target, &roots, git_dir);

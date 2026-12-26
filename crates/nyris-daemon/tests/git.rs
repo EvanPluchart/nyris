@@ -2474,3 +2474,43 @@ async fn include_through_tracked_symlink_refused() {
         assert!(!witness.exists(), "{kind:?} : crochet lancé");
     }
 }
+
+/// C1 : `include.path=<arbre>/dir/../../dehors/x.cfg`, `dir` un vrai dossier suivi ; l'amont remplace `dir`
+/// par un lien (après le tirer, `..` partirait d'ailleurs et lirait un fichier suivi). Tirer, synchroniser,
+/// avancer : refusés, `z.evil` jamais lu.
+#[tokio::test]
+async fn include_leaving_tree_dir_refused() {
+    use v1::GitRemoteKind::{FastForward, Pull, Sync};
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    std::fs::create_dir_all(repo.join("dir")).unwrap();
+    std::fs::create_dir_all(repo.join("sub/inner")).unwrap();
+    committed(&repo, "dir/keep", "k");
+    committed(&repo, "sub/inner/x.cfg", "[z]\n\tevil = 1\n");
+    let outside = root.join("dehors");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("x.cfg"), "[z]\n\tsafe = 1\n").unwrap();
+    let bare = bare_origin(&root, &repo);
+    common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let target = repo.join("dir/../../dehors/x.cfg");
+    common::git(&repo, &["config", "include.path", target.to_str().unwrap()]);
+    let second = other_clone(&root, &bare, "second");
+    common::git(&second, &["rm", "-q", "-r", "dir"]);
+    std::os::unix::fs::symlink("sub/inner", second.join("dir")).unwrap();
+    common::git(&second, &["add", "dir"]);
+    common::git(&second, &["commit", "-q", "-m", "lien"]);
+    common::git(&second, &["push", "-q"]);
+    let head = out(&repo, &["rev-parse", "HEAD"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = added(&conn, &repo).await;
+    let _ = conn.git_status_get(&a.ws).await;
+    approve(&conn, &a).await;
+    for kind in [Pull, Sync, FastForward] {
+        let e = remote(&conn, &mut events, remote_req(&a.ws, kind)).await;
+        assert_eq!(e.unwrap_err().code, "pull_include_in_tree", "{kind:?}");
+        assert_eq!(out(&repo, &["rev-parse", "HEAD"]), head, "{kind:?}");
+        assert_eq!(out(&repo, &["config", "--get", "z.evil"]), "", "{kind:?}");
+    }
+}

@@ -367,6 +367,9 @@ const LINK_HOPS: usize = 40;
 pub(crate) struct IncludeWalk {
     /// Dossier physique qui porte chaque lien rencontré, liens trouvés en développant d'autres compris.
     pub holders: Vec<PathBuf>,
+    /// Dossier physique quitté par chaque `..`, cibles de liens développées comprises : un tirer qui le
+    /// remplacerait par un lien changerait d'où part le `..`.
+    pub left: Vec<PathBuf>,
     /// Chemin physique, sans plus aucun lien ; sa fin peut manquer (`missing`).
     pub path: PathBuf,
     pub missing: bool,
@@ -376,7 +379,7 @@ pub(crate) struct IncludeWalk {
 /// lu (`read_link`), sa cible relative résolue depuis le dossier physique qui le porte. Refus : `/proc` ou
 /// `/dev/fd` à n'importe quel saut (résolus par le démon dans son propre contexte), `..` sous un composant
 /// absent (y compris dans la cible d'un lien), plus de `LINK_HOPS` liens, toute erreur autre qu'un composant
-/// absent. Seule source de vérité du contrôle d'un tirer (`remote::target_in_tree`) et de l'empreinte
+/// absent. Chaque dossier quitté par `..` est retenu (`left`). Seule source de vérité du contrôle d'un tirer (`remote::target_in_tree`) et de l'empreinte
 /// (`hash_hooks`) : les deux jugent le même fichier.
 pub(crate) fn walk_include(target: &Path) -> Result<IncludeWalk, String> {
     use std::collections::VecDeque;
@@ -392,6 +395,7 @@ pub(crate) fn walk_include(target: &Path) -> Result<IncludeWalk, String> {
     let mut todo = VecDeque::new();
     unshift(&mut todo, target);
     let (mut path, mut holders, mut hops, mut missing) = (PathBuf::from("/"), Vec::new(), 0, false);
+    let mut left = Vec::new();
     while let Some(part) = todo.pop_front() {
         if part == "/" {
             path = PathBuf::from("/");
@@ -399,6 +403,7 @@ pub(crate) fn walk_include(target: &Path) -> Result<IncludeWalk, String> {
             if missing {
                 return Err("'..' below a missing directory".into());
             }
+            left.push(path.clone());
             path.pop();
         } else if part != "." {
             path.push(&part);
@@ -428,6 +433,7 @@ pub(crate) fn walk_include(target: &Path) -> Result<IncludeWalk, String> {
     }
     Ok(IncludeWalk {
         holders,
+        left,
         path,
         missing,
     })
