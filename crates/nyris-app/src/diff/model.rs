@@ -230,7 +230,10 @@ pub(crate) fn placeholder(e: &v1::DiffFileEntry) -> String {
     } else {
         &e.old_path
     };
-    let (a, b) = (quoted("a/", old), quoted("b/", &e.path));
+    // Échappé avant d'être cité : le kit décode alors le même texte que dans le patch chargé (écrit
+    // brut par git, puis échappé en entier), et deux chemins distincts le restent.
+    let escape = |path: &str| crate::sidebar::trust::escape_hidden(path).0;
+    let (a, b) = (quoted("a/", &escape(old)), quoted("b/", &escape(&e.path)));
     format!("diff --git {a} {b}\n--- {a}\n+++ {b}\n")
 }
 
@@ -267,9 +270,18 @@ fn quoted(prefix: &str, path: &str) -> String {
 
 /// Plages (octets de `line`) où `query` apparaît, sans casse ; prises dans `line` même, jamais dans
 /// une copie en minuscules (dont les longueurs peuvent différer).
+#[cfg(test)]
 pub(crate) fn find_spans(line: &str, query: &str) -> Vec<std::ops::Range<usize>> {
-    let fold = |s: &str| s.chars().flat_map(char::to_lowercase).collect::<Vec<_>>();
-    let q = fold(query);
+    find_folded(line, &fold(query))
+}
+
+/// `query` en minuscules, une fois pour tout un balayage ([`find_folded`]).
+pub(crate) fn fold(query: &str) -> Vec<char> {
+    query.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// [`find_spans`] pour une requête déjà passée par [`fold`].
+pub(crate) fn find_folded(line: &str, q: &[char]) -> Vec<std::ops::Range<usize>> {
     if q.is_empty() {
         return Vec::new();
     }

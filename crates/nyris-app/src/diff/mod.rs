@@ -13,6 +13,7 @@ pub(crate) mod image;
 pub(crate) mod load;
 pub(crate) mod model;
 pub(crate) mod notes;
+mod syntax;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -69,6 +70,9 @@ const DEBOUNCE: Duration = Duration::from_millis(250);
 const FILE_ROW_HEIGHT: f32 = 26.;
 /// Largeur de la liste des fichiers.
 const FILE_LIST_WIDTH: f32 = 240.;
+/// Correspondances gardées au plus par la recherche (⌘F) : la balayer et les surligner restent
+/// bornés quel que soit le diff ; au-delà, « Résultats tronqués ».
+const FIND_CAP: usize = 10_000;
 /// Au-delà, « Ouvrir les modifications en onglets » demande confirmation.
 const TABS_CONFIRM: usize = 20;
 
@@ -101,12 +105,41 @@ pub(crate) struct Combined {
     /// Liste des fichiers ouverte ; dossiers repliés (chemin complet).
     list_open: bool,
     folders: HashSet<String>,
+    /// Lignes de la liste (et rang de chaque fichier), refaites quand la liste ou les dossiers
+    /// changent, jamais à chaque image.
+    rows: Rc<Vec<(TreeRow, usize)>>,
 }
 
-/// Recherche dans le diff (⌘F) : correspondances des fichiers chargés.
+impl Combined {
+    fn rebuild_rows(&mut self) {
+        let index: HashMap<&str, usize> = self
+            .summary
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.path.as_str(), i))
+            .collect();
+        let rows = tree_rows(&model::file_rows(&self.summary.files), &self.folders)
+            .into_iter()
+            .map(|row| {
+                let ix = match &row {
+                    TreeRow::File { row, .. } => index.get(row.entry.path.as_str()).copied(),
+                    TreeRow::Folder { .. } => None,
+                };
+                (row, ix.unwrap_or(0))
+            })
+            .collect();
+        self.rows = Rc::new(rows);
+    }
+}
+
+/// Recherche dans le diff (⌘F) : correspondances des fichiers chargés, `FIND_CAP` au plus
+/// (`truncated` au-delà), et leurs surlignages, faits à chaque recherche ou pas, jamais à chaque image.
 struct Find {
     input: Entity<InputState>,
     matches: Vec<(DiffLinePosition, Range<usize>)>,
+    truncated: bool,
+    highlights: Vec<DiffSpanHighlight>,
     active: Option<usize>,
     _input: Subscription,
 }
@@ -159,6 +192,9 @@ pub(crate) struct DiffTab {
     composer: Option<notes::Composer>,
     last_line: Option<DiffLinePosition>,
     _notes: Subscription,
+    /// Coloration syntaxique mise en cache par bloc ; reposée à chaque changement de thème.
+    pub(crate) syntax: Arc<syntax::SyntaxCache>,
+    _theme: Subscription,
     /// Lecture (fichier ou liste) en vol ; une relecture vivante de plus est due ; une attend la fin
     /// d'un geste.
     reading: bool,
@@ -271,6 +307,12 @@ impl DiffTab {
         let link = Link::global(cx).map(|link| cx.subscribe(&link, Self::link_event));
         let notes = Notes::of(spec.as_ref().map_or("", |s| s.workspace.as_str()), cx);
         let notes_changed = cx.observe(&notes, |_, _, cx| cx.notify());
+        let theme = cx.observe_global::<gpui_kit::component::Theme>(|t, cx| {
+            if let Some(state) = &t.state {
+                let highlighter = t.highlighter(cx);
+                state.update(cx, |s, cx| s.set_syntax_highlighter(highlighter, cx));
+            }
+        });
         let mut tab = Self {
             leaf,
             doc,
@@ -303,6 +345,8 @@ impl DiffTab {
             composer: None,
             last_line: None,
             _notes: notes_changed,
+            syntax: Arc::default(),
+            _theme: theme,
             reading: false,
             live_again: false,
             held_reload: false,
@@ -422,7 +466,16 @@ impl DiffTab {
         cx.notify();
     }
 
+    fn highlighter(
+        &self,
+        cx: &App,
+    ) -> impl Fn(&str, &str) -> Vec<(Range<usize>, gpui::HighlightStyle)> + Send + Sync + 'static
+    {
+        syntax::highlighter(self.syntax.clone(), cx.theme().highlight_theme.clone())
+    }
+
     fn build_state(&self, files: Vec<DiffFile>, cx: &mut Context<Self>) -> Entity<DiffState> {
+        let highlighter = self.highlighter(cx);
         let mode = if self.spec.split {
             DiffMode::Split
         } else {
@@ -437,6 +490,7 @@ impl DiffTab {
                 // Budget §5.8 : ni coloration ni mots changés sur une ligne de plus de 1 000 caractères.
                 .with_syntax_max_line_length(LINE_BUDGET)
                 .with_inline_max_line_length(LINE_BUDGET)
+                .with_syntax_highlighter(highlighter)
         });
         if expand {
             state.update(cx, |s, cx| s.expand_unchanged(cx));
@@ -886,21 +940,11 @@ impl DiffTab {
         }
         let (pick, click) = (cx.entity().downgrade(), cx.entity().downgrade());
         let leaf = self.leaf.clone();
-        let selection = cx.theme().selection;
-        let highlights: Vec<DiffSpanHighlight> = self
+        let highlights = self
             .find
-            .iter()
-            .flat_map(|f| {
-                f.matches.iter().enumerate().map(move |(i, (pos, span))| {
-                    let h = DiffSpanHighlight::new(pos.clone(), span.clone())
-                        .with_background(selection);
-                    match f.active == Some(i) {
-                        true => h.with_underline(),
-                        false => h,
-                    }
-                })
-            })
-            .collect();
+            .as_ref()
+            .map(|f| f.highlights.clone())
+            .unwrap_or_default();
         let suffixes: Rc<HashMap<SharedString, (usize, Option<Suffix>)>> = Rc::new(
             self.files
                 .iter()
@@ -1442,7 +1486,7 @@ impl DiffTab {
             }
             None => self.current_file = self.current_file.min(n.saturating_sub(1)),
         }
-        self.combined = Some(Combined {
+        let mut combined = Combined {
             summary,
             loader,
             patches,
@@ -1451,7 +1495,10 @@ impl DiffTab {
             generation: old.as_ref().map_or(1, |c| c.generation + 1),
             list_open: old.as_ref().is_some_and(|c| c.list_open),
             folders: old.map(|c| c.folders).unwrap_or_default(),
-        });
+            rows: Rc::default(),
+        };
+        combined.rebuild_rows();
+        self.combined = Some(combined);
         self.sum_hidden();
         let total = self
             .combined
@@ -1545,6 +1592,19 @@ impl DiffTab {
             }
             c.hidden[ix] = hidden;
             c.wide[ix] = wide;
+            // Bloc courant de ce fichier relu : retrouvé par son en-tête, jamais par son rang (un bloc
+            // indexé au-dessus décale les rangs) ; disparu : plus de bloc courant.
+            if ix == self.current_file
+                && let Some(k) = self.current
+            {
+                let header =
+                    |h: &v1::HunkInfo| (h.old_start, h.old_lines, h.new_start, h.new_lines);
+                let old = c.patches[ix]
+                    .as_ref()
+                    .and_then(|p| p.hunks.get(k))
+                    .map(header);
+                self.current = old.and_then(|o| patch.hunks.iter().position(|h| header(h) == o));
+            }
             c.patches[ix] = Some(patch);
             if has_lines(&file) {
                 self.fresh.push(file.path().clone());
@@ -1598,78 +1658,79 @@ impl DiffTab {
         cx.notify();
     }
 
-    /// Liste des fichiers (diff combiné), repliable : l'arbre de J5a ; un clic va au fichier.
+    /// Liste des fichiers (diff combiné), repliable : l'arbre de J5a ; un clic va au fichier. Dans
+    /// une `uniform_list` : seules les lignes visibles sont construites.
     fn file_list(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let c = self.combined.as_ref().filter(|c| c.list_open)?;
-        let rows = tree_rows(&model::file_rows(&c.summary.files), &c.folders);
-        let index: HashMap<&str, usize> = c
-            .summary
-            .files
-            .iter()
-            .enumerate()
-            .map(|(i, e)| (e.path.as_str(), i))
-            .collect();
-        let row_h = scaled(FILE_ROW_HEIGHT, cx);
-        let indent = |depth: usize| scaled(12. * depth as f32 + 8., cx);
-        let items: Vec<gpui::AnyElement> = rows
-            .into_iter()
-            .map(|row| match row {
-                TreeRow::Folder {
-                    path,
-                    label,
-                    depth,
-                    collapsed,
-                } => {
-                    let selector = format!("diff-folder-{path}-{}", self.leaf);
-                    let mark = if collapsed { "▸" } else { "▾" };
-                    div()
-                        .id(SharedString::from(selector.clone()))
-                        .debug_selector(move || selector.clone())
-                        .h(row_h)
-                        .flex()
-                        .items_center()
-                        .pl(indent(depth))
-                        .text_xs()
-                        .cursor_pointer()
-                        .child(format!("{mark} {label}"))
-                        .on_click(cx.listener(move |t, _, _, cx| {
-                            if let Some(c) = &mut t.combined
-                                && !c.folders.remove(&path)
-                            {
-                                c.folders.insert(path.clone());
-                            }
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                }
-                TreeRow::File { row, label, depth } => {
-                    let ix = index.get(row.entry.path.as_str()).copied().unwrap_or(0);
-                    let selector = format!("diff-file-{ix}-{}", self.leaf);
-                    div()
-                        .id(SharedString::from(selector.clone()))
-                        .debug_selector(move || selector.clone())
-                        .h(row_h)
-                        .flex()
-                        .items_center()
-                        .pl(indent(depth))
-                        .text_xs()
-                        .cursor_pointer()
-                        .child(label)
-                        .on_click(cx.listener(move |t, _, _, cx| t.scroll_to_file(ix, cx)))
-                        .into_any_element()
-                }
-            })
-            .collect();
+        let rows = c.rows.clone();
+        let leaf = self.leaf.clone();
+        let list = gpui::uniform_list(
+            "diff-file-rows",
+            rows.len(),
+            cx.processor(move |_, range: Range<usize>, _, cx| {
+                let row_h = scaled(FILE_ROW_HEIGHT, cx);
+                let indent = |depth: usize| scaled(12. * depth as f32 + 8., cx);
+                range
+                    .map(|i| match rows[i].clone() {
+                        (
+                            TreeRow::Folder {
+                                path,
+                                label,
+                                depth,
+                                collapsed,
+                            },
+                            _,
+                        ) => {
+                            let selector = format!("diff-folder-{path}-{leaf}");
+                            let mark = if collapsed { "▸" } else { "▾" };
+                            div()
+                                .id(SharedString::from(selector.clone()))
+                                .debug_selector(move || selector.clone())
+                                .h(row_h)
+                                .flex()
+                                .items_center()
+                                .pl(indent(depth))
+                                .text_xs()
+                                .cursor_pointer()
+                                .child(format!("{mark} {label}"))
+                                .on_click(cx.listener(move |t, _, _, cx| {
+                                    if let Some(c) = &mut t.combined {
+                                        if !c.folders.remove(&path) {
+                                            c.folders.insert(path.clone());
+                                        }
+                                        c.rebuild_rows();
+                                    }
+                                    cx.notify();
+                                }))
+                        }
+                        (TreeRow::File { label, depth, .. }, ix) => {
+                            let selector = format!("diff-file-{ix}-{leaf}");
+                            div()
+                                .id(SharedString::from(selector.clone()))
+                                .debug_selector(move || selector.clone())
+                                .h(row_h)
+                                .flex()
+                                .items_center()
+                                .pl(indent(depth))
+                                .text_xs()
+                                .cursor_pointer()
+                                .child(label)
+                                .on_click(cx.listener(move |t, _, _, cx| t.scroll_to_file(ix, cx)))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .h_full();
         Some(
             div()
                 .id(SharedString::from(self.selector("file-list")))
                 .w(scaled(FILE_LIST_WIDTH, cx))
                 .flex_shrink_0()
                 .h_full()
-                .overflow_y_scroll()
                 .border_r_1()
                 .border_color(cx.theme().border)
-                .children(items)
+                .child(list)
                 .into_any_element(),
         )
     }
@@ -1770,6 +1831,8 @@ impl DiffTab {
             self.find = Some(Find {
                 input,
                 matches: Vec::new(),
+                truncated: false,
+                highlights: Vec::new(),
                 active: None,
                 _input: sub,
             });
@@ -1785,26 +1848,26 @@ impl DiffTab {
         cx.notify();
     }
 
-    /// Correspondances, sans casse, dans les lignes des fichiers chargés.
+    /// Correspondances, sans casse, dans les lignes des fichiers chargés ; le balayage s'arrête à
+    /// `FIND_CAP`.
     fn refind(&mut self, cx: &mut Context<Self>) {
         let (Some(f), Some(state)) = (&self.find, &self.state) else {
             return;
         };
-        let query = f.input.read(cx).value().to_string();
-        let matches: Vec<(DiffLinePosition, Range<usize>)> = state
-            .read(cx)
-            .files()
-            .iter()
-            .flat_map(|file| {
-                file.source_lines()
-                    .flat_map(|(pos, line)| {
-                        model::find_spans(line, &query)
-                            .into_iter()
-                            .map(move |span| (pos.clone(), span))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let query = model::fold(&f.input.read(cx).value());
+        let mut matches: Vec<(DiffLinePosition, Range<usize>)> = Vec::new();
+        'scan: for file in state.read(cx).files() {
+            for (pos, line) in file.source_lines() {
+                for span in model::find_folded(line, &query) {
+                    if matches.len() == FIND_CAP + 1 {
+                        break 'scan;
+                    }
+                    matches.push((pos.clone(), span));
+                }
+            }
+        }
+        let truncated = matches.len() > FIND_CAP;
+        matches.truncate(FIND_CAP);
         let Some(f) = &mut self.find else {
             return;
         };
@@ -1813,6 +1876,29 @@ impl DiffTab {
             n => Some(f.active.unwrap_or(0).min(n - 1)),
         };
         f.matches = matches;
+        f.truncated = truncated;
+        self.find_highlights(cx);
+    }
+
+    /// Surlignages des correspondances, la courante soulignée.
+    fn find_highlights(&mut self, cx: &mut Context<Self>) {
+        let selection = cx.theme().selection;
+        let Some(f) = &mut self.find else {
+            return;
+        };
+        f.highlights = f
+            .matches
+            .iter()
+            .enumerate()
+            .map(|(i, (pos, span))| {
+                let h =
+                    DiffSpanHighlight::new(pos.clone(), span.clone()).with_background(selection);
+                match f.active == Some(i) {
+                    true => h.with_underline(),
+                    false => h,
+                }
+            })
+            .collect();
         cx.notify();
     }
 
@@ -1830,6 +1916,7 @@ impl DiffTab {
             (Some(a), true) => (a + 1) % n,
             (Some(a), false) => (a + n - 1) % n,
         });
+        self.find_highlights(cx);
         self.find_show(cx);
     }
 
@@ -1854,10 +1941,20 @@ impl DiffTab {
             return Vec::new();
         };
         let mut out = Vec::new();
+        let total = match f.truncated {
+            true => format!("{}+", model::grouped(FIND_CAP as u64)),
+            false => model::grouped(f.matches.len() as u64),
+        };
         match f.active {
-            Some(a) => out.push(format!("{} sur {}", a + 1, f.matches.len())),
+            Some(a) => out.push(format!("{} sur {total}", model::grouped(a as u64 + 1))),
             None if !f.input.read(cx).value().is_empty() => out.push("Aucun résultat".into()),
             None => {}
+        }
+        if f.truncated {
+            out.push(format!(
+                "Résultats tronqués à {}",
+                model::grouped(FIND_CAP as u64)
+            ));
         }
         let unloaded = self.combined.as_ref().map_or(0, |c| {
             c.loader
@@ -1916,8 +2013,7 @@ fn has_lines(f: &DiffFile) -> bool {
 
 /// Fichier vide d'une entrée pas encore chargée (en-tête seul).
 fn empty_file(e: &v1::DiffFileEntry) -> DiffFile {
-    let text = crate::sidebar::trust::escape_hidden(&model::placeholder(e)).0;
-    DiffFile::parse(&text)
+    DiffFile::parse(&model::placeholder(e))
         .ok()
         .and_then(|f| f.into_iter().next())
         .unwrap_or_else(|| {
@@ -2900,6 +2996,40 @@ pub(crate) mod tests {
         format!("f{i:03}.rs")
     }
 
+    /// Chemin à caractère de format ou blanc (U+202E, U+200B, U+202F, courant dans une capture
+    /// macOS) : le fichier vide porte le même chemin que le patch chargé (écrit brut par git,
+    /// `core.quotePath=false`, échappé en entier) ; deux binaires de ce genre restent distincts,
+    /// jamais `?`.
+    #[test]
+    fn hidden_paths_stay_distinct() {
+        let raw = ["a\u{202e}b.rs", "z\u{200b}w.rs", "Capture 1\u{202f}PM.rs"];
+        for path in raw {
+            let e = v1::DiffFileEntry {
+                path: path.into(),
+                status: "M".into(),
+                ..Default::default()
+            };
+            let Some(v1::diff_patch::Body::Text(text)) = file_patch(path).body else {
+                unreachable!()
+            };
+            let text = crate::sidebar::trust::escape_hidden(&text).0;
+            let loaded = DiffFile::parse(&text).unwrap().remove(0);
+            assert_eq!(empty_file(&e).path(), loaded.path(), "{path:?}");
+        }
+        let png = |path: &str| {
+            empty_file(&v1::DiffFileEntry {
+                path: path.into(),
+                status: "M".into(),
+                binary: true,
+                ..Default::default()
+            })
+            .path()
+            .clone()
+        };
+        let (a, b) = (png("c\u{202f}d.png"), png("e\u{202e}f.png"));
+        assert!(a != b && a != "?" && b != "?", "{a} {b}");
+    }
+
     /// Patch de `path` : deux blocs, `@@ -1,2 +1,2 @@` et `@@ -10,1 +10,2 @@`.
     fn file_patch(path: &str) -> v1::DiffPatch {
         let text = text_patch();
@@ -3277,6 +3407,44 @@ pub(crate) mod tests {
         assert!(t.read_with(&vcx, |t, _| t.find.is_none()));
     }
 
+    /// Plus de `FIND_CAP` correspondances : la recherche s'arrête au plafond et le dit.
+    #[gpui::test]
+    fn find_caps_matches(cx: &mut TestAppContext) {
+        let mut text = String::from(
+            "diff --git a/src/app.rs b/src/app.rs\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -0,0 +1,2000 @@\n",
+        );
+        (0..2000).for_each(|_| text.push_str("+eeeeee\n"));
+        let d = diff_fake(cx, LEAF, vec![patch(v1::diff_patch::Body::Text(text))]);
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        let mut vcx = painted(cx, &d);
+        vcx.update(|w, cx| t.update(cx, |t, cx| t.open_find(w, cx)));
+        vcx.run_until_parked();
+        vcx.simulate_input("e");
+        vcx.run_until_parked();
+        let n = t.read_with(&vcx, |t, _| t.find.as_ref().unwrap().matches.len());
+        assert_eq!(n, FIND_CAP);
+        let status = t.read_with(&vcx, |t, cx| t.find_status(cx));
+        assert_eq!(status, ["1 sur 10 000+", "Résultats tronqués à 10 000"]);
+    }
+
+    /// 300 fichiers (7 800 px de liste), liste ouverte : seules les lignes visibles sont construites.
+    #[gpui::test]
+    fn file_list_builds_visible_rows_only(cx: &mut TestAppContext) {
+        let d = combined_fake(cx, 300, |_| {}, |_, _| None);
+        let t = tab(cx, &d);
+        settled(cx, &t, 6);
+        click(cx, &d, "diff-files-v-1");
+        let mut vcx = painted(cx, &d);
+        let built = (0..300)
+            .filter(|i| {
+                let key = format!("diff-file-{i}-v-1");
+                vcx.debug_bounds(Box::leak(key.into_boxed_str())).is_some()
+            })
+            .count();
+        assert!(built > 0 && built <= 60, "{built} lignes construites");
+    }
+
     fn diff_tabs(cx: &mut TestAppContext, d: &D) -> Vec<DiffSpec> {
         let doc = d.link.read_with(cx, |l, _| {
             l.docs()
@@ -3601,6 +3769,88 @@ pub(crate) mod tests {
         git_changed(cx, &d, "lab");
         settled(cx, &t, 1);
         assert_eq!(t.read_with(cx, |t, _| (t.top_file, t.current)), (0, None));
+    }
+
+    /// Relecture : le bloc courant est retrouvé par son en-tête dans le patch relu (un bloc
+    /// au-dessus indexé : il passe du rang 1 au rang 0), sinon plus de bloc courant ; jamais le bloc
+    /// de même rang d'un autre en-tête.
+    #[gpui::test]
+    fn reload_remaps_current_hunk(cx: &mut TestAppContext) {
+        let one = |header: &str, h: v1::HunkInfo| {
+            let path = name(0);
+            let text = format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{header}\n x\n+y\n"
+            );
+            response::Result::DiffPatch(v1::DiffPatch {
+                path,
+                body: Some(v1::diff_patch::Body::Text(text)),
+                hunks: vec![h],
+                ..file_patch(&name(0))
+            })
+        };
+        let h = |old_start, new_start| v1::HunkInfo {
+            old_start,
+            old_lines: 1,
+            new_start,
+            new_lines: 2,
+            line: 4,
+        };
+        let d = combined_fake(
+            cx,
+            1,
+            |_| {},
+            move |_, times| match times {
+                1 => None,
+                2 => Some(one("@@ -10,1 +10,2 @@", h(10, 10))),
+                _ => Some(one("@@ -12,1 +12,2 @@", h(12, 12))),
+            },
+        );
+        let t = tab(cx, &d);
+        settled(cx, &t, 1);
+        t.update(cx, |t, _| {
+            t.current_file = 0;
+            t.current = Some(1);
+        });
+        git_changed(cx, &d, "lab");
+        until(cx, "relu", |_| reads(&d.fake).len() == 2);
+        settled(cx, &t, 1);
+        assert_eq!(t.read_with(cx, |t, _| t.current), Some(0));
+        git_changed(cx, &d, "lab");
+        until(cx, "relu", |_| reads(&d.fake).len() == 3);
+        settled(cx, &t, 1);
+        assert_eq!(t.read_with(cx, |t, _| t.current), None);
+    }
+
+    /// Un fichier de plus chargé dans le combiné : seul son bloc neuf passe par tree-sitter, pas
+    /// ceux des fichiers déjà colorés (que `set_files` du kit a pourtant jetés).
+    #[gpui::test]
+    fn new_batch_highlights_only_new_file(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering;
+        let d = combined_fake(
+            cx,
+            7,
+            |_| {},
+            |path, _| {
+                let mut p = file_patch(path);
+                if let Some(v1::diff_patch::Body::Text(t)) = &mut p.body {
+                    *t = t.replace("+y", &format!("+{path}"));
+                }
+                Some(response::Result::DiffPatch(p))
+            },
+        );
+        let t = tab(cx, &d);
+        settled(cx, &t, 6);
+        painted(cx, &d);
+        let misses = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            t.read_with(cx, |t, _| t.syntax.misses.load(Ordering::Relaxed))
+        };
+        let before = misses(cx);
+        assert!(before > 0);
+        t.update(cx, |t, cx| t.request_file(6, cx));
+        settled(cx, &t, 7);
+        painted(cx, &d);
+        assert_eq!(misses(cx), before + 1);
     }
 
     /// Liste des fichiers : lignes de 26 px, 52 px au zoom 2.
