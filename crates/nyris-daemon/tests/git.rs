@@ -2041,3 +2041,110 @@ async fn upstream_with_another_name_refuses_push() {
         out(&repo, &["rev-parse", "origin/main"])
     );
 }
+
+/// Tirer dans un worktree lié à `core.hooksPath=.githooks` relatif (ses crochets suivis à lui) : l'amont
+/// change le crochet ; l'application voit aussitôt l'emplacement à approuver (`Checkout.git_trust`), sans
+/// geste de plus, et l'empreinte montrée, approuvée, le rend approuvé.
+#[tokio::test]
+async fn linked_pull_shows_new_trust_at_once() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let (old, new) = (root.join("ancien"), root.join("nouveau"));
+    script(&repo.join(".githooks/post-merge"), &old, "");
+    common::git(&repo, &["add", ".githooks"]);
+    common::git(&repo, &["commit", "-q", "-m", "crochets"]);
+    let bare = bare_origin(&root, &repo);
+    common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    common::git(&repo, &["config", "core.hooksPath", ".githooks"]);
+    common::git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--track",
+            "-b",
+            "lie",
+            "../lie",
+            "origin/main",
+        ],
+    );
+    let lie = root.join("lie");
+    let second = other_clone(&root, &bare, "second");
+    script(&second.join(".githooks/post-merge"), &new, "");
+    common::git(&second, &["commit", "-q", "-am", "crochet changé"]);
+    common::git(&second, &["push", "-q"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let ws = ws_at(&conn, &lie).await;
+    remote(&conn, &mut events, remote_req(&ws, v1::GitRemoteKind::Pull))
+        .await
+        .unwrap();
+    assert!(!new.exists(), "crochet apporté par le tirer lancé");
+    let s = snapshot(&conn).await;
+    let p = s.projects.iter().find(|p| p.id == a.project).unwrap();
+    let trust = p.checkouts[0].git_trust.clone().unwrap();
+    assert!(!trust.approved, "worktree lié à approuver jamais montré");
+    // L'arbre principal n'a pas changé : une relecture de fond ne cache pas le worktree lié.
+    conn.git_status_get(&a.ws).await.unwrap();
+    let s = snapshot(&conn).await;
+    let p = s.projects.iter().find(|p| p.id == a.project).unwrap();
+    assert_eq!(p.checkouts[0].git_trust.as_ref().unwrap().hash, trust.hash);
+    approve(&conn, &a).await;
+}
+
+/// `rebase.backend=apply` et `pull.rebase=true` : une inclusion suivie que l'amont change pour y ajouter un
+/// crochet par configuration ; le rebasage d'un commit local ne le lance pas (son `git am` enfant relirait
+/// la configuration apportée : `rebase.backend=merge` forcé).
+#[tokio::test]
+async fn apply_rebase_never_runs_pulled_config_hook() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "partage.cfg", "[core]\n\tabbrev = 12\n");
+    let bare = bare_origin(&root, &repo);
+    common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    common::git(&repo, &["config", "include.path", "../partage.cfg"]);
+    common::git(&repo, &["config", "pull.rebase", "true"]);
+    common::git(&repo, &["config", "rebase.backend", "apply"]);
+    let witness = root.join("témoin");
+    let hook = root.join("bin").join("crochet");
+    script(&hook, &witness, "");
+    let second = other_clone(&root, &bare, "second");
+    let mut cfg = format!(
+        "[core]\n\tabbrev = 12\n[hook \"x\"]\n\tcommand = {}\n",
+        hook.display()
+    );
+    for event in [
+        "applypatch-msg",
+        "pre-applypatch",
+        "post-applypatch",
+        "post-checkout",
+        "post-rewrite",
+        "reference-transaction",
+        "post-index-change",
+    ] {
+        cfg.push_str(&format!("\tevent = {event}\n"));
+    }
+    committed(&second, "partage.cfg", &cfg);
+    common::git(&second, &["push", "-q"]);
+    committed(&repo, "local.txt", "ici");
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = added(&conn, &repo).await;
+    // Inclusion non approuvée : statut refusé (`git_config_unknown`), relevé fait.
+    let _ = conn.git_status_get(&a.ws).await;
+    approve(&conn, &a).await;
+    remote(
+        &conn,
+        &mut events,
+        remote_req(&a.ws, v1::GitRemoteKind::Pull),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read(&repo, "partage.cfg"), cfg);
+    assert_eq!(read(&repo, "local.txt"), "ici");
+    assert!(!witness.exists(), "crochet apporté par l'inclusion lancé");
+}

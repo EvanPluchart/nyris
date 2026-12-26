@@ -52,6 +52,10 @@ pub(crate) struct Scm {
     /// Dernier relevé de chaque checkout : rempli par chaque relevé du checkout principal
     /// (`read_location`, création par Nyris), jamais par la construction de l'instantané.
     trust: Mutex<HashMap<String, v1::GitTrust>>,
+    /// Relevé non approuvé d'un worktree lié après un tirer (checkout → (`path_key`, relevé)) : montré à la
+    /// place du principal (`trust_of`) jusqu'à ce que ce worktree soit relu approuvé ou son empreinte
+    /// approuvée. Seul un tirer en pose un : deux relevés ne s'alternent jamais.
+    linked: Mutex<HashMap<String, (String, v1::GitTrust)>>,
     /// `git --version`, lu une fois.
     version: OnceLock<Option<(u32, u32, u32)>>,
     live: Mutex<Live>,
@@ -101,15 +105,19 @@ impl Scm {
     }
 
     /// Statut de l'espace `workspace_id`, toujours relu (`GitStatusGet`) : file `Interactive`, configuration
-    /// neutralisée par `reader`, jamais `gesture_guard`. Un geste : la relecture automatique reprend.
+    /// neutralisée par son relevé, jamais `gesture_guard`, le tout sous `status_lock`. Un geste : la
+    /// relecture automatique reprend.
     pub(crate) async fn status(
         &self,
         ctx: &OpCtx,
         workspace_id: &str,
     ) -> Result<v1::GitStatus, v1::Error> {
-        let r = reader(ctx, workspace_id).await?;
+        let (path, checkout_id) = workspace_location(ctx, workspace_id)?;
+        let held = status::status_lock(&path).await?;
+        let r = read_location(&ctx.projects, path, checkout_id, Queue::Interactive).await?;
         let prev = self.status_of(workspace_id);
-        let status = status::read_status(&r.path, false, &r.neutral, prev.as_ref()).await?;
+        let status = status::read_status(&r.path, false, &r.neutral, prev.as_ref(), &held).await?;
+        drop(held);
         self.live().resumed.insert(workspace_id.to_owned());
         self.wake.notify_one();
         Ok(self.record(&ctx.projects, workspace_id, &r.checkout_id, status))
@@ -209,9 +217,40 @@ impl Scm {
         self.live().spaces.retain(|id, _| keep.contains(id));
     }
 
-    /// Relevé connu du checkout (`Checkout.git_trust`) ; absent tant qu'aucun relevé.
+    /// Relevé connu du checkout (`Checkout.git_trust`) : celui d'un worktree lié resté à approuver après un
+    /// tirer, sinon celui du checkout principal ; absent tant qu'aucun relevé.
     pub(crate) fn trust_of(&self, checkout_id: &str) -> Option<v1::GitTrust> {
-        self.lock().get(checkout_id).cloned()
+        let linked = self.linked_lock();
+        match linked.get(checkout_id) {
+            Some((_, t)) => Some(t.clone()),
+            None => self.lock().get(checkout_id).cloned(),
+        }
+    }
+
+    fn linked_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (String, v1::GitTrust)>> {
+        self.linked.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Relevé `c` du worktree lié `key` du checkout. `pulled` (un tirer vient d'y finir) ou ce worktree déjà
+    /// montré : non approuvé, il est montré ; approuvé, il ne l'est plus. Vrai si `trust_of` change.
+    fn remember_linked(
+        &self,
+        checkout_id: &str,
+        key: String,
+        c: &Classified,
+        approved: bool,
+        pulled: bool,
+    ) -> bool {
+        let mut linked = self.linked_lock();
+        let shown = linked.get(checkout_id).is_some_and(|(k, _)| *k == key);
+        if !pulled && !shown {
+            return false;
+        }
+        if approved {
+            return shown && linked.remove(checkout_id).is_some();
+        }
+        let shown = (key, trust_view(c, false));
+        linked.insert(checkout_id.to_owned(), shown.clone()) != Some(shown)
     }
 
     /// Version de git du démon, lue au premier appel (au démarrage).
@@ -225,30 +264,48 @@ impl Scm {
 
     /// Retient le relevé `c` du checkout ; vrai s'il change ce que l'instantané montre.
     fn remember(&self, checkout_id: &str, c: &Classified, approved: bool) -> bool {
-        let trust = v1::GitTrust {
-            hooks: c.hooks.clone(),
-            keys: c
-                .keys
-                .iter()
-                .map(|e| v1::GitTrustKey {
-                    key: e.key.clone(),
-                    value: e.value.clone(),
-                    origin: e.origin.clone(),
-                })
-                .collect(),
-            approved,
-            hash: c.hash(),
-        };
+        let trust = trust_view(c, approved);
         self.lock().insert(checkout_id.to_owned(), trust.clone()) != Some(trust)
     }
 
     /// `hash` vient d'être approuvée pour le checkout : le relevé connu, s'il a cette empreinte, l'est.
+    /// Un tirer vient de finir dans le worktree lié `r` : resté à approuver, son relevé est montré.
+    pub(crate) fn pulled(&self, projects: &Projects, r: &Reader) {
+        let key = path_key(&r.path);
+        if self.remember_linked(&r.checkout_id, key, &r.classified, r.approved, true) {
+            projects.changed();
+        }
+    }
+
     pub(crate) fn approved(&self, checkout_id: &str, hash: &str) {
+        let mut linked = self.linked_lock();
+        if linked.get(checkout_id).is_some_and(|(_, t)| t.hash == hash) {
+            linked.remove(checkout_id);
+        }
+        drop(linked);
         if let Some(t) = self.lock().get_mut(checkout_id)
             && t.hash == hash
         {
             t.approved = true;
         }
+    }
+}
+
+/// `Checkout.git_trust` du relevé `c`.
+fn trust_view(c: &Classified, approved: bool) -> v1::GitTrust {
+    v1::GitTrust {
+        hooks: c.hooks.clone(),
+        keys: c
+            .keys
+            .iter()
+            .map(|e| v1::GitTrustKey {
+                key: e.key.clone(),
+                value: e.value.clone(),
+                origin: e.origin.clone(),
+            })
+            .collect(),
+        approved,
+        hash: c.hash(),
     }
 }
 
@@ -290,14 +347,6 @@ pub(crate) struct Reader {
     pub classified: Classified,
     pub approved: bool,
     pub neutral: Neutral,
-}
-
-/// `Reader` de l'espace `workspace_id` : version de git, relevé, neutralisation. Jamais
-/// `git_trust_required` : une lecture neutralise au lieu de demander.
-pub(crate) async fn reader(ctx: &OpCtx, workspace_id: &str) -> Result<Reader, v1::Error> {
-    let (path, checkout_id) = workspace_location(ctx, workspace_id)?;
-    // Un geste : jamais derrière les relectures d'arrière-plan (file `Status`).
-    read_location(&ctx.projects, path, checkout_id, Queue::Interactive).await
 }
 
 /// Dossier et checkout de l'espace `workspace_id`, git assez récent.
@@ -408,9 +457,16 @@ async fn located(
         (approved, main)
     };
     // Seul le relevé du checkout principal est montré (`Checkout.git_trust`) : celui d'un worktree lié a sa
-    // configuration de portée `worktree`, et deux relevés alternés republieraient l'instantané sans fin.
-    let main = main.is_some_and(|m| path_key(Path::new(&m)) == path_key(&path));
-    if main && projects.scm.remember(&checkout_id, &classified, approved) {
+    // configuration de portée `worktree`, et deux relevés alternés republieraient l'instantané sans fin. Sauf
+    // un worktree lié resté à approuver après un tirer (`Scm::pulled`), relu ici tant qu'il est montré.
+    let key = path_key(&path);
+    let shown = match main.is_some_and(|m| path_key(Path::new(&m)) == key) {
+        true => projects.scm.remember(&checkout_id, &classified, approved),
+        false => projects
+            .scm
+            .remember_linked(&checkout_id, key, &classified, approved, false),
+    };
+    if shown {
         projects.changed();
     }
     let neutral = background_args(&classified, approved);
@@ -446,7 +502,7 @@ impl Gesture {
     }
 }
 
-/// `reader`, puis `git_trust_required` si l'emplacement lance des commandes sans être approuvé.
+/// Relevé de l'espace (`located`), puis `git_trust_required` si l'emplacement lance des commandes sans être approuvé.
 pub(crate) async fn gesture_guard(ctx: &OpCtx, workspace_id: &str) -> Result<Gesture, v1::Error> {
     let (path, checkout_id) = workspace_location(ctx, workspace_id)?;
     // Une clé inconnue est dans `keys` : le geste demande l'approbation, qui la couvre.
@@ -762,6 +818,42 @@ mod tests {
         tokio::time::timeout(wait, task).await.unwrap().unwrap();
     }
 
+    /// Un geste qui change la configuration pendant qu'une relecture attend son tour : `git status` tourne
+    /// sous le relevé pris dans la même section que lui. Ici le geste suivant pose `core.fsmonitor` après
+    /// le relevé (emplacement approuvé, vide) : il attend la fin du statut, son script ne tourne pas.
+    #[tokio::test]
+    async fn status_runs_under_its_own_classification() {
+        let b = bench();
+        let c = config::classify(&b.clone, Queue::Status).await.unwrap();
+        let saved = b
+            .projects
+            .db()
+            .trust_add("c", "c", GIT_CHECKOUT, &c.hash(), 1);
+        saved.unwrap();
+        let monitor = b.dir.path().join("fsmonitor");
+        b.script(&monitor, "F");
+        let first = crate::projects::git::write_lock(&b.clone).await;
+        let read = watch::reread(b.projects.clone(), "w".into(), b.clone.clone(), "c".into());
+        let read = tokio::spawn(read);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let (clone, value) = (b.clone.clone(), monitor.to_str().unwrap().to_owned());
+        let gesture = tokio::spawn(async move {
+            let _lock = crate::projects::git::write_lock(&clone).await;
+            // Le relevé d'une relecture qui ne tiendrait pas le verrou se ferait pendant cette pause.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            sh_git(&clone, &["config", "core.fsmonitor", &value]);
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(first);
+        let wait = std::time::Duration::from_secs(15);
+        tokio::time::timeout(wait, read).await.unwrap().unwrap();
+        tokio::time::timeout(wait, gesture).await.unwrap().unwrap();
+        assert!(
+            !b.marker("F").exists(),
+            "fsmonitor posé après le relevé lancé"
+        );
+    }
+
     #[tokio::test]
     async fn background_https_fetch_keeps_global_helper() {
         let b = bench();
@@ -1038,9 +1130,10 @@ mod tests {
         let c = config::classify(&partial, Queue::Status).await.unwrap();
         let mut neutral = config::neutralize(&c);
         neutral.env.retain(|(k, _)| k != "GIT_NO_LAZY_FETCH");
-        let _ = status::read_status(&partial, false, &neutral, None).await;
+        let held = status::status_lock(&partial).await.unwrap();
+        let _ = status::read_status(&partial, false, &neutral, None, &held).await;
         assert_eq!(seen.load(Ordering::SeqCst), 0, "récupération à la demande");
-        let _ = status::read_status(&partial, false, &Neutral::default(), None).await;
+        let _ = status::read_status(&partial, false, &Neutral::default(), None, &held).await;
         assert!(seen.load(Ordering::SeqCst) > 0, "approuvé : rien récupéré");
     }
 
@@ -1587,10 +1680,12 @@ mod tests {
             gesture_guard(&ctx, "w").await.unwrap_err().code,
             "git_trust_required"
         );
-        let r = reader(&ctx, "w").await.unwrap();
+        let (path, checkout_id) = workspace_location(&ctx, "w").unwrap();
+        let r = read_location(&b.projects, path, checkout_id, Queue::Interactive);
+        let r = r.await.unwrap();
         assert!(!r.approved && r.neutral.packs);
         assert_eq!(
-            reader(&ctx, "x").await.err().unwrap().code,
+            workspace_location(&ctx, "x").err().unwrap().code,
             "unknown_workspace"
         );
     }

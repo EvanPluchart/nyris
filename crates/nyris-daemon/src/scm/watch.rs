@@ -14,9 +14,8 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use super::admission::Queue;
 use super::exec::{GitCmd, Kind};
-use super::status::read_status;
-use crate::projects::git::{self, GIT_TIMEOUT};
-use crate::projects::{Projects, err};
+use super::status::{read_status, status_lock};
+use crate::projects::Projects;
 use crate::terminals::Terminals;
 
 /// Anti-rebond des événements de l'arbre : la première relecture part 125 ms après le premier.
@@ -258,9 +257,8 @@ pub(super) enum Done {
     Fetch(String),
 }
 
-/// Relecture de fond de l'espace `id` : relevé de l'emplacement, puis statut neutralisé. Le `write_lock`
-/// attendu (et lâché) avant le relevé : un geste en cours (un tirer qui apporte de la configuration) finit
-/// et relève l'emplacement d'abord, et `git status` ne tourne pas sous un relevé d'avant lui.
+/// Relecture de fond de l'espace `id` : relevé de l'emplacement, puis statut neutralisé, tous deux sous
+/// `status_lock` : `git status` tourne toujours sous le relevé de la même section.
 pub(super) async fn reread(
     projects: Arc<Projects>,
     id: String,
@@ -269,12 +267,12 @@ pub(super) async fn reread(
 ) -> Done {
     let start = Instant::now();
     let read = async {
-        let lock = tokio::time::timeout(GIT_TIMEOUT, git::write_lock(&path)).await;
-        drop(lock.map_err(|_| err("git_timeout", "workspace being written: status deferred"))?);
+        let held = status_lock(&path).await?;
         let r = super::read_location(&projects, path.clone(), checkout_id.clone(), Queue::Status)
             .await?;
         let prev = projects.scm.status_of(&id);
-        let status = read_status(&path, true, &r.neutral, prev.as_ref()).await?;
+        let status = read_status(&path, true, &r.neutral, prev.as_ref(), &held).await?;
+        drop(held);
         Ok::<_, nyris_protocol::v1::Error>(projects.scm.record(
             &projects,
             &id,
@@ -298,9 +296,12 @@ pub(super) async fn reread(
 
 /// Récupération périodique de l'emplacement `checkout_id` (`path`) : `fetch --prune --quiet`, file
 /// `Background`, emplacement approuvé seulement, crochets coupés quand même (`config::hooks_off`). Échec
-/// silencieux. Aucune `Operation` : elle ne touche pas l'arbre.
+/// silencieux. Aucune `Operation` : elle ne touche pas l'arbre. `status_lock` pris avant le relevé et tenu
+/// jusqu'à la fin de git (`run_net`, même lâché) : aucun geste ne change la configuration approuvée sous
+/// elle ; un geste de cet arbre attend donc la récupération (annulable par l'utilisateur).
 pub(super) async fn fetch(projects: Arc<Projects>, checkout_id: String, path: PathBuf) -> Done {
     let fetched = async {
+        let held = status_lock(&path).await?;
         let r = super::read_location(&projects, path.clone(), checkout_id.clone(), Queue::Status)
             .await?;
         // Approuvé seulement : sa configuration de transport (mandataire, TLS) est celle qu'on a approuvée.
@@ -312,7 +313,7 @@ pub(super) async fn fetch(projects: Arc<Projects>, checkout_id: String, path: Pa
         let mut cmd = GitCmd::new(&path, Queue::Background, Kind::Net, &args);
         r.neutral.apply(&mut cmd);
         cmd.config.extend(super::config::hooks_off(&r.classified));
-        cmd.run(None, |_| {}).await.map(drop)
+        cmd.run(Some(held), |_| {}).await.map(drop)
     };
     if let Err(e) = fetched.await {
         tracing::debug!(checkout = %checkout_id, code = %e.code, "récupération périodique : {}", e.message);

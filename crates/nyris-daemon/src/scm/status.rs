@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use nyris_protocol::v1;
+use tokio::sync::OwnedMutexGuard;
 
 use super::admission::Queue;
 use super::config::Neutral;
@@ -353,11 +354,22 @@ async fn template(ws: &Path, queue: Queue, neutral: &Neutral, approved: bool) ->
     }
 }
 
+/// `write_lock` de l'espace `ws` d'une lecture de fond ou d'un statut (`GIT_TIMEOUT` au plus, sinon
+/// `git_timeout`) : pris **avant** le relevé de l'emplacement, tenu jusqu'à la fin du git qui suit. Un geste
+/// (un tirer qui apporte de la configuration) finit donc et relève l'emplacement d'abord, et aucun ne change
+/// la configuration entre le relevé et git. Toujours le seul verrou tenu (ordre worktree → dépôt → commun).
+pub(crate) async fn status_lock(ws: &Path) -> Result<OwnedMutexGuard<()>, v1::Error> {
+    tokio::time::timeout(GIT_TIMEOUT, git::write_lock(ws))
+        .await
+        .map_err(|_| err("git_timeout", "workspace being written: status deferred"))
+}
+
 /// Statut de l'espace `ws` : `git status --porcelain=v2 -z --branch --show-stash -unormal
 /// --ignore-submodules=dirty` (`--ignore-submodules=all` non approuvé, `git::status_args`), configuration
 /// neutralisée par `neutral`. `background` : relecture (file `Status`, `GIT_NO_LAZY_FETCH`), sinon geste
-/// (file `Interactive`). Attend le `write_lock` de l'espace (`GIT_TIMEOUT` au plus) ; un `index.lock` posé
-/// est sondé toutes les 50 ms pendant 1 s, puis une relecture est reportée (`git_timeout`, relue au
+/// (file `Interactive`). `held` : le `write_lock` de l'espace (`status_lock`), pris avant le relevé qui a
+/// donné `neutral` et tenu jusqu'à la fin : aucun geste ne change la configuration entre les deux. Un
+/// `index.lock` posé est sondé toutes les 50 ms pendant 1 s, puis une relecture est reportée (`git_timeout`, relue au
 /// prochain événement) et un geste lit quand même (Orca). `head_message` et `template` ne sont relus que
 /// si `head` a changé depuis `prev`. `revision` reste à 0 : `Scm` la donne.
 pub(crate) async fn read_status(
@@ -365,11 +377,9 @@ pub(crate) async fn read_status(
     background: bool,
     neutral: &Neutral,
     prev: Option<&v1::GitStatus>,
+    _held: &OwnedMutexGuard<()>,
 ) -> Result<v1::GitStatus, v1::Error> {
     let busy = |what: &str| err("git_timeout", format!("{what}: status deferred"));
-    // Lâché aussitôt : seulement ne pas lire un état à moitié écrit par Nyris.
-    let lock = tokio::time::timeout(GIT_TIMEOUT, git::write_lock(ws)).await;
-    drop(lock.map_err(|_| busy("workspace being written"))?);
     let dir = git_dir(ws);
     if let Some(index_lock) = dir.as_ref().map(|d| d.join("index.lock")) {
         let deadline = Instant::now() + INDEX_LOCK_WAIT;
@@ -465,7 +475,8 @@ mod tests {
         set_env(isolated_env(dir.path()));
         std::fs::write(repo.join("modele"), "Titre\n").unwrap();
         sh_git(&repo, &["config", "commit.template", "modele"]);
-        let s = read_status(&repo, true, &Neutral::default(), None)
+        let held = status_lock(&repo).await.unwrap();
+        let s = read_status(&repo, true, &Neutral::default(), None, &held)
             .await
             .unwrap();
         assert_eq!(s.template, "Titre\n");
@@ -481,7 +492,8 @@ mod tests {
         std::fs::write(dir.path().join("secret"), "SECRET\n").unwrap();
         std::os::unix::fs::symlink("../secret", repo.join(".gitmessage")).unwrap();
         sh_git(&repo, &["config", "commit.template", ".gitmessage"]);
-        let s = read_status(&repo, false, &Neutral::default(), None)
+        let held = status_lock(&repo).await.unwrap();
+        let s = read_status(&repo, false, &Neutral::default(), None, &held)
             .await
             .unwrap();
         assert_eq!(s.template, "");
@@ -497,13 +509,14 @@ mod tests {
         std::fs::write(&outside, "SECRET\n").unwrap();
         let outside = outside.to_str().unwrap();
         sh_git(&repo, &["config", "commit.template", outside]);
-        let s = read_status(&repo, false, &Neutral::default(), None)
+        let held = status_lock(&repo).await.unwrap();
+        let s = read_status(&repo, false, &Neutral::default(), None, &held)
             .await
             .unwrap();
         assert_eq!(s.template, "");
         sh_git(&repo, &["config", "--unset", "commit.template"]);
         sh_git(&repo, &["config", "--global", "commit.template", outside]);
-        let s = read_status(&repo, false, &Neutral::default(), None)
+        let s = read_status(&repo, false, &Neutral::default(), None, &held)
             .await
             .unwrap();
         assert_eq!(s.template, "SECRET\n");

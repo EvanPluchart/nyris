@@ -15,9 +15,9 @@ use super::admission::Queue;
 use super::config::Neutral;
 use super::exec::{GitCmd, Kind};
 use super::journal::{self, HEAD, OP_PULL};
-use crate::projects::err;
 use crate::projects::git::GIT_TIMEOUT;
 use crate::projects::operations::{self, OpCtx, OpHandle};
+use crate::projects::{err, path_key};
 
 /// Motif d'échec d'un git distant, lu dans son stderr (anglais : `LANGUAGE=C` de `git::command`).
 #[derive(Debug, PartialEq)]
@@ -277,6 +277,7 @@ async fn fetch(op: &OpHandle, g: &Gesture, wanted: &str) -> Result<(), v1::Error
 /// - toujours `--no-autostash`, `rebase.autoStash` et `merge.autoStash` à `false` (`req.autostash` ignoré) :
 ///   le `git stash apply` lancé après la mise à jour de l'arbre relirait la configuration apportée ; un arbre
 ///   sale qui bloque rend `dirty_worktree` ;
+/// - `rebase.backend=merge` (le moteur `apply` relirait la configuration dans son `git am`) ;
 /// - crochets coupés (`hooks_off`), `gc.auto=0`, `maintenance.auto=false`, `core.fsmonitor=false` ;
 /// - quelle que soit l'issue, l'emplacement relevé à nouveau **avant** de rendre le verrou : une empreinte
 ///   changée le rend à approuver (`Checkout.git_trust`), et aucune relecture de fond ne lit la nouvelle
@@ -331,6 +332,8 @@ async fn pull(
             ("merge.conflictStyle", "diff3"),
             ("rebase.autoStash", "false"),
             ("merge.autoStash", "false"),
+            // Le moteur `apply` lance un `git am` enfant, qui relit la configuration après l'arbre changé.
+            ("rebase.backend", "merge"),
             ("gc.auto", "0"),
             ("maintenance.auto", "false"),
             ("core.fsmonitor", "false"),
@@ -365,24 +368,27 @@ async fn pull(
     }
 }
 
-/// Relève de nouveau l'espace de `g` et son checkout principal (`read_location` retient le relevé et
-/// republie l'instantané s'il change).
+/// Relève de nouveau l'espace de `g` et son checkout principal (le relevé du principal est retenu et
+/// l'instantané republié s'il change). Un worktree lié resté à approuver est montré aussitôt
+/// (`Scm::pulled`), pas au geste suivant.
 async fn reclassify(ctx: &OpCtx, g: &Gesture) {
-    let mut paths = vec![g.path.clone()];
-    if let Ok((main, _)) = super::undo::checkout_of(ctx, &g.checkout_id)
-        && main != g.path
-    {
-        paths.push(main);
-    }
-    for path in paths {
-        let read = super::read_location(
+    let main = super::undo::checkout_of(ctx, &g.checkout_id)
+        .ok()
+        .map(|(m, _)| m);
+    let main = main.filter(|m| path_key(m) != path_key(&g.path));
+    let linked = main.is_some();
+    let paths = std::iter::once(g.path.clone()).chain(main);
+    for (i, path) in paths.enumerate() {
+        let read = super::located(
             &ctx.projects,
             path,
             g.checkout_id.clone(),
             Queue::Interactive,
         );
-        if let Err(e) = read.await {
-            tracing::debug!(code = %e.code, "relevé après un tirer : {}", e.message);
+        match read.await {
+            Ok(r) if i == 0 && linked => ctx.projects.scm.pulled(&ctx.projects, &r),
+            Ok(_) => {}
+            Err(e) => tracing::debug!(code = %e.code, "relevé après un tirer : {}", e.message),
         }
     }
 }
