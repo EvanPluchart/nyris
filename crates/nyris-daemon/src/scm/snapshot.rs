@@ -29,6 +29,7 @@ const PATHS_MAX: usize = 10_000;
 const CHUNK: usize = 200;
 
 const MODE_FILE: u32 = 0o100644;
+#[cfg(unix)]
 const MODE_EXEC: u32 = 0o100755;
 const MODE_LINK: u32 = 0o120000;
 
@@ -588,7 +589,7 @@ pub(crate) async fn write_back(
 /// depuis, ou impossibles à écrire) ; les autres sont remis.
 /// Test seulement : « Annuler » enchaîne lui-même `changed_since`, `fetch` et `write_back` (une
 /// réinitialisation dure lit ses blobs avant `reset --keep`).
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) async fn restore(
     ws: &Path,
     checkout: &Path,

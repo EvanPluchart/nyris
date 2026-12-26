@@ -4564,7 +4564,8 @@ pub(crate) mod tests {
     #[gpui::test]
     fn windows_resume_after_daemon_kill(cx: &mut TestAppContext) {
         use crate::daemon_link::LinkHandle;
-        use crate::daemon_link::daemon_tests::{connected, retrying};
+        use crate::daemon_link::daemon_tests::retrying;
+        use crate::daemon_link::tests::connected;
         use crate::tab_area::harness::{block, init};
         use nyris_runtime::tabs;
 

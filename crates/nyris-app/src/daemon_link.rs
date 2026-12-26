@@ -858,6 +858,10 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn connected(link: &Entity<Link>, cx: &mut TestAppContext) -> bool {
+        link.read_with(cx, |l, _| matches!(l.daemon, DaemonState::Connected(_)))
+    }
+
     fn same(a: &Option<Arc<Connection>>, b: &Arc<Connection>) -> bool {
         a.as_ref().is_some_and(|a| Arc::ptr_eq(a, b))
     }
@@ -1746,6 +1750,7 @@ pub(crate) mod daemon_tests {
     use gpui::TestAppContext;
     use nyris_runtime::layout;
 
+    use super::tests::connected;
     use super::*;
     use crate::gpui_tokio::Tokio;
     use crate::test_support::init;
@@ -1764,10 +1769,6 @@ pub(crate) mod daemon_tests {
             assert!(Instant::now() < deadline, "jamais : {what}");
             std::thread::sleep(Duration::from_millis(20));
         }
-    }
-
-    pub(crate) fn connected(link: &Entity<Link>, cx: &mut TestAppContext) -> bool {
-        link.read_with(cx, |l, _| matches!(l.daemon, DaemonState::Connected(_)))
     }
 
     pub(crate) fn retrying(link: &Entity<Link>, cx: &mut TestAppContext) -> bool {

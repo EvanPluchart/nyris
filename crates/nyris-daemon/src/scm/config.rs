@@ -1938,6 +1938,7 @@ local\0file:.git/config\0y.flag\0";
 
     /// Le dossier `rel` de l'arbre `top` (haché par son chemin seul, erratum J5a T8) est dans l'empreinte de
     /// `c`, sous l'étiquette `label`.
+    #[cfg(unix)]
     fn hashed_dir(c: &Classified, label: &str, rel: &str) -> bool {
         let want = format!("dir:{rel}");
         c.hook_files

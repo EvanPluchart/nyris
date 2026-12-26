@@ -2383,6 +2383,7 @@ pub(crate) mod tests {
     }
 
     /// Approuve l'emplacement de `repo` tel qu'il est.
+    #[cfg(unix)]
     async fn approve(ctx: &OpCtx, repo: &Path) {
         let c = crate::scm::config::classify(repo, Queue::Status)
             .await

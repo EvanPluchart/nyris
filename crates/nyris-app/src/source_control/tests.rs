@@ -748,7 +748,7 @@ fn reconnect(cx: &mut TestAppContext, link: &Entity<Link>) {
     cx.run_until_parked();
     link.update(cx, |l, cx| l.connect(false, cx));
     until(cx, "reconnecté", |cx| {
-        crate::daemon_link::daemon_tests::connected(link, cx)
+        crate::daemon_link::tests::connected(link, cx)
     });
 }
 
