@@ -903,7 +903,9 @@ pub(crate) async fn write_lock(checkout: &Path) -> OwnedMutexGuard<()> {
 
 /// Verrou des références partagées par tous les worktrees d'un dépôt (branches, tags, `refs/stash`) : le
 /// `write_lock` de son dossier git commun, résolu par git (jamais `<dépôt>/.git` deviné : `path_key` le
-/// comparerait mal). Toujours pris en dernier : worktree, puis dépôt, puis dossier commun.
+/// comparerait mal). Toujours pris en dernier : worktree, puis dépôt, puis dossier commun. Pris par tout
+/// écrivain d'une référence partagée, sauf le commit sur la branche extraite ici : une branche extraite ne
+/// l'est nulle part ailleurs, et le `.lock` de git arbitre avec un renommage annulé d'un autre worktree.
 pub(crate) async fn common_lock(
     path: &Path,
     env: &[(String, String)],

@@ -260,14 +260,30 @@ pub(crate) async fn stage(ctx: &OpCtx, req: v1::GitStage) -> Result<(), v1::Erro
                     .partition(|(_, s)| s.contains(&wanted));
                 let present: Vec<String> = present.into_iter().map(|(p, _)| p).collect();
                 let absent: Vec<String> = absent.into_iter().map(|(p, _)| p).collect();
-                if !present.is_empty() {
-                    write_paths(ws, &["checkout", flag], &present, &[], &n).await?;
-                    write_paths(ws, &["add"], &present, &[], &n).await?;
+                // Instantané d'abord : une résolution faite à la main dans l'éditeur revient par l'annulation.
+                let all: Vec<String> = present.iter().chain(&absent).cloned().collect();
+                let snap = snapshot::take(ws, &all, &n).await?;
+                let label = match all.len() {
+                    1 => "Côté gardé dans 1 fichier".to_owned(),
+                    count => format!("Côté gardé dans {count} fichiers"),
+                };
+                let pending = journal::begin(ws, ws_id, OP_DISCARD, label, &[], &n).await?;
+                let pending = pending.with_snapshot(snap);
+                let wrote = async {
+                    if !present.is_empty() {
+                        write_paths(ws, &["checkout", flag], &present, &[], &n).await?;
+                        write_paths(ws, &["add"], &present, &[], &n).await?;
+                    }
+                    // Le côté gardé n'a pas le fichier : il est retiré.
+                    if !absent.is_empty() {
+                        write_paths(ws, &["rm", "-q"], &absent, &[], &n).await?;
+                    }
+                    Ok::<_, v1::Error>(())
                 }
-                // Le côté gardé n'a pas le fichier : il est retiré.
-                if !absent.is_empty() {
-                    write_paths(ws, &["rm", "-q"], &absent, &[], &n).await?;
-                }
+                .await;
+                let finished = pending.finish(ctx).await;
+                wrote?;
+                finished?;
             }
         }
     }

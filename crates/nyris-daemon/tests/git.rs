@@ -505,7 +505,9 @@ fn out(dir: &Path, args: &[&str]) -> String {
         .args(args)
         .current_dir(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", config)
+        .env("HOME", config.parent().unwrap())
+        .env("XDG_CONFIG_HOME", config.parent().unwrap().join(".config"))
+        .env("GIT_CONFIG_GLOBAL", &config)
         .env_remove("GIT_AUTHOR_DATE")
         .env_remove("GIT_COMMITTER_DATE")
         .output()
@@ -717,16 +719,23 @@ async fn take_current_and_incoming() {
         take: side as i32,
         ..stage_req(ws, &[path])
     };
-    // Fusion : garder l'actuel (`:2:`).
+    // Fusion : garder l'actuel (`:2:`) ; une résolution à la main d'avant revient par l'annulation.
     let current = v1::ConflictSide::Current;
+    std::fs::write(repo.join("f"), "résolu à la main\n").unwrap();
     conn.git_stage(take(&a.ws, "f", current)).await.unwrap();
     assert_eq!(read(&repo, "f"), "actuel\n");
     assert_eq!(out(&repo, &["ls-files", "-u", "f"]), "");
-    // Modifié ici, supprimé là-bas : garder l'entrant retire le fichier de l'index.
+    conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert_eq!(read(&repo, "f"), "résolu à la main\n");
+    // Modifié ici, supprimé là-bas : garder l'entrant retire le fichier de l'index (et de l'arbre).
     let incoming = v1::ConflictSide::Incoming;
+    let edited = format!("{}à la main\n", read(&repo, "h"));
+    std::fs::write(repo.join("h"), &edited).unwrap();
     conn.git_stage(take(&a.ws, "h", incoming)).await.unwrap();
     assert_eq!(out(&repo, &["ls-files", "--", "h"]), "");
     assert!(!repo.join("h").exists());
+    conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert_eq!(read(&repo, "h"), edited);
     // Rebase : l'entrant est le commit de l'utilisateur.
     conn.git_stage(take(&r.ws, "g", incoming)).await.unwrap();
     assert_eq!(read(&other, "g"), "le mien\n");
@@ -1098,4 +1107,95 @@ async fn first_commit_undone() {
     assert_eq!(out(&repo, &["rev-parse", "--verify", "-q", "HEAD"]), "");
     assert_eq!(out(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/main");
     assert_eq!(out(&repo, &["ls-files"]), "f");
+}
+
+/// Clone partiel clairsemé (`--filter=tree:0`, index clairsemé) dont les arbres de `out/` manquent : les
+/// lire lance une récupération à la demande, donc le `uploadpack` du dépôt.
+const SPARSE_PARTIAL: &str = r#"set -e
+R=$1; cd "$R"
+git init -q -b main src
+mkdir -p src/in src/out/deep
+echo a > src/in/a; echo b > src/out/deep/b
+git -C src add .; git -C src commit -qm s
+git -C src config uploadpack.allowfilter true
+git -C src config uploadpack.allowanysha1inwant true
+git -c protocol.file.allow=always clone -q --filter=tree:0 --sparse "file://$R/src" partiel
+cd partiel
+git -c protocol.file.allow=always sparse-checkout set --cone --sparse-index in
+OUT=$(GIT_NO_LAZY_FETCH=1 git ls-files -s --sparse | awk '$4=="out/"{print $2}')
+DROP=$( (GIT_NO_LAZY_FETCH=1 git ls-tree -r -t "$OUT" | awk '{print $3}'; echo "$OUT") )
+OLD=$(ls .git/objects/pack/pack-*)
+KEEP=$(for p in .git/objects/pack/*.idx; do git verify-pack -v "$p" | awk '/^[0-9a-f]+ (commit|tree|blob|tag) /{print $1}'; done | sort -u | grep -vxF "$DROP")
+NEW=$(echo "$KEEP" | git pack-objects -q .git/objects/pack/tmp)
+rm $OLD
+mv .git/objects/pack/tmp-$NEW.pack .git/objects/pack/pack-$NEW.pack
+mv .git/objects/pack/tmp-$NEW.idx .git/objects/pack/pack-$NEW.idx
+rm -f .git/objects/pack/tmp-*
+touch .git/objects/pack/pack-$NEW.promisor
+! GIT_NO_LAZY_FETCH=1 git cat-file -e "$OUT" 2>/dev/null
+"#;
+
+/// Un `GitStatusGet` passif sur un clone partiel clairsemé hostile ne lance jamais son `uploadpack` : le
+/// relevé (`ls-files` des sous-modules) reste hors ligne et ne développe pas l'index clairsemé.
+#[tokio::test]
+async fn sparse_partial_clone_status_stays_offline() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    common::git_repo(&root);
+    let made = Command::new("sh")
+        .args(["-c", SPARSE_PARTIAL, "sh"])
+        .arg(&root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
+        .status()
+        .unwrap();
+    assert!(made.success(), "préparation du clone partiel");
+    let repo = root.join("partiel");
+    let witness = root.join("témoin");
+    let pack = root.join("uploadpack.sh");
+    script(&pack, &witness, "exec git-upload-pack \"$@\"");
+    common::git(
+        &repo,
+        &["config", "remote.origin.uploadpack", pack.to_str().unwrap()],
+    );
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let _ = conn.git_status_get(&a.ws).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!witness.exists(), "le uploadpack du dépôt a tourné");
+}
+
+/// Emplacement approuvé, sous-module actif (`submodule add`), `submodule.recurse=true` de l'utilisateur :
+/// abandonner un dossier ne ramène jamais le sous-module à son lien (`--ignore-submodules=all`).
+#[tokio::test]
+async fn approved_discard_leaves_active_submodule() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let src = root.join("source-sm");
+    std::fs::create_dir(&src).unwrap();
+    common::git(&src, &["init", "-q", "-b", "main"]);
+    committed(&src, "s", "s\n");
+    let add = ["-c", "protocol.file.allow=always", "submodule", "add", "-q"];
+    common::git(
+        &repo,
+        &[&add[..], &[src.to_str().unwrap(), "d/sub"]].concat(),
+    );
+    committed(&repo, "d/f", "un\n");
+    let sub = repo.join("d/sub");
+    committed(&sub, "t", "nouveau\n");
+    let moved = out(&sub, &["rev-parse", "HEAD"]);
+    // Après le lancement du démon : il réécrit `gitconfig`.
+    let conn = home.desktop_git().await;
+    let config = root.join("gitconfig");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str("[submodule]\n\trecurse = true\n");
+    std::fs::write(&config, text).unwrap();
+    let a = added(&conn, &repo).await;
+    conn.git_status_get(&a.ws).await.unwrap();
+    approve(&conn, &a).await;
+    std::fs::write(repo.join("d/f"), "deux\n").unwrap();
+    conn.git_discard(discard_req(&a.ws, &["d"])).await.unwrap();
+    assert_eq!(read(&repo, "d/f"), "un\n");
+    assert_eq!(out(&sub, &["rev-parse", "HEAD"]), moved);
 }

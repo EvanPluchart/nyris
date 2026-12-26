@@ -98,9 +98,10 @@ fn created_deleted(row: &UndoRow) -> (Vec<&crate::db::RefMove>, Vec<&crate::db::
 }
 
 /// Étapes qui annulent `row`, d'après `now` (pur ; tableau de la spec §5.12). Une référence ou HEAD qui
-/// ne vaut plus sa valeur d'après : `undo_stale` ; opération en cours : `conflicts`.
+/// ne vaut plus sa valeur d'après : `undo_stale` ; opération en cours : `conflicts`, sauf pour un abandon
+/// (octets de l'arbre seuls, ni référence ni index) : garder un côté d'un conflit se fait pendant la fusion.
 pub(crate) fn plan(row: &UndoRow, now: &RefsNow) -> Result<Vec<Step>, v1::Error> {
-    if now.operation {
+    if now.operation && row.op != OP_DISCARD {
         return Err(err("conflicts", "abort the operation in progress first"));
     }
     if now.head != row.head_after {
@@ -452,7 +453,10 @@ async fn undo_registered(
     let neutral = g.writes();
     // Branches, tags et `refs/stash` sont partagés par les worktrees : verrou du dossier commun pris avant
     // de lire les références, gardé jusqu'à la fin.
-    let _common = git::common_lock(&ws, &neutral.env()).await?;
+    // Attente annulable : l'arrêt annule l'opération (règle J5b–e : jamais d'attente sourde sous la barrière).
+    let _common = op
+        .or_cancelled(git::common_lock(&ws, &neutral.env()))
+        .await??;
     let names: Vec<String> = row.refs.iter().map(|r| r.name.clone()).collect();
     let (head, refs) = journal::values(&ws, &names, &neutral).await?;
     let operation = match super::status::git_dir(&ws) {
