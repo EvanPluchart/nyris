@@ -92,6 +92,8 @@ pub(crate) struct Combined {
     pub(crate) patches: Vec<Option<v1::DiffPatch>>,
     /// Caractères cachés de chaque fichier chargé.
     hidden: Vec<usize>,
+    /// Patch de chaque fichier lu en `-w` ou en entier : ses blocs ne s'indexent pas (`read_ws`).
+    wide: Vec<bool>,
     /// Lecture de la liste : une réponse d'une lecture plus ancienne est ignorée.
     generation: u64,
     /// Liste des fichiers ouverte ; dossiers repliés (chemin complet).
@@ -486,9 +488,13 @@ impl DiffTab {
 
     /// Actions de bloc permises : source `unstaged` d'un fichier suivi (le non suivi n'a pas d'ancien
     /// blob) ou `staged` ; jamais avec « Ignorer les espaces » ni « Afficher tout le fichier » (le démon
-    /// relit en `-U3`, l'en-tête d'un bloc élargi ne correspondrait jamais).
+    /// relit en `-U3`, l'en-tête d'un bloc élargi ne correspondrait jamais), ni sur un patch lu ainsi
+    /// (relecture pas encore rendue), dans la vue d'un fichier comme dans le diff combiné.
     fn actions(&self) -> Option<Actions> {
-        let read_wide = self.read_ws || self.read_whole;
+        let read_wide = match &self.combined {
+            Some(c) => c.wide.get(self.current_file).copied().unwrap_or(true),
+            None => self.read_ws || self.read_whole,
+        };
         if self.spec.ignore_ws || self.whole_file || read_wide || self.state.is_none() {
             return None;
         }
@@ -1372,6 +1378,7 @@ impl DiffTab {
         let mut loader = Loader::new(&summary.files);
         let mut patches = vec![None; n];
         let mut hidden = vec![0; n];
+        let mut wide = vec![false; n];
         let mut files: Vec<DiffFile> = summary.files.iter().map(empty_file).collect();
         if let Some(old) = &old {
             for (i, e) in summary.files.iter().enumerate() {
@@ -1381,6 +1388,7 @@ impl DiffTab {
                 if old.loader.state(j) == Some(Load::Loaded) && j < self.files.len() {
                     patches[i] = old.patches[j].clone();
                     hidden[i] = old.hidden[j];
+                    wide[i] = old.wide[j];
                     files[i] = self.files[j].clone();
                     loader.request(i);
                 }
@@ -1409,6 +1417,7 @@ impl DiffTab {
             loader,
             patches,
             hidden,
+            wide,
             generation: old.as_ref().map_or(1, |c| c.generation + 1),
             list_open: old.as_ref().is_some_and(|c| c.list_open),
             folders: old.map(|c| c.folders).unwrap_or_default(),
@@ -1459,10 +1468,11 @@ impl DiffTab {
                 ignore_whitespace: ws,
             };
             let (conn, generation) = (conn.clone(), c.generation);
+            let wide = ws || whole_file;
             let task = crate::sidebar::call(cx, async move { conn.git_diff_file(req).await });
             cx.spawn(async move |this, cx| {
                 let got = task.await;
-                this.update(cx, |t, cx| t.file_loaded(generation, ix, got, cx))
+                this.update(cx, |t, cx| t.file_loaded(generation, ix, wide, got, cx))
                     .ok();
             })
             .detach();
@@ -1480,6 +1490,7 @@ impl DiffTab {
         &mut self,
         generation: u64,
         ix: usize,
+        wide: bool,
         got: Result<v1::DiffPatch, ClientError>,
         cx: &mut Context<Self>,
     ) {
@@ -1503,6 +1514,7 @@ impl DiffTab {
                 }
             }
             c.hidden[ix] = hidden;
+            c.wide[ix] = wide;
             c.patches[ix] = Some(patch);
             if has_lines(&file) {
                 self.fresh.push(file.path().clone());
@@ -2876,6 +2888,17 @@ pub(crate) mod tests {
         edit: impl FnOnce(&mut v1::DiffSummary),
         file: impl Fn(&str, usize) -> Option<response::Result> + Send + 'static,
     ) -> D {
+        combined_fake_leaf(cx, COMBINED, n, edit, file)
+    }
+
+    /// `combined_fake` sur la feuille `leaf`.
+    fn combined_fake_leaf(
+        cx: &mut TestAppContext,
+        leaf: &str,
+        n: usize,
+        edit: impl FnOnce(&mut v1::DiffSummary),
+        file: impl Fn(&str, usize) -> Option<response::Result> + Send + 'static,
+    ) -> D {
         let mut summary = v1::DiffSummary {
             files: (0..n)
                 .map(|i| v1::DiffFileEntry {
@@ -2890,7 +2913,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         edit(&mut summary);
-        diff_fake_setup(cx, COMBINED, move |fake| {
+        diff_fake_setup(cx, leaf, move |fake| {
             let asked = std::sync::Mutex::new(HashMap::<String, usize>::new());
             *fake.answer.lock().unwrap() = Some(Box::new(move |m| match m {
                 Method::GitDiffList(_) => Some(response::Result::DiffSummary(summary.clone())),
@@ -2961,6 +2984,42 @@ pub(crate) mod tests {
         vcx.update(|window, cx| area.update(cx, |a, cx| a.activate("t-l1".into(), window, cx)));
         vcx.update(|window, cx| area.update(cx, |a, cx| a.activate("t-v-1".into(), window, cx)));
         down(cx);
+    }
+
+    /// Diff combiné `unstaged` : « Ignorer les espaces » coupé, relecture du fichier pas encore
+    /// rendue : son patch `-w` montré n'a aucune action de bloc, comme dans la vue d'un fichier.
+    #[gpui::test]
+    fn combined_stale_ws_patch_has_no_actions(cx: &mut TestAppContext) {
+        let leaf = r#"{"view":"diff","id":"v-1","active":true,"workspace":"lab","source":{"kind":"unstaged"}}"#;
+        let d = combined_fake_leaf(
+            cx,
+            leaf,
+            1,
+            |_| {},
+            |path, times| {
+                let p = v1::DiffPatch {
+                    old_blob: "1".repeat(40),
+                    ..file_patch(path)
+                };
+                Some(match times {
+                    3 => no_reply(),
+                    _ => response::Result::DiffPatch(p),
+                })
+            },
+        );
+        let t = tab(cx, &d);
+        settled(cx, &t, 1);
+        assert!(shown(cx, &d, "diff-stage-v-1"));
+        click(cx, &d, "diff-ws-v-1");
+        until(cx, "relu en -w", |_| reads(&d.fake).len() == 2);
+        settled(cx, &t, 1);
+        assert!(reads(&d.fake)[1].ignore_whitespace);
+        click(cx, &d, "diff-ws-v-1");
+        until(cx, "relecture partie", |_| reads(&d.fake).len() == 3);
+        assert!(!reads(&d.fake)[2].ignore_whitespace);
+        assert!(t.read_with(cx, |t, _| t.patch_of(0).is_some()));
+        assert!(!shown(cx, &d, "diff-stage-v-1"));
+        assert!(!shown(cx, &d, "diff-discard-v-1"));
     }
 
     /// 30 fichiers : 6 lus à l'ouverture ; la liste mène au fichier 10, ceux jusqu'au 15 sont lus.
