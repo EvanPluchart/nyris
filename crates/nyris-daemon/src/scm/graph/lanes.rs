@@ -197,8 +197,9 @@ mod tests {
     }
 
     /// Rejoue `input` (commit, parents) et compare aux lignes du golden, écrites comme dans le
-    /// brief : `A 0 c0 : S0→0 c0 · B 0 c0 : …`. Les segments sont comparés comme un ensemble.
-    fn golden(input: &[(&str, &[&str])], expected: &str) {
+    /// brief : `A 0 c0 : S0→0 c0 · B 0 c0 : …`. Les segments sont comparés comme un ensemble ;
+    /// `width` est la largeur attendue à la fin.
+    fn golden(input: &[(&str, &[&str])], expected: &str, width: u16) {
         let key: HashMap<&str, u32> = input
             .iter()
             .enumerate()
@@ -230,6 +231,7 @@ mod tests {
                 "ligne {name}"
             );
         }
+        assert_eq!(lanes.width(), width, "largeur");
     }
 
     #[test]
@@ -237,6 +239,7 @@ mod tests {
         golden(
             &[("A", &["B"]), ("B", &["C"]), ("C", &[])],
             "A 0 c0 : S0→0 c0 · B 0 c0 : E0→0 c0, S0→0 c0 · C 0 c0 : E0→0 c0",
+            1,
         );
     }
 
@@ -245,6 +248,7 @@ mod tests {
         golden(
             &[("M", &["A", "F"]), ("F", &["A"]), ("A", &["R"]), ("R", &[])],
             "M 0 c0 : S0→0 c0, S0→1 c1 · F 1 c1 : T0→0 c0, E1→1 c1, S1→1 c1 · A 0 c0 : E0→0 c0, E1→0 c1, S0→0 c0 · R 0 c0 : E0→0 c0",
+            2,
         );
     }
 
@@ -258,6 +262,7 @@ mod tests {
                 ("A", &[]),
             ],
             "O 0 c0 : S0→0 c0, S0→1 c1, S0→2 c2 · C 2 c2 : T0→0 c0, T1→1 c1, E2→2 c2, S2→2 c2 · B 1 c1 : T0→0 c0, E1→1 c1, T2→2 c2, S1→1 c1 · A 0 c0 : E0→0 c0, E1→0 c1, E2→0 c2",
+            3,
         );
     }
 
@@ -272,6 +277,7 @@ mod tests {
                 ("B", &[]),
             ],
             "M1 0 c0 : S0→0 c0, S0→1 c1 · M2 2 c2 : T0→0 c0, T1→1 c1, S2→2 c2, S2→0 c0 · X 0 c0 : E0→0 c0, T1→1 c1, T2→2 c2, S0→0 c0 · Y 1 c1 : T0→0 c0, E1→1 c1, E2→1 c2, S1→1 c1 · B 0 c0 : E0→0 c0, E1→0 c1",
+            3,
         );
     }
 
@@ -280,6 +286,7 @@ mod tests {
         golden(
             &[("A", &["C"]), ("B", &["D"]), ("C", &[]), ("D", &[])],
             "A 0 c0 : S0→0 c0 · B 1 c1 : T0→0 c0, S1→1 c1 · C 0 c0 : E0→0 c0, T1→0 c1 · D 0 c1 : E0→0 c1",
+            2,
         );
     }
 
@@ -297,6 +304,7 @@ mod tests {
                 ("C2", &[]),
             ],
             "A 0 c0 : S0→0 c0 · B 1 c1 : T0→0 c0, S1→1 c1 · C 2 c2 : T0→0 c0, T1→1 c1, S2→2 c2 · A1 0 c0 : E0→0 c0, T1→0 c1, T2→2 c2 · B1 0 c1 : E0→0 c1, T2→1 c2, S0→0 c1 · C1 1 c2 : T0→0 c1, E1→1 c2, S1→1 c2 · B2 0 c1 : E0→0 c1, T1→0 c2 · C2 0 c2 : E0→0 c2",
+            3,
         );
     }
 
@@ -306,7 +314,111 @@ mod tests {
         golden(
             &[("H", &["B"]), ("S", &["B"]), ("B", &["R"]), ("R", &[])],
             "H 0 c0 : S0→0 c0 · S 1 c1 : T0→0 c0, S1→1 c1 · B 0 c0 : E0→0 c0, E1→0 c1, S0→0 c0 · R 0 c0 : E0→0 c0",
+            2,
         );
+    }
+
+    #[test]
+    fn merge_opens_lane_in_first_hole_right_of_node() {
+        // Ligne 11 : la compaction a laissé un trou en 1 ; la fusion y ouvre son couloir, pas en 3.
+        golden(
+            &[
+                ("1", &["10"]),
+                ("2", &["11"]),
+                ("3", &["12"]),
+                ("10", &[]),
+                ("11", &["20", "21"]),
+                ("12", &[]),
+                ("20", &[]),
+                ("21", &[]),
+            ],
+            "1 0 c0 : S0→0 c0 · 2 1 c1 : T0→0 c0, S1→1 c1 · 3 2 c2 : T0→0 c0, T1→1 c1, S2→2 c2 · 10 0 c0 : E0→0 c0, T1→0 c1, T2→2 c2 · 11 0 c1 : E0→0 c1, T2→2 c2, S0→0 c1, S0→1 c3 · 12 2 c2 : T0→0 c1, T1→1 c3, E2→2 c2 · 20 0 c1 : E0→0 c1, T1→0 c3 · 21 0 c3 : E0→0 c3",
+            3,
+        );
+    }
+
+    #[test]
+    fn merge_never_opens_lane_left_of_node() {
+        // Ligne M : un trou reste en 1 à gauche du nœud (couloir 3) ; le couloir de Q s'ouvre à
+        // droite du nœud, puis la compaction recale le premier parent.
+        golden(
+            &[
+                ("A", &["X"]),
+                ("B", &["X"]),
+                ("C", &["Y"]),
+                ("D", &["M"]),
+                ("X", &[]),
+                ("M", &["P", "Q"]),
+                ("Y", &[]),
+                ("P", &[]),
+                ("Q", &[]),
+            ],
+            "A 0 c0 : S0→0 c0 · B 1 c1 : T0→0 c0, S1→1 c1 · C 2 c2 : T0→0 c0, T1→1 c1, S2→2 c2 · D 3 c3 : T0→0 c0, T1→1 c1, T2→2 c2, S3→3 c3 · X 0 c0 : E0→0 c0, E1→0 c1, T2→0 c2, T3→3 c3 · M 3 c3 : T0→0 c2, E3→3 c3, S3→1 c3, S3→4 c4 · Y 0 c2 : E0→0 c2, T1→0 c3, T4→4 c4 · P 0 c3 : E0→0 c3, T4→0 c4 · Q 0 c4 : E0→0 c4",
+            5,
+        );
+    }
+
+    #[test]
+    fn merge_into_open_lane_takes_no_tone() {
+        // `criss_cross` plus une tête N après M2 : M2 rejoint le couloir de X sans prendre de ton,
+        // donc N prend c3.
+        golden(
+            &[
+                ("M1", &["X", "Y"]),
+                ("M2", &["Y", "X"]),
+                ("N", &[]),
+                ("X", &["B"]),
+                ("Y", &["B"]),
+                ("B", &[]),
+            ],
+            "M1 0 c0 : S0→0 c0, S0→1 c1 · M2 2 c2 : T0→0 c0, T1→1 c1, S2→2 c2, S2→0 c0 · N 3 c3 : T0→0 c0, T1→1 c1, T2→2 c2 · X 0 c0 : E0→0 c0, T1→1 c1, T2→2 c2, S0→0 c0 · Y 1 c1 : T0→0 c0, E1→1 c1, E2→1 c2, S1→1 c1 · B 0 c0 : E0→0 c0, E1→0 c1",
+            4,
+        );
+    }
+
+    #[test]
+    fn compaction_retargets_every_segment_ending_in_moved_lane() {
+        // Ligne M : T2→2 (Q attendu) et S0→2 (fusion vers Q) finissent en 2 ; la compaction comble
+        // le trou en 1 et recale les deux.
+        golden(
+            &[
+                ("A", &["M"]),
+                ("C", &["M"]),
+                ("B", &["Q"]),
+                ("M", &["P", "Q"]),
+                ("P", &[]),
+                ("Q", &[]),
+            ],
+            "A 0 c0 : S0→0 c0 · C 1 c1 : T0→0 c0, S1→1 c1 · B 2 c2 : T0→0 c0, T1→1 c1, S2→2 c2 · M 0 c0 : E0→0 c0, E1→0 c1, T2→1 c2, S0→0 c0, S0→1 c2 · P 0 c0 : E0→0 c0, T1→0 c2 · Q 0 c2 : E0→0 c2",
+            3,
+        );
+    }
+
+    #[test]
+    fn nine_heads_cycle_eight_tones() {
+        let mut lanes = Lanes::new();
+        let colors: Vec<u8> = (0..9).map(|k| lanes.push(k, &[]).color).collect();
+        assert_eq!(colors, [0, 1, 2, 3, 4, 5, 6, 7, 0]);
+        assert_eq!(
+            lanes.width(),
+            1,
+            "des têtes seules tiennent dans un couloir"
+        );
+    }
+
+    #[test]
+    fn missing_parent_keeps_lane_open_to_the_bottom() {
+        // Z n'est jamais lu (hors de la portée) : son couloir passe sous chaque ligne suivante.
+        let mut lanes = Lanes::new();
+        let a = lanes.push(0, &[99]);
+        assert_eq!(a.segments, [seg(SegKind::FromNode, 0, 0, 0)]);
+        for k in 1..4 {
+            let row = lanes.push(k, &[]);
+            assert_eq!(row.lane, 1);
+            assert_eq!(row.segments, [seg(SegKind::Through, 0, 0, 0)], "ligne {k}");
+        }
+        assert_eq!(lanes.slots, [Some((99, 0))]);
+        assert_eq!(lanes.width(), 2);
     }
 
     #[test]
@@ -380,8 +492,10 @@ mod tests {
                     "ligne {r} : le haut ne prolonge pas le bas d'avant"
                 );
             }
+            assert!(row.color < TONES, "ligne {r} : ton {}", row.color);
             // Un seul nœud : tout ce qui entre ou sort le touche, aucun passage ne part de lui.
             for s in &row.segments {
+                assert!(s.color < TONES, "ligne {r} : ton {}", s.color);
                 match s.kind {
                     SegKind::IntoNode => assert_eq!(s.to, row.lane, "ligne {r}"),
                     SegKind::FromNode => assert_eq!(s.from, row.lane, "ligne {r}"),
@@ -428,6 +542,11 @@ mod tests {
                 .flatten()
                 .all(|(k, _)| !row_of.contains_key(k)),
             "un couloir attend encore un commit du flux"
+        );
+        assert!(
+            usize::from(lanes.width()) >= open_max,
+            "largeur {} pour {open_max} ouverts",
+            lanes.width()
         );
         assert!(
             usize::from(lanes.width()) <= open_max + 1,
