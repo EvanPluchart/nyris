@@ -887,6 +887,30 @@ pub(crate) async fn write_lock(checkout: &Path) -> OwnedMutexGuard<()> {
     lock_of(checkout).lock_owned().await
 }
 
+/// Verrou des références partagées par tous les worktrees d'un dépôt (branches, tags, `refs/stash`) : le
+/// `write_lock` de son dossier git commun, résolu par git (jamais `<dépôt>/.git` deviné : `path_key` le
+/// comparerait mal). Toujours pris en dernier : worktree, puis dépôt, puis dossier commun.
+pub(crate) async fn common_lock(
+    path: &Path,
+    env: &[(String, String)],
+) -> Result<OwnedMutexGuard<()>, v1::Error> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let dir = line(git_with(path, &args, &[], Mode::Read, env).await?)?;
+    Ok(write_lock(&dir).await)
+}
+
+/// `git_with` en `Mode::Write` d'une écriture de branche : `write_lock(repo)`, puis `common_lock`.
+pub(crate) async fn git_shared(
+    repo: &Path,
+    args: &[&str],
+    operands: &[&OsStr],
+    env: &[(String, String)],
+) -> Result<String, v1::Error> {
+    let lock = write_lock(repo).await;
+    let _common = common_lock(repo, env).await?;
+    git_locked(Some(lock), repo, args, operands, Mode::Write, env).await
+}
+
 /// Fiche de `git worktree list --porcelain -z`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct WorktreeEntry {

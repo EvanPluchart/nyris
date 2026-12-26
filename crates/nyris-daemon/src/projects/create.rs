@@ -685,6 +685,8 @@ async fn create_branch(
     env: &[(String, String)],
 ) -> Result<(), v1::Error> {
     let lock = op.or_cancelled(git::write_lock(repo)).await?;
+    // Références partagées : le verrou commun, comme l'annulation et la suppression d'une branche.
+    let _common = op.or_cancelled(git::common_lock(repo, env)).await??;
     let start = bases::commit(repo, &from.rev).await?;
     let start = start.ok_or_else(|| err("invalid_argument", format!("{} is gone", from.name)))?;
     let (track, rev) = match track {
@@ -955,7 +957,7 @@ async fn undo(ctx: &OpCtx, checkout: &CheckoutRow, made: Made) {
         // Ailleurs que là où nous l'avons créée : quelqu'un d'autre s'en sert. Extraite ailleurs : git refuse.
         if tip.is_ok_and(|tip| tip.as_ref() == Some(start)) {
             let operands = [OsStr::new(&made.branch)];
-            let deleted = git::git_with(repo, &["branch", "-D"], &operands, Mode::Write, &made.env);
+            let deleted = git::git_shared(repo, &["branch", "-D"], &operands, &made.env);
             if let Err(e) = deleted.await {
                 tracing::warn!(made.branch, "branche non retirée : {}", e.message);
             }

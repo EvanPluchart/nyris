@@ -345,7 +345,7 @@ async fn delete(
         }
         (None, Some(branch)) if merged(repo, ws, branch).await => {
             let operands = [OsStr::new(branch)];
-            let deleted = git::git_with(repo, &["branch", "-D"], &operands, Mode::Write, &env);
+            let deleted = git::git_shared(repo, &["branch", "-D"], &operands, &env);
             let deleted = deleted.await;
             if let Err(e) = deleted {
                 tracing::warn!(branch, "branche gardée : {}", e.message);
@@ -516,7 +516,7 @@ async fn save_commits(
             continue;
         }
         let operands = [OsStr::new(&branch), OsStr::new(head)];
-        git::git_with(repo, &["branch"], &operands, Mode::Write, env).await?;
+        git::git_shared(repo, &["branch"], &operands, env).await?;
         return Ok(Some(branch));
     }
     let message = format!("no free name for a backup branch of {head}: nothing deleted");
@@ -629,6 +629,8 @@ pub(crate) async fn branch_delete(
     // Avant le verrou : le relevé lance git.
     let env = scm::neutral_env(&ctx.projects, &[repo], &checkout.id, Queue::Interactive).await?;
     let lock = git::write_lock(repo).await;
+    // Références partagées : le verrou commun, comme l'annulation d'un worktree lié.
+    let _common = git::common_lock(repo, &env).await?;
     let full = format!("refs/heads/{branch}");
     if bases::commit(repo, &full).await?.is_none() {
         return Err(err("not_found", format!("no branch {branch}")));
@@ -1346,5 +1348,26 @@ mod tests {
             delete(branch).await.unwrap();
             assert_eq!(rev(&f.repo, &format!("refs/heads/{branch}")).await, None);
         }
+    }
+
+    /// n2 : supprimer une branche prend le verrou du dossier git commun, celui des références partagées
+    /// que l'annulation d'un worktree lié prend aussi.
+    #[tokio::test]
+    async fn branch_delete_waits_for_the_common_lock() {
+        let f = fixture("wt", "b");
+        sh_git(&f.repo, &["branch", "libre"]);
+        let common = git::common_dir(&f.repo).await.unwrap();
+        let held = git::write_lock(&common).await;
+        let req = v1::BranchDelete {
+            project_id: "p".into(),
+            branch: "libre".into(),
+        };
+        let ctx = f.ctx.clone();
+        let task = tokio::spawn(async move { branch_delete(&ctx, req).await });
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(!task.is_finished(), "supprimée sans le verrou commun");
+        drop(held);
+        task.await.unwrap().unwrap();
+        assert_eq!(rev(&f.repo, "refs/heads/libre").await, None);
     }
 }

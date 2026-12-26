@@ -13,17 +13,17 @@ use super::journal::{self, *};
 use super::snapshot::{self, PathSnap};
 use crate::db::UndoRow;
 use crate::projects::discovery::db_err;
+use crate::projects::err;
 use crate::projects::git::{self, GIT_TIMEOUT};
 use crate::projects::operations::{self, OpCtx};
-use crate::projects::{err, path_key};
 
 /// Une étape d'annulation. Les écritures de références comparent l'ancienne valeur (`update-ref … <old>`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Step {
     /// HEAD revient au sha, index et disque gardés (les changements restent indexés).
     ResetSoft(String),
-    /// Premier commit retiré : la branche redevient sans commit, l'index reste.
-    DeleteHead,
+    /// Premier commit retiré : la branche `refs/heads/x` de la ligne redevient sans commit, l'index reste.
+    DeleteHead(String),
     /// `reset --keep` : refuse plutôt que d'écraser un fichier modifié depuis.
     ResetKeep(String),
     /// Extraire `refs/heads/x`, ou détacher sur un sha.
@@ -66,6 +66,24 @@ fn sha7(sha: &str) -> &str {
     &sha[..sha.len().min(7)]
 }
 
+/// Branche de la ligne qui n'avait pas de commit avant : la référence créée sous `refs/heads/`, sinon la
+/// cible symbolique de HEAD notée. Jamais la branche où HEAD pointe au moment d'annuler.
+fn unborn_branch(row: &UndoRow) -> Option<String> {
+    let (created, _) = created_deleted(row);
+    let created = created
+        .iter()
+        .map(|r| &r.name)
+        .find(|n| n.starts_with("refs/heads/"));
+    let head = row
+        .refs
+        .iter()
+        .find(|r| r.name == HEAD)
+        .and_then(|r| r.after.as_ref());
+    created
+        .or(head.filter(|t| t.starts_with("refs/heads/")))
+        .cloned()
+}
+
 /// Références créées (avant absente) et supprimées (après absente) de `row`, `HEAD` à part.
 fn created_deleted(row: &UndoRow) -> (Vec<&crate::db::RefMove>, Vec<&crate::db::RefMove>) {
     let refs = row.refs.iter().filter(|r| r.name != HEAD);
@@ -100,18 +118,19 @@ pub(crate) fn plan(row: &UndoRow, now: &RefsNow) -> Result<Vec<Step>, v1::Error>
             format!("journal entry {} is incomplete", row.id),
         )
     };
+    let unborn = || unborn_branch(row).map(Step::DeleteHead).ok_or_else(missing);
     let back = || match &row.head_before {
-        Some(b) => Step::ResetKeep(b.clone()),
-        None => Step::DeleteHead,
+        Some(b) => Ok(Step::ResetKeep(b.clone())),
+        None => unborn(),
     };
     let (created, deleted) = created_deleted(row);
     let steps = match row.op.as_str() {
         OP_COMMIT | OP_AMEND => vec![match &row.head_before {
             Some(b) => Step::ResetSoft(b.clone()),
-            None => Step::DeleteHead,
+            None => unborn()?,
         }],
-        OP_MERGE | OP_REBASE | OP_CHERRY_PICK | OP_REVERT | OP_PULL | OP_RESET => vec![back()],
-        OP_RESET_HARD => vec![back(), Step::Restore],
+        OP_MERGE | OP_REBASE | OP_CHERRY_PICK | OP_REVERT | OP_PULL | OP_RESET => vec![back()?],
+        OP_RESET_HARD => vec![back()?, Step::Restore],
         OP_CHECKOUT => {
             let before = of(HEAD).and_then(|r| r.before.clone());
             let before = before.or_else(|| row.head_before.clone());
@@ -168,17 +187,9 @@ fn safe(step: &Step) -> bool {
         Step::DeleteRef(n) => journal::ref_ok(n),
         Step::SetRef(n, s) => journal::ref_ok(n) && sha(s),
         Step::RenameBranch(a, b) => branch(a) && branch(b),
-        Step::DeleteHead | Step::Restore => true,
+        Step::DeleteHead(b) => branch(b),
+        Step::Restore => true,
     }
-}
-
-/// L'étape écrit une référence partagée par tous les worktrees (`refs/stash`, branches renommées) : le
-/// verrou du dossier git commun est pris en plus de celui de l'espace.
-fn shared(step: &Step) -> bool {
-    matches!(
-        step,
-        Step::StashPop(_) | Step::StashStore(_) | Step::RenameBranch(..)
-    )
 }
 
 /// Annulation d'une annulation : HEAD et références remis à leur valeur d'avant, chemins remis.
@@ -204,7 +215,15 @@ fn inverse(row: &UndoRow) -> Result<Vec<Step>, v1::Error> {
         steps.push(Step::Checkout(before));
     } else if row.head_before != row.head_after {
         steps.push(match (&row.head_before, &row.head_after) {
-            (None, _) => Step::DeleteHead,
+            (None, _) => match unborn_branch(row) {
+                Some(b) => Step::DeleteHead(b),
+                None => {
+                    return Err(err(
+                        "undo_unsupported",
+                        "this undo does not name the branch to empty",
+                    ));
+                }
+            },
             (Some(b), None) => Step::ResetSoft(b.clone()),
             (Some(b), Some(_)) => Step::ResetKeep(b.clone()),
         });
@@ -233,7 +252,7 @@ fn describe(step: &Step, row: &UndoRow) -> String {
         Step::ResetSoft(sha) => {
             format!("Revenir à {} en gardant les changements indexés", sha7(sha))
         }
-        Step::DeleteHead => "Retirer le premier commit (les changements restent indexés)".into(),
+        Step::DeleteHead(_) => "Retirer le premier commit (les changements restent indexés)".into(),
         Step::ResetKeep(sha) => format!(
             "Revenir à {} (les fichiers modifiés sont gardés)",
             sha7(sha)
@@ -313,18 +332,19 @@ async fn run(
             let args = ["update-ref", "-m", message, "HEAD", sha, &head_after];
             write(ws, &args, neutral).await
         }
-        // Jamais `-d HEAD` : HEAD détachée, git effacerait `.git/HEAD` lui-même.
-        Step::DeleteHead => {
+        // La branche de la ligne, où HEAD doit encore pointer : jamais `-d HEAD` (HEAD détachée, git
+        // effacerait `.git/HEAD`), jamais la branche extraite depuis (`switch -c` sur le même sha).
+        Step::DeleteHead(branch) => {
             let read = Kind::Read(GIT_TIMEOUT);
-            let branch = git_in(ws, read, &["symbolic-ref", "-q", "HEAD"], neutral).await;
-            let branch = branch.map(|o| String::from_utf8_lossy(&o).trim().to_owned());
-            let Some(branch) = branch.ok().filter(|b| journal::ref_ok(b)) else {
+            let now = git_in(ws, read, &["symbolic-ref", "-q", "HEAD"], neutral).await;
+            let now = now.map(|o| String::from_utf8_lossy(&o).trim().to_owned());
+            if now.ok().as_ref() != Some(branch) {
                 return Err(err(
                     "undo_stale",
-                    "HEAD is detached since: cannot remove the first commit",
+                    format!("HEAD no longer points to {branch}: cannot remove the first commit"),
                 ));
-            };
-            let args = ["update-ref", "-m", message, "-d", &branch, &head_after];
+            }
+            let args = ["update-ref", "-m", message, "-d", branch, &head_after];
             write(ws, &args, neutral).await
         }
         Step::ResetKeep(sha) => write(ws, &["reset", "-q", "--keep", sha], neutral).await,
@@ -409,7 +429,7 @@ pub(crate) async fn undo(ctx: &OpCtx, req: v1::GitUndo) -> Result<v1::UndoPlan, 
             ..Default::default()
         },
     )?;
-    let out = undo_registered(ctx, &req, row, g, &checkout).await;
+    let out = undo_registered(ctx, &req, row, g, &checkout, &op).await;
     // Le refus éventuel va à la requête : l'opération ne reste jamais en erreur dans la liste.
     op.done(Ok(Default::default()));
     out
@@ -424,17 +444,15 @@ async fn undo_registered(
     row: UndoRow,
     g: super::Gesture,
     checkout: &Path,
+    op: &operations::OpHandle,
 ) -> Result<v1::UndoPlan, v1::Error> {
     let ws_id = req.workspace_id.as_str();
-    // Le relevé d'avant le verrou peut avoir changé pendant l'attente : refait sous lui, seul celui-là sert.
-    let locked = g.path.clone();
-    let lock = git::write_lock(&locked).await;
-    let g = super::gesture_guard(ctx, ws_id).await?;
-    if path_key(&g.path) != path_key(&locked) {
-        return Err(err("conflict", format!("workspace {ws_id} moved")));
-    }
+    let (g, lock) = super::lock_gesture(ctx, ws_id, &g, Some(op)).await?;
     let ws = g.path.clone();
     let neutral = g.writes();
+    // Branches, tags et `refs/stash` sont partagés par les worktrees : verrou du dossier commun pris avant
+    // de lire les références, gardé jusqu'à la fin.
+    let _common = git::common_lock(&ws, &neutral.env()).await?;
     let names: Vec<String> = row.refs.iter().map(|r| r.name.clone()).collect();
     let (head, refs) = journal::values(&ws, &names, &neutral).await?;
     let operation = match super::status::git_dir(&ws) {
@@ -450,15 +468,6 @@ async fn undo_registered(
         operation,
     };
     let steps = plan(&row, &now)?;
-    // `refs/stash` et les branches sont partagés par les worktrees, verrouillés chacun par son chemin.
-    let _common = match steps.iter().any(shared) {
-        true => {
-            let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-            let dir = git::git_with(&ws, &args, &[], git::Mode::Read, &neutral.env()).await?;
-            Some(git::write_lock(&git::line(dir)?).await)
-        }
-        false => None,
-    };
     let moved = row.head_before != row.head_after;
     if moved && reflog_moved_since(&ws, &row, &neutral).await {
         return Err(stale());
@@ -466,7 +475,7 @@ async fn undo_registered(
     let rewrites = steps.iter().any(|s| {
         matches!(
             s,
-            Step::ResetSoft(_) | Step::ResetKeep(_) | Step::DeleteHead
+            Step::ResetSoft(_) | Step::ResetKeep(_) | Step::DeleteHead(_)
         )
     });
     let already_pushed = match &row.head_after {
@@ -586,6 +595,7 @@ mod tests {
         let moved = (Some(A), Some(B));
         let still = (Some(A), Some(A));
         let main = || vec![mv("refs/heads/main", Some(A), Some(B))];
+        let x_main = |b: Option<&str>, a: Option<&str>| vec![mv("refs/heads/main", b, a)];
         for op in [OP_COMMIT, OP_AMEND] {
             assert_eq!(
                 planned(&row(op, moved, main())),
@@ -593,9 +603,24 @@ mod tests {
                 "{op}"
             );
         }
+        // La branche de la ligne, jamais celle de HEAD au moment d'annuler (n3).
         assert_eq!(
-            planned(&row(OP_COMMIT, (None, Some(B)), vec![])),
-            [DeleteHead]
+            planned(&row(OP_COMMIT, (None, Some(B)), x_main(None, Some(B)))),
+            [DeleteHead("refs/heads/main".into())]
+        );
+        let on_main = vec![mv(HEAD, Some("refs/heads/main"), Some("refs/heads/main"))];
+        assert_eq!(
+            planned(&row(OP_COMMIT, (None, Some(B)), on_main)),
+            [DeleteHead("refs/heads/main".into())]
+        );
+        assert_eq!(
+            plan(
+                &row(OP_COMMIT, (None, Some(B)), vec![]),
+                &now_of(&row(OP_COMMIT, (None, Some(B)), vec![]))
+            )
+            .unwrap_err()
+            .code,
+            "invalid_argument"
         );
         for op in [
             OP_MERGE,
@@ -888,7 +913,8 @@ mod git_tests {
             head_after: Some(sha.clone()),
             ..Default::default()
         };
-        let e = run(&b.ws, &Step::DeleteHead, &row, "m", &Neutral::default())
+        let step = Step::DeleteHead("refs/heads/main".into());
+        let e = run(&b.ws, &step, &row, "m", &Neutral::default())
             .await
             .unwrap_err();
         assert_eq!(e.code, "undo_stale");
@@ -1133,6 +1159,81 @@ mod git_tests {
         assert_eq!(
             b.ctx.projects.db().undo_last("w").unwrap().unwrap().op,
             OP_DISCARD
+        );
+    }
+
+    /// n3 : premier commit annulé après un `switch -c autre` sur le même sha (même seconde : le reflog ne
+    /// dit rien) : refusé, jamais `autre` supprimée à la place de `main`.
+    #[tokio::test]
+    async fn delete_head_targets_the_journaled_branch() {
+        let b = bench_at(true);
+        std::fs::write(b.ws.join("f"), "un\n").unwrap();
+        b.git(&["add", "f"]);
+        b.journaled(OP_COMMIT, &["refs/heads/main"], &[], |b| {
+            b.git(&["commit", "-q", "-m", "premier"])
+        })
+        .await;
+        let sha = b.out(&["rev-parse", "HEAD"]);
+        b.git(&["switch", "-q", "-c", "autre"]);
+        assert_eq!(b.undo(false).await.unwrap_err().code, "undo_stale");
+        assert_eq!(b.out(&["rev-parse", "refs/heads/autre"]), sha);
+        assert_eq!(b.out(&["rev-parse", "refs/heads/main"]), sha);
+    }
+
+    /// n1 : les références sont lues sous le verrou du dossier commun. Une branche déplacée pendant
+    /// l'attente de ce verrou (par un worktree voisin) : `undo_stale`, jamais renommée.
+    #[tokio::test]
+    async fn refs_read_under_the_common_lock() {
+        let b = bench();
+        let head = b.out(&["rev-parse", "HEAD"]);
+        b.journaled(
+            OP_BRANCH_RENAME,
+            &["refs/heads/x", "refs/heads/y"],
+            &[],
+            |b| {
+                b.git(&["branch", "x"]);
+                b.git(&["branch", "-m", "x", "y"]);
+            },
+        )
+        .await;
+        // La ligne a été prise avant `x` : la refaire comme un vrai renommage.
+        let mut row = b.ctx.projects.db().undo_last("w").unwrap().unwrap();
+        row.refs[0].before = Some(head.clone());
+        b.ctx.projects.db().undo_delete(row.id).unwrap();
+        push(&b, row);
+        let common = git::common_dir(&b.ws).await.unwrap();
+        let held = git::write_lock(&common).await;
+        let ctx = b.ctx.clone();
+        let req = v1::GitUndo {
+            workspace_id: "w".into(),
+            dry_run: false,
+        };
+        let task = tokio::spawn(async move { undo(&ctx, req).await });
+        // Inscrite, puis le temps d'arriver au verrou commun.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !b
+            .ctx
+            .projects
+            .operations
+            .list()
+            .iter()
+            .any(|o| o.kind == GIT_UNDO)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "git-undo jamais inscrite"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        // HEAD ne bouge pas : seule la garde de `y` peut refuser.
+        let other = b.out(&["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "voisin"]);
+        b.git(&["update-ref", "refs/heads/y", &other]);
+        drop(held);
+        assert_eq!(task.await.unwrap().unwrap_err().code, "undo_stale");
+        assert!(
+            b.out(&["rev-parse", "-q", "--verify", "refs/heads/x"])
+                .is_empty()
         );
     }
 }
