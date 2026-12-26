@@ -1826,9 +1826,13 @@ fn bench_repo(commit_graph: bool) -> PathBuf {
     )
 }
 
-/// Ouverture chronométrée du graphe de `repo` (`filter`) sur un démon neuf : jusqu'à la page des 200
-/// premières lignes reçue, puis jusqu'à `complete` ; les infos à la fin.
-async fn timed_open(repo: &Path, filter: v1::GraphFilter) -> (Duration, Duration, v1::GraphInfo) {
+/// Ouverture chronométrée du graphe de `repo` (`filter`) sur un démon neuf : réponse de `GitGraphOpen`
+/// (lectures de la file d'arrière-plan, plus 200 ms d'attente de la première page au plus), page des 200
+/// premières lignes reçue, puis `complete` ; les infos à la fin.
+async fn timed_open(
+    repo: &Path,
+    filter: v1::GraphFilter,
+) -> (Duration, Duration, Duration, v1::GraphInfo) {
     let mut home = Home::new().await;
     let conn = home.desktop_git().await;
     let a = added(&conn, repo).await;
@@ -1837,6 +1841,7 @@ async fn timed_open(repo: &Path, filter: v1::GraphFilter) -> (Duration, Duration
         .git_graph_open(open_req(&a.ws, filter.clone()))
         .await
         .unwrap();
+    let opened = start.elapsed();
     let id = info.graph_id.clone();
     let mut ready = info.ready;
     while ready < 200 {
@@ -1863,7 +1868,7 @@ async fn timed_open(repo: &Path, filter: v1::GraphFilter) -> (Duration, Duration
         !info.truncated && info.skipped == 0 && !info.flat,
         "{info:?}"
     );
-    (first, full, info)
+    (opened, first, full, info)
 }
 
 fn ms(d: Duration) -> f64 {
@@ -1876,7 +1881,7 @@ fn ms(d: Duration) -> f64 {
 async fn bench_first_page_150k() {
     for cg in [true, false] {
         let repo = bench_repo(cg);
-        let (first, _, info) = timed_open(&repo, Default::default()).await;
+        let (_, first, _, info) = timed_open(&repo, Default::default()).await;
         assert_eq!(info.commit_graph, cg);
         assert_eq!(info.ready as usize, BENCH_COMMITS);
         eprintln!(
@@ -1895,7 +1900,7 @@ async fn bench_first_page_150k() {
 async fn bench_full_150k() {
     for cg in [true, false] {
         let repo = bench_repo(cg);
-        let (_, full, info) = timed_open(&repo, Default::default()).await;
+        let (_, _, full, info) = timed_open(&repo, Default::default()).await;
         assert_eq!(info.ready as usize, BENCH_COMMITS);
         eprintln!(
             "BANC bench_full_150k commit_graph={cg} : {:.0} ms, {} couloirs",
@@ -1961,11 +1966,13 @@ async fn bench_remotes_30k() {
         remotes: true,
         ..Default::default()
     };
-    let (first, full, info) = timed_open(&repo, filter).await;
+    let (opened, first, full, info) = timed_open(&repo, filter).await;
     assert_eq!(info.remote_refs, 30_000);
     assert!(info.slow, "plus de 2 000 pointes");
     eprintln!(
-        "BANC bench_remotes_30k : première page {:.1} ms, complet {:.0} ms, {} lignes, {} couloirs, {} références",
+        "BANC bench_remotes_30k : ouverture rendue {:.1} ms, première page {:.1} ms, complet {:.0} ms, {} lignes, \
+         {} couloirs, {} références",
+        ms(opened),
         ms(first),
         ms(full),
         info.ready,
