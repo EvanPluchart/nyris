@@ -710,10 +710,11 @@ pub(crate) async fn ref_op(
         if let Err(e) = &outcome {
             tracing::warn!(op = %op.op_id, code = %e.code, "git-ref : {}", e.message);
         }
-        op.done(outcome.map(|stash| v1::OperationResult {
+        op.done(outcome.map(|(stash, journaled)| v1::OperationResult {
             project_id,
             workspace_id: ws_id,
             stash,
+            journaled: Some(journaled),
             ..Default::default()
         }));
     });
@@ -723,14 +724,14 @@ pub(crate) async fn ref_op(
 /// `req` sous le `write_lock` de l'espace ; relevé refait avant de le rendre, quelle que soit l'issue ;
 /// puis la ligne du journal, sous la barrière d'écriture (verrou rendu d'abord, comme `commit`). Git lancé :
 /// la ligne est écrite même s'il échoue ou est annulé (`seal` relève l'état réel ; rien n'a bougé : aucune
-/// ligne), son instantané gardé.
+/// ligne), son instantané gardé. Rend le sha d'un remisage et si une ligne a été écrite.
 async fn ran(
     ctx: &OpCtx,
     op: &OpHandle,
     req: &v1::GitRefOp,
     first: Gesture,
     label: String,
-) -> Result<Option<String>, v1::Error> {
+) -> Result<(Option<String>, bool), v1::Error> {
     let (g, lock) = super::lock_gesture(ctx, &req.workspace_id, &first, Some(op)).await?;
     let out = async {
         // Verrou du dossier commun (branches, tags, `refs/stash` partagés) tenu jusqu'aux valeurs d'après
@@ -759,11 +760,14 @@ async fn ran(
             .find(|m| m.name == STASH_REF);
         made.and_then(|m| m.after.clone()).unwrap_or_default()
     });
-    if row.is_some() {
-        let _gate = ctx.writes.enter().await?;
-        journal::push(ctx, row).await?;
-    }
-    outcome.map(|()| stash)
+    let journaled = match row {
+        Some(_) => {
+            let _gate = ctx.writes.enter().await?;
+            journal::push(ctx, row).await?
+        }
+        None => false,
+    };
+    outcome.map(|()| (stash, journaled))
 }
 
 /// Sous le verrou et le verrou du dossier commun (`ran`) : opération en cours
