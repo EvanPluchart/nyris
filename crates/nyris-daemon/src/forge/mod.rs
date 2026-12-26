@@ -10,7 +10,7 @@ pub(crate) mod budget;
 pub(crate) mod detect;
 pub(crate) mod exec;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -33,10 +33,16 @@ use crate::terminals::Terminals;
 /// PR ouvertes rendues par `ForgeStatus` au plus.
 const OPEN_REVIEWS_MAX: usize = 100;
 
-/// Une détection à la fois : une détection de fond qui aurait lu les listes avant la sonde d'une requête
-/// n'écrase jamais son résultat.
-// ponytail: verrou global, une requête lente (sonde, 30 s au plus) retient le fond ; par projet si besoin.
-static DETECTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Une détection à la fois par projet : une détection de fond qui aurait lu les listes avant la sonde d'une
+/// requête n'écrase jamais son résultat ; une requête lente ne retient pas les autres projets.
+// ponytail: la table garde une entrée par projet vu, jamais élaguée (quelques centaines au plus).
+fn detecting(project_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static DETECTING: std::sync::LazyLock<
+        std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let mut map = DETECTING.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(project_id.to_owned()).or_default().clone()
+}
 
 fn provider_name(cli: Cli) -> &'static str {
     match cli {
@@ -54,7 +60,8 @@ pub(crate) async fn detect_project(
     project_id: &str,
     request: bool,
 ) -> Result<Option<v1::ForgeRef>, v1::Error> {
-    let _one = DETECTING.lock().await;
+    let one = detecting(project_id);
+    let _one = one.lock().await;
     let (checkout, folder) = checkout_kind(&projects.db(), project_id)?;
     if folder {
         projects.set_forge(project_id, None);
@@ -254,7 +261,8 @@ pub(crate) async fn status(
                 .iter()
                 .map(|a| a.host.clone())
                 .collect();
-            known.dedup();
+            let mut seen = HashSet::new();
+            known.retain(|h| seen.insert(h.clone()));
             if known.is_empty() {
                 known.push(String::new());
             }

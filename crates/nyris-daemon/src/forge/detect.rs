@@ -46,13 +46,20 @@ pub(crate) fn parse_remote(url: &str) -> Option<(String, String)> {
                 _ => return None,
             };
             let (authority, path) = rest.split_once('/')?;
+            // git et curl coupent l'autorité à `?`, `#` ou `\` : `evil.com#@github.com` vise evil.com.
+            if authority.contains(['?', '#', '\\']) {
+                return None;
+            }
             let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            // Port par défaut de HTTPS : retiré (github.com:443 est github.com).
+            let host = host.strip_suffix(":443").filter(|_| !ssh).unwrap_or(host);
             (host, path, ssh)
         }
         None => {
             // Forme scp : `hôte:chemin`, sans `/` avant le premier `:`.
             let (authority, path) = url.split_once(':')?;
-            if authority.contains('/') {
+            // Une lettre seule est un lecteur Windows (`C:/…`), un chemin local pour git.
+            if authority.contains(['/', '\\']) || authority.len() == 1 {
                 return None;
             }
             let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
@@ -137,11 +144,13 @@ pub(crate) struct Account {
     pub state: &'static str,
 }
 
-/// État d'un compte d'après le JSON : `success` → `ok`, `timeout` → `offline`, autre → `unauthenticated`.
+/// État d'un compte d'après le JSON : `success` → `ok`, `timeout` → `offline`, `error` (réseau, réponse
+/// inattendue) → `error`, autre → `unauthenticated`.
 fn state_of(state: &str) -> &'static str {
     match state {
         "success" => "ok",
         "timeout" => "offline",
+        "error" => "error",
         _ => "unauthenticated",
     }
 }
@@ -244,6 +253,11 @@ impl Hosts {
         }
         let public = public_provider(host);
         let kept_unknown = self.unknown.get(host).is_some_and(|until| now < *until);
+        let listed = |cli: Cli| {
+            let accounts = self.lists[at(cli)].accounts.as_deref().unwrap_or_default();
+            accounts.iter().any(|a| a.host == host)
+        };
+        let nowhere = !listed(Cli::Glab) && !listed(Cli::Gh);
         [Cli::Glab, Cli::Gh]
             .into_iter()
             .filter(|&cli| public.is_none_or(|p| cli_of(p) == cli))
@@ -252,9 +266,15 @@ impl Hosts {
                 if list.retry_at.is_some_and(|t| now < t) {
                     return false;
                 }
+                // « Inconnu de ce CLI » vaut comme une liste lue : relu seulement quand l'hôte n'est connu
+                // de personne (et plus gardé inconnu), ou quand cette liste a `UNKNOWN_TTL`.
+                let old = list
+                    .fetched
+                    .is_none_or(|f| now.duration_since(f) >= UNKNOWN_TTL);
                 match &list.accounts {
                     None => true,
-                    Some(a) => !kept_unknown && !a.iter().any(|a| a.host == host),
+                    Some(_) if listed(cli) => false,
+                    Some(_) => (nowhere && !kept_unknown) || old,
                 }
             })
             .collect()
@@ -297,7 +317,12 @@ impl Hosts {
         };
         let (gitlab, github) = (hosts(Cli::Glab), hosts(Cli::Gh));
         let listed = gitlab.iter().chain(&github).any(|h| h == host);
-        if !listed {
+        // Gardé inconnu seulement d'après des listes fraîches (un `auth login` a pu suivre).
+        let fresh = self.lists.iter().all(|l| {
+            l.fetched
+                .is_some_and(|f| now.duration_since(f) < UNKNOWN_TTL)
+        });
+        if !listed && fresh {
             if self.unknown.len() >= ENTRIES_MAX {
                 self.unknown.retain(|_, until| now < *until);
             }
@@ -564,6 +589,60 @@ mod tests {
         assert_eq!(h.account(Cli::Glab, "git.corp"), Some(None));
     }
 
+    /// Hôte connu d'un seul CLI : l'autre n'est pas resondé à chaque requête (« inconnu de ce CLI » gardé
+    /// comme une liste lue), seulement quand sa liste a `UNKNOWN_TTL`.
+    #[test]
+    fn listed_by_one_cli_not_reprobed() {
+        let t0 = Instant::now();
+        let mut h = Hosts::default();
+        h.probed(Cli::Gh, Some(vec![acct("ghe.corp", "octo")]), t0);
+        h.probed(Cli::Glab, Some(vec![acct("gitlab.com", "moi")]), t0);
+        assert_eq!(h.classify("ghe.corp", t0), Some("github"));
+        for now in [t0, t0 + Duration::from_secs(1), almost(t0)] {
+            assert!(h.probes("ghe.corp", true, now).is_empty(), "{now:?}");
+        }
+        assert_eq!(h.probes("ghe.corp", true, t0 + UNKNOWN_TTL), [Cli::Glab]);
+    }
+
+    /// L'arrière-plan ne garde un hôte inconnu que d'après des listes fraîches : des listes de plus de
+    /// `UNKNOWN_TTL` ne disent rien d'un `auth login` fait depuis.
+    #[test]
+    fn unknown_needs_fresh_lists() {
+        let t0 = Instant::now();
+        let mut h = Hosts::default();
+        h.probed(Cli::Gh, Some(vec![]), t0);
+        h.probed(Cli::Glab, Some(vec![]), t0);
+        let later = t0 + Duration::from_secs(3600);
+        assert_eq!(h.classify("new.corp", later), None);
+        assert_eq!(
+            h.probes("new.corp", true, later + Duration::from_secs(1)),
+            [Cli::Glab, Cli::Gh]
+        );
+    }
+
+    /// Cas limites : lecteur Windows (`C:/…`) refusé ; port 443 de HTTPS retiré (hôte public reconnu) ;
+    /// autorité coupée par `?`, `#` ou `\` refusée (git et curl la coupent là).
+    #[test]
+    fn remote_edge_cases() {
+        for url in [
+            "C:/Users/x/repo",
+            "c:\\Users\\x\\repo",
+            "https://evil.com#@github.com/o/r",
+            "https://evil.com?@github.com/o/r",
+            "https://evil.com\\@github.com/o/r",
+        ] {
+            assert_eq!(parse_remote(url), None, "{url:?}");
+        }
+        assert_eq!(
+            parsed("https://github.com:443/o/r"),
+            pair("github.com", "o/r")
+        );
+        assert_eq!(
+            public_provider(&parsed("https://github.com:443/o/r").unwrap().0),
+            Some("github")
+        );
+    }
+
     /// Sonde en échec : recul de 15 s, doublé jusqu'à 5 min ; la liste d'avant reste.
     #[test]
     fn failed_probe_backs_off() {
@@ -619,11 +698,16 @@ mod tests {
         let glab =
             br#"[{"host":"gitlab.corp","state":"success","user":"moi","token_source":"keyring",
             "api_endpoint":"https://gitlab.corp/api/v4","token":"glpat-SECRET"},
-            {"host":"gitlab.com","state":"error","error":"401"}]"#;
+            {"host":"gitlab.com","state":"error","error":"401"},
+            {"host":"gitlab.org","state":"failed"}]"#;
         let got = parse_glab_hosts(glab).unwrap();
-        assert_eq!(got.len(), 2);
+        assert_eq!(got.len(), 3);
         assert_eq!(got[0], acct("gitlab.corp", "moi"));
-        assert_eq!(got[1].state, "unauthenticated");
+        assert_eq!(
+            got[1].state, "error",
+            "erreur autre qu'un délai : ni ok ni non connecté"
+        );
+        assert_eq!(got[2].state, "unauthenticated");
         assert!(!format!("{got:?}").contains("SECRET"));
         let wrapped = br#"{"hosts":[{"host":"gitlab.corp","state":"success","user":"moi"}]}"#;
         assert_eq!(parse_glab_hosts(wrapped).unwrap().len(), 1);

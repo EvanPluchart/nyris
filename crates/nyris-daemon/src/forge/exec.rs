@@ -348,8 +348,16 @@ fn message_tail(text: &str) -> String {
 
 /// Réessayable : une lecture dite (`Intent::Read`) dont l'argv n'a rien d'une écriture (défense en
 /// profondeur : en cas de doute, jamais de réessai).
+/// Hors `api`, seuls les verbes de lecture comptent (fermé par défaut : `pr merge`, `run rerun`… jamais).
 fn retryable(call: &ForgeCall) -> bool {
-    call.intent == Intent::Read && !looks_like_write(&call.args)
+    let arg = |i: usize| {
+        call.args
+            .get(i)
+            .and_then(|a| a.to_str())
+            .unwrap_or_default()
+    };
+    let reads = arg(0) == "api" || matches!(arg(1), "view" | "list" | "status" | "checks" | "diff");
+    call.intent == Intent::Read && reads && !looks_like_write(&call.args)
 }
 
 /// Un champ, un corps ou une méthode, sous toute forme : `--field`, `--raw-field`, `--input`, `--method`
@@ -562,7 +570,7 @@ pub(crate) fn classify(code: i32, status: u16, stderr: &str) -> Option<v1::Error
                 r"(?i)(\bHTTP 401\b|\b401 Unauthorized\b|\bgh auth login\b|\bglab auth login\b|\bnot logged in)",
             ),
             re(
-                r"(?i)(no such host|could not resolve host|connection refused|could not connect|i/o timeout|Client\.Timeout|dial tcp|TLS handshake timeout|context deadline exceeded|network is unreachable)",
+                r"(?i)(no such host|could not resolve host|connection refused|could not connect|i/o timeout|Client\.Timeout exceeded|dial tcp|TLS handshake timeout|context deadline exceeded|network is unreachable)",
             ),
             re(r"(?i)\bHTTP [1-5][0-9]{2}\b"),
         ]
@@ -571,6 +579,8 @@ pub(crate) fn classify(code: i32, status: u16, stderr: &str) -> Option<v1::Error
     if code == 0 {
         return None;
     }
+    let message = stderr;
+    let stderr = &*without_targets(stderr);
     // Un littéral par ligne : `every_daemon_code_is_french` (app) relève ces codes.
     let code = if status == 429 || rate_limited.is_match(stderr) {
         "forge_rate_limited"
@@ -581,7 +591,28 @@ pub(crate) fn classify(code: i32, status: u16, stderr: &str) -> Option<v1::Error
     } else {
         return None;
     };
-    Some(err(code, message_tail(stderr)))
+    Some(err(code, message_tail(message)))
+}
+
+/// stderr sans ce que le dépôt ou l'hôte choisit : segments entre guillemets (`Get "<url>": ` de gh, `branch
+/// "<nom>"`) et cible de glab (`[GET ]<url>: `) ; un statut juste après cette cible devient `HTTP <statut>`
+/// (une réponse reçue). Le reste ne porte que les mots des CLI.
+fn without_targets(stderr: &str) -> String {
+    static QUOTED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""[^"\n]*""#).expect("motif constant"));
+    static TARGET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(?:(?:get|post|put|patch|delete|head) )?https?://\S+: (?:([1-5][0-9]{2})\b)?",
+        )
+        .expect("motif constant")
+    });
+    let unquoted = QUOTED.replace_all(stderr, "\"\"");
+    TARGET
+        .replace_all(&unquoted, |c: &regex::Captures<'_>| {
+            c.get(1)
+                .map_or(String::new(), |s| format!("HTTP {}", s.as_str()))
+        })
+        .into_owned()
 }
 
 /// Sortie `--include` / `-i` : ligne d'état, en-têtes de la liste blanche (64 Kio lus au plus), corps (vide
@@ -679,6 +710,60 @@ mod tests {
             "failed to read https://api.github.com/repos/o/timeout-tools/pulls: unexpected EOF",
         ] {
             assert_eq!(code(1, s), None, "{s}");
+        }
+        // Un nom choisi par le dépôt (branche, projet) ne fait jamais une panne : la cible de la requête
+        // (`Get "<url>": `, `<METHODE> <url>: `) et les segments entre guillemets ne sont pas lus ; un statut
+        // après la cible de glab est une réponse reçue.
+        for name in [
+            "Client.Timeout",
+            "401",
+            "timeout",
+            "dial tcp",
+            "i/o timeout",
+        ] {
+            let enc = name.replace(' ', "%20");
+            for s in [
+                format!("no pull requests found for branch \"{name}\""),
+                format!(
+                    "GET https://gitlab.com/api/v4/projects/g%2F{enc}: 404 {{message: 404 Project Not Found}}"
+                ),
+                format!(
+                    "https://gitlab.com/api/v4/projects/g%2F{enc}/merge_requests: 404 Not Found"
+                ),
+                format!("Get \"https://api.github.com/repos/o/{enc}/pulls\": EOF"),
+                format!("HTTP 404: Not Found (https://api.github.com/repos/o/{enc}/pulls)"),
+            ] {
+                assert_eq!(code(1, &s), None, "{s}");
+            }
+        }
+        let real = [
+            (
+                "GET https://gitlab.com/api/v4/user: 401 {message: 401 Unauthorized}",
+                Some("forge_unauthenticated"),
+            ),
+            (
+                "GET https://gitlab.example.com/api/v4/projects/1: 503 Service Unavailable",
+                None,
+            ),
+            (
+                "Get \"https://api.github.com/repos/o/Client.Timeout/pulls\": dial tcp: lookup api.github.com: no such host",
+                Some("forge_offline"),
+            ),
+            (
+                "Post \"https://api.github.com/graphql\": net/http: request canceled (Client.Timeout exceeded while awaiting headers)",
+                Some("forge_offline"),
+            ),
+            (
+                "Get \"https://gitlab.example.com/api/v4/projects/x\": dial tcp 10.0.0.1:443: i/o timeout",
+                Some("forge_offline"),
+            ),
+            (
+                "GET https://gitlab.com/api/v4/projects/1: 429 Too Many Requests",
+                Some("forge_rate_limited"),
+            ),
+        ];
+        for (s, want) in real {
+            assert_eq!(code(1, s).as_deref(), want, "{s}");
         }
         // Un statut HTTP reçu : jamais hors ligne.
         let with = |status: u16, s: &str| classify(1, status, s).map(|e| e.code);
@@ -1266,6 +1351,12 @@ mod tests {
             &["api", "x", "--field=a=b"],
             &["api", "x", "--raw-field=a=b"],
             &["api", "x", "--input", "-"],
+            // Hors `api` : seuls les verbes de lecture sont réessayés.
+            &["pr", "merge", "1"],
+            &["pr", "comment", "1", "--body-file", "-"],
+            &["pr", "edit", "--add-reviewer=a"],
+            &["mr", "note", "1"],
+            &["run", "rerun", "5"],
         ] {
             assert!(!retried(Intent::Read, write), "{write:?}");
         }
