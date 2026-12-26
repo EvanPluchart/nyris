@@ -519,6 +519,10 @@ pub(crate) fn tree_set() -> Vec<(String, String)> {
         ("rebase.rebaseMerges", "false"),
         // Jamais une branche hors du journal déplacée par un rebase.
         ("rebase.updateRefs", "false"),
+        // Un sous-module n'est jamais extrait, réinitialisé ni récupéré par le geste du parent : ses
+        // fichiers modifiés restent (un `submodule.recurse=true` de l'utilisateur les écraserait).
+        ("submodule.recurse", "false"),
+        ("fetch.recurseSubmodules", "false"),
         ("gc.auto", "0"),
         ("maintenance.auto", "false"),
         ("core.fsmonitor", "false"),

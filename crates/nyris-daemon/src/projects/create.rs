@@ -2516,9 +2516,9 @@ pub(crate) mod tests {
         assert!(!witness.exists(), "hook.w.command lancé sans approbation");
     }
 
-    /// L'avance de la base apporte un crochet (`core.hooksPath` vers un dossier suivi) : l'approbation, prise
-    /// avant, ne vaut plus. Relu après l'avance, l'emplacement n'est plus approuvé, et `worktree add` tourne
-    /// neutralisé : le nouveau `post-checkout` ne tourne pas.
+    /// L'avance de la base change un crochet haché (`.git/hooks/post-checkout`, lien vers un script suivi) :
+    /// l'approbation, prise avant, ne vaut plus. Relu après l'avance, l'emplacement n'est plus approuvé, et
+    /// `worktree add` tourne neutralisé : le nouveau `post-checkout` ne tourne pas.
     #[cfg(unix)]
     #[tokio::test]
     async fn refresh_revalidates_approval() {
@@ -2526,26 +2526,33 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let origin = repo(dir.path());
         git::set_env(isolated_env(dir.path()));
+        let script = origin.join("scripts").join("pc");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        sh_git(&origin, &["add", "-A"]);
+        sh_git(&origin, &["commit", "-q", "--no-verify", "-m", "script"]);
         sh_git(dir.path(), &["clone", "-q", "repo", "clone"]);
         let clone = dir.path().join("clone");
-        let hooks = clone.join(".githooks");
-        sh_git(
-            &clone,
-            &["config", "core.hooksPath", hooks.to_str().unwrap()],
-        );
+        let hooks = clone.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let link = hooks.join("post-checkout");
+        std::os::unix::fs::symlink(clone.join("scripts/pc"), &link).unwrap();
         let ctx = ctx(&project(dir.path(), "git", &clone), dir.path());
         workspaces(&ctx, dir.path(), r#"{"refresh_base_on_create":true}"#);
         approve(&ctx, &clone).await;
         let marker = dir.path().join("pc");
-        let hook = origin.join(".githooks").join("post-checkout");
-        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        sh_git(&origin, &["add", "-A"]);
-        sh_git(&origin, &["commit", "-q", "--no-verify", "-m", "crochet"]);
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        sh_git(&origin, &["commit", "-q", "--no-verify", "-am", "crochet"]);
         let (ws, _) = made(&ctx, request("a")).await.unwrap();
         assert!(
-            clone.join(".githooks/post-checkout").exists(),
+            std::fs::read_to_string(clone.join("scripts/pc"))
+                .unwrap()
+                .contains("touch"),
             "base pas avancée"
         );
         assert!(Path::new(&ws.path).is_dir());

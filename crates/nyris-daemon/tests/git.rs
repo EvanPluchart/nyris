@@ -1756,8 +1756,7 @@ async fn unapproved_local_push_needs_trust() {
 
 /// Crochet suivi (`core.hooksPath=.githooks`, dans l'arbre) changé en amont. Non approuvé : le tirer est
 /// refusé (`git_trust_required`), rien ne tourne. Approuvé : il lance la version qu'il apporte, comme le
-/// terminal (spec §5.2, l.387) ; l'empreinte de T3 couvre le contenu des crochets, l'emplacement redevient à
-/// approuver (signalé, hors de ce tour).
+/// terminal (spec §5.2, l.387), et l'emplacement reste approuvé (crochets suivis non hachés, erratum J5a T8).
 #[tokio::test]
 async fn pulled_hook_runs_once_approved() {
     let mut home = Home::new().await;
@@ -1791,7 +1790,7 @@ async fn pulled_hook_runs_once_approved() {
     assert!(new.exists(), "crochet apporté par le tirer non lancé");
     let s = snapshot(&conn).await;
     let p = s.projects.iter().find(|p| p.id == a.project).unwrap();
-    assert!(!p.checkouts[0].git_trust.as_ref().unwrap().approved);
+    assert!(p.checkouts[0].git_trust.as_ref().unwrap().approved);
 }
 
 /// Pousser passe toujours une spécification explicite : ni `remote.origin.mirror=true` ni
@@ -2119,8 +2118,8 @@ async fn upstream_with_another_name_refuses_push() {
     );
 }
 
-/// Tirer dans un worktree lié à `core.hooksPath=.githooks` relatif (ses crochets suivis à lui) : l'amont
-/// change le crochet ; l'application voit aussitôt l'emplacement à approuver (`Checkout.git_trust`), sans
+/// Tirer dans un worktree lié dont le script suivi `.githooks/post-merge` est le `.git/hooks/post-merge`
+/// commun (lien : haché par contenu, erratum J5a T8) : l'amont change le script ; l'application voit aussitôt l'emplacement à approuver (`Checkout.git_trust`), sans
 /// geste de plus, et l'empreinte montrée, approuvée, le rend approuvé.
 #[tokio::test]
 async fn linked_pull_shows_new_trust_at_once() {
@@ -2133,7 +2132,6 @@ async fn linked_pull_shows_new_trust_at_once() {
     common::git(&repo, &["commit", "-q", "-m", "crochets"]);
     let bare = bare_origin(&root, &repo);
     common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
-    common::git(&repo, &["config", "core.hooksPath", ".githooks"]);
     common::git(
         &repo,
         &[
@@ -2148,6 +2146,9 @@ async fn linked_pull_shows_new_trust_at_once() {
         ],
     );
     let lie = root.join("lie");
+    let hooks = repo.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::os::unix::fs::symlink(lie.join(".githooks/post-merge"), hooks.join("post-merge")).unwrap();
     let second = other_clone(&root, &bare, "second");
     script(&second.join(".githooks/post-merge"), &new, "");
     common::git(&second, &["commit", "-q", "-am", "crochet changé"]);
@@ -2990,12 +2991,11 @@ async fn ref_ops_follow_the_pull_model() {
     ref_op(&conn, &mut events, checkout).await.unwrap();
     assert_eq!(out(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/autre");
     assert!(witness.exists(), "crochet non lancé par l'extraction");
-    // Empreinte de T3 : elle couvre le contenu des crochets (signalé, hors de ce tour).
+    // Crochets suivis dans l'arbre : non hachés (erratum J5a T8), l'emplacement reste approuvé.
     assert!(
-        !trusted(&conn, &a.project).await,
-        "crochet changé, emplacement approuvé"
+        trusted(&conn, &a.project).await,
+        "crochet suivi changé : redemandé"
     );
-    approve(&conn, &a).await;
     std::fs::remove_file(&witness).unwrap();
     conn.git_undo(undo_req(&a.ws)).await.unwrap();
     assert_eq!(out(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/main");
@@ -3621,4 +3621,54 @@ async fn reset_mixed_undo_restores_staged() {
     conn.git_undo(undo_req(&a.ws)).await.unwrap();
     assert_eq!(out(&repo, &["diff", "--cached"]), staged);
     assert_eq!(read(&repo, "f"), "B\n");
+}
+
+/// Approuvé, `submodule.recurse=true` de l'utilisateur, sous-module actif modifié : extraire, réinitialiser
+/// (dur) et annuler ne descendent jamais dans le sous-module (`tree_set`), son fichier et son HEAD restent.
+#[tokio::test]
+async fn tree_moves_leave_dirty_submodule() {
+    use v1::GitRefKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let src = root.join("source-sm");
+    std::fs::create_dir(&src).unwrap();
+    common::git(&src, &["init", "-q", "-b", "main"]);
+    committed(&src, "s", "s\n");
+    let add = ["-c", "protocol.file.allow=always", "submodule", "add", "-q"];
+    common::git(&repo, &[&add[..], &[src.to_str().unwrap(), "m"]].concat());
+    committed(&repo, "f", "un\n");
+    common::git(&repo, &["branch", "autre"]);
+    committed(&repo, "f", "deux\n");
+    let sub = repo.join("m");
+    let head = out(&sub, &["rev-parse", "HEAD"]);
+    std::fs::write(sub.join("s"), "DIRTY\n").unwrap();
+    // Après le lancement du démon : il réécrit `gitconfig`.
+    let conn = home.desktop_git().await;
+    let config = root.join("gitconfig");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str("[submodule]\n\trecurse = true\n");
+    std::fs::write(&config, text).unwrap();
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let intact = |what: &str| {
+        assert_eq!(read(&sub, "s"), "DIRTY\n", "{what}");
+        assert_eq!(out(&sub, &["rev-parse", "HEAD"]), head, "{what}");
+    };
+    let checkout = v1::GitRefOp {
+        name: "autre".into(),
+        ..ref_req(&a.ws, K::Checkout)
+    };
+    ref_op(&conn, &mut events, checkout).await.unwrap();
+    intact("extraction");
+    conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    intact("annulation de l'extraction");
+    let reset = v1::GitRefOp {
+        target: "HEAD~1".into(),
+        ..ref_req(&a.ws, K::ResetHard)
+    };
+    ref_op(&conn, &mut events, reset).await.unwrap();
+    intact("réinitialisation dure");
+    conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    intact("annulation de la réinitialisation");
 }

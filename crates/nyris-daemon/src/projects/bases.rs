@@ -433,7 +433,11 @@ async fn advance(
     }
     // Jamais tué : à mi-chemin, il laisserait l'arbre à moitié avancé.
     let args = ["merge", "--ff-only", "--quiet", &new];
-    let write_env = writing(&neutral);
+    // Crochets de l'arbre qui avance aussi : un `hook.<n>.command` de portée `worktree` n'est pas vu de la
+    // racine (RR8).
+    let mut write_env = writing(&neutral);
+    let more = scm::exec::config_env(&write_env, &scm::config::hooks_off(&at.classified));
+    write_env.extend(more);
     let merge = git::detached(&owner.path, &args, &write_env);
     let merged = match tokio::time::timeout(MERGE_WAIT, merge).await {
         Ok(merged) => merged.map(|_| Some(Refresh::Updated)),
@@ -874,6 +878,62 @@ mod tests {
             let got = refresh(&projects, "c", &clone, &base).await;
             assert_eq!(got, Some(Refresh::Updated), "approuvés : {both}");
             assert_eq!(marker.exists(), ran, "approuvés : {both}");
+        }
+    }
+
+    /// Avance automatique (écriture sans geste), arbre lié et principal approuvés : aucun crochet ne tourne,
+    /// ni `.git/hooks/post-merge` ou `post-checkout`, ni un `hook.<n>.command` de portée `worktree` de
+    /// l'arbre qui avance (RR8 : invisible depuis la racine).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn advance_runs_no_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        let clone = clone(dir.path(), "clone");
+        sh_git(&clone, &["checkout", "-q", "-b", "autre"]);
+        let owner = dir.path().join("porteur");
+        sh_git(
+            &clone,
+            &["worktree", "add", "-q", owner.to_str().unwrap(), "main"],
+        );
+        sh_git(&clone, &["config", "extensions.worktreeConfig", "true"]);
+        let witness = |n: &str| dir.path().join(format!("témoin-{n}"));
+        let script = |path: &Path, n: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let body = format!("#!/bin/sh\ntouch '{}'\n", witness(n).display());
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        for hook in ["post-merge", "post-checkout"] {
+            script(&clone.join(".git/hooks").join(hook), hook);
+        }
+        let command = dir.path().join("bin/wt");
+        script(&command, "wt");
+        sh_git(
+            &owner,
+            &["config", "--worktree", "hook.p.event", "post-merge"],
+        );
+        let command = command.to_str().unwrap();
+        sh_git(&owner, &["config", "--worktree", "hook.p.command", command]);
+        let projects = project(dir.path(), "git", &clone);
+        for at in [&clone, &owner] {
+            let c = crate::scm::config::classify(at, Queue::Status)
+                .await
+                .unwrap();
+            crate::scm::approve_created(&projects, "c", &c);
+        }
+        let base = pin(&clone, "origin/main").await.unwrap();
+        sh_git(&origin, &["commit", "-q", "--allow-empty", "-m", "amont"]);
+        fetch_base(&clone, &base, &Neutral::default())
+            .await
+            .unwrap();
+        let base = pin(&clone, "origin/main").await.unwrap();
+        let got = refresh(&projects, "c", &clone, &base).await;
+        assert_eq!(got, Some(Refresh::Updated));
+        for n in ["post-merge", "post-checkout", "wt"] {
+            assert!(!witness(n).exists(), "{n} lancé par l'avance");
         }
     }
 

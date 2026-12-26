@@ -183,7 +183,9 @@ pub(crate) struct Classified {
     /// puis `core.hooksPath=<v>` de portée locale, worktree ou sous-module : pour l'affichage.
     pub hooks: Vec<String>,
     /// `(crochet, SHA-256 de son contenu)` de chaque fichier de ces dossiers, et de ceux des `core.hooksPath`
-    /// non de confiance résolus : un crochet ajouté ou changé redemande l'approbation.
+    /// non de confiance résolus hors de l'arbre de travail : un crochet ajouté ou changé redemande
+    /// l'approbation. Un `core.hooksPath` dans l'arbre (`.husky/`, suivi) : `(core.hooksPath=<v>/,
+    /// dir:<chemin relatif au haut de l'arbre>)` seulement, le changer ne redemande rien.
     /// ... et `(include:<clé>=<valeur>, SHA-256 de la cible)` de chaque inclusion non de confiance (`absent`
     /// si la cible n'existe pas), quelle que soit sa condition.
     pub hook_files: Vec<(String, String)>,
@@ -287,7 +289,17 @@ pub(crate) async fn classify(workspace: &Path, queue: Queue) -> Result<Classifie
     if let Some(e) = winner.filter(|e| matches!(e.scope.as_str(), "local" | "worktree")) {
         let args = ["rev-parse", "--path-format=absolute", "--git-path", "hooks"];
         let dir = read_path(workspace, queue, &args).await?;
-        dirs.push(HookDir::files(dir, format!("core.hooksPath={}/", e.value)));
+        let top = ["rev-parse", "--path-format=absolute", "--show-toplevel"];
+        let top = read_path(workspace, queue, &top).await.ok();
+        let git_dir = ["rev-parse", "--absolute-git-dir"];
+        let git_dir = read_path(workspace, queue, &git_dir).await?;
+        let prefix = format!("core.hooksPath={}/", e.value);
+        dirs.push(HookDir::files(
+            dir,
+            prefix,
+            top.as_deref(),
+            &[&git_dir, &common],
+        ));
     }
     let (sub_entries, sub_dirs) = survey_submodules(workspace, queue, &common).await?;
     entries.extend(sub_entries);
@@ -543,11 +555,13 @@ const HOOK_MAX: u64 = 1 << 20;
 const HOOKS_MAX: u64 = 16 << 20;
 const HOOKS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Dossier de crochets à lire ; `named` : ses noms vont aussi dans `hooks` (affichage).
+/// Dossier de crochets à lire ; `named` : ses noms vont aussi dans `hooks` (affichage) ; `in_tree` : son
+/// chemin relatif au haut de l'arbre, seul haché, pas ses fichiers.
 struct HookDir {
     dir: PathBuf,
     prefix: String,
     named: bool,
+    in_tree: Option<PathBuf>,
 }
 
 impl HookDir {
@@ -556,14 +570,26 @@ impl HookDir {
             dir,
             prefix,
             named: true,
+            in_tree: None,
         }
     }
 
-    fn files(dir: PathBuf, prefix: String) -> Self {
+    /// `core.hooksPath` résolu en `dir`. Dans l'arbre `top` (chemins canoniques) et hors des dossiers git
+    /// `git_dirs` : des fichiers suivis, le travail du dépôt (`.husky/`), qu'un diff montre ; seul le chemin
+    /// est haché, relatif à `top` (le même pour chaque worktree lié : une approbation les couvre tous), les
+    /// changer ne redemande rien (erratum J5a T8, décision 4). Ailleurs (sous `.git`, hors de l'arbre, ou un
+    /// `.husky` lié au dehors) : contenus hachés.
+    fn files(dir: PathBuf, prefix: String, top: Option<&Path>, git_dirs: &[&Path]) -> Self {
+        let at = canonical(&dir);
+        let in_tree = top
+            .and_then(|t| at.strip_prefix(canonical(t)).ok())
+            .filter(|_| !git_dirs.iter().any(|g| at.starts_with(canonical(g))))
+            .map(Path::to_path_buf);
         HookDir {
             dir,
             prefix,
             named: false,
+            in_tree,
         }
     }
 }
@@ -579,7 +605,11 @@ async fn hash_hooks(
         let mut budget = HOOKS_MAX;
         let mut hashed = Vec::new();
         for d in dirs {
-            hashed.push((d.named, hook_files(&d.dir, &d.prefix, &mut budget)?));
+            let files = match &d.in_tree {
+                Some(rel) => vec![(d.prefix, format!("dir:{}", rel.display()))],
+                None => hook_files(&d.dir, &d.prefix, &mut budget)?,
+            };
+            hashed.push((d.named, files));
         }
         let mut targets = Vec::new();
         for (label, target) in includes {
@@ -914,7 +944,9 @@ async fn survey_submodules(
                     let dir = path_lines(&out.stdout, 1, &l.top)?.remove(0);
                     if canonical(&dir) != canonical(&l.common.join("hooks")) {
                         let rel = label(&l.top, common, workspace);
-                        dirs.push(HookDir::files(dir, format!("{rel}:core.hooksPath/")));
+                        let prefix = format!("{rel}:core.hooksPath/");
+                        let git_dirs = [l.gitdir.as_path(), l.common.as_path()];
+                        dirs.push(HookDir::files(dir, prefix, Some(&l.top), &git_dirs));
                     }
                 }
                 trees.push((Some(l.gitdir), l.top, depth + 1));
@@ -950,6 +982,7 @@ async fn survey_submodules(
         let ran = offline(&m, queue, args, false).run(None, |_| {}).await;
         let top = module_top(ran.map(|out| out.stdout), &m)?;
         let cwd = if top.is_dir() { top } else { m.clone() };
+        let top = cwd.clone();
         let mut args = vec![git_dir_arg(&m)];
         let rest = [
             "rev-parse",
@@ -971,7 +1004,8 @@ async fn survey_submodules(
         new_common(&c, &mut dirs, &mut modules);
         if canonical(&dir) != canonical(&c.join("hooks")) {
             let rel = label(&m, common, workspace);
-            dirs.push(HookDir::files(dir, format!("{rel}:core.hooksPath/")));
+            let prefix = format!("{rel}:core.hooksPath/");
+            dirs.push(HookDir::files(dir, prefix, Some(&top), &[&m, &c]));
         }
     }
 }
@@ -1789,13 +1823,16 @@ local\0file:.git/config\0y.flag\0";
             std::fs::create_dir(sub.join(d)).unwrap();
             std::fs::write(sub.join(d).join("pre-commit"), "#!/bin/sh\n").unwrap();
         }
-        let c0 = classify(&outer, Queue::Status).await.unwrap();
-        let before = c0.hash();
-        std::fs::write(sub.join("hostile/pre-commit"), "#!/bin/sh\ntouch x\n").unwrap();
-        let after = classify(&outer, Queue::Status).await.unwrap().hash();
-        assert_ne!(
-            before, after,
-            "le crochet que git lance n'est pas dans l'empreinte"
+        let c = classify(&outer, Queue::Status).await.unwrap();
+        assert!(
+            hashed_dir(&c, "core.hooksPath", "hostile"),
+            "{:?}",
+            c.hook_files
+        );
+        assert!(
+            !hashed_dir(&c, "core.hooksPath", "benin"),
+            "{:?}",
+            c.hook_files
         );
     }
 
@@ -1842,8 +1879,17 @@ local\0file:.git/config\0y.flag\0";
         );
     }
 
+    /// Le dossier `rel` de l'arbre `top` (haché par son chemin seul, erratum J5a T8) est dans l'empreinte de
+    /// `c`, sous l'étiquette `label`.
+    fn hashed_dir(c: &Classified, label: &str, rel: &str) -> bool {
+        let want = format!("dir:{rel}");
+        c.hook_files
+            .iter()
+            .any(|(l, v)| l.contains(label) && *v == want)
+    }
+
     /// A2 : `core.hooksPath` relatif et `core.worktree` ailleurs : git lance les crochets depuis l'arbre
-    /// (`ailleurs/hk`), ce sont eux qui sont dans l'empreinte.
+    /// (`ailleurs/hk`), c'est lui qui est dans l'empreinte.
     #[cfg(unix)]
     #[tokio::test]
     async fn hooks_path_relative_to_core_worktree() {
@@ -1864,10 +1910,10 @@ local\0file:.git/config\0y.flag\0";
             &sub,
             &["config", "core.worktree", elsewhere.to_str().unwrap()],
         );
-        let before = classify(&outer, Queue::Status).await.unwrap().hash();
-        std::fs::write(elsewhere.join("hk/pre-commit"), "#!/bin/sh\ntouch x\n").unwrap();
-        let after = classify(&outer, Queue::Status).await.unwrap().hash();
-        assert_ne!(before, after, "ailleurs/hk n'est pas dans l'empreinte");
+        let c = classify(&outer, Queue::Status).await.unwrap();
+        // Résolu sous l'arbre `ailleurs` (son haut) : chemin seul ; `sub/hk`, hors de cet arbre, serait haché
+        // par contenu.
+        assert!(hashed_dir(&c, "core.hooksPath", "hk"), "{:?}", c.hook_files);
     }
 
     /// A3 : deux liens, un même dossier git, `core.hooksPath` relatif : chaque arbre a ses crochets, tous
@@ -1893,13 +1939,14 @@ local\0file:.git/config\0y.flag\0";
             let info = format!("160000,4b825dc642cb6eb9a060e54bf8d69288fbee4904,{name}");
             sh_git(&outer, &["update-index", "--add", "--cacheinfo", &info]);
         }
-        let mut last = classify(&outer, Queue::Status).await.unwrap().hash();
+        let c = classify(&outer, Queue::Status).await.unwrap();
         for name in ["a", "b"] {
-            let hook = outer.join(name).join("hk/pre-commit");
-            std::fs::write(&hook, "#!/bin/sh\ntouch x\n").unwrap();
-            let now = classify(&outer, Queue::Status).await.unwrap().hash();
-            assert_ne!(last, now, "{name}/hk n'est pas dans l'empreinte");
-            last = now;
+            let label = format!("{name}:core.hooksPath");
+            assert!(
+                hashed_dir(&c, &label, "hk"),
+                "{name}/hk : {:?}",
+                c.hook_files
+            );
         }
     }
 
@@ -1976,10 +2023,8 @@ local\0file:.git/config\0y.flag\0";
         sh_git(&sub, &["config", "core.hooksPath", "hk"]);
         std::fs::create_dir(sub.join("hk")).unwrap();
         std::fs::write(sub.join("hk/pre-commit"), "#!/bin/sh\n").unwrap();
-        let before = classify(&outer, Queue::Status).await.unwrap().hash();
-        std::fs::write(sub.join("hk/pre-commit"), "#!/bin/sh\ntouch x\n").unwrap();
-        let after = classify(&outer, Queue::Status).await.unwrap().hash();
-        assert_ne!(before, after, "sub/hk n'est pas dans l'empreinte");
+        let c = classify(&outer, Queue::Status).await.unwrap();
+        assert!(hashed_dir(&c, "core.hooksPath", "hk"), "{:?}", c.hook_files);
     }
 
     /// Liens de sous-module lus en octets dans `ls-files -s -z` (aussi sous macOS).
@@ -2171,5 +2216,29 @@ local\0file:.git/config\0y.flag\0";
         };
         assert_ne!(three.hash(), four.hash());
         assert_ne!(one.hash(), two.hash());
+    }
+
+    /// Erratum J5a T8 : un `core.hooksPath` dans l'arbre (husky v4–v8, `.husky`) n'est haché que par son
+    /// chemin, changer `.husky/pre-commit` ne redemande rien ; un crochet de `.git/hooks` changé, si.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn in_tree_hooks_hashed_by_path_only() {
+        use crate::projects::git::set_env;
+        use crate::projects::test_git::{isolated_env, repo, sh_git};
+        let dir = tempfile::tempdir().unwrap();
+        let r = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        std::fs::create_dir_all(r.join(".husky")).unwrap();
+        std::fs::write(r.join(".husky/pre-commit"), "npm test\n").unwrap();
+        sh_git(&r, &["config", "core.hooksPath", ".husky"]);
+        let hash = async || classify(&r, Queue::Status).await.unwrap().hash();
+        let before = hash().await;
+        std::fs::write(r.join(".husky/pre-commit"), "npm run lint\n").unwrap();
+        assert_eq!(hash().await, before, ".husky/pre-commit changé : redemandé");
+        std::fs::write(r.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        let with_git_hook = hash().await;
+        assert_ne!(with_git_hook, before, ".git/hooks/pre-commit ajouté");
+        std::fs::write(r.join(".git/hooks/pre-commit"), "#!/bin/sh\nexit 1\n").unwrap();
+        assert_ne!(hash().await, with_git_hook, ".git/hooks/pre-commit changé");
     }
 }

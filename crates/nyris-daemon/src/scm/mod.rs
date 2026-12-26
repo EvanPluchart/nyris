@@ -1401,7 +1401,8 @@ mod tests {
     }
 
     /// Un crochet changé après l'approbation redemande : l'empreinte couvre les noms et le contenu des
-    /// crochets, `.git/hooks` comme le dossier d'un `core.hooksPath` local (relatif à l'espace).
+    /// crochets du dossier git. Un `core.hooksPath` local dans l'arbre (`.crochets`, suivi comme `.husky/`) :
+    /// son chemin seul, un crochet changé ou ajouté ne redemande rien (erratum J5a T8).
     #[tokio::test]
     async fn changed_hook_needs_approval_again() {
         let b = bench();
@@ -1428,11 +1429,13 @@ mod tests {
             // Même nom, autre contenu.
             b.script(&rt(&dir), "CB");
             let r = read().await.unwrap();
-            assert!(
-                !r.approved,
-                "crochet changé encore approuvé ({})",
-                dir.display()
-            );
+            let in_tree = dir.ends_with(".crochets");
+            assert_eq!(r.approved, in_tree, "crochet changé ({})", dir.display());
+            if in_tree {
+                b.script(&dir.join("pre-push"), "CC");
+                assert!(read().await.unwrap().approved, "crochet ajouté : redemandé");
+                continue;
+            }
             sh_git(&b.src, &["commit", "-q", "--allow-empty", "-m", "amont"]);
             let mut cmd = GitCmd::new(
                 &b.clone,
