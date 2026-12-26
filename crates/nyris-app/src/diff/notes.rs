@@ -184,17 +184,7 @@ const COMPOSER_ID: &str = "note-composer";
 /// Corps d'une note sur sa carte : caractères cachés échappés, sauf les insécables d'un texte
 /// français (U+00A0, U+202F), gardés comme le fait « Copier » (`review::escape`).
 fn shown_body(body: &str) -> String {
-    let mut out = String::with_capacity(body.len());
-    for part in body.split_inclusive(['\u{a0}', '\u{202f}']) {
-        match part.char_indices().last() {
-            Some((at, c @ ('\u{a0}' | '\u{202f}'))) => {
-                out.push_str(&crate::sidebar::trust::escape_hidden(&part[..at]).0);
-                out.push(c);
-            }
-            _ => out.push_str(&crate::sidebar::trust::escape_hidden(part).0),
-        }
-    }
-    out
+    crate::sidebar::trust::escape_hidden_keeping_french_spaces(body).0
 }
 
 /// Une saisie changée ne cède pas la place à une autre.
