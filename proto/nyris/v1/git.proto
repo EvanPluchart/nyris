@@ -368,3 +368,171 @@ message MergePreview {
   // Plus de 5000 chemins en conflit : les 5000 premiers seulement.
   bool truncated = 3;
 }
+
+// J5b : diff, blobs, notes de revue, conflits.
+
+// Source d'un diff. `COMMIT` : `a` = sha, `parent` = numéro de parent (0 = premier) ; `RANGE` : `a..b`,
+// ou `a...b` si `symmetric` ; `REVIEW` : J5d.
+enum DiffSourceKind {
+  DIFF_SOURCE_UNSPECIFIED = 0;
+  DIFF_SOURCE_UNSTAGED = 1;
+  DIFF_SOURCE_STAGED = 2;
+  DIFF_SOURCE_HEAD = 3;
+  DIFF_SOURCE_BRANCH = 4;
+  DIFF_SOURCE_COMMIT = 5;
+  DIFF_SOURCE_RANGE = 6;
+  DIFF_SOURCE_REVIEW = 7;
+}
+message DiffSource {
+  string workspace_id = 1;
+  DiffSourceKind kind = 2;
+  string a = 3;
+  string b = 4;
+  bool symmetric = 5;
+  uint32 parent = 6;
+}
+
+// Requêtes J5b.
+
+message GitDiffList { DiffSource source = 1; }
+// `context` 0 = 3 lignes.
+message GitDiffFile {
+  DiffSource source = 1;
+  string path = 2;
+  string old_path = 3;
+  uint32 context = 4;
+  bool whole_file = 5;
+  bool ignore_whitespace = 6;
+}
+message GitBlobGet {
+  string workspace_id = 1;
+  string rev_or_stage = 2;
+  string path = 3;
+  uint64 max_bytes = 4;
+}
+message ReviewNoteList { string workspace_id = 1; }
+message ReviewNoteSet {
+  string workspace_id = 1;
+  ReviewNote note = 2;
+  bool delete = 3;
+  repeated string ids = 4;
+  string state = 5;
+}
+message GitConflictGet {
+  string workspace_id = 1;
+  string path = 2;
+}
+message GitConflictResolve {
+  string workspace_id = 1;
+  string path = 2;
+  optional bytes content = 3;
+  ConflictSide take = 4;
+  bool mark_resolved = 5;
+  string read_hash = 6;
+  bool allow_markers = 7;
+  bool delete = 8;
+}
+
+// Réponses J5b.
+
+// `status` : `A`, `M`, `D`, `R`, `C`, `T`, `U`.
+message DiffFileEntry {
+  string path = 1;
+  string old_path = 2;
+  string status = 3;
+  uint32 additions = 4;
+  uint32 deletions = 5;
+  bool binary = 6;
+  uint64 old_size = 7;
+  uint64 new_size = 8;
+  bool submodule = 9;
+  bool untracked = 10;
+  string old_blob = 11;
+  string new_blob = 12;
+}
+// `old_rev` / `new_rev` : sha résolu, `:0` pour l'index, vide pour le worktree.
+message DiffSummary {
+  repeated DiffFileEntry files = 1;
+  uint32 additions = 2;
+  uint32 deletions = 3;
+  bool truncated = 4;
+  uint32 total = 5;
+  string old_rev = 6;
+  string new_rev = 7;
+}
+// `line` : indice de la ligne `@@` dans le texte.
+message HunkInfo {
+  uint32 old_start = 1;
+  uint32 old_lines = 2;
+  uint32 new_start = 3;
+  uint32 new_lines = 4;
+  uint32 line = 5;
+}
+message DiffTooLarge {
+  uint64 bytes = 1;
+  uint64 lines = 2;
+  string command = 3;
+}
+message DiffBinary {
+  uint64 old_size = 1;
+  uint64 new_size = 2;
+  bool image = 3;
+  string encoding = 4;
+}
+message DiffPatch {
+  string path = 1;
+  oneof body {
+    string text = 2;
+    DiffTooLarge too_large = 3;
+    DiffBinary binary = 4;
+  }
+  string encoding = 5;
+  repeated HunkInfo hunks = 6;
+  string old_blob = 7;
+  string new_blob = 8;
+  string old_rev = 9;
+  string new_rev = 10;
+}
+message Blob {
+  bytes data = 1;
+  uint64 size = 2;
+  bool too_large = 3;
+  bool binary = 4;
+  string sha = 5;
+}
+// `side` : `old` | `new` ; lignes 0 = tout le fichier ; `state` : `open` | `sent` | `resolved`.
+message ReviewNote {
+  string id = 1;
+  string path = 2;
+  string side = 3;
+  uint32 line_start = 4;
+  uint32 line_end = 5;
+  string body = 6;
+  string source = 7;
+  string state = 8;
+  int64 created_at = 9;
+  int64 updated_at = 10;
+  int64 sent_at = 11;
+}
+message ReviewNotes {
+  string workspace_id = 1;
+  repeated ReviewNote notes = 2;
+}
+message Conflict {
+  string path = 1;
+  string kind = 2;
+  bool binary = 3;
+  bool single_pane = 4;
+  bytes base = 5;
+  bytes current = 6;
+  bytes incoming = 7;
+  bytes result = 8;
+  bool has_base = 9;
+  bool has_current = 10;
+  bool has_incoming = 11;
+  bool has_result = 12;
+  string read_hash = 13;
+  string current_label = 14;
+  string incoming_label = 15;
+  bool utf8 = 16;
+}

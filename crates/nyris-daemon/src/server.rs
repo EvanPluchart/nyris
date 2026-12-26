@@ -736,6 +736,8 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::GitRemoteOp(_)
                 | Method::GitRefOp(_)
                 | Method::GitUndo(_)
+                | Method::ReviewNoteSet(_)
+                | Method::GitConflictResolve(_)
         )
     )
 }
@@ -997,6 +999,16 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             };
             previewed.map_or_else(Error, response::Result::MergePreview)
         }
+        // J5b : routés, servis tâche par tâche.
+        Some(
+            Method::GitDiffList(_)
+            | Method::GitDiffFile(_)
+            | Method::GitBlobGet(_)
+            | Method::ReviewNoteList(_)
+            | Method::ReviewNoteSet(_)
+            | Method::GitConflictGet(_)
+            | Method::GitConflictResolve(_),
+        ) => Error(projects::err("unsupported", "not implemented yet")),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1724,6 +1736,29 @@ mod tests {
             let (request, mut rx) = request_of(&state, method).await;
             request.await;
             assert_eq!(error_code(reply(rx.recv().await.unwrap())), code);
+        }
+    }
+
+    /// Méthodes 58 à 64 de J5b : routées, pas encore servies (`unsupported`) ; `ReviewNoteSet` et
+    /// `GitConflictResolve` passent par la barrière d'écriture, les lectures non.
+    #[tokio::test]
+    async fn j5b_requests_routed_but_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let methods = [
+            (Method::GitDiffList(Default::default()), false),
+            (Method::GitDiffFile(Default::default()), false),
+            (Method::GitBlobGet(Default::default()), false),
+            (Method::ReviewNoteList(Default::default()), false),
+            (Method::ReviewNoteSet(Default::default()), true),
+            (Method::GitConflictGet(Default::default()), false),
+            (Method::GitConflictResolve(Default::default()), true),
+        ];
+        for (method, writes) in methods {
+            assert_eq!(mutates(Some(&method)), writes, "{method:?}");
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            assert_eq!(error_code(reply(rx.recv().await.unwrap())), "unsupported");
         }
     }
 

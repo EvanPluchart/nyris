@@ -112,6 +112,13 @@ message Request {
     GitRemoteOp git_remote_op = 52;
     GitRefOp git_ref_op = 53;
     GitUndo git_undo = 54;
+    GitDiffList git_diff_list = 58;
+    GitDiffFile git_diff_file = 59;
+    GitBlobGet git_blob_get = 60;
+    ReviewNoteList review_note_list = 61;
+    ReviewNoteSet review_note_set = 62;
+    GitConflictGet git_conflict_get = 63;
+    GitConflictResolve git_conflict_resolve = 64;
     // J5c : graphe des commits (`git.v1`).
     GitGraphOpen git_graph_open = 65;
     GitGraphRows git_graph_rows = 66;
@@ -169,6 +176,11 @@ message Response {
     FolderScan folder_scan = 22;
     GitStatus git_status = 23;
     UndoPlan undo_plan = 24;
+    DiffSummary diff_summary = 25;
+    DiffPatch diff_patch = 26;
+    Blob blob = 27;
+    ReviewNotes review_notes = 28;
+    Conflict conflict = 29;
     // J5c : graphe des commits (`git.v1`).
     GraphInfo graph_info = 30;
     GraphRows graph_rows = 31;
