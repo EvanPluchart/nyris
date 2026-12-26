@@ -414,10 +414,13 @@ pub(crate) fn commit(space: &str, message: String, amend: bool, then: v1::GitThe
                     // fait (`committed`), et c'est alors la suite qui a échoué.
                     let committed = done.committed;
                     match outcome_of(done) {
-                        Ok(_) => {
+                        Ok(result) => {
                             commit_done(&ws, &id, true, cx);
                             reread(&ws, cx);
-                            undo_toast(&ws, cx);
+                            // Absent (démon d'avant le champ) : un commit fait est toujours journalisé.
+                            if result.journaled != Some(false) {
+                                undo_toast(&ws, cx);
+                            }
                         }
                         Err(e) => commit_failed(&ws, &id, &e, committed, then, retry, cx),
                     }
@@ -549,9 +552,10 @@ pub(crate) fn remote(
             conn.git_remote_op(req).await
         },
         move |got, cx| match got {
-            Ok(op_id) => claim(&op_id, cx, move |outcome, cx| match outcome {
-                Ok(()) => {
+            Ok(op_id) => claim_result(&op_id, cx, move |outcome, cx| match outcome {
+                Ok(result) => {
                     reread(&ws, cx);
+                    toast_if_journaled(&ws, &result, cx);
                     if let Some(next) = next {
                         remote(&ws, next, false, None, cx);
                     }
@@ -561,6 +565,14 @@ pub(crate) fn remote(
             Err(e) => failed(e, cx),
         },
     );
+}
+
+/// Toast « Annuler » d'un geste fini qui a écrit une ligne au journal (Ruling B2) : un tirer déjà à
+/// jour ou un remisage sans rien à remiser n'en écrit pas, le toast viserait l'opération d'avant.
+pub(crate) fn toast_if_journaled(space: &str, result: &v1::OperationResult, cx: &mut App) {
+    if result.journaled == Some(true) {
+        undo_toast(space, cx);
+    }
 }
 
 /// Refus de l'opération distante `kind` de `space` : `rejected_non_fast_forward` → toast « Tirer
@@ -607,73 +619,104 @@ fn remote_failed(
 /// garde le stash, c'est dit.
 fn stash_and_pull(space: &str, next: Option<v1::GitRemoteKind>, cx: &mut App) {
     let ws = space.to_owned();
+    // Absent (démon qui ne le dit pas) : le stash n'est pas restauré à l'aveugle.
     let pulled = Rc::new(move |result: v1::OperationResult, cx: &mut App| {
-        let ws = ws.clone();
-        // Absent (démon qui ne le dit pas) : le stash n'est pas restauré à l'aveugle.
-        let stash = result.stash;
-        let kept = |ws: &str, e: &ClientError, cx: &mut App| {
-            let text = format!("{} : vos changements restent dans le stash", error_text(e));
-            toast(Notification::warning(text.clone()), &text, cx);
-            reread(ws, cx);
-        };
-        send(
-            &ws.clone(),
-            cx,
-            |conn, workspace_id| async move {
-                let req = v1::GitRemoteOp {
-                    workspace_id,
-                    kind: v1::GitRemoteKind::Pull as i32,
-                    ..Default::default()
-                };
-                conn.git_remote_op(req).await
-            },
-            move |got, cx| match got {
-                Ok(op_id) => claim(&op_id, cx, move |outcome, cx| match (outcome, stash) {
-                    (Err(e), _) => kept(&ws, &e, cx),
-                    (Ok(()), Some(sha)) if !sha.is_empty() => {
-                        let s = ws.clone();
-                        let popped = Rc::new(move |_, cx: &mut App| popped(&s, next, cx));
-                        let pop = v1::GitRefOp {
-                            target: sha,
-                            ..ref_kind(v1::GitRefKind::StashPop)
-                        };
-                        ref_then(&ws, pop, popped, cx)
-                    }
-                    (Ok(()), Some(_)) => {
-                        reread(&ws, cx);
-                        if let Some(next) = next {
-                            remote(&ws, next, false, None, cx);
-                        }
-                    }
-                    (Ok(()), None) => {
-                        let text = "Tiré ; vos changements sont dans le dernier stash";
-                        toast(Notification::warning(text), text, cx);
-                        reread(&ws, cx);
-                    }
-                }),
-                Err(e) => kept(&ws, &e, cx),
-            },
-        );
+        pull_then_pop(&ws, result.stash, next, cx)
     });
     ref_then(space, ref_kind(v1::GitRefKind::StashPush), pulled, cx);
 }
 
-/// Stash restauré par « Remiser et tirer » : des conflits restés disent le stash gardé ; sinon `next`.
+/// Tirer de « Remiser et tirer », puis restaurer `stash` (sha du stash créé ; vide : rien remisé ;
+/// `None` : inconnu). Tirer refusé : le stash gardé, dit, « Réessayer » refait ce pas-ci.
+fn pull_then_pop(
+    space: &str,
+    stash: Option<String>,
+    next: Option<v1::GitRemoteKind>,
+    cx: &mut App,
+) {
+    let ws = space.to_owned();
+    let kept = {
+        let stash = stash.clone();
+        move |ws: &str, e: &ClientError, cx: &mut App| {
+            let text = format!("{} : vos changements restent dans le stash", error_text(e));
+            let (s, st) = (ws.to_owned(), stash.clone());
+            offer(
+                text,
+                "Réessayer",
+                "stash-pull-retry",
+                move |cx| pull_then_pop(&s, st.clone(), next, cx),
+                cx,
+            );
+            reread(ws, cx);
+        }
+    };
+    let failed = kept.clone();
+    send(
+        space,
+        cx,
+        |conn, workspace_id| async move {
+            let req = v1::GitRemoteOp {
+                workspace_id,
+                kind: v1::GitRemoteKind::Pull as i32,
+                ..Default::default()
+            };
+            conn.git_remote_op(req).await
+        },
+        move |got, cx| match got {
+            Ok(op_id) => claim(&op_id, cx, move |outcome, cx| match (outcome, stash) {
+                (Err(e), _) => kept(&ws, &e, cx),
+                (Ok(()), Some(sha)) if !sha.is_empty() => {
+                    let s = ws.clone();
+                    let popped = Rc::new(move |_, cx: &mut App| popped(&s, next, cx));
+                    let pop = v1::GitRefOp {
+                        target: sha,
+                        ..ref_kind(v1::GitRefKind::StashPop)
+                    };
+                    ref_then(&ws, pop, popped, cx)
+                }
+                (Ok(()), Some(_)) => {
+                    reread(&ws, cx);
+                    if let Some(next) = next {
+                        remote(&ws, next, false, None, cx);
+                    }
+                }
+                (Ok(()), None) => {
+                    let text = "Tiré ; vos changements sont dans le dernier stash";
+                    toast(Notification::warning(text), text, cx);
+                    reread(&ws, cx);
+                }
+            }),
+            Err(e) => failed(&ws, &e, cx),
+        },
+    );
+}
+
+/// Statut illisible après la restauration du stash : la suite (pousser) n'est pas lancée à l'aveugle.
+const STATUS_UNREADABLE: &str =
+    "Statut illisible : le stash est restauré, vérifiez avant de pousser";
+
+/// Stash restauré par « Remiser et tirer » : des conflits restés disent le stash gardé ; un statut
+/// illisible arrête là ; sinon `next`.
 fn popped(space: &str, next: Option<v1::GitRemoteKind>, cx: &mut App) {
     let ws = space.to_owned();
     send(
         space,
         cx,
         |conn, workspace_id| async move { conn.git_status_get(&workspace_id).await },
-        move |got, cx| {
-            let conflicted = got
-                .as_ref()
-                .is_ok_and(|s| s.entries.iter().any(|e| !e.conflict.is_empty()));
-            if conflicted {
+        move |got, cx| match got {
+            Err(_) => toast(
+                Notification::warning(STATUS_UNREADABLE),
+                STATUS_UNREADABLE,
+                cx,
+            ),
+            Ok(s) if s.entries.iter().any(|e| !e.conflict.is_empty()) => {
                 let text = "Tiré, mais vos changements reviennent en conflit : le stash est gardé";
                 toast(Notification::warning(text), text, cx);
-            } else if let Some(next) = next {
-                remote(&ws, next, false, None, cx);
+            }
+            Ok(_) => {
+                if let Some(next) = next {
+                    remote(&ws, next, false, None, cx);
+                }
             }
         },
     );
@@ -682,7 +725,13 @@ fn popped(space: &str, next: Option<v1::GitRemoteKind>, cx: &mut App) {
 /// Opération de références de `space` (remiser, créer une branche, continuer, abandonner…) :
 /// `req` sans espace, qui est posé ici.
 pub(crate) fn ref_op(space: &str, req: v1::GitRefOp, cx: &mut App) {
-    ref_then(space, req, Rc::new(|_, _| {}), cx)
+    let ws = space.to_owned();
+    ref_then(
+        space,
+        req,
+        Rc::new(move |result, cx| toast_if_journaled(&ws, &result, cx)),
+        cx,
+    )
 }
 
 /// Suite d'une opération de références faite, avec son résultat.

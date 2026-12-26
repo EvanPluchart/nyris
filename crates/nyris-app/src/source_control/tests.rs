@@ -634,7 +634,8 @@ fn stash_and_pull_skips_pop_when_nothing_stashed(cx: &mut TestAppContext) {
     assert_eq!(gestures(&fake), [PULL, STASH, PULL]);
 }
 
-/// Le tirer échoue : arrêt, aucune restauration, le stash gardé et dit.
+/// Le tirer échoue : arrêt, aucune restauration, le stash gardé et dit ; « Réessayer » tire de
+/// nouveau, puis restaure le même stash, par son sha.
 #[gpui::test]
 fn stash_and_pull_keeps_stash_when_pull_fails(cx: &mut TestAppContext) {
     let fake = git_fake(cx);
@@ -647,10 +648,102 @@ fn stash_and_pull_keeps_stash_when_pull_fails(cx: &mut TestAppContext) {
     until(cx, "dit", |_| {
         toasts()
             .iter()
-            .any(|t| t.ends_with("vos changements restent dans le stash"))
+            .any(|t| t.ends_with("vos changements restent dans le stash [Réessayer]"))
     });
     crate::daemon_link::tests::barrier(cx, &fake.conn);
     assert_eq!(gestures(&fake), [PULL, STASH, PULL]);
+    click_toast(cx, &o, "stash-pull-retry");
+    until(cx, "tiré de nouveau", |_| {
+        gestures(&fake) == [PULL, STASH, PULL, PULL]
+    });
+    done(cx, &o.link, "op-3", None);
+    until(cx, "restauré", |_| {
+        gestures(&fake) == [PULL, STASH, PULL, PULL, POP]
+    });
+    assert_eq!(pops(&fake), [OURS]);
+}
+
+/// Statut illisible après la restauration : dit, et la suite (pousser) n'est pas lancée à l'aveugle.
+#[gpui::test]
+fn stash_and_pull_stops_when_status_unreadable(cx: &mut TestAppContext) {
+    let fake = git_fake(cx);
+    set_status(&fake, Vec::new());
+    let o = opened(cx, &fake);
+    cx.update(|cx| stash_and_pull("lab", Some(v1::GitRemoteKind::Push), cx));
+    until(cx, "remisé", |_| gestures(&fake) == [STASH]);
+    stashed(cx, &o, "op-1", OURS);
+    until(cx, "tiré", |_| gestures(&fake) == [STASH, PULL]);
+    done(cx, &o.link, "op-2", None);
+    until(cx, "restauré", |_| gestures(&fake) == [STASH, PULL, POP]);
+    for _ in 0..2 {
+        fake.reply("GitStatusGet", refused("git_failed", "index locked"));
+    }
+    done(cx, &o.link, "op-3", None);
+    until(cx, "dit", |_| {
+        toasts()
+            .iter()
+            .any(|t| t == "Statut illisible : le stash est restauré, vérifiez avant de pousser")
+    });
+    crate::daemon_link::tests::barrier(cx, &fake.conn);
+    assert_eq!(gestures(&fake), [STASH, PULL, POP], "rien poussé");
+}
+
+/// `OperationDone` réussi de `op_id`, `journaled` tel que dit par le démon.
+fn done_journaled(cx: &mut TestAppContext, o: &Opened, op_id: &str, journaled: Option<bool>) {
+    let result = v1::OperationResult {
+        journaled,
+        ..Default::default()
+    };
+    done_with(
+        cx,
+        &o.link,
+        op_id,
+        v1::operation_done::Outcome::Result(result),
+    );
+}
+
+/// Toast « Annuler » (Ruling B2) : seulement si le geste fini a écrit une ligne au journal. Tirer déjà
+/// à jour (rien d'écrit) : aucun toast, il proposerait d'annuler l'opération d'avant ; tirer fait,
+/// remiser : le toast.
+#[gpui::test]
+fn undo_toast_only_when_journaled(cx: &mut TestAppContext) {
+    let fake = git_fake(cx);
+    set_status(&fake, Vec::new());
+    let o = opened(cx, &fake);
+    let mut vcx = painted(cx, &o);
+    click(&mut vcx, "scm-pull");
+    until(cx, "tirer", |_| gestures(&fake) == [PULL]);
+    done_journaled(cx, &o, "op-1", Some(false));
+    crate::daemon_link::tests::barrier(cx, &fake.conn);
+    assert_eq!(fake.asked("GitUndo"), 0, "à jour : aucun toast");
+    for label in ["Tirer", "Remisage"] {
+        fake.reply(
+            "GitUndo",
+            response::Result::UndoPlan(v1::UndoPlan {
+                label: label.into(),
+                ..Default::default()
+            }),
+        );
+    }
+    let mut vcx = painted(cx, &o);
+    click(&mut vcx, "scm-pull");
+    until(cx, "tirer", |_| gestures(&fake).len() == 2);
+    done_journaled(cx, &o, "op-2", Some(true));
+    until(cx, "toast du tirer", |_| {
+        toasts().contains(&"Annuler : Tirer".to_owned())
+    });
+    cx.update(|cx| ref_op("lab", ref_kind(v1::GitRefKind::StashPush), cx));
+    until(cx, "remiser", |_| gestures(&fake).len() == 3);
+    done_journaled(cx, &o, "op-3", Some(true));
+    until(cx, "toast du remisage", |_| {
+        toasts().contains(&"Annuler : Remisage".to_owned())
+    });
+    // Remiser sans rien à remiser : rien d'écrit, aucun toast de plus.
+    cx.update(|cx| ref_op("lab", ref_kind(v1::GitRefKind::StashPush), cx));
+    until(cx, "remiser", |_| gestures(&fake).len() == 4);
+    done_journaled(cx, &o, "op-4", Some(false));
+    crate::daemon_link::tests::barrier(cx, &fake.conn);
+    assert_eq!(fake.asked("GitUndo"), 2);
 }
 
 /// La restauration laisse des conflits (le démon garde alors le stash) : dit.
