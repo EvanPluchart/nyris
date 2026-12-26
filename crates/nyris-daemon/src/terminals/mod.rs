@@ -19,6 +19,7 @@
 
 mod checkpoint;
 mod frames;
+pub(crate) mod history;
 mod journal;
 mod login_env;
 mod osc;
@@ -96,6 +97,8 @@ enum LoginEnv {
 struct Persist {
     db: Arc<Mutex<Db>>,
     dir: PathBuf,
+    /// Historiques du shell par espace (`history::apply`).
+    history: PathBuf,
 }
 
 impl Persist {
@@ -277,6 +280,7 @@ pub(crate) fn start(
         persist: Some(Persist {
             db: db.clone(),
             dir,
+            history: paths.data_dir.join(history::DIR),
         }),
         host: host.clone(),
         out: Outputs {
@@ -485,11 +489,13 @@ impl Terminals {
     /// invalide, une fois l'environnement de connexion résolu ou en échec : attendu au plus jusqu'à
     /// `LOGIN_ENV_TIMEOUT` après le démarrage du démon, celui du démon à défaut. Le pty-host est
     /// attendu en même temps (`HOST_WAIT` au plus) : un hôte d'avant `pty.batch.v1` ne reçoit
-    /// jamais un script `.cmd`/`.bat` réglé, le shell par défaut part à sa place.
+    /// jamais un script `.cmd`/`.bat` réglé, le shell par défaut part à sa place. `workspace_id` : son
+    /// historique du shell (`history::apply`), le même à la création et à chaque relance.
     fn command(
         &self,
         argv: Vec<String>,
         env: Vec<String>,
+        workspace_id: Option<String>,
     ) -> impl Future<Output = (Vec<String>, Vec<String>, Option<String>)> + Send + 'static {
         let integration = self
             .integration
@@ -499,6 +505,8 @@ impl Terminals {
         let deadline = self.login_deadline;
         let settings = self.settings.clone();
         let mut host = self.host.clone();
+        // Sans persistance (tests unitaires), aucun dossier d'historique.
+        let history = self.persist.as_ref().map(|p| p.history.clone());
         async move {
             let settled = |e: &LoginEnv| !matches!(e, LoginEnv::Pending);
             let login_env = async {
@@ -523,14 +531,25 @@ impl Terminals {
             };
             let (login_env, batch_ok) = tokio::join!(login_env, batch_ok);
             let login_env = login_env.as_deref().map(Vec::as_slice);
-            shell::command(
+            let (argv, mut env, notice) = shell::command(
                 argv,
                 env,
                 login_env,
                 integration.as_ref(),
                 &settings,
                 batch_ok,
-            )
+            );
+            let shell = argv
+                .first()
+                .map(|a| Path::new(a).file_stem().unwrap_or_default());
+            let shell = shell.map(|s| s.to_string_lossy()).unwrap_or_default();
+            let (root, workspace_id) = match &history {
+                Some(root) => (root.as_path(), workspace_id.as_deref()),
+                None => (Path::new(""), None),
+            };
+            let scope = history::Scope::read(&settings);
+            history::apply(&mut env, &shell, workspace_id, root, scope);
+            (argv, env, notice)
         }
     }
 
@@ -738,7 +757,8 @@ impl Terminals {
         } else {
             home_dir()
         };
-        let command = self.command(Vec::new(), Vec::new());
+        let workspace_id = term.meta().workspace_id.clone();
+        let command = self.command(Vec::new(), Vec::new(), workspace_id);
         let host = self.host.clone();
         let reap = self.out.reap.clone();
         tokio::spawn(async move {
@@ -1109,8 +1129,11 @@ impl Terminals {
         // Restauration finie : le plafond compte les terminaux restaurés. Ensuite, ensemble : 5 s,
         // 10 s au pire (connexion tombée pendant l'attente), le délai du CLI.
         self.wait_restored().await;
-        let ((argv, env, notice), client) =
-            tokio::join!(self.command(req.argv, req.env), self.wait_host());
+        let workspace_id = workspace.as_ref().map(|(id, _)| id.clone());
+        let ((argv, env, notice), client) = tokio::join!(
+            self.command(req.argv, req.env, workspace_id),
+            self.wait_host()
+        );
         client?;
         // Connexion du moment : celle d'avant l'attente a pu tomber entre-temps.
         let client = self.wait_host().await?;
@@ -1882,6 +1905,7 @@ pub(crate) mod tests {
         terminals.persist = Some(Persist {
             db: Arc::new(Mutex::new(db)),
             dir: home.path().join("terminals"),
+            history: home.path().join(history::DIR),
         });
         let terminals = Arc::new(terminals);
         let mut activity = terminals.activity();
@@ -2013,6 +2037,7 @@ pub(crate) mod tests {
         let (mut terminals, host) = bare();
         terminals.persist = Some(Persist {
             db: db.clone(),
+            history: dir.with_file_name(history::DIR),
             dir,
         });
         terminals.out.db = Some(db);

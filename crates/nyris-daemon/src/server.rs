@@ -153,6 +153,22 @@ pub(crate) async fn run_with(
         terminals.clone(),
         terminals.settings_path().to_path_buf(),
     );
+    // Historiques du shell des espaces oubliés ou disparus depuis 30 jours : au démarrage, puis toutes
+    // les 24 h, hors du runtime.
+    let history = {
+        let (db, root) = (db.clone(), paths.data_dir.join(terminals::history::DIR));
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(terminals::history::PRUNE_EVERY);
+            loop {
+                every.tick().await;
+                let (db, root) = (db.clone(), root.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    terminals::history::prune(&root, &lock_db(&db), crate::db::now_ms());
+                })
+                .await;
+            }
+        })
+    };
     let activity = {
         let terminals = terminals.clone();
         tokio::spawn(activity::run(
@@ -225,7 +241,7 @@ pub(crate) async fn run_with(
     state.writes.close().await;
     operations::abandon_launches(&ctx).await;
     state.terminals.wait_restored().await;
-    for task in [supervisor, watch, git_status, activity, setups] {
+    for task in [supervisor, watch, git_status, history, activity, setups] {
         task.abort();
         let _ = task.await;
     }

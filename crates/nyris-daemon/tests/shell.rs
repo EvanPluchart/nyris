@@ -47,8 +47,9 @@ fn find_shell(name: &str) -> Option<PathBuf> {
 struct Home {
     paths: Paths,
     home: PathBuf,
-    _daemon: common::Proc,
-    _host: common::Proc,
+    shell: PathBuf,
+    daemon: Option<common::Proc>,
+    host: Option<common::Proc>,
     _dir: tempfile::TempDir,
 }
 
@@ -91,6 +92,25 @@ impl Home {
             std::fs::write(paths.settings_path(), settings).unwrap();
         }
         let host = common::launch_host(&paths).await;
+        let daemon = Home::spawn_daemon(&paths, &home, shell, login_env, extra).await;
+        Home {
+            paths,
+            home,
+            shell: shell.to_path_buf(),
+            daemon: Some(daemon),
+            host: Some(host),
+            _dir: dir,
+        }
+    }
+
+    /// Démon de `paths`, environnement vidé puis `HOME`, `SHELL` et `extra`, attendu prêt.
+    async fn spawn_daemon(
+        paths: &Paths,
+        home: &Path,
+        shell: &Path,
+        login_env: bool,
+        extra: &[(&str, &Path)],
+    ) -> common::Proc {
         let mut daemon = Command::new(common::daemon_bin());
         daemon.env_clear();
         if !login_env {
@@ -98,7 +118,7 @@ impl Home {
         }
         let daemon = daemon
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", &home)
+            .env("HOME", home)
             .env("USER", "nyris-test")
             .env("SHELL", shell)
             .env("NYRIS_HOME", &paths.data_dir)
@@ -115,17 +135,66 @@ impl Home {
             .unwrap();
         let daemon = common::Proc(daemon);
         let deadline = Instant::now() + WAIT;
-        while connect(&paths, ClientKind::Cli).await.is_err() {
+        while connect(paths, ClientKind::Cli).await.is_err() {
             assert!(Instant::now() < deadline, "démon pas prêt");
             sleep(Duration::from_millis(50)).await;
         }
-        Home {
-            paths,
-            home,
-            _daemon: daemon,
-            _host: host,
-            _dir: dir,
+        daemon
+    }
+
+    /// Redémarrage simulé : démon et pty-host tués par leur PID, puis relancés.
+    async fn reboot(&mut self) {
+        drop(self.daemon.take());
+        drop(self.host.take());
+        self.host = Some(common::launch_host(&self.paths).await);
+        let daemon = Home::spawn_daemon(&self.paths, &self.home, &self.shell, false, &[]).await;
+        self.daemon = Some(daemon);
+    }
+
+    /// Espace d'un projet dossier `espace` (créé dans le `HOME`) : son identifiant.
+    async fn workspace(&self, conn: &Connection) -> String {
+        let dir = self.home.join("espace");
+        std::fs::create_dir_all(&dir).unwrap();
+        conn.project_add(&dir.to_string_lossy(), true)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let snapshot = conn.project_list().await.unwrap();
+            if let Some(w) = snapshot.workspaces.first() {
+                return w.id.clone();
+            }
+            assert!(Instant::now() < deadline, "pas d'espace : {snapshot:?}");
+            sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Terminal du shell par défaut dans l'espace `workspace_id` (dans son dossier).
+    async fn workspace_terminal(&self, conn: &Connection, workspace_id: &str) -> String {
+        let create = v1::TerminalCreate {
+            workspace_id: workspace_id.into(),
+            cols: 100,
+            rows: 30,
+            ..Default::default()
+        };
+        conn.terminal_create(create).await.unwrap()
+    }
+
+    /// Historique de l'espace `workspace_id` pour `shell` (`zsh`, `bash`).
+    fn history(&self, workspace_id: &str, shell: &str) -> PathBuf {
+        let file = format!("{shell}_history");
+        self.paths
+            .data_dir
+            .join("history")
+            .join(workspace_id)
+            .join(file)
+    }
+
+    /// `REPORT` lancé dans `id`, rapport précédent effacé.
+    async fn report_of(&self, conn: &Connection, id: &str) -> String {
+        let _ = std::fs::remove_file(self.home.join("rapport.txt"));
+        conn.terminal_input(id, REPORT.as_bytes()).await.unwrap();
+        self.report().await
     }
 
     async fn conn(&self) -> Connection {
@@ -386,6 +455,104 @@ async fn user_rc_still_loaded() {
         config.display()
     );
     assert_eq!(home.report().await, expected);
+
+    // Terminal d'un espace : l'historique de l'espace, que `/etc/zshrc` (simulé) n'emporte pas ; hors
+    // projet, celui de l'utilisateur, comme avant.
+    let ws = home.workspace(&conn).await;
+    let id = home.workspace_terminal(&conn, &ws).await;
+    let expected = format!(
+        "zshenv/zprofile/zshrc/unset/unset|{}",
+        home.history(&ws, "zsh").display()
+    );
+    assert_eq!(home.report_of(&conn, &id).await, expected);
+    let id = home.terminal(&conn, &home.home).await;
+    let expected = format!(
+        "zshenv/zprofile/zshrc/unset/unset|{}/.zsh_history",
+        home.home.display()
+    );
+    assert_eq!(home.report_of(&conn, &id).await, expected);
+}
+
+/// bash et fish (s'ils sont dans le `PATH`) : un terminal d'espace écrit l'historique de l'espace (fish :
+/// sa session `nyris_<id sans tirets>`), un terminal hors projet celui de l'utilisateur.
+#[tokio::test]
+async fn bash_and_fish_per_workspace() {
+    if let Some(bash) = find_shell("bash") {
+        let files = [(".bashrc", BASHRC), (".bash_profile", BASH_PROFILE)];
+        let home = Home::start(&bash, &files, None).await;
+        let conn = home.conn().await;
+        let ws = home.workspace(&conn).await;
+        let id = home.workspace_terminal(&conn, &ws).await;
+        let report = home.report_of(&conn, &id).await;
+        let expected = format!(
+            "/profile/bashrc/unset/unset|{}",
+            home.history(&ws, "bash").display()
+        );
+        assert_eq!(report, expected);
+        let id = home.terminal(&conn, &home.home).await;
+        let expected = format!(
+            "/profile/bashrc/unset/unset|{}/.bash_history",
+            home.home.display()
+        );
+        assert_eq!(home.report_of(&conn, &id).await, expected);
+    } else {
+        eprintln!("bash absent du PATH : partie ignorée");
+    }
+    let Some(fish) = find_shell("fish") else {
+        eprintln!("fish absent du PATH : partie ignorée");
+        return;
+    };
+    let home = Home::start(&fish, &[], None).await;
+    let conn = home.conn().await;
+    let ws = home.workspace(&conn).await;
+    let fish_report = "printf '%s\\n' \"$fish_history\" > \"$HOME/rapport.txt\"\n";
+    let id = home.workspace_terminal(&conn, &ws).await;
+    let _ = std::fs::remove_file(home.home.join("rapport.txt"));
+    conn.terminal_input(&id, fish_report.as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(
+        home.report().await,
+        format!("nyris_{}", ws.replace('-', ""))
+    );
+    let id = home.terminal(&conn, &home.home).await;
+    let _ = std::fs::remove_file(home.home.join("rapport.txt"));
+    conn.terminal_input(&id, fish_report.as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(home.report().await, "");
+}
+
+/// Redémarrage simulé (démon et pty-host tués, comme `simulated_reboot_restores_with_separator`) : le
+/// shell relancé du terminal d'espace restauré a le même `HISTFILE`.
+#[tokio::test]
+async fn restored_terminal_keeps_history() {
+    let Some(zsh) = find_shell("zsh") else {
+        eprintln!("zsh absent du PATH : test ignoré");
+        return;
+    };
+    let mut home = Home::start(&zsh, &[(".zshrc", ZSHRC)], None).await;
+    let conn = home.conn().await;
+    let ws = home.workspace(&conn).await;
+    let id = home.workspace_terminal(&conn, &ws).await;
+    let expected = format!("//zshrc/unset/unset|{}", home.history(&ws, "zsh").display());
+    assert_eq!(home.report_of(&conn, &id).await, expected);
+    drop(conn);
+    home.reboot().await;
+    let conn = home.conn().await;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let listed = conn.terminal_list().await.unwrap();
+        if listed
+            .iter()
+            .any(|t| t.terminal_id == id && t.pid != 0 && !t.exited)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{id} pas relancé : {listed:?}");
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(home.report_of(&conn, &id).await, expected);
 }
 
 /// L'environnement du shell de connexion (ici posé par `.zprofile`, lent à le donner) arrive à tous
