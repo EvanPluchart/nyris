@@ -189,11 +189,6 @@ pub(crate) async fn begin(
 }
 
 impl Pending {
-    /// HEAD d'avant l'écriture (`None` sans commit).
-    pub(crate) fn head_before(&self) -> Option<&str> {
-        self.head_before.as_deref()
-    }
-
     /// Instantané (`snapshot::take`) des chemins que l'écriture va réécrire, pris avant elle.
     pub(crate) fn with_snapshot(self, snapshot: Vec<PathSnap>) -> Pending {
         Pending { snapshot, ..self }
@@ -209,10 +204,12 @@ impl Pending {
         }
     }
 
-    /// Après l'écriture : valeurs d'après, empreinte du disque de l'instantané (`seal`), ligne ajoutée au
-    /// journal. Rien n'a bougé (ni HEAD, ni référence, aucun instantané : rien à remiser, fusion déjà
-    /// faite) : aucune ligne, l'annulation suivante vise toujours la dernière vraie écriture.
-    pub(crate) async fn finish(self, ctx: &OpCtx) -> Result<(), v1::Error> {
+    /// Juste après l'écriture, son verrou encore tenu : valeurs d'après et empreinte du disque de
+    /// l'instantané (`seal`), relevées avant qu'un autre geste ne passe (sinon la ligne noterait l'état de
+    /// celui-ci, et l'annuler déplacerait sa branche). Rien n'a bougé (ni HEAD, ni référence, aucun
+    /// instantané : rien à remiser, fusion déjà faite) : `None`, aucune ligne, l'annulation suivante vise
+    /// toujours la dernière vraie écriture. La ligne s'ajoute ensuite par `push`, sous la barrière.
+    pub(crate) async fn close(self) -> Result<Option<UndoRow>, v1::Error> {
         let names: Vec<String> = self.refs.iter().map(|r| r.name.clone()).collect();
         let (head_after, after) = values(&self.ws, &names, &self.neutral).await?;
         let refs: Vec<RefMove> = self
@@ -227,7 +224,7 @@ impl Pending {
             && head_after == self.head_before
             && refs.iter().all(|r| r.before == r.after)
         {
-            return Ok(());
+            return Ok(None);
         }
         let (ws, mut snapshot) = (self.ws.clone(), self.snapshot);
         let snapshot = tokio::task::spawn_blocking(move || {
@@ -236,7 +233,7 @@ impl Pending {
         })
         .await
         .map_err(|e| err("io", format!("seal: {e}")))?;
-        let row = UndoRow {
+        Ok(Some(UndoRow {
             workspace_id: self.ws_id,
             op: self.op,
             label: self.label,
@@ -246,10 +243,35 @@ impl Pending {
             snapshot,
             created_at: now_ms(),
             ..Default::default()
-        };
-        ctx.projects.db().undo_push(&row).map_err(db_err)?;
-        Ok(())
+        }))
     }
+
+    /// `close` puis `push`, verrou et barrière tenus (annuler).
+    pub(crate) async fn finish(self, ctx: &OpCtx) -> Result<(), v1::Error> {
+        push(ctx, self.close().await?).await
+    }
+}
+
+/// Ligne `row` (`Pending::close`) ajoutée au journal, sous la barrière d'écriture.
+pub(crate) async fn push(ctx: &OpCtx, row: Option<UndoRow>) -> Result<(), v1::Error> {
+    #[cfg(test)]
+    {
+        let pause = ctx
+            .projects
+            .operations
+            .before_journal
+            .lock()
+            .unwrap()
+            .take();
+        if let Some((reached, resume)) = pause {
+            reached.notify_one();
+            resume.notified().await;
+        }
+    }
+    if let Some(row) = row {
+        ctx.projects.db().undo_push(&row).map_err(db_err)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -60,6 +60,10 @@ pub(crate) struct Operations {
     /// (`create::approve_and_start`).
     #[cfg(test)]
     pub(crate) before_setup: Mutex<Option<Arc<Notify>>>,
+    /// Tests : une écriture journalisée, verrou rendu, signale le premier `Notify` puis attend le second
+    /// avant d'ajouter sa ligne (`journal::push`) ; une fois.
+    #[cfg(test)]
+    pub(crate) before_journal: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 #[derive(Default)]

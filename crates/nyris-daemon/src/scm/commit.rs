@@ -198,16 +198,18 @@ async fn committed(
     cmd.stdin = (!empty).then(|| req.message.clone().into_bytes());
     n.apply(&mut cmd);
     op.progress("Validation", None, "");
-    // Annulé : git (et ses crochets) tués, le verrou rendu à leur mort.
-    let ran = cmd.run(Some(lock), |line| op.progress("Validation", None, line));
+    // Annulé : git (et ses crochets) tués, le verrou rendu à leur mort. Sorti : le verrou revient ici.
+    let mut lock = Some(lock);
+    let ran = cmd.run_keeping(&mut lock, |line| op.progress("Validation", None, line));
     if let Err(e) = op.or_cancelled(ran).await? {
         return Err(failure(&ws, &n, e).await);
     }
-    // Verrou rendu à la mort de git, jamais repris : la barrière d'abord, puis un verrou, partout (un verrou
-    // tenu en attendant la barrière bloquerait l'arrêt). Une écriture passée entre-temps fausserait les
-    // valeurs d'après ; l'annulation recoupe HEAD, références et reflog, et refuse plutôt (`undo_stale`).
+    // Valeurs d'après sous le verrou ; puis la barrière, verrou rendu : la barrière d'abord, puis un
+    // verrou, partout (un verrou tenu en attendant la barrière bloquerait l'arrêt).
+    let row = pending.close().await?;
+    drop(lock);
     let _gate = ctx.writes.enter().await?;
-    pending.finish(ctx).await?;
+    journal::push(ctx, row).await?;
     ctx.projects.scm.gesture_done(ws_id);
     Ok(())
 }

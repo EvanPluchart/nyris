@@ -123,7 +123,7 @@ async fn exec(
         ));
     }
     let out = match mode {
-        Mode::Long => run_lines(cmd, lock, None, on_line).await?,
+        Mode::Long => run_lines(cmd, &mut { lock }, None, on_line).await?,
         // Seul appelant : la récupération de la base à la création d'un espace, un geste.
         Mode::Net => {
             // Le même environnement que `GitCmd` en `Net` : transports limités, `ssh` hors de la configuration
@@ -481,7 +481,7 @@ fn exited(pid: i32) -> bool {
 /// a une (le message d'un commit, `-F -`).
 pub(crate) async fn run_lines(
     #[cfg_attr(not(unix), allow(unused_mut))] mut cmd: Command,
-    lock: Option<OwnedMutexGuard<()>>,
+    lock: &mut Option<OwnedMutexGuard<()>>,
     input: Option<Vec<u8>>,
     on_line: impl FnMut(&str),
 ) -> Result<Output, v1::Error> {
@@ -506,7 +506,7 @@ pub(crate) async fn run_lines(
     let job = child.raw_handle().and_then(job::contain);
     let mut running = Running {
         child: Some(child),
-        lock,
+        lock: lock.take(),
         #[cfg(windows)]
         job,
     };
@@ -531,6 +531,8 @@ pub(crate) async fn run_lines(
     );
     let status = status.map_err(|e| err("git_failed", format!("git: {e}")))?;
     running.child = None;
+    // Git sorti : le verrou revient à l'appelant (lâché, ce futur l'aurait gardé jusqu'à la mort de git).
+    *lock = running.lock.take();
     Ok(Output {
         status,
         stdout: out,
@@ -1575,7 +1577,7 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("sleep 20 & echo fait; exit 3");
         let start = std::time::Instant::now();
-        let out = run_lines(cmd, None, None, |_| {}).await.unwrap();
+        let out = run_lines(cmd, &mut None, None, |_| {}).await.unwrap();
         assert!(start.elapsed() < Duration::from_secs(10));
         assert_eq!(
             (out.status.code(), out.stdout),

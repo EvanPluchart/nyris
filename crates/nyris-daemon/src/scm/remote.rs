@@ -483,14 +483,19 @@ async fn pull(
     // Verrou gardé ici, pas rendu à la fin de git : la tâche n'est jamais lâchée avant (`net` attend git
     // même annulé).
     let pulled = net(op, cmd, None, "Tirage").await;
+    // Valeurs d'après sous le verrou (`Pending::close`), le tirer réussi seulement.
+    let row = match &pulled {
+        Ok(_) => pending.close().await,
+        Err(_) => Ok(None),
+    };
     reclassify(ctx, &g).await;
     drop(lock);
     pulled.map_err(mapped)?;
-    let head = read(&g.path, &["rev-parse", "-q", "--verify", "HEAD"], &n).await;
-    if head.ok().as_deref() != pending.head_before() {
+    let row = row?;
+    if row.is_some() {
         // Verrou rendu : la barrière d'abord (comme `commit`).
         let _gate = ctx.writes.enter().await?;
-        pending.finish(ctx).await?;
+        journal::push(ctx, row).await?;
     }
     Ok(g)
 }

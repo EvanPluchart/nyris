@@ -122,6 +122,17 @@ impl GitCmd {
     pub(crate) async fn run(
         self,
         lock: Option<OwnedMutexGuard<()>>,
+        on_line: impl FnMut(&str),
+    ) -> Result<Output, v1::Error> {
+        self.run_keeping(&mut { lock }, on_line).await
+    }
+
+    /// `run`, mais `lock` rendu dans `*lock` quand git est sorti (réussi ou non) : un `Long` qui relit
+    /// l'état sous le même verrou (valeurs d'après du journal). Lâché avant, il le garde jusqu'à la mort
+    /// de git, comme `run`.
+    pub(crate) async fn run_keeping(
+        self,
+        lock: &mut Option<OwnedMutexGuard<()>>,
         mut on_line: impl FnMut(&str),
     ) -> Result<Output, v1::Error> {
         // Un `current_dir` absent ferait `NotFound` au lancement, pris à tort pour git absent.
@@ -188,7 +199,7 @@ impl GitCmd {
             Kind::Read(limit) => git::run(cmd, limit, self.stdin).await,
             Kind::Write => git::run(cmd, GIT_TIMEOUT, self.stdin).await,
             Kind::Long => git::run_lines(cmd, lock, self.stdin, masked).await,
-            Kind::Net => git::run_net(cmd, lock, permit, masked).await,
+            Kind::Net => git::run_net(cmd, lock.take(), permit, masked).await,
         }?;
         let stderr = String::from_utf8_lossy(&out.stderr);
         if !out.status.success() {

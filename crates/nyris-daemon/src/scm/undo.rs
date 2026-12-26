@@ -1364,4 +1364,53 @@ mod git_tests {
                 .is_empty()
         );
     }
+
+    /// Final I1 : un geste glissé entre la fin de git et la ligne du journal (verrou rendu, barrière pas
+    /// encore prise) ne fausse plus les valeurs d'après. Commit sur `main`, puis `feat` extraite dans
+    /// l'intervalle : la ligne garde `main`, l'annulation refuse, `feat` reste sur son commit.
+    #[tokio::test]
+    async fn gesture_in_the_journal_gap_never_moves_another_branch() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        let b = bench();
+        b.git(&["switch", "-q", "-c", "feat"]);
+        b.git(&["commit", "-q", "--allow-empty", "-m", "z"]);
+        let z = b.out(&["rev-parse", "feat"]);
+        b.git(&["switch", "-q", "main"]);
+        std::fs::write(b.ws.join("f"), "y\n").unwrap();
+        b.git(&["add", "f"]);
+        let (reached, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *b.ctx.projects.operations.before_journal.lock().unwrap() =
+            Some((reached.clone(), resume.clone()));
+        let req = v1::GitCommit {
+            workspace_id: "w".into(),
+            message: "y".into(),
+            ..Default::default()
+        };
+        crate::scm::commit::commit(&b.ctx, req).await.unwrap();
+        let wait = std::time::Duration::from_secs(15);
+        tokio::time::timeout(wait, reached.notified())
+            .await
+            .unwrap();
+        let y = b.out(&["rev-parse", "main"]);
+        assert_ne!(y, z);
+        b.git(&["switch", "-q", "feat"]);
+        resume.notify_one();
+        let deadline = std::time::Instant::now() + wait;
+        let row = loop {
+            let busy = !b.ctx.projects.operations.list().is_empty();
+            if let Some(row) = b.ctx.projects.db().undo_last("w").unwrap()
+                && !busy
+            {
+                break row;
+            }
+            assert!(std::time::Instant::now() < deadline, "ligne jamais écrite");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(row.head_after.as_deref(), Some(y.as_str()));
+        let e = b.undo(false).await.unwrap_err();
+        assert_eq!(e.code, "undo_stale", "{}", e.message);
+        assert_eq!(b.out(&["rev-parse", "feat"]), z, "feat déplacée");
+        assert_eq!(b.out(&["rev-parse", "main"]), y);
+    }
 }

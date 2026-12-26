@@ -712,12 +712,18 @@ async fn ran(
 ) -> Result<(), v1::Error> {
     let (g, lock) = super::lock_gesture(ctx, &req.workspace_id, &first, Some(op)).await?;
     let out = locked(op, ctx, req, &g, label).await;
+    // Valeurs d'après sous le verrou (`Pending::close`).
+    let out = match out {
+        Ok((Some(pending), outcome)) => pending.close().await.map(|row| (row, outcome)),
+        Ok((None, outcome)) => Ok((None, outcome)),
+        Err(e) => Err(e),
+    };
     super::remote::reclassify(ctx, &g).await;
     drop(lock);
-    let (pending, outcome) = out?;
-    if let Some(pending) = pending {
+    let (row, outcome) = out?;
+    if row.is_some() {
         let _gate = ctx.writes.enter().await?;
-        pending.finish(ctx).await?;
+        journal::push(ctx, row).await?;
     }
     outcome
 }
