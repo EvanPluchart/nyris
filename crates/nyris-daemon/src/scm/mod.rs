@@ -854,6 +854,49 @@ mod tests {
         );
     }
 
+    /// Récupération de fond lente (`uploadpack` qui dort, emplacement approuvé) : le verrou de l'arbre est
+    /// libre pendant le réseau, un geste le prend aussitôt.
+    #[tokio::test]
+    async fn slow_background_fetch_never_holds_the_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let b = bench();
+        let slow = b.dir.path().join("lent");
+        let started = b.marker("S");
+        let body = format!(
+            "#!/bin/sh\ntouch '{}'\nsleep 3\nexec git upload-pack \"$@\"\n",
+            started.display()
+        );
+        std::fs::write(&slow, body).unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        b.config("remote.origin.uploadpack", slow.to_str().unwrap());
+        let c = config::classify(&b.clone, Queue::Status).await.unwrap();
+        let saved = b
+            .projects
+            .db()
+            .trust_add("c", "c", GIT_CHECKOUT, &c.hash(), 1);
+        saved.unwrap();
+        let fetch = super::watch::fetch(b.projects.clone(), "c".into(), b.clone.clone());
+        let fetch = tokio::spawn(fetch);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !started.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "récupération jamais lancée"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let quick = std::time::Duration::from_millis(500);
+        let lock = tokio::time::timeout(quick, crate::projects::git::write_lock(&b.clone)).await;
+        assert!(lock.is_ok(), "geste retenu par la récupération de fond");
+        assert!(
+            !fetch.is_finished(),
+            "récupération déjà finie : rien de prouvé"
+        );
+        drop(lock);
+        let wait = std::time::Duration::from_secs(15);
+        tokio::time::timeout(wait, fetch).await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn background_https_fetch_keeps_global_helper() {
         let b = bench();

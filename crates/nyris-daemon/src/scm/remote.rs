@@ -1,6 +1,5 @@
 //! Pousser, forcer, tirer, récupérer, publier, synchroniser (spec §5.2) : opérations longues `git-*`, tout
-//! git réseau par `git::run_net`, jamais tué. Classement des erreurs et repli `--no-rebase` d'un tirer
-//! divergent d'après Orca (MIT, commit `aa011193`, `src/shared/git/remotes/git-remote-error.ts:219-237`),
+//! git réseau par `git::run_net`, jamais tué. Classement des erreurs d'après Orca (MIT, commit `aa011193`, `src/shared/git/remotes/git-remote-error.ts:219-237`),
 //! code écrit pour Nyris.
 
 use std::path::Path;
@@ -257,6 +256,89 @@ fn same_name(t: &Target, branch: &str) -> Result<(), v1::Error> {
     }
 }
 
+/// Une inclusion de configuration de l'emplacement (`Classified::include_targets` : locale, de worktree ou
+/// du dossier commun, imbriquées comprises) se résout dans un arbre de travail du checkout (hors de son
+/// dossier git commun) : `pull_include_in_tree`. Un tirer ne change alors jamais la configuration en vigueur,
+/// ce qui ferme toute la famille des enfants de git qui la relisent après l'arbre changé (`stash apply`,
+/// `am`, fusions recréées…) et la course entre worktrees (`status::status_lock`). Chemin de worktree
+/// illisible (hors UTF-8) : refus aussi.
+async fn includes_in_tree(g: &Gesture, n: &Neutral) -> Result<(), v1::Error> {
+    if g.classified.include_targets.is_empty() {
+        return Ok(());
+    }
+    let refused = |why: String| {
+        err(
+            "pull_include_in_tree",
+            format!("{why}: pull it from a terminal"),
+        )
+    };
+    let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let common = std::path::PathBuf::from(read(&g.path, &common, n).await?);
+    let listed = read(&g.path, &["worktree", "list", "--porcelain", "-z"], n).await?;
+    let mut trees = Vec::new();
+    for line in listed.split('\0') {
+        if let Some(tree) = line.trim().strip_prefix("worktree ") {
+            if tree.contains('\u{FFFD}') {
+                return Err(refused(format!("unreadable worktree path {tree:?}")));
+            }
+            trees.push(std::path::PathBuf::from(tree));
+        }
+    }
+    let real = |p: &Path| [p.to_path_buf(), resolved(p)];
+    let git_dirs = real(&common);
+    for target in &g.classified.include_targets {
+        for t in real(target) {
+            let in_git = git_dirs.iter().any(|d| t.starts_with(d));
+            let tree = trees
+                .iter()
+                .flat_map(|w| real(w))
+                .find(|w| t.starts_with(w));
+            if let Some(tree) = tree.filter(|_| !in_git) {
+                let why = format!(
+                    "config include {} is inside worktree {}",
+                    target.display(),
+                    tree.display()
+                );
+                return Err(refused(why));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `p` aux liens résolus, même absent : son plus long ancêtre existant résolu, la suite jointe telle quelle.
+fn resolved(p: &Path) -> std::path::PathBuf {
+    let mut rest = Vec::new();
+    let mut base = p;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(base) {
+            return rest.iter().rev().fold(real, |acc, c| acc.join(c));
+        }
+        match (base.parent(), base.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                base = parent;
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+/// `--rebase` ou `--no-rebase` explicite, d'après `branch.<b>.rebase`, sinon `pull.rebase` : `merges`,
+/// `interactive` (ou toute autre valeur) deviennent un `--rebase` simple (une fusion recréée relancerait
+/// `git merge`, qui relit la configuration) ; faux ou absent : `--no-rebase`.
+async fn rebase_flag(ws: &Path, n: &Neutral, branch: &str) -> &'static str {
+    let get = |key: String| async move { read(ws, &["config", "--get", &key], n).await.ok() };
+    let value = match get(format!("branch.{branch}.rebase")).await {
+        Some(v) => Some(v),
+        None => get("pull.rebase".to_owned()).await,
+    };
+    match value.map(|v| v.to_ascii_lowercase()).as_deref() {
+        None | Some("false" | "no" | "off" | "0") => "--no-rebase",
+        Some(_) => "--rebase",
+    }
+}
+
 /// `fetch --prune` du distant, sans `write_lock` (seules les références distantes bougent).
 async fn fetch(op: &OpHandle, g: &Gesture, wanted: &str) -> Result<(), v1::Error> {
     let n = g.writes();
@@ -271,8 +353,9 @@ async fn fetch(op: &OpHandle, g: &Gesture, wanted: &str) -> Result<(), v1::Error
         .map_err(mapped)
 }
 
-/// `pull` (`ff_only` : `--ff-only`) sous le `write_lock`, journalisé (`OP_PULL`) s'il a bougé HEAD. Honore
-/// `pull.rebase` et `branch.<b>.rebase` ; divergent sans réglage : relancé une fois avec `--no-rebase`.
+/// `pull` (`ff_only` : `--ff-only --no-rebase`) sous le `write_lock`, journalisé (`OP_PULL`) s'il a bougé
+/// HEAD. Refusé avant tout réseau si une inclusion de configuration est dans un arbre (`includes_in_tree`).
+/// `--rebase` ou `--no-rebase` toujours explicite (`rebase_flag`) : divergent sans réglage, une fusion.
 /// Un tirer apporte des fichiers suivis (crochets, inclusions de configuration) jamais approuvés, donc :
 /// - toujours `--no-autostash`, `rebase.autoStash` et `merge.autoStash` à `false` (`req.autostash` ignoré) :
 ///   le `git stash apply` lancé après la mise à jour de l'arbre relirait la configuration apportée ; un arbre
@@ -292,80 +375,69 @@ async fn pull(
     req: &v1::GitRemoteOp,
     ff_only: bool,
 ) -> Result<Gesture, v1::Error> {
-    let mut no_rebase = false;
-    loop {
-        // Seul le `write_lock` de l'espace, même pour un worktree lié qui écrit dans le dossier commun
-        // (`refs/remotes/*`, la branche tirée) : limite admise, le verrou commun tenu pendant le réseau
-        // bloquerait toute annulation des autres worktrees. Les verrous de référence de git gardent chaque
-        // écriture atomique, et annuler compare au sha attendu.
-        let (g, lock) = super::lock_gesture(ctx, ws_id, first, Some(op)).await?;
-        let mut n = g.writes();
-        let t = target(&g.path, &n, &req.remote).await?;
-        let branch = branch_of(&t)?.to_owned();
-        let full = format!("refs/heads/{branch}");
-        let pending = journal::begin(
-            &g.path,
-            ws_id,
-            OP_PULL,
-            journal::label(OP_PULL, ""),
-            &[HEAD, &full],
-            &n,
-        )
-        .await?;
-        let mut args = vec!["pull", "--no-recurse-submodules", "--no-autostash"];
-        if ff_only {
-            args.push("--ff-only");
-        }
-        if no_rebase {
-            args.push("--no-rebase");
-        }
-        let mut cmd = GitCmd::new(&g.path, Queue::Interactive, Kind::Net, &args);
-        cmd.operands = vec![t.remote.clone().into()];
-        // Sans amont sur ce distant : sa branche du même nom.
-        if t.merge_here().is_none() {
-            cmd.operands.push(full.clone().into());
-        }
-        n.config.extend(super::config::hooks_off(&g.classified));
-        n.apply(&mut cmd);
-        let set = [
-            // Décision 8 : conflits à trois versions.
-            ("merge.conflictStyle", "diff3"),
-            ("rebase.autoStash", "false"),
-            ("merge.autoStash", "false"),
-            // Le moteur `apply` lance un `git am` enfant, qui relit la configuration après l'arbre changé.
-            ("rebase.backend", "merge"),
-            ("gc.auto", "0"),
-            ("maintenance.auto", "false"),
-            ("core.fsmonitor", "false"),
-        ];
-        cmd.config
-            .extend(set.map(|(k, v)| (k.to_owned(), v.to_owned())));
-        // Verrou gardé ici, pas rendu à la fin de git : la tâche n'est jamais lâchée avant (`net` attend
-        // git même annulé).
-        let pulled = net(op, cmd, None, "Tirage").await;
-        reclassify(ctx, &g).await;
-        drop(lock);
-        match pulled {
-            Ok(_) => {}
-            Err(e)
-                if !ff_only
-                    && !no_rebase
-                    && e.code == "git_failed"
-                    && classify_remote_error(&e.message) == RemoteError::Divergent =>
-            {
-                no_rebase = true;
-                continue;
-            }
-            Err(e) => return Err(mapped(e)),
-        }
-        let head = read(&g.path, &["rev-parse", "-q", "--verify", "HEAD"], &n).await;
-        if head.ok().as_deref() != pending.head_before() {
-            // Verrou rendu à la fin de git : la barrière d'abord (comme `commit`).
-            let _gate = ctx.writes.enter().await?;
-            pending.finish(ctx).await?;
-        }
-        return Ok(g);
+    // Seul le `write_lock` de l'espace, même pour un worktree lié qui écrit dans le dossier commun
+    // (`refs/remotes/*`, la branche tirée) : limite admise, le verrou commun tenu pendant le réseau
+    // bloquerait toute annulation des autres worktrees. Les verrous de référence de git gardent chaque
+    // écriture atomique, et annuler compare au sha attendu.
+    let (g, lock) = super::lock_gesture(ctx, ws_id, first, Some(op)).await?;
+    let mut n = g.writes();
+    includes_in_tree(&g, &n).await?;
+    let t = target(&g.path, &n, &req.remote).await?;
+    let branch = branch_of(&t)?.to_owned();
+    let full = format!("refs/heads/{branch}");
+    let rebase = match ff_only {
+        true => "--no-rebase",
+        false => rebase_flag(&g.path, &n, &branch).await,
+    };
+    let pending = journal::begin(
+        &g.path,
+        ws_id,
+        OP_PULL,
+        journal::label(OP_PULL, ""),
+        &[HEAD, &full],
+        &n,
+    )
+    .await?;
+    let mut args = vec!["pull", "--no-recurse-submodules", "--no-autostash", rebase];
+    if ff_only {
+        args.push("--ff-only");
     }
+    let mut cmd = GitCmd::new(&g.path, Queue::Interactive, Kind::Net, &args);
+    cmd.operands = vec![t.remote.clone().into()];
+    // Sans amont sur ce distant : sa branche du même nom.
+    if t.merge_here().is_none() {
+        cmd.operands.push(full.clone().into());
+    }
+    n.config.extend(super::config::hooks_off(&g.classified));
+    n.apply(&mut cmd);
+    let set = [
+        // Décision 8 : conflits à trois versions.
+        ("merge.conflictStyle", "diff3"),
+        ("rebase.autoStash", "false"),
+        ("merge.autoStash", "false"),
+        // Le moteur `apply` lance un `git am` enfant, qui relit la configuration après l'arbre changé.
+        ("rebase.backend", "merge"),
+        // Une fusion recréée lance `git merge`, qui la relit aussi.
+        ("rebase.rebaseMerges", "false"),
+        ("gc.auto", "0"),
+        ("maintenance.auto", "false"),
+        ("core.fsmonitor", "false"),
+    ];
+    cmd.config
+        .extend(set.map(|(k, v)| (k.to_owned(), v.to_owned())));
+    // Verrou gardé ici, pas rendu à la fin de git : la tâche n'est jamais lâchée avant (`net` attend git
+    // même annulé).
+    let pulled = net(op, cmd, None, "Tirage").await;
+    reclassify(ctx, &g).await;
+    drop(lock);
+    pulled.map_err(mapped)?;
+    let head = read(&g.path, &["rev-parse", "-q", "--verify", "HEAD"], &n).await;
+    if head.ok().as_deref() != pending.head_before() {
+        // Verrou rendu : la barrière d'abord (comme `commit`).
+        let _gate = ctx.writes.enter().await?;
+        pending.finish(ctx).await?;
+    }
+    Ok(g)
 }
 
 /// Relève de nouveau l'espace de `g` et son checkout principal (le relevé du principal est retenu et

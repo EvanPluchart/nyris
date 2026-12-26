@@ -198,6 +198,9 @@ pub(crate) struct Classified {
     /// Clone partiel (`extensions.partialClone`, `remote.<n>.promisor`) : git y récupère des objets à la
     /// demande, hors de `--upload-pack`.
     pub partial: bool,
+    /// Cibles résolues de chaque inclusion de portée `local` ou `worktree` (imbriquées et à condition inactive
+    /// comprises) : un tirer refuse si l'une est dans un arbre de travail (`remote::includes_in_tree`).
+    pub include_targets: Vec<PathBuf>,
     /// Clés exécutables de confiance (`system`, `global`, et `command` : l'environnement du démon), dans
     /// l'ordre de git.
     pub global: Vec<ConfigEntry>,
@@ -317,7 +320,8 @@ pub(crate) async fn classify(workspace: &Path, queue: Queue) -> Result<Classifie
         } else if untrusted && is_include(&e.key) {
             if let Some(from) = e.origin.strip_prefix("file:") {
                 let label = format!("include:{}={}", e.key, e.value);
-                includes.push((label, workspace.join(from), e.value.clone()));
+                let own = e.scope != "submodule";
+                includes.push((label, workspace.join(from), e.value.clone(), own));
             }
             c.keys.push(e);
         } else if untrusted
@@ -337,11 +341,17 @@ pub(crate) async fn classify(workspace: &Path, queue: Queue) -> Result<Classifie
         }
     }
     let mut pending = std::collections::VecDeque::new();
-    for (label, from, value) in includes {
+    for (label, from, value, own) in includes {
         let target = include_target(workspace, queue, &from, &value).await?;
-        pending.push_back((label, target, 1));
+        pending.push_back((label, target, 1, own));
     }
     let targets = nested_includes(workspace, queue, pending).await?;
+    c.include_targets = targets
+        .iter()
+        .filter(|t| t.2)
+        .map(|t| t.1.clone())
+        .collect();
+    let targets = targets.into_iter().map(|(l, p, _)| (l, p)).collect();
     hash_hooks(&mut c, dirs, targets).await?;
     c.hooks.extend(hooks_paths);
     Ok(c)
@@ -351,7 +361,7 @@ pub(crate) async fn classify(workspace: &Path, queue: Queue) -> Result<Classifie
 const INCLUDE_DEPTH: usize = 10;
 const INCLUDES_MAX: usize = 64;
 
-/// Cibles `queue` (`(étiquette, fichier, profondeur)`), puis, récursivement jusqu'à `INCLUDE_DEPTH`, celles de
+/// Cibles `queue` (`(étiquette, fichier, profondeur, portée locale ou worktree)`), puis, récursivement jusqu'à `INCLUDE_DEPTH`, celles de
 /// leurs propres inclusions : git ne liste pas celles d'une cible à condition inactive, qui s'active plus
 /// tard (nouvel espace, autre branche). Une cible absente ou pas un fichier ordinaire (`hash_hooks` la refuse)
 /// n'en a aucune, et son contenu haché change si elle le devient. Un fichier que git ne sait pas lister :
@@ -359,18 +369,18 @@ const INCLUDES_MAX: usize = 64;
 async fn nested_includes(
     workspace: &Path,
     queue: Queue,
-    mut pending: std::collections::VecDeque<(String, PathBuf, usize)>,
-) -> Result<Vec<(String, PathBuf)>, v1::Error> {
-    let mut targets: Vec<(String, PathBuf)> = Vec::new();
+    mut pending: std::collections::VecDeque<(String, PathBuf, usize, bool)>,
+) -> Result<Vec<(String, PathBuf, bool)>, v1::Error> {
+    let mut targets: Vec<(String, PathBuf, bool)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    while let Some((label, path, depth)) = pending.pop_front() {
+    while let Some((label, path, depth, own)) = pending.pop_front() {
         if targets.len() == INCLUDES_MAX {
             let message = format!("more than {INCLUDES_MAX} config includes");
             return Err(err("git_hooks_unreadable", message));
         }
-        targets.push((label.clone(), path.clone()));
+        targets.push((label.clone(), path.clone(), own));
         let regular = std::fs::metadata(&path).is_ok_and(|m| m.is_file());
-        if depth >= INCLUDE_DEPTH || !regular || !seen.insert(path.clone()) {
+        if depth >= INCLUDE_DEPTH || !regular || !seen.insert((path.clone(), own)) {
             continue;
         }
         let mut args: Vec<OsString> = vec!["config".into(), "--file".into(), (&path).into()];
@@ -393,7 +403,7 @@ async fn nested_includes(
         for e in entries.into_iter().filter(|e| is_include(&e.key)) {
             let nested = format!("{label}>{}={}", e.key, e.value);
             let target = include_target(workspace, queue, &path, &e.value).await?;
-            pending.push_back((nested, target, depth + 1));
+            pending.push_back((nested, target, depth + 1, own));
         }
     }
     Ok(targets)
@@ -1247,6 +1257,7 @@ local\0file:.git/config\0y.flag\0";
             hooks: Vec::new(),
             hook_files: Vec::new(),
             partial: false,
+            include_targets: Vec::new(),
             global: vec![
                 entry("system", "credential.helper", "manager"),
                 entry("global", "credential.helper", "osxkeychain"),
@@ -1274,6 +1285,7 @@ local\0file:.git/config\0y.flag\0";
             hooks: Vec::new(),
             hook_files: Vec::new(),
             partial: false,
+            include_targets: Vec::new(),
             global: vec![
                 entry("global", "credential.helper", "osxkeychain"),
                 entry("global", "credential.https://github.com.helper", ""),
@@ -1300,6 +1312,7 @@ local\0file:.git/config\0y.flag\0";
                 hooks: Vec::new(),
                 hook_files: Vec::new(),
                 partial: false,
+                include_targets: Vec::new(),
                 global,
             };
             let env = neutralize(&c).env;
@@ -1333,6 +1346,7 @@ local\0file:.git/config\0y.flag\0";
             hooks: vec!["pre-commit".into()],
             hook_files: Vec::new(),
             partial: false,
+            include_targets: Vec::new(),
             global: Vec::new(),
         };
         let n = neutralize(&c);

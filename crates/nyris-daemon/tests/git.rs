@@ -1942,17 +1942,14 @@ async fn pulled_symlinked_hook_never_runs() {
     assert!(!p.checkouts[0].git_trust.as_ref().unwrap().approved);
 }
 
-/// Inclusion suivie (`include.path=../partage.cfg`) que l'amont change pour y ajouter un crochet par
-/// configuration ; tirer demandé avec `autostash` sur un arbre sale : jamais `--autostash` (son `stash
-/// apply` relirait la configuration apportée), le crochet ne tourne pas, le fichier sale reste, rien n'est
-/// remisé, et l'emplacement redevient à approuver.
-#[tokio::test]
-async fn autostash_pull_never_runs_pulled_config_hook() {
+/// Dépôt `include.path=../partage.cfg` (cible suivie, dans l'arbre) dont l'amont change l'inclusion pour y
+/// ajouter un crochet par configuration ; `kind` : `pull_include_in_tree` avant tout réseau (rien récupéré),
+/// le crochet jamais lancé, l'inclusion et le distant inchangés.
+async fn in_tree_include_refused(kind: v1::GitRemoteKind) {
     let mut home = Home::new().await;
     let root = std::fs::canonicalize(home.dir.path()).unwrap();
     let repo = common::git_repo(&root);
     committed(&repo, "partage.cfg", "[core]\n\tabbrev = 12\n");
-    committed(&repo, "sale.txt", "a\n");
     let bare = bare_origin(&root, &repo);
     common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
     common::git(&repo, &["config", "include.path", "../partage.cfg"]);
@@ -1969,31 +1966,108 @@ async fn autostash_pull_never_runs_pulled_config_hook() {
         "post-checkout",
         "post-rewrite",
         "reference-transaction",
-        "post-index-change",
     ] {
         cfg.push_str(&format!("\tevent = {event}\n"));
     }
     committed(&second, "partage.cfg", &cfg);
     common::git(&second, &["push", "-q"]);
-    std::fs::write(repo.join("sale.txt"), "sale\n").unwrap();
+    committed(&repo, "local.txt", "ici");
+    let fetched = out(&repo, &["rev-parse", "origin/main"]);
+    let remote_refs = out(&bare, &["for-each-ref"]);
     let conn = home.desktop_git().await;
     let mut events = conn.events();
     let a = added(&conn, &repo).await;
     // Inclusion non approuvée : statut refusé (`git_config_unknown`), relevé fait.
     let _ = conn.git_status_get(&a.ws).await;
     approve(&conn, &a).await;
-    let req = v1::GitRemoteOp {
-        autostash: true,
-        ..remote_req(&a.ws, v1::GitRemoteKind::Pull)
-    };
-    remote(&conn, &mut events, req).await.unwrap();
-    assert_eq!(read(&repo, "partage.cfg"), cfg);
+    let e = remote(&conn, &mut events, remote_req(&a.ws, kind))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "pull_include_in_tree", "{kind:?} : {}", e.message);
+    assert_eq!(read(&repo, "partage.cfg"), "[core]\n\tabbrev = 12\n");
+    assert_eq!(out(&repo, &["rev-parse", "origin/main"]), fetched);
+    assert_eq!(out(&bare, &["for-each-ref"]), remote_refs);
     assert!(!witness.exists(), "crochet apporté par l'inclusion lancé");
-    assert_eq!(read(&repo, "sale.txt"), "sale\n");
-    assert_eq!(out(&repo, &["stash", "list"]), "");
-    let s = snapshot(&conn).await;
-    let p = s.projects.iter().find(|p| p.id == a.project).unwrap();
-    assert!(!p.checkouts[0].git_trust.as_ref().unwrap().approved);
+}
+
+#[tokio::test]
+async fn in_tree_include_refuses_pull() {
+    in_tree_include_refused(v1::GitRemoteKind::Pull).await;
+}
+
+#[tokio::test]
+async fn in_tree_include_refuses_sync() {
+    in_tree_include_refused(v1::GitRemoteKind::Sync).await;
+}
+
+/// Inclusion hors de tout arbre (`<racine>/hors.cfg`) : le tirer passe.
+#[tokio::test]
+async fn out_of_tree_include_still_pulls() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let bare = bare_origin(&root, &repo);
+    common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let outside = root.join("hors.cfg");
+    std::fs::write(&outside, "[core]\n\tabbrev = 12\n").unwrap();
+    common::git(
+        &repo,
+        &["config", "include.path", outside.to_str().unwrap()],
+    );
+    let second = other_clone(&root, &bare, "second");
+    committed(&second, "b.txt", "b");
+    common::git(&second, &["push", "-q"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = added(&conn, &repo).await;
+    let _ = conn.git_status_get(&a.ws).await;
+    approve(&conn, &a).await;
+    remote(
+        &conn,
+        &mut events,
+        remote_req(&a.ws, v1::GitRemoteKind::Pull),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read(&repo, "b.txt"), "b");
+}
+
+/// `pull.rebase=merges` et un commit de fusion local : rebasage simple (`--rebase`,
+/// `rebase.rebaseMerges=false`), l'historique local aplati, aucune fusion recréée.
+#[tokio::test]
+async fn merges_rebase_pulls_as_plain_rebase() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let bare = bare_origin(&root, &repo);
+    common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    common::git(&repo, &["checkout", "-q", "-b", "cote"]);
+    committed(&repo, "cote.txt", "c");
+    common::git(&repo, &["checkout", "-q", "main"]);
+    committed(&repo, "ici.txt", "i");
+    common::git(&repo, &["merge", "-q", "--no-ff", "-m", "fusion", "cote"]);
+    common::git(&repo, &["config", "pull.rebase", "merges"]);
+    let second = other_clone(&root, &bare, "second");
+    committed(&second, "b.txt", "b");
+    common::git(&second, &["push", "-q"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    remote(
+        &conn,
+        &mut events,
+        remote_req(&a.ws, v1::GitRemoteKind::Pull),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out(&repo, &["rev-list", "--merges", "HEAD"]), "");
+    for (f, v) in [("b.txt", "b"), ("cote.txt", "c"), ("ici.txt", "i")] {
+        assert_eq!(read(&repo, f), v);
+    }
+    assert_eq!(
+        out(&repo, &["merge-base", "HEAD", "origin/main"]),
+        out(&repo, &["rev-parse", "origin/main"])
+    );
 }
 
 /// Branche `feat` qui suit `origin/main` : pousser et forcer refusent (`upstream_name_differs`), le
@@ -2093,58 +2167,4 @@ async fn linked_pull_shows_new_trust_at_once() {
     let p = s.projects.iter().find(|p| p.id == a.project).unwrap();
     assert_eq!(p.checkouts[0].git_trust.as_ref().unwrap().hash, trust.hash);
     approve(&conn, &a).await;
-}
-
-/// `rebase.backend=apply` et `pull.rebase=true` : une inclusion suivie que l'amont change pour y ajouter un
-/// crochet par configuration ; le rebasage d'un commit local ne le lance pas (son `git am` enfant relirait
-/// la configuration apportée : `rebase.backend=merge` forcé).
-#[tokio::test]
-async fn apply_rebase_never_runs_pulled_config_hook() {
-    let mut home = Home::new().await;
-    let root = std::fs::canonicalize(home.dir.path()).unwrap();
-    let repo = common::git_repo(&root);
-    committed(&repo, "partage.cfg", "[core]\n\tabbrev = 12\n");
-    let bare = bare_origin(&root, &repo);
-    common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
-    common::git(&repo, &["config", "include.path", "../partage.cfg"]);
-    common::git(&repo, &["config", "pull.rebase", "true"]);
-    common::git(&repo, &["config", "rebase.backend", "apply"]);
-    let witness = root.join("témoin");
-    let hook = root.join("bin").join("crochet");
-    script(&hook, &witness, "");
-    let second = other_clone(&root, &bare, "second");
-    let mut cfg = format!(
-        "[core]\n\tabbrev = 12\n[hook \"x\"]\n\tcommand = {}\n",
-        hook.display()
-    );
-    for event in [
-        "applypatch-msg",
-        "pre-applypatch",
-        "post-applypatch",
-        "post-checkout",
-        "post-rewrite",
-        "reference-transaction",
-        "post-index-change",
-    ] {
-        cfg.push_str(&format!("\tevent = {event}\n"));
-    }
-    committed(&second, "partage.cfg", &cfg);
-    common::git(&second, &["push", "-q"]);
-    committed(&repo, "local.txt", "ici");
-    let conn = home.desktop_git().await;
-    let mut events = conn.events();
-    let a = added(&conn, &repo).await;
-    // Inclusion non approuvée : statut refusé (`git_config_unknown`), relevé fait.
-    let _ = conn.git_status_get(&a.ws).await;
-    approve(&conn, &a).await;
-    remote(
-        &conn,
-        &mut events,
-        remote_req(&a.ws, v1::GitRemoteKind::Pull),
-    )
-    .await
-    .unwrap();
-    assert_eq!(read(&repo, "partage.cfg"), cfg);
-    assert_eq!(read(&repo, "local.txt"), "ici");
-    assert!(!witness.exists(), "crochet apporté par l'inclusion lancé");
 }

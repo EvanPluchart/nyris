@@ -222,6 +222,9 @@ fn refusal_text(e: &ClientError) -> String {
         "rejected_non_fast_forward" => {
             "Le distant a des commits absents d'ici : tirez d'abord".into()
         }
+        "pull_include_in_tree" => {
+            "Ce dépôt inclut une configuration suivie dans son arbre : tirez depuis un terminal".into()
+        }
         "upstream_name_differs" => {
             "La branche suivie porte un autre nom ; publiez sous le même nom".into()
         }

@@ -358,6 +358,12 @@ async fn template(ws: &Path, queue: Queue, neutral: &Neutral, approved: bool) ->
 /// `git_timeout`) : pris **avant** le relevé de l'emplacement, tenu jusqu'à la fin du git qui suit. Un geste
 /// (un tirer qui apporte de la configuration) finit donc et relève l'emplacement d'abord, et aucun ne change
 /// la configuration entre le relevé et git. Toujours le seul verrou tenu (ordre worktree → dépôt → commun).
+///
+/// Ce verrou n'est que celui de cet arbre : un tirer dans un autre worktree du checkout ne l'attend pas, et
+/// la configuration commune (`<commun>/config`) est partagée. Course fermée par `remote::includes_in_tree` :
+/// un tirer refuse dès qu'une inclusion se résout dans un arbre ; il ne change donc jamais la configuration
+/// en vigueur, ni celle d'ici, ni celle d'un autre worktree (`--set-upstream` d'un envoi n'écrit que
+/// `branch.<b>.*`, jamais relevée).
 pub(crate) async fn status_lock(ws: &Path) -> Result<OwnedMutexGuard<()>, v1::Error> {
     tokio::time::timeout(GIT_TIMEOUT, git::write_lock(ws))
         .await

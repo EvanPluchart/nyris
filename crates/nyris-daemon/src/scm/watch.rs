@@ -296,9 +296,9 @@ pub(super) async fn reread(
 
 /// Récupération périodique de l'emplacement `checkout_id` (`path`) : `fetch --prune --quiet`, file
 /// `Background`, emplacement approuvé seulement, crochets coupés quand même (`config::hooks_off`). Échec
-/// silencieux. Aucune `Operation` : elle ne touche pas l'arbre. `status_lock` pris avant le relevé et tenu
-/// jusqu'à la fin de git (`run_net`, même lâché) : aucun geste ne change la configuration approuvée sous
-/// elle ; un geste de cet arbre attend donc la récupération (annulable par l'utilisateur).
+/// silencieux. Aucune `Operation` : elle ne touche pas l'arbre. `status_lock` tenu le temps du relevé et
+/// de la commande (environnement, `GIT_CONFIG_COUNT`), rendu avant le réseau : un geste n'attend jamais
+/// une récupération lente.
 pub(super) async fn fetch(projects: Arc<Projects>, checkout_id: String, path: PathBuf) -> Done {
     let fetched = async {
         let held = status_lock(&path).await?;
@@ -313,7 +313,12 @@ pub(super) async fn fetch(projects: Arc<Projects>, checkout_id: String, path: Pa
         let mut cmd = GitCmd::new(&path, Queue::Background, Kind::Net, &args);
         r.neutral.apply(&mut cmd);
         cmd.config.extend(super::config::hooks_off(&r.classified));
-        cmd.run(Some(held), |_| {}).await.map(drop)
+        // ponytail: fenêtre admise entre le relevé et la lecture de la configuration par git : un geste de
+        // Nyris qui change la configuration (tirer, amont) relève sous ce verrou, un processus extérieur ne le
+        // prend jamais (même course que git avec lui-même). Tenir le verrou pendant le réseau la fermerait
+        // pour les gestes, au prix d'un « occupé » derrière chaque récupération lente.
+        drop(held);
+        cmd.run(None, |_| {}).await.map(drop)
     };
     if let Err(e) = fetched.await {
         tracing::debug!(checkout = %checkout_id, code = %e.code, "récupération périodique : {}", e.message);
