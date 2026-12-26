@@ -1,6 +1,6 @@
 //! Vue `graph` sur un faux démon qui note les requêtes et rend les réponses posées.
 
-use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point, px, size};
 use gpui_kit::component::input::InputState;
 use nyris_protocol::graph::{SegKind, Segment, encode_segments};
 use nyris_protocol::v1::request::Method;
@@ -982,4 +982,377 @@ fn page_first_swap_keeps_selection(cx: &mut TestAppContext) {
         graph_leaves(cx, &g)[0]["selected"],
         Value::String(hex(&sha(5)))
     );
+}
+
+// T7 : détail du commit.
+
+/// Détail du commit `ix`, message à trois lignes, signature `N`.
+fn commit_detail(ix: u32) -> v1::CommitDetail {
+    v1::CommitDetail {
+        sha: hex(&sha(ix)),
+        author_name: "Ann".into(),
+        author_email: "ann@x.org".into(),
+        author_time: 1_798_303_500,
+        committer_name: "Bob".into(),
+        committer_email: "bob@x.org".into(),
+        committer_time: 1_798_303_600,
+        message: format!("Sujet {ix}\n\nCorps"),
+        signature: "N".into(),
+        ..Default::default()
+    }
+}
+
+fn detail_reply(d: v1::CommitDetail) -> response::Result {
+    response::Result::CommitDetail(d)
+}
+
+/// `(workspace_id, sha)` de chaque `GitCommitGet` envoyé.
+fn detail_gets(fake: &Fake) -> Vec<(String, String)> {
+    fake.sent(|m| match m {
+        Method::GitCommitGet(r) => Some((r.workspace_id.clone(), r.sha.clone())),
+        _ => None,
+    })
+}
+
+/// Sha du détail montré.
+fn shown_sha(cx: &mut TestAppContext, v: &Entity<GraphView>) -> Option<String> {
+    v.read_with(cx, |v, _| v.detail.shown.as_ref().map(|d| d.sha.clone()))
+}
+
+/// Feuille dont la ligne `ix` est déjà choisie (retrouvée par `SHA`) ; réponses du démon à la suite.
+fn picked(
+    cx: &mut TestAppContext,
+    ix: u32,
+    mut replies: Vec<(&str, response::Result)>,
+) -> (G, Entity<GraphView>) {
+    let leaf = leaf_with("{}", Some(&sha(ix)));
+    replies.splice(
+        0..0,
+        [
+            ("GitGraphOpen", info("g1", 5)),
+            ("GitGraphRows", rows("g1", 0, 5, 5)),
+            ("GitGraphSearch", matches("g1", 1, &[ix])),
+        ],
+    );
+    let g = graph_fake(cx, Some(&leaf), replies);
+    let v = view(cx, &g);
+    until(cx, "sélection retrouvée", |cx| {
+        v.read_with(cx, |v, _| v.current() == Some(ix as usize))
+    });
+    (g, v)
+}
+
+/// Deux sélections rapides : un seul `GitCommitGet`, celui du dernier sha, après l'anti-rebond ; sans
+/// sélection, un mot, jamais un volet vide.
+#[gpui::test]
+fn detail_follows_selection(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 5)),
+            ("GitGraphRows", rows("g1", 0, 5, 5)),
+            ("GitCommitGet", detail_reply(commit_detail(2))),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 4);
+    assert!(shown(cx, &g, "graph-detail"));
+    assert!(shown(cx, &g, "graph-detail-hint"));
+    let mut vcx = painted(cx, &g);
+    let focus = v.read_with(&vcx, |v, _| v.focus.clone());
+    vcx.update(|window, cx| window.focus(&focus, cx));
+    for _ in 0..3 {
+        vcx.dispatch_action(SelectNext);
+    }
+    vcx.run_until_parked();
+    assert!(detail_gets(&g.fake).is_empty(), "demandé sans attendre");
+    cx.executor().advance_clock(detail::DETAIL_DEBOUNCE);
+    until(cx, "détail lu", |cx| shown_sha(cx, &v).is_some());
+    assert_eq!(
+        detail_gets(&g.fake),
+        [("lab".to_owned(), hex(&sha(2)))],
+        "un seul, du dernier sha"
+    );
+    assert_eq!(shown_sha(cx, &v), Some(hex(&sha(2))));
+    assert!(shown(cx, &g, "graph-detail-sha"));
+    assert!(!shown(cx, &g, "graph-detail-hint"));
+}
+
+/// Réponse pour un sha qui n'est plus choisi : jetée.
+#[gpui::test]
+fn stale_detail_dropped(cx: &mut TestAppContext) {
+    let g = graph_fake_held(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 5)),
+            ("GitGraphRows", rows("g1", 0, 5, 5)),
+            ("GitCommitGet", detail_reply(commit_detail(0))),
+            ("GitCommitGet", detail_reply(commit_detail(1))),
+        ],
+        &["GitCommitGet"],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 4);
+    let mut vcx = painted(cx, &g);
+    let focus = v.read_with(&vcx, |v, _| v.focus.clone());
+    vcx.update(|window, cx| window.focus(&focus, cx));
+    vcx.dispatch_action(SelectNext);
+    vcx.run_until_parked();
+    cx.executor().advance_clock(detail::DETAIL_DEBOUNCE);
+    until(cx, "premier détail demandé", |_| {
+        detail_gets(&g.fake).len() == 1
+    });
+    // Le choix change avant la réponse ; le démon répond alors pour l'ancien sha.
+    vcx.dispatch_action(SelectNext);
+    vcx.run_until_parked();
+    g.fake.held.lock().unwrap().clear();
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_millis(400) {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(shown_sha(cx, &v), None, "réponse d'un autre sha montrée");
+    assert!(shown(cx, &g, "graph-detail-loading"));
+    cx.executor().advance_clock(detail::DETAIL_DEBOUNCE);
+    until(cx, "détail du bon sha", |cx| shown_sha(cx, &v).is_some());
+    assert_eq!(shown_sha(cx, &v), Some(hex(&sha(1))));
+}
+
+/// Un parent cliqué : recherche `SHA`, puis il est choisi, et son détail suit.
+#[gpui::test]
+fn parent_click_selects_parent(cx: &mut TestAppContext) {
+    let mut d = commit_detail(1);
+    d.parents = vec![hex(&sha(0))];
+    let (g, v) = picked(
+        cx,
+        1,
+        vec![
+            ("GitCommitGet", detail_reply(d)),
+            ("GitGraphSearch", matches("g1", 1, &[0])),
+            ("GitCommitGet", detail_reply(commit_detail(0))),
+        ],
+    );
+    cx.executor().advance_clock(detail::DETAIL_DEBOUNCE);
+    until(cx, "détail lu", |cx| shown_sha(cx, &v).is_some());
+    let mut vcx = painted(cx, &g);
+    crate::source_control::tests::click(&mut vcx, "graph-detail-parent-0");
+    let sha_search = (v1::GraphSearchKind::Sha, hex(&sha(0)));
+    until(cx, "parent cherché", |_| {
+        searches(&g.fake).contains(&sha_search)
+    });
+    until(cx, "parent choisi", |cx| {
+        v.read_with(cx, |v, _| {
+            v.current() == Some(0) && v.selected == Some(sha(0))
+        })
+    });
+    cx.executor().advance_clock(detail::DETAIL_DEBOUNCE);
+    until(cx, "détail du parent", |cx| {
+        shown_sha(cx, &v) == Some(hex(&sha(0)))
+    });
+    assert_eq!(
+        detail_gets(&g.fake),
+        [
+            ("lab".to_owned(), hex(&sha(1))),
+            ("lab".to_owned(), hex(&sha(0)))
+        ]
+    );
+}
+
+/// Fichiers (lettre, +/−, renommage, binaire), liste tronquée, parents tronqués, signature non
+/// vérifiée d'un emplacement non approuvé, message à trois lignes : tout est dit.
+#[gpui::test]
+fn files_and_truncation(cx: &mut TestAppContext) {
+    let file = |path: &str, old: &str, status: &str, added, deleted, binary| v1::CommitDetailFile {
+        path: path.into(),
+        old_path: old.into(),
+        status: status.into(),
+        added,
+        deleted,
+        binary,
+    };
+    let mut d = commit_detail(2);
+    d.parents = vec![hex(&sha(1))];
+    d.parents_truncated = true;
+    d.signature = String::new();
+    d.files = vec![
+        file("src/a.rs", "", "M", 3, 1, false),
+        file("src/new.rs", "src/old.rs", "R", 0, 0, false),
+        file("logo.png", "", "A", 0, 0, true),
+    ];
+    d.files_truncated = true;
+    let (g, v) = picked(cx, 2, vec![("GitCommitGet", detail_reply(d))]);
+    cx.executor().advance_clock(detail::DETAIL_DEBOUNCE);
+    until(cx, "détail lu", |cx| shown_sha(cx, &v).is_some());
+    for selector in [
+        "graph-detail-sha",
+        "graph-detail-copy",
+        "graph-detail-parent-0",
+        "graph-detail-parents-more",
+        "graph-detail-signature",
+        "graph-detail-message",
+        "graph-detail-file-0",
+        "graph-detail-file-1",
+        "graph-detail-file-2",
+        "graph-detail-files-more",
+    ] {
+        assert!(shown(cx, &g, selector), "{selector} absent");
+    }
+    assert!(!shown(cx, &g, "graph-detail-file-3"));
+    let mut vcx = painted(cx, &g);
+    let message = vcx.debug_bounds("graph-detail-message").unwrap();
+    assert!(
+        message.size.height >= px(3. * 14.),
+        "message sur une ligne : {:?}",
+        message.size
+    );
+}
+
+/// Signature connue : une ligne ; `N` : aucune.
+#[gpui::test]
+fn no_signature_line_without_signature(cx: &mut TestAppContext) {
+    let (g, v) = picked(
+        cx,
+        2,
+        vec![("GitCommitGet", detail_reply(commit_detail(2)))],
+    );
+    cx.executor().advance_clock(detail::DETAIL_DEBOUNCE);
+    until(cx, "détail lu", |cx| shown_sha(cx, &v).is_some());
+    assert!(shown(cx, &g, "graph-detail-sha"));
+    assert!(!shown(cx, &g, "graph-detail-signature"));
+    assert!(!shown(cx, &g, "graph-detail-parents-more"));
+    assert!(!shown(cx, &g, "graph-detail-files-more"));
+}
+
+/// « Copier » : le sha entier au presse-papiers.
+#[gpui::test]
+fn copy_button_copies_sha(cx: &mut TestAppContext) {
+    let (g, v) = picked(
+        cx,
+        2,
+        vec![("GitCommitGet", detail_reply(commit_detail(2)))],
+    );
+    cx.executor().advance_clock(detail::DETAIL_DEBOUNCE);
+    until(cx, "détail lu", |cx| shown_sha(cx, &v).is_some());
+    let mut vcx = painted(cx, &g);
+    crate::source_control::tests::click(&mut vcx, "graph-detail-copy");
+    let copied = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied, Some(hex(&sha(2))));
+}
+
+/// Lecture refusée : la raison et « Réessayer », qui relit sans attendre.
+#[gpui::test]
+fn detail_error_retries(cx: &mut TestAppContext) {
+    let (g, v) = picked(
+        cx,
+        2,
+        vec![
+            ("GitCommitGet", refused("git_failed", "boom")),
+            ("GitCommitGet", detail_reply(commit_detail(2))),
+        ],
+    );
+    cx.executor().advance_clock(detail::DETAIL_DEBOUNCE);
+    until(cx, "refus", |cx| {
+        v.read_with(cx, |v, _| v.detail.error.is_some())
+    });
+    assert!(shown(cx, &g, "graph-detail-error"));
+    let mut vcx = painted(cx, &g);
+    crate::source_control::tests::click(&mut vcx, "graph-detail-retry");
+    until(cx, "relu", |cx| shown_sha(cx, &v).is_some());
+    assert_eq!(detail_gets(&g.fake).len(), 2);
+    assert!(!shown(cx, &g, "graph-detail-error"));
+}
+
+/// Image à `width` px, fenêtre active, 700 de haut ; deux images : la mesure de la vue, puis la mise
+/// en page qui en dépend.
+fn painted_wide(cx: &mut TestAppContext, g: &G, width: f32) {
+    for _ in 0..2 {
+        let mut vcx = frame(cx, g.win.1);
+        vcx.simulate_resize(size(px(width), px(700.)));
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+    }
+    frame(cx, g.win.1);
+}
+
+/// À 100 %, une vue large met le volet à droite ; à 200 %, 1 800 px ne font plus que 900 : il reste
+/// sous la liste.
+#[gpui::test]
+fn detail_split_scales_with_zoom(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 3)),
+            ("GitGraphRows", rows("g1", 0, 3, 3)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 0);
+    painted_wide(cx, &g, 1800.);
+    let mut vcx = frame(cx, g.win.1);
+    let (list, pane) = (
+        vcx.debug_bounds("graph-list").expect("liste"),
+        vcx.debug_bounds("graph-detail").expect("volet"),
+    );
+    assert!(pane.left() >= list.right(), "{list:?} {pane:?}");
+    cx.update(|cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
+    painted_wide(cx, &g, 1800.);
+    let mut vcx = frame(cx, g.win.1);
+    let (list, pane) = (
+        vcx.debug_bounds("graph-list").unwrap(),
+        vcx.debug_bounds("graph-detail").unwrap(),
+    );
+    assert!(pane.top() >= list.bottom(), "{list:?} {pane:?}");
+    assert_eq!(pane.left(), list.left());
+    // Volet sous la liste à 200 % : sa hauteur par défaut (300) est doublée.
+    assert!(pane.size.height >= px(2. * 180.), "{pane:?}");
+}
+
+/// Poignée tirée bien au-delà de chaque bord : la liste et le volet gardent 180 px (à 100 %).
+#[gpui::test]
+fn detail_resize_keeps_both_sides(cx: &mut TestAppContext) {
+    use gpui::{MouseButton, MouseMoveEvent};
+    let g = graph_fake(
+        cx,
+        Some(LEAF),
+        vec![
+            ("GitGraphOpen", info("g1", 3)),
+            ("GitGraphRows", rows("g1", 0, 3, 3)),
+        ],
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 0);
+    painted_wide(cx, &g, 1000.);
+    let mut vcx = frame(cx, g.win.1);
+    let handle = vcx.debug_bounds("graph-detail-resize").expect("poignée");
+    let grab = handle.center();
+    vcx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::none());
+    for dy in [px(-4.), px(-3000.)] {
+        vcx.simulate_event(MouseMoveEvent {
+            position: point(grab.x, grab.y + dy),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::none(),
+        });
+        vcx.run_until_parked();
+    }
+    let mut vcx = frame(cx, g.win.1);
+    let (list, pane) = (
+        vcx.debug_bounds("graph-list").unwrap(),
+        vcx.debug_bounds("graph-detail").unwrap(),
+    );
+    assert!(list.size.height >= px(179.), "liste écrasée : {list:?}");
+    assert!(pane.size.height > px(300.), "volet pas agrandi : {pane:?}");
+    vcx.simulate_event(MouseMoveEvent {
+        position: point(grab.x, grab.y + px(3000.)),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    vcx.run_until_parked();
+    let mut vcx = frame(cx, g.win.1);
+    let pane = vcx.debug_bounds("graph-detail").unwrap();
+    assert!(pane.size.height >= px(179.), "volet écrasé : {pane:?}");
+    assert!(pane.size.height <= px(181.), "volet pas réduit : {pane:?}");
+    vcx.simulate_mouse_up(grab, MouseButton::Left, Modifiers::none());
 }

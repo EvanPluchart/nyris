@@ -386,6 +386,7 @@ impl GraphView {
                     self.cursor = None;
                     self.selected = None;
                     self.write_selected(cx);
+                    self.follow_detail(cx);
                 }
             }
         }

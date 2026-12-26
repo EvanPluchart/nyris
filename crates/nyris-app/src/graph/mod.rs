@@ -3,6 +3,7 @@
 //! une ligne pas encore lue se peint en squelette, jamais un écran vide.
 
 pub(crate) mod cache;
+pub(crate) mod detail;
 pub(crate) mod labels;
 pub(crate) mod paint;
 pub(crate) mod toolbar;
@@ -239,6 +240,8 @@ pub(crate) struct GraphView {
     pub(crate) focus: FocusHandle,
     /// Barre d'outils : recherche, filtres.
     pub(crate) bar: toolbar::Bar,
+    /// Volet du détail du commit choisi.
+    pub(crate) detail: detail::Detail,
     /// Décalage horizontal (px à 100 %) de la colonne du graphe au-delà de `MAX_LANES` couloirs.
     lane_offset: f32,
     /// Largeur choisie de la colonne du graphe (px à 100 %).
@@ -301,6 +304,7 @@ impl GraphView {
             again: false,
             focus: cx.focus_handle(),
             bar: toolbar::Bar::new(window, cx),
+            detail: detail::Detail::default(),
             lane_offset: 0.,
             graph_w: None,
             #[cfg(test)]
@@ -381,6 +385,10 @@ impl GraphView {
             }
             LinkEvent::Connected { .. } => {
                 self.cache.unblock(None);
+                // Lecture du détail restée sans démon : refaite.
+                if self.detail.sha.is_some() {
+                    self.read_detail_later(cx);
+                }
                 if self.state != State::Ready {
                     self.open(cx);
                 }
@@ -487,6 +495,8 @@ impl GraphView {
             self.selected = sha;
             self.write_selected(cx);
         }
+        // Aussi quand le sha est celui restauré de la feuille : le volet ne l'a pas encore lu.
+        self.follow_detail(cx);
     }
 
     /// `selected` écrit dans la feuille après `SELECT_WRITE` sans autre choix : une touche
@@ -873,7 +883,7 @@ impl Render for GraphView {
             .child(toolbar)
             .children(authors)
             .children(banners)
-            .child(div().flex_1().min_h_0().child(body))
+            .child(self.render_split(body, cx))
     }
 }
 
