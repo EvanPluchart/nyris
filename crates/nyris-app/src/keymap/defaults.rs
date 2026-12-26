@@ -407,6 +407,8 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         Box::new(TerminalPaste),
         Some("Terminal"),
     ));
+    // Liste du panneau « Modifications » (J5a) : touches nues, jamais atteintes depuis le message.
+    bindings.extend(crate::source_control::list::bindings(mac));
     bindings
 }
 
@@ -1246,6 +1248,84 @@ mod tests {
             "alt-down",
             "zed::NoAction",
             Some("SidebarMenu"),
+        ),
+        // Liste du panneau « Modifications » (J5a).
+        (
+            "space",
+            "space",
+            "space",
+            "source_control::ToggleStage",
+            Some("SourceControlList"),
+        ),
+        (
+            "enter",
+            "enter",
+            "enter",
+            "source_control::OpenEntry",
+            Some("SourceControlList"),
+        ),
+        (
+            "alt-enter",
+            "alt-enter",
+            "alt-enter",
+            "source_control::OpenInSystemEditor",
+            Some("SourceControlList"),
+        ),
+        (
+            "delete",
+            "delete",
+            "delete",
+            "source_control::DiscardEntry",
+            Some("SourceControlList"),
+        ),
+        (
+            "down",
+            "down",
+            "down",
+            "source_control::SelectNext",
+            Some("SourceControlList"),
+        ),
+        (
+            "up",
+            "up",
+            "up",
+            "source_control::SelectPrev",
+            Some("SourceControlList"),
+        ),
+        (
+            "pagedown",
+            "pagedown",
+            "pagedown",
+            "source_control::SelectPageDown",
+            Some("SourceControlList"),
+        ),
+        (
+            "pageup",
+            "pageup",
+            "pageup",
+            "source_control::SelectPageUp",
+            Some("SourceControlList"),
+        ),
+        (
+            "home",
+            "home",
+            "home",
+            "source_control::SelectFirst",
+            Some("SourceControlList"),
+        ),
+        (
+            "end",
+            "end",
+            "end",
+            "source_control::SelectLast",
+            Some("SourceControlList"),
+        ),
+        (
+            "backspace",
+            "",
+            "",
+            "source_control::DiscardEntry",
+            Some("SourceControlList"),
         ),
     ];
 

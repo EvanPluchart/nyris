@@ -12,6 +12,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, v_flex};
 use nyris_ui::zoom::scaled;
 
 use crate::daemon_link::Link;
+use crate::source_control::ScPanel;
 use crate::windows::doc::RightState;
 
 /// Bande d'icônes, à 100 %.
@@ -68,16 +69,24 @@ pub(crate) struct RightBar {
     pub focus: FocusHandle,
     /// Enregistrement de la fenêtre dans `ui.windows`.
     pub(crate) window_id: String,
+    /// Panneau « Modifications » de la fenêtre.
+    pub(crate) changes: Entity<ScPanel>,
 }
 
 impl RightBar {
-    pub(crate) fn new(window_id: String, focus: FocusHandle, state: Option<&RightState>) -> Self {
+    pub(crate) fn new(
+        window_id: String,
+        focus: FocusHandle,
+        state: Option<&RightState>,
+        changes: Entity<ScPanel>,
+    ) -> Self {
         let mut bar = RightBar {
             open: false,
             panel: Panel::Changes,
             width: DEFAULT_WIDTH,
             focus,
             window_id,
+            changes,
         };
         bar.restore(state);
         bar
@@ -191,10 +200,12 @@ pub(crate) fn band(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
         }))
 }
 
-/// La zone du panneau montré : un `TabPanel` nommé. Son contenu vient avec lui (Modifications :
-/// tâche 10) ; d'ici là, son en-tête.
+/// La zone du panneau montré : un `TabPanel` nommé, son en-tête puis son contenu.
 pub(crate) fn panel(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
-    let panel = bar.read(cx).panel;
+    let (panel, changes) = {
+        let b = bar.read(cx);
+        (b.panel, b.changes.clone())
+    };
     v_flex()
         .id("right-bar-panel")
         .size_full()
@@ -211,6 +222,9 @@ pub(crate) fn panel(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(panel.label()),
         )
+        .child(div().flex_1().min_h_0().child(match panel {
+            Panel::Changes => changes,
+        }))
 }
 
 #[cfg(test)]

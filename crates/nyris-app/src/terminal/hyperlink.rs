@@ -318,13 +318,21 @@ impl TerminalView {
 pub fn open(uri: &str, cx: &App) {
     match target(uri) {
         Some(Target::Url(url)) => cx.open_url(&url),
-        // La plateforme de test de gpui n'implémente pas `reveal_path`.
-        #[cfg(test)]
-        Some(Target::Reveal(path)) => tests::REVEALED.with(|r| *r.borrow_mut() = Some(path)),
-        #[cfg(not(test))]
-        Some(Target::Reveal(path)) => cx.reveal_path(&path),
+        Some(Target::Reveal(path)) => reveal(path, cx),
         None => {}
     }
+}
+
+/// `path` montré dans le gestionnaire de fichiers, jamais lancé (aussi le panneau
+/// « Modifications » pour un exécutable).
+pub(crate) fn reveal(path: PathBuf, cx: &App) {
+    // La plateforme de test de gpui n'implémente pas `reveal_path`.
+    #[cfg(test)]
+    tests::REVEALED.with(|r| *r.borrow_mut() = Some(path));
+    #[cfg(not(test))]
+    cx.reveal_path(&path);
+    #[cfg(test)]
+    let _ = cx;
 }
 
 #[derive(Debug, PartialEq, Eq)]

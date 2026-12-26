@@ -32,6 +32,7 @@ use crate::gpui_tokio::Tokio;
 use crate::menus::show_toast;
 use crate::parking::{self, TabKey};
 use crate::shell::{Shell, StartSpace, WindowInit};
+use crate::source_control::model::ScModel;
 use crate::space_doc::ReadOnly;
 use doc::{
     WinKind, WinRecord, WinState, WindowsDoc, new_window_id, parse_windows, to_json_windows,
@@ -413,6 +414,7 @@ impl Link {
             },
         );
         crate::menus::set_menus(cx);
+        self.sync_git_watch(cx);
     }
 
     /// Identifiant de la fenêtre suivie `window`.
@@ -447,6 +449,8 @@ impl Link {
             self.schedule_save(cx);
             // Les autres fenêtres repeignent « Dans une autre fenêtre ».
             cx.notify();
+            // Barre de droite ou espace montré changés : la veille git suit.
+            self.sync_git_watch(cx);
         }
     }
 
@@ -574,6 +578,62 @@ impl Link {
             .collect()
     }
 
+    /// Espaces suivis par la veille git (`GitWatch`) : ceux des fenêtres complètes ouvertes dont la
+    /// barre de droite est ouverte sur « Modifications », triés ; jamais « Hors projet ».
+    pub(crate) fn git_watch_union(&self) -> Vec<String> {
+        let ws = &self.windows;
+        let mut spaces: Vec<String> = ws
+            .doc
+            .windows
+            .iter()
+            .filter(|r| r.kind == WinKind::Full && ws.open.contains_key(&r.id))
+            .filter(|r| {
+                r.right
+                    .as_ref()
+                    .is_some_and(|right| right.open && right.panel == "changes")
+            })
+            .filter_map(|r| r.space.clone().filter(|s| !s.is_empty()))
+            .collect();
+        spaces.sort();
+        spaces.dedup();
+        spaces
+    }
+
+    /// `GitWatch` envoyé si l'union a changé depuis le dernier envoi (toujours après une connexion,
+    /// même vide) ; chaque espace qui y entre a son modèle, relu. Les envois partent dans l'ordre.
+    pub(crate) fn sync_git_watch(&mut self, cx: &mut Context<Self>) {
+        let Some(conn) = self
+            .connection()
+            .filter(|c| c.supports(nyris_protocol::CAP_GIT))
+        else {
+            return;
+        };
+        let union = self.git_watch_union();
+        if self.git_watched.as_ref() == Some(&union) {
+            return;
+        }
+        let before = self.git_watched.replace(union.clone()).unwrap_or_default();
+        for space in union.iter().filter(|s| !before.contains(s)) {
+            let model = self
+                .scm
+                .entry(space.clone())
+                .or_insert_with(|| cx.new(|_| ScModel::new(space.clone())))
+                .clone();
+            model.update(cx, |m, cx| m.refresh(conn.clone(), cx));
+        }
+        let previous = std::mem::replace(&mut self.git_watch, Task::ready(()));
+        self.git_watch = cx.spawn(async move |_, cx| {
+            previous.await;
+            let sent = Tokio::spawn(cx, async move { conn.git_watch(union).await });
+            match sent.await {
+                Ok(Ok(())) => {}
+                // Toast de la tâche 11 ; ici, noté.
+                Ok(Err(e)) => tracing::warn!("veille git refusée : {e}"),
+                Err(e) => tracing::warn!("veille git : {e}"),
+            }
+        });
+    }
+
     /// Fenêtres ouvertes du registre (Réglages n'y est pas), bornes tenues par `record_bounds`.
     pub(crate) fn geoms(&self) -> Vec<WinGeom> {
         let ws = &self.windows;
@@ -675,6 +735,7 @@ impl Link {
             .and_then(|r| r.space.clone());
         self.hidden.remove(&id);
         self.schedule_parking(cx);
+        self.sync_git_watch(cx);
         // Fenêtre d'onglets fermée hors de l'arrêt : ses onglets reviennent dans la complète (leur
         // clé désigne une fenêtre disparue), rien d'écrit dans le document.
         if let Some(space) = tabs_of.filter(|_| !self.windows.quitting) {
@@ -1833,7 +1894,7 @@ pub(crate) mod tests {
     use gpui_kit::component::WindowExt as _;
 
     /// Disposition v2 d'un onglet par terminal de `terminals`, le premier actif.
-    fn tabs_json(terminals: &[&str]) -> String {
+    pub(crate) fn tabs_json(terminals: &[&str]) -> String {
         let tabs: Vec<String> = terminals
             .iter()
             .map(|t| format!(r#"{{"id":"t-{t}","tree":{{"terminal":"{t}","active":true}}}}"#))

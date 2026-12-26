@@ -1,0 +1,816 @@
+//! Liste des fichiers du panneau : sections, arbre ou liste, une ligne de `scaled(26)` par entrée
+//! dans un `uniform_list` (seules les lignes visibles sont construites), au clavier dans le contexte
+//! `SourceControlList`.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use gpui::{
+    Action, App, Context, ElementId, Hsla, Role, ScrollStrategy, Window, actions, div, prelude::*,
+    uniform_list,
+};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
+use nyris_protocol::v1;
+use nyris_ui::zoom::scaled;
+
+use super::model::{Row, Section, Sections, TreeRow, View, a11y_label, sections, status_letter};
+use super::{ScPanel, discard, stage};
+
+/// Hauteur d'une ligne, à 100 %.
+pub(crate) const ROW: f32 = 26.;
+/// Retrait par niveau de l'arbre, à 100 %.
+const INDENT: f32 = 12.;
+/// Lignes sautées par page.
+const PAGE: usize = 10;
+
+actions!(
+    source_control,
+    [
+        ToggleStage,
+        OpenEntry,
+        OpenInSystemEditor,
+        DiscardEntry,
+        SelectNext,
+        SelectPrev,
+        SelectPageDown,
+        SelectPageUp,
+        SelectFirst,
+        SelectLast
+    ]
+);
+
+/// Une ligne de la liste.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Line {
+    /// En-tête de section, avec son compte.
+    Header { section: Section, count: usize },
+    Folder {
+        section: Section,
+        path: String,
+        label: String,
+        depth: usize,
+        collapsed: bool,
+    },
+    File {
+        row: Row,
+        label: String,
+        depth: usize,
+    },
+}
+
+impl Line {
+    pub(crate) fn key(&self) -> String {
+        match self {
+            Line::Header { section, .. } => section.id().to_owned(),
+            Line::Folder { section, path, .. } => format!("{}:{path}/", section.id()),
+            Line::File { row, .. } => row.key(),
+        }
+    }
+
+    fn section(&self) -> Section {
+        match self {
+            Line::Header { section, .. } | Line::Folder { section, .. } => *section,
+            Line::File { row, .. } => row.section,
+        }
+    }
+
+    /// Chemins visés par un geste sur la ligne : la section, le dossier ou le fichier.
+    fn paths(&self, all: &Sections) -> Vec<String> {
+        let rows = all.get(self.section());
+        match self {
+            Line::Header { .. } => rows.iter().map(|r| r.entry.path.clone()).collect(),
+            Line::Folder { path, .. } => {
+                let prefix = format!("{path}/");
+                rows.iter()
+                    .filter(|r| r.entry.path.starts_with(&prefix))
+                    .map(|r| r.entry.path.clone())
+                    .collect()
+            }
+            Line::File { row, .. } => vec![row.entry.path.clone()],
+        }
+    }
+}
+
+/// Clé d'un dossier replié.
+fn folder_key(section: Section, path: &str) -> String {
+    format!("{}:{path}", section.id())
+}
+
+/// Lignes du panneau : chaque section non vide, son en-tête puis ses fichiers (arbre ou liste).
+pub(crate) fn lines(all: &Sections, view: View, collapsed: &HashSet<String>) -> Vec<Line> {
+    let mut out = Vec::new();
+    for section in Section::ALL {
+        let rows = all.get(section);
+        if rows.is_empty() {
+            continue;
+        }
+        out.push(Line::Header {
+            section,
+            count: rows.len(),
+        });
+        match view {
+            View::List => out.extend(rows.iter().map(|row| Line::File {
+                label: match row.entry.old_path.as_str() {
+                    "" => row.entry.path.clone(),
+                    old => format!("{old} → {}", row.entry.path),
+                },
+                row: row.clone(),
+                depth: 0,
+            })),
+            View::Tree => {
+                let prefix = format!("{}:", section.id());
+                let shut: HashSet<String> = collapsed
+                    .iter()
+                    .filter_map(|k| k.strip_prefix(&prefix).map(str::to_owned))
+                    .collect();
+                out.extend(
+                    super::model::tree_rows(rows, &shut)
+                        .into_iter()
+                        .map(|t| match t {
+                            TreeRow::Folder {
+                                path,
+                                label,
+                                depth,
+                                collapsed,
+                            } => Line::Folder {
+                                section,
+                                path,
+                                label,
+                                depth,
+                                collapsed,
+                            },
+                            TreeRow::File { row, label, depth } => Line::File { row, label, depth },
+                        }),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Le geste d'Espace selon la section : indexer, retirer de l'index, marquer résolu.
+fn toggle_label(section: Section) -> &'static str {
+    match section {
+        Section::Staged => "Retirer de l'index",
+        Section::Conflicts => "Marquer résolu",
+        Section::Changed | Section::Untracked => "Indexer",
+    }
+}
+
+fn letter_color(letter: char, cx: &App) -> Hsla {
+    let theme = cx.theme();
+    match letter {
+        'A' | '?' => theme.success,
+        'D' | 'U' => theme.danger,
+        _ => theme.info,
+    }
+}
+
+impl ScPanel {
+    fn shown_lines(&self, cx: &App) -> (Vec<Line>, Sections) {
+        let status = self
+            .model(cx)
+            .and_then(|m| m.read(cx).status.clone())
+            .unwrap_or_default();
+        let all = sections(&status);
+        (lines(&all, View::read(cx), &self.collapsed), all)
+    }
+
+    fn selected_line(&self, cx: &App) -> Option<(Line, Sections)> {
+        let (lines, all) = self.shown_lines(cx);
+        let key = self.selected.as_deref()?;
+        let line = lines.into_iter().find(|l| l.key() == key)?;
+        Some((line, all))
+    }
+
+    fn select_at(&mut self, ix: usize, lines: &[Line], cx: &mut Context<Self>) {
+        if let Some(line) = lines.get(ix) {
+            self.selected = Some(line.key());
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
+            cx.notify();
+        }
+    }
+
+    /// Déplace la sélection : `to` reçoit l'index courant (`None` : aucune) et le nombre de lignes.
+    fn move_selection(
+        &mut self,
+        cx: &mut Context<Self>,
+        to: impl Fn(Option<usize>, usize) -> usize,
+    ) {
+        let (lines, _) = self.shown_lines(cx);
+        if lines.is_empty() {
+            return;
+        }
+        let current = self
+            .selected
+            .as_deref()
+            .and_then(|k| lines.iter().position(|l| l.key() == k));
+        let ix = to(current, lines.len()).min(lines.len() - 1);
+        self.select_at(ix, &lines, cx);
+    }
+
+    /// Espace : indexer, retirer ou marquer résolu la ligne sélectionnée (section, dossier, fichier).
+    pub(crate) fn toggle_stage(&mut self, cx: &mut Context<Self>) {
+        let (Some(space), Some((line, all))) = (self.space(cx), self.selected_line(cx)) else {
+            return;
+        };
+        let paths = line.paths(&all);
+        stage(&space, paths, line.section() == Section::Staged, cx);
+    }
+
+    /// Entrée : un fichier s'ouvre dans l'éditeur du système (J5a) ; un dossier se replie ou se
+    /// déplie.
+    pub(crate) fn open_entry(&mut self, cx: &mut Context<Self>) {
+        match self.selected_line(cx) {
+            Some((Line::Folder { section, path, .. }, _)) => {
+                let key = folder_key(section, &path);
+                if !self.collapsed.remove(&key) {
+                    self.collapsed.insert(key);
+                }
+                cx.notify();
+            }
+            Some((Line::File { row, .. }, _)) => self.open_in_system(&row, cx),
+            _ => {}
+        }
+    }
+
+    /// Le fichier dans l'éditeur du système, s'il est sûr (`safe_target`) ; un exécutable, montré
+    /// dans le gestionnaire de fichiers ; sinon refusé (toast).
+    fn open_in_system(&self, row: &Row, cx: &mut Context<Self>) {
+        let Some(space) = self.space(cx) else {
+            return;
+        };
+        let Some((ws, _)) = super::location(&space, cx) else {
+            return;
+        };
+        match safe_target(Path::new(&ws.path), &row.entry.path) {
+            Some(Opened::File(path)) => cx.open_with_system(&path),
+            Some(Opened::Reveal(path)) => crate::terminal::hyperlink::reveal(path, cx),
+            None => {
+                let text = "Ouverture refusée : hors de l'espace, ou pas un fichier ordinaire";
+                super::toast(
+                    gpui_kit::component::notification::Notification::warning(text),
+                    text,
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Suppr : abandonner la ligne (modifiés et non suivis seulement), confirmé.
+    pub(crate) fn discard_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(space), Some((line, all))) = (self.space(cx), self.selected_line(cx)) else {
+            return;
+        };
+        if matches!(line.section(), Section::Changed | Section::Untracked) {
+            discard(&space, line.paths(&all), window, cx);
+        }
+    }
+
+    pub(crate) fn render_list(
+        &mut self,
+        status: &v1::GitStatus,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let all = sections(status);
+        let lines = lines(&all, View::read(cx), &self.collapsed);
+        let empty = lines.is_empty();
+        let count = lines.len();
+        let selected = self.selected.clone();
+        let space = self.space(cx).unwrap_or_default();
+        let list = uniform_list(
+            "scm-list",
+            count,
+            cx.processor(move |panel, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|ix| panel.render_line(&lines[ix], ix, &all, &selected, &space, cx))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.scroll)
+        .flex_1()
+        .min_h_0();
+        div()
+            .id("scm-files")
+            .debug_selector(|| "scm-files".into())
+            .key_context("SourceControlList")
+            .track_focus(&self.list_focus)
+            .role(Role::Tree)
+            .aria_label("Fichiers modifiés")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .on_action(cx.listener(|p, _: &ToggleStage, _, cx| p.toggle_stage(cx)))
+            .on_action(cx.listener(|p, _: &OpenEntry, _, cx| p.open_entry(cx)))
+            .on_action(cx.listener(|p, _: &OpenInSystemEditor, _, cx| {
+                if let Some((Line::File { row, .. }, _)) = p.selected_line(cx) {
+                    p.open_in_system(&row, cx);
+                }
+            }))
+            .on_action(cx.listener(|p, _: &DiscardEntry, w, cx| p.discard_entry(w, cx)))
+            .on_action(cx.listener(|p, _: &SelectNext, _, cx| {
+                p.move_selection(cx, |at, _| at.map_or(0, |i| i + 1))
+            }))
+            .on_action(cx.listener(|p, _: &SelectPrev, _, cx| {
+                p.move_selection(cx, |at, _| at.map_or(0, |i| i.saturating_sub(1)))
+            }))
+            .on_action(cx.listener(|p, _: &SelectPageDown, _, cx| {
+                p.move_selection(cx, |at, _| at.map_or(0, |i| i + PAGE))
+            }))
+            .on_action(cx.listener(|p, _: &SelectPageUp, _, cx| {
+                p.move_selection(cx, |at, _| at.map_or(0, |i| i.saturating_sub(PAGE)))
+            }))
+            .on_action(cx.listener(|p, _: &SelectFirst, _, cx| p.move_selection(cx, |_, _| 0)))
+            .on_action(cx.listener(|p, _: &SelectLast, _, cx| {
+                p.move_selection(cx, |_, n| n.saturating_sub(1))
+            }))
+            .map(|el| {
+                if empty {
+                    el.child(super::note("scm-clean", "Aucune modification", cx))
+                } else {
+                    el.child(list)
+                }
+            })
+    }
+
+    fn render_line(
+        &self,
+        line: &Line,
+        ix: usize,
+        all: &Sections,
+        selected: &Option<String>,
+        space: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let (focused_bg, hover_bg) = (cx.theme().list_active, cx.theme().secondary_hover);
+        let key = line.key();
+        let is_selected = selected.as_deref() == Some(key.as_str());
+        let group: gpui::SharedString = format!("scm-line-{ix}").into();
+        let (depth, role, label, aria) = match line {
+            Line::Header { section, count } => (
+                0,
+                Role::Group,
+                format!("{}  {count}", section.label()),
+                format!("{}, {}", section.label(), super::files(*count)),
+            ),
+            Line::Folder { label, depth, .. } => {
+                (*depth + 1, Role::TreeItem, label.clone(), label.clone())
+            }
+            Line::File { row, label, depth } => {
+                (*depth + 1, Role::TreeItem, label.clone(), a11y_label(row))
+            }
+        };
+        let select_key = key.clone();
+        let mut el = h_flex()
+            .id(ElementId::Name(format!("scm-line:{key}").into()))
+            .debug_selector(move || format!("scm-line:{key}"))
+            .group(group.clone())
+            .role(role)
+            .aria_label(aria)
+            .aria_selected(is_selected)
+            .h(scaled(ROW, cx))
+            .w_full()
+            .pl(scaled(8. + INDENT * depth as f32, cx))
+            .pr(scaled(4., cx))
+            .gap(scaled(6., cx))
+            .text_sm()
+            .when(is_selected, |el| el.bg(focused_bg))
+            .hover(move |el| el.bg(hover_bg))
+            .on_click(cx.listener(move |p, _, window, cx| {
+                p.selected = Some(select_key.clone());
+                window.focus(&p.list_focus, cx);
+                cx.notify();
+            }));
+        match line {
+            Line::Header { .. } => {
+                el = el.font_weight(gpui::FontWeight::SEMIBOLD);
+            }
+            Line::Folder { collapsed, .. } => {
+                let icon = if *collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                };
+                el = el.child(Icon::new(icon).xsmall());
+            }
+            Line::File { row, .. } => {
+                let letter = status_letter(&row.entry, row.section);
+                el = el.child(
+                    div()
+                        .w(scaled(12., cx))
+                        .flex_none()
+                        .text_color(letter_color(letter, cx))
+                        .child(letter.to_string()),
+                );
+            }
+        }
+        el = el.child(div().flex_1().min_w_0().truncate().child(label));
+        el.child(self.line_buttons(line, all, space, group, cx))
+            .into_any_element()
+    }
+
+    /// [+] [−] [↶] [✓] d'une ligne, libellés complets, montrés au survol et sur la ligne choisie.
+    fn line_buttons(
+        &self,
+        line: &Line,
+        all: &Sections,
+        space: &str,
+        group: gpui::SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let section = line.section();
+        let paths = line.paths(all);
+        let what = match line {
+            Line::Header { .. } => None,
+            Line::Folder { path, .. } => Some(path.clone()),
+            Line::File { row, .. } => Some(row.entry.path.clone()),
+        };
+        let key = line.key();
+        let button = |id: &str, icon: IconName, label: String| {
+            Button::new(ElementId::Name(format!("{id}:{key}").into()))
+                .icon(icon)
+                .accessibility_label(label)
+                .xsmall()
+                .ghost()
+        };
+        let mut row = h_flex()
+            .flex_none()
+            .gap(scaled(2., cx))
+            .opacity(0.)
+            .group_hover(group, |s| s.opacity(1.));
+        let (s1, p1) = (space.to_owned(), paths.clone());
+        let toggle = toggle_label(section);
+        let toggle_text = match (&what, section) {
+            (None, Section::Staged) => "Tout retirer de l'index".to_owned(),
+            (None, Section::Conflicts) => "Tout marquer résolu".to_owned(),
+            (None, _) => "Tout indexer".to_owned(),
+            (Some(p), Section::Staged) => format!("Retirer {p} de l'index"),
+            (Some(p), Section::Conflicts) => format!("Marquer {p} résolu"),
+            (Some(p), _) => format!("{toggle} {p}"),
+        };
+        let icon = match section {
+            Section::Staged => IconName::Minus,
+            Section::Conflicts => IconName::Check,
+            _ => IconName::Plus,
+        };
+        if matches!(section, Section::Changed | Section::Untracked) {
+            let (s2, p2) = (space.to_owned(), paths.clone());
+            let text = match &what {
+                None => "Abandonner les modifications".to_owned(),
+                Some(p) => format!("Abandonner {p}"),
+            };
+            row = row.child(
+                button("scm-discard", IconName::Undo2, text)
+                    .on_click(move |_, window, cx| discard(&s2, p2.clone(), window, cx)),
+            );
+        }
+        row.child(
+            button("scm-toggle", icon, toggle_text)
+                .on_click(move |_, _, cx| stage(&s1, p1.clone(), section == Section::Staged, cx)),
+        )
+    }
+}
+
+/// Ce que l'éditeur du système reçoit d'une ligne.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Opened {
+    /// Fichier ordinaire : ouvert.
+    File(PathBuf),
+    /// Exécutable ou script : montré, jamais lancé.
+    Reveal(PathBuf),
+}
+
+/// Extensions lancées plutôt qu'ouvertes par le système.
+const RUNNABLE: [&str; 11] = [
+    "exe", "bat", "cmd", "com", "lnk", "ps1", "vbs", "js", "command", "app", "desktop",
+];
+
+/// `rel` (chemin donné par le dépôt) dans l'espace `root` : chemin canonique resté dans `root`,
+/// fichier ordinaire, sans caractère caché ; un exécutable (bit x, extension de `RUNNABLE`) est
+/// montré, jamais ouvert. Sinon `None`.
+pub(crate) fn safe_target(root: &Path, rel: &str) -> Option<Opened> {
+    if rel.chars().any(crate::terminal::hyperlink::hidden) {
+        return None;
+    }
+    let root = root.canonicalize().ok()?;
+    let path = root.join(rel).canonicalize().ok()?;
+    if !path.starts_with(&root) {
+        return None;
+    }
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    let exec = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0;
+    #[cfg(not(unix))]
+    let exec = false;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let runnable = exec || ext.is_some_and(|e| RUNNABLE.contains(&e.as_str()));
+    Some(if runnable {
+        Opened::Reveal(path)
+    } else {
+        Opened::File(path)
+    })
+}
+
+/// Liaisons de la liste (contexte `SourceControlList`), pour `keymap::defaults`.
+pub(crate) fn bindings(mac: bool) -> Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> {
+    let ctx = Some("SourceControlList");
+    let mut out: Vec<(&'static str, Box<dyn Action>, Option<&'static str>)> = vec![
+        ("space", Box::new(ToggleStage), ctx),
+        ("enter", Box::new(OpenEntry), ctx),
+        ("alt-enter", Box::new(OpenInSystemEditor), ctx),
+        ("delete", Box::new(DiscardEntry), ctx),
+        ("down", Box::new(SelectNext), ctx),
+        ("up", Box::new(SelectPrev), ctx),
+        ("pagedown", Box::new(SelectPageDown), ctx),
+        ("pageup", Box::new(SelectPageUp), ctx),
+        ("home", Box::new(SelectFirst), ctx),
+        ("end", Box::new(SelectLast), ctx),
+    ];
+    if mac {
+        // La touche Suppr d'un clavier Mac ; fn-⌫ est `delete`.
+        out.push(("backspace", Box::new(DiscardEntry), ctx));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{TestAppContext, px};
+    use nyris_protocol::v1::request::Method;
+    use nyris_protocol::v1::response;
+
+    use super::super::tests::{
+        click, click_toast, confirms, entry, git_fake, opened, painted, refused, select,
+        set_status, toasts,
+    };
+    use crate::daemon_link::tests::until;
+    use crate::windows::tests::frame;
+
+    fn stages(fake: &crate::daemon_link::tests::Fake) -> Vec<(Vec<String>, bool)> {
+        fake.sent(|m| match m {
+            Method::GitStage(s) => Some((s.paths.clone(), s.unstage)),
+            _ => None,
+        })
+    }
+
+    fn discards(fake: &crate::daemon_link::tests::Fake) -> Vec<(Vec<String>, bool)> {
+        fake.sent(|m| match m {
+            Method::GitDiscard(d) => Some((d.paths.clone(), d.allow_permanent)),
+            _ => None,
+        })
+    }
+
+    /// Espace sur un fichier modifié : indexé ; sur un indexé : retiré de l'index.
+    #[gpui::test]
+    fn space_toggles_stage(cx: &mut TestAppContext) {
+        let fake = git_fake(cx);
+        set_status(
+            &fake,
+            vec![entry("src/app.rs", ".", "M"), entry("b.rs", "A", ".")],
+        );
+        let o = opened(cx, &fake);
+        let mut vcx = painted(cx, &o);
+        select(&mut vcx, &o, "changed:src/app.rs");
+        vcx.simulate_keystrokes("space");
+        until(cx, "indexé", |_| stages(&fake).len() == 1);
+        assert_eq!(stages(&fake)[0], (vec!["src/app.rs".to_owned()], false));
+        let mut vcx = frame(cx, o.win.1);
+        select(&mut vcx, &o, "staged:b.rs");
+        vcx.simulate_keystrokes("space");
+        until(cx, "retiré", |_| stages(&fake).len() == 2);
+        assert_eq!(stages(&fake)[1], (vec!["b.rs".to_owned()], true));
+    }
+
+    /// Entrée sur un fichier : l'éditeur du système, sur le chemin canonique dans l'espace ; un
+    /// chemin qui sort de l'espace n'est jamais passé au système.
+    #[gpui::test]
+    fn enter_opens_system_editor(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lab");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.rs"), "fn main() {}").unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "x").unwrap();
+        let fake = git_fake(cx);
+        let mut snap = crate::sidebar::plan::fixture();
+        for w in &mut snap.workspaces {
+            if w.id == "lab" {
+                w.path = root.to_string_lossy().into_owned();
+            }
+        }
+        for _ in 0..3 {
+            fake.reply(
+                "ProjectList",
+                response::Result::ProjectSnapshot(snap.clone()),
+            );
+        }
+        set_status(
+            &fake,
+            vec![
+                entry("src/app.rs", ".", "M"),
+                entry("../secret.txt", ".", "M"),
+            ],
+        );
+        let o = opened(cx, &fake);
+        let mut vcx = painted(cx, &o);
+        select(&mut vcx, &o, "changed:../secret.txt");
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(vcx.opened_path(), None, "hors de l'espace : refusé");
+        select(&mut vcx, &o, "changed:src/app.rs");
+        vcx.simulate_keystrokes("enter");
+        let want = root.join("src/app.rs").canonicalize().unwrap();
+        assert_eq!(vcx.opened_path(), Some(want));
+    }
+
+    /// Fichier ordinaire dans l'espace : ouvert ; sortie par `..` ou par un lien, dossier, caractère
+    /// caché : refusé ; exécutable ou script : montré.
+    #[test]
+    fn safe_target_stays_inside_and_never_runs() {
+        use super::{Opened, safe_target};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(root.join("d")).unwrap();
+        std::fs::write(dir.path().join("out.txt"), "x").unwrap();
+        for f in ["a.rs", "run.bat", "x.COMMAND", "e\u{202e}txt.exe"] {
+            std::fs::write(root.join(f), "x").unwrap();
+        }
+        let canon = |p: &str| root.join(p).canonicalize().unwrap();
+        assert_eq!(
+            safe_target(&root, "a.rs"),
+            Some(Opened::File(canon("a.rs")))
+        );
+        assert_eq!(safe_target(&root, "../out.txt"), None);
+        assert_eq!(safe_target(&root, "d"), None, "dossier");
+        assert_eq!(safe_target(&root, "absent.rs"), None);
+        assert_eq!(
+            safe_target(&root, "run.bat"),
+            Some(Opened::Reveal(canon("run.bat")))
+        );
+        assert_eq!(
+            safe_target(&root, "x.COMMAND"),
+            Some(Opened::Reveal(canon("x.COMMAND")))
+        );
+        assert_eq!(
+            safe_target(&root, "e\u{202e}txt.exe"),
+            None,
+            "caractère caché"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::os::unix::fs::symlink(dir.path().join("out.txt"), root.join("link")).unwrap();
+            assert_eq!(safe_target(&root, "link"), None, "lien vers l'extérieur");
+            std::fs::write(root.join("tool"), "#!/bin/sh").unwrap();
+            let mut perms = std::fs::metadata(root.join("tool")).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(root.join("tool"), perms).unwrap();
+            assert_eq!(
+                safe_target(&root, "tool"),
+                Some(Opened::Reveal(canon("tool")))
+            );
+        }
+    }
+
+    /// Suppr : confirmation d'abord (rien d'envoyé), puis `GitDiscard` ; toast « Annuler : Abandon de
+    /// 1 fichier », qui ouvre l'annulation (`GitUndo`).
+    #[gpui::test]
+    fn discard_confirms_then_toast_undo(cx: &mut TestAppContext) {
+        let fake = git_fake(cx);
+        set_status(&fake, vec![entry("src/app.rs", ".", "M")]);
+        let o = opened(cx, &fake);
+        fake.reply(
+            "GitUndo",
+            response::Result::UndoPlan(nyris_protocol::v1::UndoPlan {
+                label: "Abandon de 1 fichier".into(),
+                ..Default::default()
+            }),
+        );
+        let mut vcx = painted(cx, &o);
+        select(&mut vcx, &o, "changed:src/app.rs");
+        vcx.simulate_keystrokes("delete");
+        until(&mut vcx, "confirmation", |_| !confirms().is_empty());
+        assert_eq!(
+            confirms()[0].1,
+            "1 fichier, changements perdus — on peut annuler"
+        );
+        assert!(discards(&fake).is_empty(), "rien avant la confirmation");
+        let mut vcx = frame(cx, o.win.1);
+        click(&mut vcx, "scm-confirm-ok");
+        until(cx, "abandon", |_| discards(&fake).len() == 1);
+        assert_eq!(discards(&fake)[0], (vec!["src/app.rs".to_owned()], false));
+        until(cx, "toast", |_| {
+            toasts().contains(&"Annuler : Abandon de 1 fichier".to_owned())
+        });
+        let undos = |fake: &crate::daemon_link::tests::Fake| fake.asked("GitUndo");
+        let before = undos(&fake);
+        click_toast(cx, &o, "undo-toast");
+        until(cx, "annulation demandée", |_| undos(&fake) == before + 1);
+    }
+
+    /// Plus de 100 Mo de non suivis : seconde confirmation (taille, définitif), puis
+    /// `allow_permanent`.
+    #[gpui::test]
+    fn too_large_asks_again(cx: &mut TestAppContext) {
+        let fake = git_fake(cx);
+        set_status(&fake, vec![entry("big.bin", "?", "?")]);
+        let o = opened(cx, &fake);
+        fake.reply(
+            "GitDiscard",
+            refused("too_large", "2469606195 bytes of untracked files"),
+        );
+        let mut vcx = painted(cx, &o);
+        select(&mut vcx, &o, "untracked:big.bin");
+        vcx.simulate_keystrokes("delete");
+        until(&mut vcx, "confirmation", |_| confirms().len() == 1);
+        let mut vcx = frame(cx, o.win.1);
+        click(&mut vcx, "scm-confirm-ok");
+        until(cx, "seconde confirmation", |_| confirms().len() == 2);
+        assert_eq!(
+            confirms()[1].1,
+            "2,3 Go de fichiers non suivis : suppression définitive, sans annulation"
+        );
+        let mut vcx = frame(cx, o.win.1);
+        click(&mut vcx, "scm-confirm-ok");
+        until(cx, "définitif", |_| discards(&fake).len() == 2);
+        assert_eq!(discards(&fake)[1], (vec!["big.bin".to_owned()], true));
+        assert!(
+            !toasts().iter().any(|t| t.starts_with("Annuler :")),
+            "définitif : rien à annuler"
+        );
+    }
+
+    /// 1 000 fichiers : seules les lignes visibles sont construites.
+    #[gpui::test]
+    fn uniform_list_builds_visible_rows_only(cx: &mut TestAppContext) {
+        let fake = git_fake(cx);
+        let many = (0..1000)
+            .map(|i| entry(&format!("f{i:04}.rs"), ".", "M"))
+            .collect();
+        set_status(&fake, many);
+        let o = opened(cx, &fake);
+        let mut vcx = painted(cx, &o);
+        let built = (0..1000)
+            .filter(|i| {
+                let key = format!("scm-line:changed:f{i:04}.rs");
+                vcx.debug_bounds(Box::leak(key.into_boxed_str())).is_some()
+            })
+            .count();
+        assert!(built > 0 && built <= 40, "{built} lignes construites");
+    }
+
+    /// AccessKit : la liste est un `Tree`, chaque fichier un `TreeItem` libellé « src/app.rs,
+    /// modifié, indexé », chaque section un groupe nommé avec son compte.
+    #[gpui::test]
+    fn tree_roles(cx: &mut TestAppContext) {
+        use crate::test_support::{a11y_role, a11y_tree};
+        let fake = git_fake(cx);
+        set_status(&fake, vec![entry("src/app.rs", "M", ".")]);
+        let o = opened(cx, &fake);
+        let mut vcx = painted(cx, &o);
+        vcx.simulate_accessibility_activation();
+        let mut vcx = frame(cx, o.win.1);
+        let (nodes, _) = a11y_tree(&mut vcx);
+        let label = |n: &&serde_json::Value| n["label"].as_str().map(str::to_owned);
+        let trees: Vec<_> = a11y_role(&nodes, "Tree").iter().filter_map(label).collect();
+        assert!(trees.contains(&"Fichiers modifiés".to_owned()), "{trees:?}");
+        let items: Vec<_> = a11y_role(&nodes, "TreeItem")
+            .iter()
+            .filter_map(label)
+            .collect();
+        assert!(
+            items.contains(&"src/app.rs, modifié, indexé".to_owned()),
+            "{items:?}"
+        );
+        let groups: Vec<_> = a11y_role(&nodes, "Group")
+            .iter()
+            .filter_map(label)
+            .collect();
+        assert!(
+            groups.contains(&"Indexés, 1 fichier".to_owned()),
+            "{groups:?}"
+        );
+    }
+
+    /// Zoom 200 % : une ligne de 52 px.
+    #[gpui::test]
+    fn rows_scale_with_zoom(cx: &mut TestAppContext) {
+        let fake = git_fake(cx);
+        set_status(&fake, vec![entry("src/app.rs", ".", "M")]);
+        let o = opened(cx, &fake);
+        let mut vcx = painted(cx, &o);
+        let row = "scm-line:changed:src/app.rs";
+        assert_eq!(vcx.debug_bounds(row).expect(row).size.height, px(26.));
+        vcx.update(|_, cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
+        let mut vcx = frame(cx, o.win.1);
+        assert_eq!(vcx.debug_bounds(row).expect(row).size.height, px(52.));
+    }
+}

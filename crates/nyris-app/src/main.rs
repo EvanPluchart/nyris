@@ -18,6 +18,7 @@ mod settings;
 mod settings_window;
 mod shell;
 mod sidebar;
+mod source_control;
 mod space_doc;
 mod status_bar;
 mod tab_area;

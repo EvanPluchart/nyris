@@ -27,6 +27,7 @@ use crate::gpui_tokio::Tokio;
 use crate::menus::show_toast;
 use crate::parking::{Policy, TabKey};
 use crate::sidebar::model::{self, ProjectsModel};
+use crate::source_control::model::ScModel;
 use crate::space_doc::SpaceDoc;
 use crate::status_bar::{Item, STATUS_POLL, StatusPrefs};
 use crate::windows::WindowSet;
@@ -187,6 +188,13 @@ pub(crate) struct Link {
     /// Onglets cachés de chaque fenêtre, et depuis quand (`Shell::hidden_tabs`), avec sa coquille
     /// (suivie ou non : toute coquille stationne).
     pub(crate) hidden: HashMap<String, HiddenTabs>,
+    /// Statut git de chaque espace montré par un panneau « Modifications » ouvert (gardé ensuite :
+    /// son brouillon de message reste).
+    pub(crate) scm: HashMap<String, Entity<ScModel>>,
+    /// Union envoyée par le dernier `GitWatch` de cette connexion ; `None` : rien encore envoyé.
+    pub(crate) git_watched: Option<Vec<String>>,
+    /// Dernier envoi de `GitWatch` : le suivant l'attend.
+    pub(crate) git_watch: Task<()>,
     /// Relevé des ressources (`GetStatus` toutes les 5 s), tant que connecté et « Ressources »
     /// montré (`sync_status_poll`) ; le lâcher annule la requête en vol.
     status_poll: Option<Task<()>>,
@@ -228,6 +236,9 @@ impl Link {
                 park_timer: Task::ready(()),
                 park_at: None,
                 hidden: HashMap::new(),
+                scm: HashMap::new(),
+                git_watched: None,
+                git_watch: Task::ready(()),
                 status_poll: None,
                 // Sortie de l'app : les écritures retenues partent, attendues dans le délai de gpui.
                 _quit: cx.on_app_quit(Self::flush_all),
@@ -567,6 +578,9 @@ impl Link {
         } else if !conn.supports(nyris_protocol::CAP_GIT) {
             old_daemon_toast(NO_GIT, cx);
         }
+        // Chaque connexion reçoit son `GitWatch`, même vide (sa réponse dit un git trop ancien).
+        self.git_watched = None;
+        self.sync_git_watch(cx);
         // Leur relecture continue au-delà du délai : seule l'attente s'arrête.
         let projects = self
             .projects
@@ -638,6 +652,7 @@ impl Link {
                 Vec::new()
             }
             Pumped::Event(event) => {
+                self.git_changed(&event, conn, cx);
                 let mut loads: Vec<Task<()>> = docs
                     .iter()
                     .filter_map(|doc| doc.update(cx, |doc, cx| doc.on_event(&event, cx)))
@@ -674,11 +689,34 @@ impl Link {
         }
     }
 
+    /// `GitChanged { status | refs }` d'un espace suivi : son statut relu.
+    pub(crate) fn git_changed(
+        &mut self,
+        event: &v1::Event,
+        conn: &Arc<Connection>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v1::event::Kind::GitChanged(changed)) = &event.kind else {
+            return;
+        };
+        let watched = self
+            .git_watched
+            .as_ref()
+            .is_some_and(|w| w.contains(&changed.workspace_id));
+        if !watched || !changed.kinds.iter().any(|k| k == "status" || k == "refs") {
+            return;
+        }
+        if let Some(model) = self.scm.get(&changed.workspace_id) {
+            model.update(cx, |m, cx| m.refresh(conn.clone(), cx));
+        }
+    }
+
     /// Connexion fermée : documents et projets hors ligne (écrans gardés) ; nouvel essai, sauf après
     /// un arrêt annoncé (hors « Redémarrer le démon »).
     fn closed(&mut self, reconnect: bool, error: Option<String>, cx: &mut Context<Self>) {
         self.conn = None;
         self.ready = false;
+        self.git_watched = None;
         self.sync_status_poll(cx);
         self.pending.clear();
         for doc in self.docs.values() {
@@ -1120,6 +1158,15 @@ pub(crate) mod tests {
         pub(crate) docs: Arc<Mutex<HashMap<String, (String, u64)>>>,
         pub(crate) terminals: Arc<Mutex<Vec<v1::TerminalInfo>>>,
         pub(crate) windows_get: Arc<std::sync::atomic::AtomicU8>,
+        /// Chaque requête reçue, entière.
+        pub(crate) methods: Arc<Mutex<Vec<Method>>>,
+        /// Réponses à donner, par méthode (`GitCommit`…), dans l'ordre, avant celles par défaut.
+        pub(crate) replies:
+            Arc<Mutex<HashMap<String, std::collections::VecDeque<response::Result>>>>,
+        /// Méthodes retenues : leur réponse attend qu'on les retire.
+        pub(crate) held: Arc<Mutex<std::collections::HashSet<String>>>,
+        /// Statut git rendu par `GitStatusGet`, par espace (défaut : vide, à son nom).
+        pub(crate) statuses: Arc<Mutex<HashMap<String, v1::GitStatus>>>,
         pub(crate) _dir: tempfile::TempDir,
     }
 
@@ -1152,6 +1199,17 @@ pub(crate) mod tests {
             let windows_get = Arc::new(std::sync::atomic::AtomicU8::new(ANSWER));
             let (log, stored, alive) = (asked.clone(), docs.clone(), terminals.clone());
             let gate = windows_get.clone();
+            let methods = Arc::new(Mutex::new(Vec::new()));
+            let replies = Arc::new(Mutex::new(HashMap::new()));
+            let held = Arc::new(Mutex::new(std::collections::HashSet::new()));
+            let statuses = Arc::new(Mutex::new(HashMap::new()));
+            let (full, scripted, holding, git) = (
+                methods.clone(),
+                replies.clone(),
+                held.clone(),
+                statuses.clone(),
+            );
+            let started = std::sync::atomic::AtomicU32::new(0);
             let (conn, dir) = fake(cx, caps, move |method| {
                 let Some(method) = method else {
                     return response::Result::Ok(v1::Empty {});
@@ -1165,7 +1223,38 @@ pub(crate) mod tests {
                         .unwrap_or_default()
                         .to_owned(),
                 };
-                log.lock().unwrap().push(noted);
+                log.lock().unwrap().push(noted.clone());
+                full.lock().unwrap().push(method.clone());
+                while holding.lock().unwrap().contains(&noted) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let reply = scripted
+                    .lock()
+                    .unwrap()
+                    .get_mut(&noted)
+                    .and_then(|q: &mut std::collections::VecDeque<_>| q.pop_front());
+                if let Some(reply) = reply {
+                    return reply;
+                }
+                match method {
+                    Method::GitStatusGet(get) => {
+                        let known = git.lock().unwrap().get(&get.workspace_id).cloned();
+                        return response::Result::GitStatus(known.unwrap_or(v1::GitStatus {
+                            workspace_id: get.workspace_id.clone(),
+                            ..Default::default()
+                        }));
+                    }
+                    Method::GitCommit(_) | Method::GitRemoteOp(_) | Method::GitRefOp(_) => {
+                        let n = started.fetch_add(1, SeqCst) + 1;
+                        return response::Result::OperationStarted(v1::OperationStarted {
+                            op_id: format!("op-{n}"),
+                        });
+                    }
+                    Method::GitUndo(_) => {
+                        return response::Result::UndoPlan(v1::UndoPlan::default());
+                    }
+                    _ => {}
+                }
                 if matches!(method, Method::LayoutGet(get) if get.name == layout::WINDOWS) {
                     while gate.load(SeqCst) == HOLD {
                         std::thread::sleep(Duration::from_millis(5));
@@ -1228,6 +1317,10 @@ pub(crate) mod tests {
                 docs,
                 terminals,
                 windows_get,
+                methods,
+                replies,
+                held,
+                statuses,
                 _dir: dir,
             }
         }
@@ -1235,6 +1328,25 @@ pub(crate) mod tests {
         /// Dossiers du faux démon : la liaison s'y connecte.
         pub(crate) fn paths(&self) -> Paths {
             Paths::from_home(self._dir.path().join("home")).unwrap()
+        }
+
+        /// `reply` à la prochaine requête `method` (nom de la méthode).
+        pub(crate) fn reply(&self, method: &str, reply: response::Result) {
+            let mut replies = self.replies.lock().unwrap();
+            replies
+                .entry(method.to_owned())
+                .or_default()
+                .push_back(reply);
+        }
+
+        /// Requêtes reçues retenues par `keep`.
+        pub(crate) fn sent<T>(&self, keep: impl Fn(&Method) -> Option<T>) -> Vec<T> {
+            self.methods
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(keep)
+                .collect()
         }
 
         pub(crate) fn asked(&self, what: &str) -> usize {
