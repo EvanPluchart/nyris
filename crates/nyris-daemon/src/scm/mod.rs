@@ -10,6 +10,7 @@ pub(crate) mod config;
 #[allow(dead_code)]
 pub(crate) mod exec;
 pub(crate) mod journal;
+pub(crate) mod remote;
 pub(crate) mod snapshot;
 pub(crate) mod stage;
 pub(crate) mod status;
@@ -736,6 +737,31 @@ mod tests {
         }
         assert!(!b.ran(&b.clone, false, &["ls-remote", &url], "L").await);
         assert!(b.marker("G").exists(), "aide globale perdue");
+    }
+
+    /// Une récupération en file `Background` sur un emplacement non approuvé, neutralisée : l'aide
+    /// d'identifiants globale témoin est appelée, la locale jamais. (La cadence elle-même ne récupère que les
+    /// emplacements approuvés, `watch::fetch` ; un geste, lui, passe par cette neutralisation.)
+    #[tokio::test]
+    async fn background_https_fetch_keeps_global_helper() {
+        let b = bench();
+        let server = Unauthorized::start();
+        let url = format!("http://127.0.0.1:{}/x", server.port);
+        let global = format!("!{}", b.touch("G"));
+        sh_git(
+            b.dir.path(),
+            &["config", "--global", "credential.helper", &global],
+        );
+        b.config("credential.helper", &format!("!{}", b.touch("L")));
+        let r = read_location(&b.projects, b.clone.clone(), "c".into(), Queue::Status)
+            .await
+            .unwrap();
+        assert!(!r.approved);
+        let mut cmd = GitCmd::new(&b.clone, Queue::Background, Kind::Net, &["fetch", &url]);
+        r.neutral.apply(&mut cmd);
+        let _ = cmd.run(None, |_| {}).await;
+        assert!(b.marker("G").exists(), "aide globale jamais appelée");
+        assert!(!b.marker("L").exists(), "aide locale lancée");
     }
 
     #[tokio::test]

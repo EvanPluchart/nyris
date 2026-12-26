@@ -385,9 +385,10 @@ async fn advance(
     };
     let list = git::worktrees(root).await?;
     let Some(owner) = list.iter().find(|w| w.branch.as_deref() == Some(local)) else {
-        // `old` : une branche avancée entre-temps n'est pas écrasée.
+        // `old` : une branche avancée entre-temps n'est pas écrasée. Branche partagée par les worktrees :
+        // verrou du dépôt, puis du dossier commun.
         let args = ["update-ref", local, &new, &old];
-        git::git_with(root, &args, &[], Mode::Write, &writing(&neutral)).await?;
+        git::git_shared(root, &args, &[], &writing(&neutral)).await?;
         return Ok(Some(Refresh::Updated));
     };
     // Le premier de la liste est le checkout principal. Un worktree lié a sa configuration de portée

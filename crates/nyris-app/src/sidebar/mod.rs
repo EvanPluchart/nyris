@@ -218,6 +218,10 @@ fn refusal_text(e: &ClientError) -> String {
             "Plus de 100 Mo de fichiers non suivis : suppression définitive, sans annulation".into()
         }
         "hook_failed" => format!("Un crochet git a refusé le commit : {message}"),
+        // J5a : pousser, tirer.
+        "rejected_non_fast_forward" => {
+            "Le distant a des commits absents d'ici : tirez d'abord".into()
+        }
         "signing_failed" => format!("Signature du commit impossible : {message}"),
         "snapshot_too_large" => {
             "Fichiers trop gros ou trop nombreux pour être gardés en vue d'une annulation".into()

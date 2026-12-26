@@ -186,6 +186,11 @@ pub(crate) async fn begin(
 }
 
 impl Pending {
+    /// HEAD d'avant l'écriture (`None` sans commit).
+    pub(crate) fn head_before(&self) -> Option<&str> {
+        self.head_before.as_deref()
+    }
+
     /// Instantané (`snapshot::take`) des chemins que l'écriture va réécrire, pris avant elle.
     pub(crate) fn with_snapshot(self, snapshot: Vec<PathSnap>) -> Pending {
         Pending { snapshot, ..self }

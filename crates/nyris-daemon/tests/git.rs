@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use common::Home;
 use nyris_protocol::v1::{self, request::Method, response};
-use nyris_runtime::client::{ClientError, CloneReply, Connection};
+use nyris_runtime::client::{ClientError, CloneReply, Connection, connect};
 use tokio::sync::broadcast;
 use tokio::time::timeout;
 
@@ -1209,4 +1209,486 @@ async fn approved_discard_leaves_active_submodule() {
     conn.git_discard(discard_req(&a.ws, &["d"])).await.unwrap();
     assert_eq!(read(&repo, "d/f"), "un\n");
     assert_eq!(out(&sub, &["rev-parse", "HEAD"]), moved);
+}
+
+// Tâche 7 : pousser, forcer, tirer, récupérer, publier, synchroniser.
+
+/// Distant nu `<root>/distant.git`, déclaré `origin` de `repo`.
+fn bare_origin(root: &Path, repo: &Path) -> std::path::PathBuf {
+    common::git(root, &["init", "-q", "--bare", "-b", "main", "distant.git"]);
+    let bare = root.join("distant.git");
+    let url = format!("file://{}", bare.display());
+    common::git(repo, &["remote", "add", "origin", &url]);
+    bare
+}
+
+/// Clone de travail `<root>/<name>` de `bare`.
+fn other_clone(root: &Path, bare: &Path, name: &str) -> std::path::PathBuf {
+    let url = format!("file://{}", bare.display());
+    common::git(root, &["clone", "-q", &url, name]);
+    root.join(name)
+}
+
+fn remote_req(ws: &str, kind: v1::GitRemoteKind) -> v1::GitRemoteOp {
+    v1::GitRemoteOp {
+        workspace_id: ws.into(),
+        kind: kind.into(),
+        ..Default::default()
+    }
+}
+
+/// Opération distante lancée et finie.
+async fn remote(
+    conn: &Connection,
+    events: &mut broadcast::Receiver<v1::Event>,
+    req: v1::GitRemoteOp,
+) -> Result<v1::OperationResult, v1::Error> {
+    let op = conn.git_remote_op(req).await.unwrap();
+    outcome(events, &op).await
+}
+
+/// Espace principal de `repo`, relevé fait et approuvé.
+async fn approved(conn: &Connection, repo: &Path) -> Added {
+    let a = added(conn, repo).await;
+    conn.git_status_get(&a.ws).await.unwrap();
+    approve(conn, &a).await;
+    a
+}
+
+#[tokio::test]
+async fn push_pull_round_trip() {
+    use v1::GitRemoteKind::{Pull, Push};
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let bare = bare_origin(&root, &repo);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    committed(&repo, "a.txt", "a");
+    // Sans amont : `--set-upstream`.
+    remote(&conn, &mut events, remote_req(&a.ws, Push))
+        .await
+        .unwrap();
+    assert_eq!(
+        out(&repo, &["rev-parse", "--abbrev-ref", "main@{u}"]),
+        "origin/main"
+    );
+    assert_eq!(
+        out(&bare, &["rev-parse", "main"]),
+        out(&repo, &["rev-parse", "HEAD"])
+    );
+    // Un second clone pousse ; ici `pull.rebase=true` : rebasé, aucune fusion.
+    let second = other_clone(&root, &bare, "second");
+    committed(&second, "b.txt", "b");
+    common::git(&second, &["push", "-q"]);
+    common::git(&repo, &["config", "pull.rebase", "true"]);
+    committed(&repo, "c.txt", "c");
+    remote(&conn, &mut events, remote_req(&a.ws, Pull))
+        .await
+        .unwrap();
+    assert_eq!(
+        out(&repo, &["rev-parse", "HEAD~1"]),
+        out(&second, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(
+        out(&repo, &["rev-list", "--merges", "--count", "HEAD"]),
+        "0"
+    );
+    // Partie locale journalisée.
+    let dry = v1::GitUndo {
+        workspace_id: a.ws.clone(),
+        dry_run: true,
+    };
+    assert_eq!(conn.git_undo(dry).await.unwrap().label, "Tirer");
+    // Sans réglage et divergent : fusion (`--no-rebase`).
+    remote(&conn, &mut events, remote_req(&a.ws, Push))
+        .await
+        .unwrap();
+    common::git(&second, &["pull", "-q", "--rebase"]);
+    committed(&second, "d.txt", "d");
+    common::git(&second, &["push", "-q"]);
+    common::git(&repo, &["config", "--unset", "pull.rebase"]);
+    committed(&repo, "e.txt", "e");
+    remote(&conn, &mut events, remote_req(&a.ws, Pull))
+        .await
+        .unwrap();
+    let parents = out(&repo, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(parents.split(' ').count(), 3, "fusion attendue : {parents}");
+    assert!(repo.join("d.txt").exists() && repo.join("e.txt").exists());
+}
+
+#[tokio::test]
+async fn fast_forward_only_refuses_divergence() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let bare = bare_origin(&root, &repo);
+    common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let second = other_clone(&root, &bare, "second");
+    committed(&second, "b.txt", "b");
+    common::git(&second, &["push", "-q"]);
+    committed(&repo, "c.txt", "c");
+    let head = out(&repo, &["rev-parse", "HEAD"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let req = remote_req(&a.ws, v1::GitRemoteKind::FastForward);
+    let e = remote(&conn, &mut events, req).await.unwrap_err();
+    assert_eq!(e.code, "rejected_non_fast_forward", "{}", e.message);
+    assert_eq!(out(&repo, &["rev-parse", "HEAD"]), head);
+}
+
+/// Forcer = `--force-with-lease --force-if-includes` : permis sur une réécriture de ce qu'on a vu ; refusé
+/// quand une récupération d'arrière-plan a rapporté un commit distant jamais intégré.
+#[tokio::test]
+async fn force_if_includes_refuses_unseen() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let bare = bare_origin(&root, &repo);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let force = v1::GitRemoteOp {
+        force: true,
+        ..remote_req(&a.ws, v1::GitRemoteKind::Push)
+    };
+    committed(&repo, "a.txt", "a");
+    remote(
+        &conn,
+        &mut events,
+        remote_req(&a.ws, v1::GitRemoteKind::Push),
+    )
+    .await
+    .unwrap();
+    common::git(&repo, &["commit", "-q", "--amend", "-m", "a2"]);
+    remote(&conn, &mut events, force.clone()).await.unwrap();
+    assert_eq!(
+        out(&bare, &["rev-parse", "main"]),
+        out(&repo, &["rev-parse", "HEAD"])
+    );
+    let second = other_clone(&root, &bare, "second");
+    committed(&second, "x.txt", "x");
+    common::git(&second, &["push", "-q"]);
+    let x = out(&second, &["rev-parse", "HEAD"]);
+    common::git(&repo, &["commit", "-q", "--amend", "-m", "a3"]);
+    // La récupération d'arrière-plan rapporte X sans l'intégrer.
+    common::git(&repo, &["fetch", "-q"]);
+    let e = remote(&conn, &mut events, force).await.unwrap_err();
+    assert_eq!(e.code, "rejected_non_fast_forward", "{}", e.message);
+    assert_eq!(out(&bare, &["rev-parse", "main"]), x);
+}
+
+/// `pull.rebase=true` et un fichier suivi sale : `dirty_worktree`, rien de remisé ; `autostash` : tiré, le
+/// fichier sale gardé.
+#[tokio::test]
+async fn dirty_rebase_pull_offers_autostash() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "suivi.txt", "a\n");
+    let bare = bare_origin(&root, &repo);
+    common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let second = other_clone(&root, &bare, "second");
+    committed(&second, "b.txt", "b");
+    common::git(&second, &["push", "-q"]);
+    common::git(&repo, &["config", "pull.rebase", "true"]);
+    committed(&repo, "c.txt", "c");
+    std::fs::write(repo.join("suivi.txt"), "sale\n").unwrap();
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let pull = remote_req(&a.ws, v1::GitRemoteKind::Pull);
+    let e = remote(&conn, &mut events, pull.clone()).await.unwrap_err();
+    assert_eq!(e.code, "dirty_worktree", "{}", e.message);
+    assert_eq!(out(&repo, &["stash", "list"]), "");
+    let autostash = v1::GitRemoteOp {
+        autostash: true,
+        ..pull
+    };
+    remote(&conn, &mut events, autostash).await.unwrap();
+    assert!(repo.join("b.txt").exists());
+    assert_eq!(read(&repo, "suivi.txt"), "sale\n");
+    assert_eq!(out(&repo, &["stash", "list"]), "");
+}
+
+/// `url.<ext::…>.insteadOf` local, approuvé : le transport `ext` reste refusé (`protocol_blocked`), sa
+/// commande jamais lancée.
+#[tokio::test]
+async fn insteadof_ext_is_blocked() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    bare_origin(&root, &repo);
+    let witness = root.join("témoin");
+    let key = format!("url.ext::touch% {}% .insteadOf", witness.display());
+    common::git(&repo, &["config", &key, "file://"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let e = remote(
+        &conn,
+        &mut events,
+        remote_req(&a.ws, v1::GitRemoteKind::Fetch),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "protocol_blocked", "{}", e.message);
+    assert!(!witness.exists(), "commande ext:: lancée");
+}
+
+#[tokio::test]
+async fn commit_then_push() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let bare = bare_origin(&root, &repo);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    std::fs::write(repo.join("f"), "un\n").unwrap();
+    conn.git_stage(stage_req(&a.ws, &["f"])).await.unwrap();
+    let req = v1::GitCommit {
+        then: v1::GitThen::Push.into(),
+        ..commit_req(&a.ws, "Titre", false)
+    };
+    let op = conn.git_commit(req).await.unwrap();
+    outcome(&mut events, &op).await.unwrap();
+    // Une seule opération : rien d'autre n'a démarré ni ne reste.
+    assert!(snapshot(&conn).await.operations.is_empty());
+    assert_eq!(out(&bare, &["log", "-1", "--format=%s", "main"]), "Titre");
+    assert_eq!(
+        out(&repo, &["rev-parse", "--abbrev-ref", "main@{u}"]),
+        "origin/main"
+    );
+}
+
+/// Faux `ssh` (`<root>/faux-ssh/bin/ssh`) : note son PID, trace tout signal reçu, attend `release` puis sort
+/// en échec. Relâché, puis tué par son PID s'il vit encore, à la destruction.
+struct FakeSsh {
+    dir: std::path::PathBuf,
+}
+
+impl FakeSsh {
+    fn new(root: &Path) -> FakeSsh {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = root.join("faux-ssh");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let at = |n: &str| dir.join(n).display().to_string();
+        let body = format!(
+            "#!/bin/sh\necho $$ > '{pid}.tmp' && mv '{pid}.tmp' '{pid}'\n\
+             trap 'echo signal >> \"{sig}\"' HUP INT TERM QUIT PIPE USR1 USR2\n\
+             while [ ! -f '{release}' ]; do sleep 0.1; done\ntouch '{end}'\nexit 1\n",
+            pid = at("pid"),
+            sig = at("signals"),
+            release = at("release"),
+            end = at("end"),
+        );
+        let ssh = dir.join("bin/ssh");
+        std::fs::write(&ssh, body).unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        FakeSsh { dir }
+    }
+
+    /// Environnement du démon : `ssh` du `PATH` et `GIT_SSH_COMMAND` hérité, tous deux le faux.
+    fn env(&self) -> (String, String) {
+        let path = format!(
+            "{}:{}",
+            self.dir.join("bin").display(),
+            std::env::var("PATH").unwrap()
+        );
+        (path, self.dir.join("bin/ssh").display().to_string())
+    }
+
+    fn pid(&self) -> Option<String> {
+        std::fs::read_to_string(self.dir.join("pid"))
+            .ok()
+            .map(|p| p.trim().to_owned())
+    }
+
+    /// Attend son lancement par git.
+    async fn started(&self) {
+        let deadline = Instant::now() + WAIT;
+        while self.pid().is_none() {
+            assert!(Instant::now() < deadline, "faux ssh jamais lancé");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn alive(&self) -> bool {
+        self.pid().is_some_and(|pid| {
+            Command::new("kill")
+                .args(["-0", &pid])
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+    }
+
+    fn signals(&self) -> String {
+        std::fs::read_to_string(self.dir.join("signals")).unwrap_or_default()
+    }
+
+    fn release(&self) {
+        std::fs::write(self.dir.join("release"), "").unwrap();
+    }
+
+    fn ended(&self) -> bool {
+        self.dir.join("end").exists()
+    }
+}
+
+impl Drop for FakeSsh {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.dir.join("release"), "");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if let Some(pid) = self.pid().filter(|_| self.alive()) {
+            let _ = Command::new("kill").args(["-9", &pid]).status();
+        }
+    }
+}
+
+/// Premier `OperationProgress` de `op` en phase `phase`, avant `within`.
+async fn progressed(
+    events: &mut broadcast::Receiver<v1::Event>,
+    op: &str,
+    phase: &str,
+    within: Duration,
+) -> bool {
+    let wait = async {
+        loop {
+            if let Some(v1::event::Kind::OperationProgress(p)) = events.recv().await.unwrap().kind
+                && p.op_id == op
+                && p.phase == phase
+            {
+                return;
+            }
+        }
+    };
+    timeout(within, wait).await.is_ok()
+}
+
+/// Push annulé sur un distant `ssh` muet : `OperationCancel` rend aussitôt et l'opération s'abandonne ;
+/// le git, jamais tué, garde le verrou de l'espace jusqu'à sa vraie fin (un commit attend derrière, une
+/// suppression de l'espace est refusée), puis le push finit en `cancelled`.
+#[tokio::test]
+async fn cancelled_push_holds_lock_until_exit() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    common::git(&repo, &["remote", "add", "origin", "ssh://faux/x"]);
+    common::git(&repo, &["worktree", "add", "-q", "-b", "feat", "../lie"]);
+    let lie = root.join("lie");
+    let ssh = FakeSsh::new(&root);
+    let (path, command) = ssh.env();
+    let env = [
+        ("PATH", OsStr::new(&path)),
+        ("GIT_SSH_COMMAND", OsStr::new(&command)),
+    ];
+    let conn = home.desktop_git_with(&env).await;
+    let mut events = conn.events();
+    added(&conn, &repo).await;
+    let lie_path = lie.to_str().unwrap();
+    let ws = loop {
+        let s = snapshot(&conn).await;
+        if let Some(w) = s.workspaces.iter().find(|w| w.path == lie_path) {
+            break w.id.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let push = conn
+        .git_remote_op(remote_req(&ws, v1::GitRemoteKind::Push))
+        .await
+        .unwrap();
+    ssh.started().await;
+    conn.operation_cancel(&push).await.unwrap();
+    assert!(
+        progressed(&mut events, &push, "abandoning", Duration::from_secs(2)).await,
+        "phase abandoning jamais publiée"
+    );
+    std::fs::write(lie.join("f"), "x").unwrap();
+    common::git(&lie, &["add", "f"]);
+    let commit = conn
+        .git_commit(commit_req(&ws, "après", false))
+        .await
+        .unwrap();
+    let delete = v1::WorkspaceDelete {
+        workspace_id: ws.clone(),
+        force: true,
+        ..Default::default()
+    };
+    assert_eq!(code(conn.workspace_delete(delete).await), "conflict");
+    // Le commit attend le verrou que garde git.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(ssh.alive(), "faux ssh parti trop tôt");
+    ssh.release();
+    let mut order = Vec::new();
+    let mut outcomes = std::collections::HashMap::new();
+    timeout(WAIT, async {
+        while outcomes.len() < 2 {
+            if let Some(v1::event::Kind::OperationDone(d)) = events.recv().await.unwrap().kind
+                && (d.op_id == push || d.op_id == commit)
+            {
+                assert!(ssh.ended(), "{} fini avant la sortie de git", d.op_id);
+                order.push(d.op_id.clone());
+                outcomes.insert(d.op_id, d.outcome);
+            }
+        }
+    })
+    .await
+    .expect("opérations jamais finies");
+    assert_eq!(order, [push.clone(), commit.clone()]);
+    match &outcomes[&push] {
+        Some(v1::operation_done::Outcome::Error(e)) => assert_eq!(e.code, "cancelled"),
+        other => panic!("cancelled attendu : {other:?}"),
+    }
+    match &outcomes[&commit] {
+        Some(v1::operation_done::Outcome::Result(_)) => {}
+        other => panic!("commit attendu : {other:?}"),
+    }
+    assert_eq!(ssh.signals(), "", "signal reçu par le faux ssh");
+}
+
+/// Arrêt pendant un push abandonné et un `GitStage` en attente du verrou : le démon sort sous
+/// `SHUTDOWN_WAIT` (5 s), le geste refusé en `db`, le faux `ssh` toujours vivant et sans signal.
+#[tokio::test]
+async fn shutdown_not_blocked_by_abandoned_push() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    common::git(&repo, &["remote", "add", "origin", "ssh://faux/x"]);
+    let ssh = FakeSsh::new(&root);
+    let (path, command) = ssh.env();
+    let env = [
+        ("PATH", OsStr::new(&path)),
+        ("GIT_SSH_COMMAND", OsStr::new(&command)),
+    ];
+    let conn = home.desktop_git_with(&env).await;
+    let a = added(&conn, &repo).await;
+    conn.git_remote_op(remote_req(&a.ws, v1::GitRemoteKind::Push))
+        .await
+        .unwrap();
+    ssh.started().await;
+    std::fs::write(repo.join("f"), "x").unwrap();
+    let other = connect(&home.paths, v1::ClientKind::Desktop).await.unwrap();
+    let ws = a.ws.clone();
+    let stage = tokio::spawn(async move { other.git_stage(stage_req(&ws, &["f"])).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!stage.is_finished(), "indexé sans attendre le verrou");
+    let at = Instant::now();
+    conn.shutdown().await.unwrap();
+    let daemon = home.daemon.as_mut().unwrap();
+    while daemon.0.try_wait().unwrap().is_none() {
+        assert!(
+            at.elapsed() < Duration::from_secs(4),
+            "démon retenu par le push"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(code(stage.await.unwrap()), "db");
+    assert!(ssh.alive(), "faux ssh tué avec le démon");
+    assert_eq!(ssh.signals(), "", "signal reçu par le faux ssh");
 }

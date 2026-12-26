@@ -1,5 +1,5 @@
-//! Registre des opérations longues (création, suppression, clonage d'espaces) et contexte commun des
-//! requêtes de worktrees.
+//! Registre des opérations longues (création, suppression, clonage d'espaces, `git-*` d'un espace) et
+//! contexte commun des requêtes de worktrees.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -29,6 +29,9 @@ pub(crate) struct OpCtx {
     pub settings: PathBuf,
 }
 
+/// Phase d'une opération annulée dont le git réseau finit seul (`OpHandle::abandon`) : l'app affiche
+/// « abandonnée, en cours de fin ».
+pub(crate) const ABANDONING: &str = "abandoning";
 /// Attente, à l'arrêt, des opérations annulées et de leur nettoyage.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 /// Deux progressions qui ne changent ni la phase ni le pourcentage sont espacées d'autant.
@@ -68,6 +71,8 @@ struct Entry {
     cancel: watch::Sender<bool>,
     /// Dernière progression envoyée.
     sent: Option<Instant>,
+    /// Annulée pendant un git réseau qui finit seul (`OpHandle::abandon`) : ne retient plus l'arrêt.
+    abandoned: bool,
 }
 
 /// Opération en cours, tenue par sa tâche. Perdue sans `done` (panique) : finie en erreur.
@@ -120,6 +125,7 @@ pub(crate) fn start(projects: &Arc<Projects>, op: v1::Operation) -> Result<OpHan
             op,
             cancel,
             sent: None,
+            abandoned: false,
         });
     }
     projects.changed();
@@ -140,9 +146,13 @@ impl OpHandle {
     }
 
     /// Avancement : dans les instantanés suivants, et en `OperationProgress`, sauf s'il ne change que le
-    /// message moins de `PROGRESS_EVERY` après le précédent.
+    /// message moins de `PROGRESS_EVERY` après le précédent. Abandonnée : plus rien (la phase reste
+    /// `ABANDONING`).
     pub(crate) fn progress(&self, phase: &str, percent: Option<u32>, message: &str) {
         let send = self.with(|e| {
+            if e.abandoned {
+                return false;
+            }
             let moved = e.op.phase != phase || e.op.percent != percent;
             e.op.phase = phase.into();
             e.op.percent = percent;
@@ -163,6 +173,19 @@ impl OpHandle {
             self.projects
                 .publish(v1::event::Kind::OperationProgress(progress));
         }
+    }
+
+    /// Annulée pendant un git réseau, jamais tué : phase `ABANDONING` ; l'entrée reste en cours (sans
+    /// erreur) jusqu'à la vraie fin de git, mais ne retient plus l'arrêt (`shutdown`).
+    pub(crate) fn abandon(&self) {
+        self.progress(ABANDONING, None, "");
+        self.with(|e| e.abandoned = true);
+        self.projects.operations.ended.notify_waiters();
+    }
+
+    /// Annulation demandée, pour un git qui ne doit plus se lancer (`GitCmd::abort`).
+    pub(crate) fn cancel_watch(&self) -> watch::Receiver<bool> {
+        self.cancel.clone()
     }
 
     /// Nom montré, connu en cours de route.
@@ -316,7 +339,12 @@ pub(crate) async fn shutdown(ctx: &OpCtx) {
         loop {
             // Inscrit avant de lire la liste : aucune fin ne passe entre les deux.
             let ended = operations.ended.notified();
-            if operations.list().iter().all(|op| op.error.is_some()) {
+            // Sous le verrou : `list` perd `abandoned`. Un git réseau abandonné finit seul, sans l'arrêt.
+            let settled = lock(&operations.ops)
+                .list
+                .iter()
+                .all(|e| e.op.error.is_some() || e.abandoned);
+            if settled {
                 return;
             }
             ended.await;
@@ -523,6 +551,49 @@ mod tests {
         let create = start(&projects, op("a")).unwrap();
         create.done(Err(err("git_failed", "boom")));
         assert_eq!(projects.operations.list().len(), 1);
+    }
+
+    /// Un git réseau abandonné à l'annulation (il finit seul) ne retient pas l'arrêt : `shutdown` rend
+    /// avant `SHUTDOWN_WAIT`, donc sans l'avertissement « opérations encore en cours ».
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_op_does_not_hold_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(&projects_in(dir.path()), dir.path());
+        let push = start(&ctx.projects, on("git-push", "w")).unwrap();
+        let work = tokio::spawn(async move {
+            push.cancelled().await;
+            push.abandon();
+            // git vit encore : la tâche ne finit jamais ici.
+            std::future::pending::<()>().await;
+            drop(push);
+        });
+        let at = tokio::time::Instant::now();
+        shutdown(&ctx).await;
+        assert!(at.elapsed() < SHUTDOWN_WAIT, "{:?}", at.elapsed());
+        let list = ctx.projects.operations.list();
+        assert_eq!((list.len(), list[0].error.is_none()), (1, true));
+        work.abort();
+    }
+
+    /// `abandon` publie la phase `abandoning` ; l'entrée reste, sans erreur, et une progression de git qui
+    /// suit ne la remplace pas.
+    #[test]
+    fn abandon_publishes_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = projects_in(dir.path());
+        let push = start(&projects, on("git-push", "w")).unwrap();
+        let mut events = projects.events();
+        push.abandon();
+        match events.try_recv().unwrap().kind {
+            Some(v1::event::Kind::OperationProgress(p)) => assert_eq!(p.phase, ABANDONING),
+            other => panic!("{other:?}"),
+        }
+        push.progress("Envoi", None, "Writing objects");
+        assert_eq!(count(&mut events), [0, 0, 0]);
+        let list = projects.operations.list();
+        assert_eq!(list[0].phase, "abandoning");
+        assert!(list[0].error.is_none());
+        drop(push);
     }
 
     /// Arrêt : opération annulée et attendue, les suivantes refusées.

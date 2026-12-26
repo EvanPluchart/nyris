@@ -206,9 +206,17 @@ pub(crate) async fn start(
         return Err(err("conflict", "this workspace is already being deleted"));
     }
     let repo = Path::new(&checkout.path);
-    let env = location_env(ctx, &t, &checkout).await?;
-    settled(&t, repo).await?;
-    let dirty = dirty_files(Path::new(&t.ws.path), repo, &shared(repo, &t.ws), &env).await?;
+    // Sous la barrière d'écriture : relevé et lectures lâchés dès que l'arrêt commence.
+    let scan = async {
+        let env = location_env(ctx, &t, &checkout).await?;
+        settled(&t, repo).await?;
+        dirty_files(Path::new(&t.ws.path), repo, &shared(repo, &t.ws), &env).await
+    };
+    let dirty = tokio::select! {
+        biased;
+        () = ctx.writes.closing() => Err(err("db", "daemon shutting down")),
+        dirty = scan => dirty,
+    }?;
     if !dirty.is_empty() && !req.force {
         let message = format!("{} uncommitted change(s) would be lost", dirty.len());
         return Err(err("dirty_worktree", message));
@@ -628,9 +636,19 @@ pub(crate) async fn branch_delete(
     let repo = Path::new(&checkout.path);
     // Avant le verrou : le relevé lance git.
     let env = scm::neutral_env(&ctx.projects, &[repo], &checkout.id, Queue::Interactive).await?;
-    let lock = git::write_lock(repo).await;
-    // Références partagées : le verrou commun, comme l'annulation d'un worktree lié.
-    let _common = git::common_lock(repo, &env).await?;
+    // Sous la barrière d'écriture : l'attente des verrous (qu'un git abandonné peut garder) est lâchée dès
+    // que l'arrêt commence.
+    let locks = async {
+        let lock = git::write_lock(repo).await;
+        // Références partagées : le verrou commun, comme l'annulation d'un worktree lié.
+        let common = git::common_lock(repo, &env).await?;
+        Ok::<_, v1::Error>((lock, common))
+    };
+    let (lock, _common) = tokio::select! {
+        biased;
+        () = ctx.writes.closing() => Err(err("db", "daemon shutting down")),
+        locks = locks => locks,
+    }?;
     let full = format!("refs/heads/{branch}");
     if bases::commit(repo, &full).await?.is_none() {
         return Err(err("not_found", format!("no branch {branch}")));
@@ -1369,5 +1387,32 @@ mod tests {
         drop(held);
         task.await.unwrap().unwrap();
         assert_eq!(rev(&f.repo, "refs/heads/libre").await, None);
+    }
+
+    /// Un verrou gardé (par un git réseau abandonné) ne retient pas l'arrêt : l'attente sous la barrière
+    /// d'écriture sort en `db` dès que l'arrêt commence, sans rien supprimer.
+    #[tokio::test]
+    async fn branch_delete_lets_shutdown_go() {
+        let f = fixture("wt", "b");
+        sh_git(&f.repo, &["branch", "libre"]);
+        let held = git::write_lock(&f.repo).await;
+        let req = v1::BranchDelete {
+            project_id: "p".into(),
+            branch: "libre".into(),
+        };
+        let ctx = f.ctx.clone();
+        let task = tokio::spawn(async move { branch_delete(&ctx, req).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        f.ctx.writes.close().await;
+        let done = tokio::time::timeout(Duration::from_secs(2), task).await;
+        assert_eq!(
+            done.expect("attente jamais lâchée")
+                .unwrap()
+                .unwrap_err()
+                .code,
+            "db"
+        );
+        drop(held);
+        assert!(rev(&f.repo, "refs/heads/libre").await.is_some());
     }
 }

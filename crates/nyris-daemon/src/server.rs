@@ -933,7 +933,11 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             Ok(()) => crate::scm::commit::commit(&state.op_ctx(), r).await,
             Err(e) => Err(e),
         }),
-        Some(Method::GitRemoteOp(_) | Method::GitRefOp(_)) => match git_ready(&state) {
+        Some(Method::GitRemoteOp(r)) => op(match git_ready(&state) {
+            Ok(()) => crate::scm::remote::remote_op(&state.op_ctx(), r).await,
+            Err(e) => Err(e),
+        }),
+        Some(Method::GitRefOp(_)) => match git_ready(&state) {
             Err(e) => Error(e),
             Ok(()) => Error(v1::Error {
                 code: "unsupported".into(),
@@ -1619,21 +1623,26 @@ mod tests {
         }
     }
 
-    /// Méthodes 52–53 de `git.v1` : routées, chacune `unsupported` tant que sa tâche ne la sert pas ;
-    /// elles passent par la barrière d'écriture.
+    /// Méthode 53 de `git.v1` : routée, `unsupported` tant que sa tâche ne la sert pas ; la 52
+    /// (`GitRemoteOp`) est servie. Toutes deux passent par la barrière d'écriture.
     #[tokio::test]
     async fn git_requests_routed_but_unsupported() {
         let dir = tempfile::tempdir().unwrap();
         let state = bare_state(dir.path());
+        let fetch = v1::GitRemoteOp {
+            kind: v1::GitRemoteKind::Fetch.into(),
+            ..Default::default()
+        };
         let methods = [
-            (Method::GitRemoteOp(Default::default()), true),
-            (Method::GitRefOp(Default::default()), true),
+            (Method::GitRemoteOp(Default::default()), "invalid_argument"),
+            (Method::GitRemoteOp(fetch), "unknown_workspace"),
+            (Method::GitRefOp(Default::default()), "unsupported"),
         ];
-        for (method, writes) in methods {
-            assert_eq!(mutates(Some(&method)), writes, "{method:?}");
+        for (method, code) in methods {
+            assert!(mutates(Some(&method)), "{method:?}");
             let (request, mut rx) = request_of(&state, method).await;
             request.await;
-            assert_eq!(error_code(reply(rx.recv().await.unwrap())), "unsupported");
+            assert_eq!(error_code(reply(rx.recv().await.unwrap())), code);
         }
     }
 

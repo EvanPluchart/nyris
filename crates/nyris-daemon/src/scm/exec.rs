@@ -92,6 +92,9 @@ pub(crate) struct GitCmd {
     pub no_net: bool,
     /// Fichiers créés par git privés (Unix : `umask 077`) : objets d'un instantané qui peut garder un `.env`.
     pub private: bool,
+    /// Annulation de l'opération (`OpHandle::cancel_watch`) : vraie une fois le créneau obtenu, git n'est
+    /// jamais lancé (`cancelled`). Un git réseau déjà lancé, lui, finit seul.
+    pub abort: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl GitCmd {
@@ -108,6 +111,7 @@ impl GitCmd {
             no_local_push: false,
             no_net: false,
             private: false,
+            abort: None,
         }
     }
 
@@ -174,6 +178,10 @@ impl GitCmd {
         let permit = super::admission()
             .admit(self.queue, self.kind == Kind::Net)
             .await?;
+        // Annulé pendant l'attente d'un créneau : rien n'est lancé.
+        if self.abort.as_ref().is_some_and(|a| *a.borrow()) {
+            return Err(err("cancelled", "cancelled"));
+        }
         let masked = |line: &str| on_line(&redact(line, None));
         let out = match self.kind {
             // `lock` et le créneau tenus jusqu'à la fin.

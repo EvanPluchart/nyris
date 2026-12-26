@@ -33,18 +33,12 @@ fn am_refused() -> v1::Error {
     err("conflicts", "git am in progress")
 }
 
-/// `GitCommit` : refus immédiats (`then`, approbation, `git am`, message vide), puis l'opération
-/// `git-commit` dans sa propre tâche.
+/// `GitCommit` : refus immédiats (approbation, `git am`, message vide), puis l'opération `git-commit` dans
+/// sa propre tâche ; `then` (pousser, synchroniser) enchaîne dans la même opération (`remote::ran`).
 pub(crate) async fn commit(
     ctx: &OpCtx,
     req: v1::GitCommit,
 ) -> Result<v1::response::Result, v1::Error> {
-    if req.then() != v1::GitThen::None {
-        return Err(err(
-            "unsupported",
-            "commit then push or sync arrives with task 7",
-        ));
-    }
     let ws_id = req.workspace_id.clone();
     let first = super::gesture_guard(ctx, &ws_id).await?;
     let state = operation(&first.path).await?;
@@ -75,7 +69,23 @@ pub(crate) async fn commit(
     let ctx = ctx.clone();
     // Hors de la requête, qui tient la barrière d'écriture.
     tokio::spawn(async move {
-        let outcome = committed(&ctx, &op, &req, first).await;
+        let mut outcome = committed(&ctx, &op, &req, first).await;
+        let then = match req.then() {
+            v1::GitThen::None => None,
+            v1::GitThen::Push => Some(v1::GitRemoteKind::Push),
+            v1::GitThen::Sync => Some(v1::GitRemoteKind::Sync),
+        };
+        if let (Ok(()), Some(kind)) = (&outcome, then) {
+            let remote = v1::GitRemoteOp {
+                workspace_id: ws_id.clone(),
+                kind: kind.into(),
+                ..Default::default()
+            };
+            outcome = match super::gesture_guard(&ctx, &ws_id).await {
+                Ok(g) => super::remote::ran(&ctx, &op, &remote, g).await,
+                Err(e) => Err(e),
+            };
+        }
         if let Err(e) = &outcome {
             tracing::warn!(op = %op.op_id, code = %e.code, "commit : {}", e.message);
         }
