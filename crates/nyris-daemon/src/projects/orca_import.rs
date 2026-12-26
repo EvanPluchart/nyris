@@ -1079,6 +1079,7 @@ pub(crate) fn apply(db: &Db, plan: &ImportPlan) -> rusqlite::Result<(Vec<String>
                 ..w.clone()
             })?;
         }
+        copy_links(db, &plan.workspaces)?;
         for t in &plan.trusts {
             trust::import(db, t)?;
         }
@@ -1167,43 +1168,51 @@ pub(crate) const ORCA_LINKS_COPIED: &str = "forge.orca_links_copied";
 /// `extra_json` plus gros : ignoré par la recopie (donnée d'Orca, non fiable).
 const LINKS_EXTRA_MAX: usize = 64 * 1024;
 
-/// Recopie, une seule fois, les liens d'Orca gardés dans `extra_json` des espaces importés vers
-/// `linked_review` / `linked_issue` : `linkedPR` → `github:<n>`, `linkedIssue` → `github:<n>`, sinon
-/// `linkedGitLabIssue` → `gitlab:<n>`. Donnée d'Orca, non fiable : `extra_json` borné, numéro entier
-/// positif seulement (ni flottant, ni texte), lien passé au validateur de `WorkspaceUpdate` ; un lien déjà
-/// posé n'est jamais remplacé. Rend le nombre d'espaces touchés.
+/// Recopie, une seule fois, les liens d'Orca gardés dans `extra_json` des espaces déjà importés (premier
+/// démarrage J5d) ; les imports suivants recopient les leurs dans `apply`. Rend le nombre d'espaces touchés.
 pub(crate) fn copy_orca_links(db: &Db) -> rusqlite::Result<usize> {
     db.in_transaction(|db| {
         if db.setting_get(ORCA_LINKS_COPIED)?.is_some() {
             return Ok(0);
         }
-        let mut copied = 0;
-        for w in db.workspaces()? {
-            if w.extra_json.len() > LINKS_EXTRA_MAX {
-                continue;
-            }
-            let Ok(extra) = serde_json::from_str::<Value>(&w.extra_json) else {
-                continue;
-            };
-            let link = |key: &str, provider: &str, ok: fn(&str) -> bool| {
-                Some(format!("{provider}:{}", extra[key].as_u64()?)).filter(|l| ok(l))
-            };
-            let review = link("linkedPR", "github", review_link_ok);
-            let issue = link("linkedIssue", "github", issue_link_ok)
-                .or_else(|| link("linkedGitLabIssue", "gitlab", issue_link_ok));
-            if review.is_none() && issue.is_none() {
-                continue;
-            }
-            let old = db.workspace_links(&w.id)?;
-            let new = (old.0.clone().or(review), old.1.clone().or(issue));
-            if new != old {
-                db.set_links(&w.id, new.0.as_deref(), new.1.as_deref())?;
-                copied += 1;
-            }
-        }
+        let copied = copy_links(db, &db.workspaces()?)?;
         db.setting_put(ORCA_LINKS_COPIED, &json!(true))?;
         Ok(copied)
     })
+}
+
+/// Liens d'Orca de `extra_json` vers `linked_review` / `linked_issue` (sans transaction : l'appelant la
+/// tient) : `linkedPR` → `github:<n>`, sinon `linkedGitLabMR` → `gitlab:<n>` ; `linkedIssue` →
+/// `github:<n>`, sinon `linkedGitLabIssue` → `gitlab:<n>`. Donnée d'Orca, non fiable : `extra_json` borné,
+/// numéro entier positif seulement (ni flottant, ni texte), lien passé au validateur de `WorkspaceUpdate` ;
+/// un lien déjà posé n'est jamais remplacé.
+fn copy_links(db: &Db, workspaces: &[WorkspaceRow]) -> rusqlite::Result<usize> {
+    let mut copied = 0;
+    for w in workspaces {
+        if w.extra_json.len() > LINKS_EXTRA_MAX {
+            continue;
+        }
+        let Ok(extra) = serde_json::from_str::<Value>(&w.extra_json) else {
+            continue;
+        };
+        let link = |key: &str, provider: &str, ok: fn(&str) -> bool| {
+            Some(format!("{provider}:{}", extra[key].as_u64()?)).filter(|l| ok(l))
+        };
+        let review = link("linkedPR", "github", review_link_ok)
+            .or_else(|| link("linkedGitLabMR", "gitlab", review_link_ok));
+        let issue = link("linkedIssue", "github", issue_link_ok)
+            .or_else(|| link("linkedGitLabIssue", "gitlab", issue_link_ok));
+        if review.is_none() && issue.is_none() {
+            continue;
+        }
+        let old = db.workspace_links(&w.id)?;
+        let new = (old.0.clone().or(review), old.1.clone().or(issue));
+        if new != old {
+            db.set_links(&w.id, new.0.as_deref(), new.1.as_deref())?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
 }
 
 #[cfg(test)]
@@ -2575,6 +2584,16 @@ mod tests {
             ("g", "pas du JSON".to_owned()),
             ("h", json!({ "linkedPR": 9, "linkedIssue": 8 }).to_string()),
             ("i", "{}".to_owned()),
+            ("j", json!({ "linkedGitLabMR": 33 }).to_string()),
+            (
+                "k",
+                json!({ "linkedPR": 2, "linkedGitLabMR": 3 }).to_string(),
+            ),
+            (
+                "l",
+                json!({ "linkedPR": 4_294_967_296_u64, "linkedIssue": 4_294_967_295_u64 })
+                    .to_string(),
+            ),
         ];
         {
             let db = projects.db();
@@ -2589,8 +2608,11 @@ mod tests {
         }
         let links = |id: &str| projects.db().workspace_links(id).unwrap();
         let some = |a: Option<&str>, b: Option<&str>| (a.map(str::to_owned), b.map(str::to_owned));
-        assert_eq!(copy_orca_links(&projects.db()).unwrap(), 4);
+        assert_eq!(copy_orca_links(&projects.db()).unwrap(), 7);
         assert_eq!(links("a"), some(Some("github:12"), Some("github:7")));
+        assert_eq!(links("j"), some(Some("gitlab:33"), None));
+        assert_eq!(links("k"), some(Some("github:2"), None));
+        assert_eq!(links("l"), some(None, Some("github:4294967295")));
         assert_eq!(links("b"), some(None, Some("gitlab:45")));
         assert_eq!(links("d"), some(None, Some("github:3")));
         assert_eq!(links("h"), some(Some("github:100"), Some("github:8")));
@@ -2608,5 +2630,39 @@ mod tests {
             .unwrap();
         assert_eq!(copy_orca_links(&projects.db()).unwrap(), 0);
         assert_eq!(links("a"), some(None, Some("linear:acme/ABC-1")));
+    }
+
+    /// Un import d'Orca fait après le premier démarrage J5d (marqueur déjà posé) recopie aussi les liens de
+    /// ses espaces : ils ne restent pas dans `extra_json`. Un lien déjà posé n'est pas remplacé.
+    #[test]
+    fn orca_links_copied_on_import() {
+        let tmp = tempfile::tempdir().unwrap();
+        let projects = nyris(tmp.path());
+        declare(&projects, "p", "/r");
+        assert_eq!(copy_orca_links(&projects.db()).unwrap(), 0);
+        projects
+            .db()
+            .workspace_upsert(&discovered("b", "p-c", "/r/b"))
+            .unwrap();
+        projects
+            .db()
+            .set_links("b", Some("github:100"), None)
+            .unwrap();
+        let row = |id: &str, extra: Value| WorkspaceRow {
+            extra_json: extra.to_string(),
+            ..discovered(id, "p-c", &format!("/r/{id}"))
+        };
+        let plan = ImportPlan {
+            workspaces: vec![
+                row("a", json!({ "linkedGitLabMR": 4, "linkedGitLabIssue": 5 })),
+                row("b", json!({ "linkedPR": 9, "linkedIssue": 8 })),
+            ],
+            ..Default::default()
+        };
+        apply(&projects.db(), &plan).unwrap();
+        let links = |id: &str| projects.db().workspace_links(id).unwrap();
+        let some = |a: &str, b: &str| (Some(a.to_owned()), Some(b.to_owned()));
+        assert_eq!(links("a"), some("gitlab:4", "gitlab:5"));
+        assert_eq!(links("b"), some("github:100", "github:8"));
     }
 }

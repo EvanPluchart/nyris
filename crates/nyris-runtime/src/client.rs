@@ -522,6 +522,10 @@ impl Connection {
     }
 
     pub async fn workspace_update(&self, update: v1::WorkspaceUpdate) -> Result<(), ClientError> {
+        // Un démon sans `forge.v1` ignorerait les liens sans rien dire.
+        if update.linked_review.is_some() || update.linked_issue.is_some() {
+            self.require(nyris_protocol::CAP_FORGE)?;
+        }
         self.project_ok(Method::WorkspaceUpdate(update)).await
     }
 
@@ -808,6 +812,10 @@ impl Connection {
 
     /// Lance la création d'un espace ; rend l'identifiant de l'opération.
     pub async fn workspace_create(&self, req: v1::WorkspaceCreate) -> Result<String, ClientError> {
+        // Un démon sans `forge.v1` créerait un espace ordinaire au lieu de celui de la PR.
+        if !req.from_review.is_empty() || !req.from_issue.is_empty() {
+            self.require(nyris_protocol::CAP_FORGE)?;
+        }
         self.worktree_started(Method::WorkspaceCreate(req)).await
     }
 
@@ -1452,6 +1460,35 @@ mod tests {
                     code(std::pin::pin!(conn.check_log_get(Default::default())).poll(&mut cx)),
                     code(std::pin::pin!(conn.work_item_search(Default::default())).poll(&mut cx)),
                     code(std::pin::pin!(conn.forge_refresh(Default::default())).poll(&mut cx)),
+                    // Champs de `forge.v1` dans des messages plus anciens : un vieux démon les ignorerait.
+                    code(
+                        std::pin::pin!(conn.workspace_update(v1::WorkspaceUpdate {
+                            linked_review: Some(String::new()),
+                            ..Default::default()
+                        }))
+                        .poll(&mut cx),
+                    ),
+                    code(
+                        std::pin::pin!(conn.workspace_update(v1::WorkspaceUpdate {
+                            linked_issue: Some("github:1".into()),
+                            ..Default::default()
+                        }))
+                        .poll(&mut cx),
+                    ),
+                    code(
+                        std::pin::pin!(conn.workspace_create(v1::WorkspaceCreate {
+                            from_review: "github:1".into(),
+                            ..Default::default()
+                        }))
+                        .poll(&mut cx),
+                    ),
+                    code(
+                        std::pin::pin!(conn.workspace_create(v1::WorkspaceCreate {
+                            from_issue: "github:1".into(),
+                            ..Default::default()
+                        }))
+                        .poll(&mut cx),
+                    ),
                 ];
                 assert!(codes.iter().all(|c| c == "unknown_method"), "{codes:?}");
                 drop(conn);

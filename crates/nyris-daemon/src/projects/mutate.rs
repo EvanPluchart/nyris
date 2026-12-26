@@ -308,7 +308,16 @@ pub(crate) fn group_remove(projects: &Projects, group_id: &str) -> Result<Vec<St
 pub(crate) fn review_link_ok(link: &str) -> bool {
     static FORM: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(github|gitlab):[1-9][0-9]{0,9}$").expect("motif constant"));
-    FORM.is_match(link)
+    FORM.is_match(link) && number_fits(link)
+}
+
+/// Le numéro d'un lien `github:` / `gitlab:` tient dans le `uint32` du contrat (`ReviewGet.number`…) ;
+/// les autres formes n'ont pas de numéro de ce genre.
+fn number_fits(link: &str) -> bool {
+    match link.split_once(':') {
+        Some(("github" | "gitlab", n)) => n.parse::<u32>().is_ok(),
+        _ => true,
+    }
 }
 
 /// Lien de ticket posable : celui d'une PR, ou `linear:<espace>/<CLÉ-n>` et `jira:<site>/<CLÉ-n>` (J10).
@@ -319,7 +328,7 @@ pub(crate) fn issue_link_ok(link: &str) -> bool {
         )
         .expect("motif constant")
     });
-    FORM.is_match(link)
+    FORM.is_match(link) && number_fits(link)
 }
 
 /// Lien donné : `""` délie (`Some(None)`), une forme refusée par `ok` est `invalid_argument`.
@@ -1090,7 +1099,7 @@ mod tests {
         for issue in [
             "linear:acme/ABC-12",
             "jira:acme.atlassian.net/PROJ-7",
-            "github:9999999999",
+            "github:4294967295",
         ] {
             set(None, Some(issue)).unwrap();
             assert_eq!(links().1.as_deref(), Some(issue));
@@ -1102,6 +1111,8 @@ mod tests {
             "github:-1",
             "github:01",
             "github:12345678901",
+            "github:4294967296",
+            "gitlab:9999999999",
             " github:1",
             "github:1\n",
             "GitHub:1",
@@ -1128,7 +1139,7 @@ mod tests {
         );
         assert_eq!(links().0.as_deref(), Some("github:412"));
         set(Some(""), None).unwrap();
-        assert_eq!(links(), (None, Some("github:9999999999".into())));
+        assert_eq!(links(), (None, Some("github:4294967295".into())));
         set(None, Some("")).unwrap();
         assert_eq!(links(), (None, None));
         // Un message de refus ne répète pas une valeur longue en entier.
