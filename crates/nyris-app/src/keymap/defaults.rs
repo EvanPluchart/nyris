@@ -478,6 +478,12 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         bindings.push((pick("cmd-z", "ctrl-z"), Box::new(GitUndo), graph));
         bindings.push(("shift-f10", Box::new(crate::graph::GraphRowMenu), graph));
         bindings.push(("menu", Box::new(crate::graph::GraphRowMenu), graph));
+        // Liste des fichiers du détail : ↑/↓ de `Graph` y changent de fichier, Entrée ouvre son diff.
+        bindings.push((
+            "enter",
+            Box::new(crate::source_control::list::OpenEntry),
+            Some("GraphFiles"),
+        ));
     }
     // Champ du message, frère de la liste : ses touches n'y vont pas (comme `SidebarEdit`).
     for keys in [
@@ -1512,6 +1518,14 @@ mod tests {
             Some("Graph"),
         ),
         ("menu", "menu", "menu", "graph::GraphRowMenu", Some("Graph")),
+        // Liste des fichiers du détail du graphe (J5b + J5c) : Entrée ouvre le diff du fichier.
+        (
+            "enter",
+            "enter",
+            "enter",
+            "source_control::OpenEntry",
+            Some("GraphFiles"),
+        ),
         // J5b (spec J5 §5.19) : le diff et la vue de conflit. `ctrl-shift-a` reste « Tout sélectionner »
         // dans `Terminal`, `cmd-f` / `ctrl-shift-f` la recherche du terminal ; `alt-z` est liée à la
         // touche, la frappe AZERTY (Option-Z, « Â ») la déclenche (`alt_z_azerty_recorded`).

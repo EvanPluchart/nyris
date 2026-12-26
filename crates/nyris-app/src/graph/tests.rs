@@ -1248,6 +1248,43 @@ fn detail_file_opens_commit_diff(cx: &mut TestAppContext) {
     assert_eq!(diffs[0]["old_path"], "src/old.rs");
 }
 
+/// Clavier : la liste des fichiers du détail prend le focus (arrêt de Tab) ; ↓ y choisit le fichier
+/// suivant sans bouger la ligne du graphe, Entrée ouvre son diff.
+#[gpui::test]
+fn detail_files_keyboard(cx: &mut TestAppContext) {
+    let file = |path: &str, old: &str, status: &str| v1::CommitDetailFile {
+        path: path.into(),
+        old_path: old.into(),
+        status: status.into(),
+        ..Default::default()
+    };
+    let mut d = commit_detail(2);
+    d.files = vec![
+        file("src/a.rs", "", "M"),
+        file("src/new.rs", "src/old.rs", "R"),
+    ];
+    let (g, v) = picked(cx, 2, vec![("GitCommitGet", detail_reply(d))]);
+    cx.executor().advance_clock(detail::DETAIL_DEBOUNCE);
+    until(cx, "détail lu", |cx| shown_sha(cx, &v).is_some());
+    let mut vcx = painted(cx, &g);
+    let focus = v.read_with(&vcx, |v, _| v.files_focus.clone());
+    assert!(focus.tab_stop, "la liste des fichiers est un arrêt de Tab");
+    vcx.update(|window, cx| window.focus(&focus, cx));
+    vcx.run_until_parked();
+    assert!(shown(cx, &g, "graph-detail-files"));
+    let mut vcx = painted(cx, &g);
+    vcx.simulate_keystrokes("down down up down enter");
+    vcx.run_until_parked();
+    assert_eq!(
+        v.read_with(cx, |v, _| v.current()),
+        Some(2),
+        "ligne du graphe"
+    );
+    let diffs = leaves_of(cx, &g, "diff");
+    assert_eq!(diffs.len(), 1, "{diffs:?}");
+    assert_eq!(diffs[0]["path"], "src/new.rs");
+}
+
 /// Signature connue : une ligne ; `N` : aucune.
 #[gpui::test]
 fn no_signature_line_without_signature(cx: &mut TestAppContext) {
@@ -2169,9 +2206,11 @@ fn graph_accessibility_tree(cx: &mut TestAppContext) {
     painted_wide(cx, &g, 1800.);
     let mut vcx = frame(cx, g.win.1);
     let (nodes, _) = a11y_tree(&mut vcx);
+    // La liste du graphe, puis celle des fichiers du détail (vide ici).
     let lists = a11y_role(&nodes, "ListBox");
-    assert_eq!(lists.len(), 1, "{lists:?}");
+    assert_eq!(lists.len(), 2, "{lists:?}");
     assert_eq!(lists[0]["label"], "Graphe git, 5 commits");
+    assert_eq!(lists[1]["label"], "Fichiers du commit");
     let options = a11y_role(&nodes, "ListBoxOption");
     assert_eq!(options.len(), 5, "{options:?}");
     let chosen: Vec<_> = options.iter().filter(|o| o["selected"] == true).collect();
