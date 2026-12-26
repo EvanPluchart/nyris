@@ -37,12 +37,10 @@ pub(crate) enum GraphAction {
     RebaseCurrentOnto(String),
     MergeIntoCurrent(String),
     /// Fusion et rebase d'une autre branche que la courante : le glisser-déposer (T9) les lance.
-    #[cfg_attr(not(test), allow(dead_code))]
     MergeInto {
         source: String,
         target_branch: String,
     },
-    #[cfg_attr(not(test), allow(dead_code))]
     RebaseOnto {
         branch: String,
         onto: String,

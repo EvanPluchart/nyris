@@ -1850,3 +1850,235 @@ fn right_click_acts_on_clicked_row(cx: &mut TestAppContext) {
         "sélection d'avant"
     );
 }
+
+// Tâche 9 : glisser-déposer.
+
+/// Graphe de `lab` (sur `main`) de 5 lignes, la 0 choisie : la 1 porte `feat` (extraite nulle part), la
+/// 3 `main` (extraite dans `lab`), la 4 le tag `v1`.
+fn drag_fake(cx: &mut TestAppContext) -> (G, Entity<GraphView>) {
+    use v1::GraphRefKind as K;
+    crate::source_control::tests::clear_toasts();
+    crate::source_control::CONFIRMS.with(|c| c.borrow_mut().clear());
+    let r = |name: &str, kind: K, ws: &str| v1::GraphRef {
+        name: name.into(),
+        kind: kind.into(),
+        workspace_id: ws.into(),
+        ..Default::default()
+    };
+    let refs = vec![
+        r("refs/heads/main", K::Local, "lab"),
+        r("refs/heads/feat", K::Local, ""),
+        r("refs/tags/v1", K::Tag, ""),
+    ];
+    let mut p = page("g1", 0, 5, 5);
+    p.rows[1].refs = vec![1];
+    p.rows[3].refs = vec![0];
+    p.rows[4].refs = vec![2];
+    let replies = vec![
+        (
+            "GitGraphOpen",
+            info_with(|i| {
+                i.ready = 5;
+                i.refs = refs;
+            }),
+        ),
+        ("GitGraphRows", response::Result::GraphRows(p)),
+    ];
+    let g = graph_fake(cx, Some(&leaf_with("{}", Some(&sha(0)))), replies);
+    let mut snap = crate::sidebar::plan::fixture();
+    for w in &mut snap.workspaces {
+        if w.id == "lab" {
+            w.branch = "main".into();
+        }
+    }
+    let projects = g.link.read_with(cx, |l, _| l.projects.clone());
+    projects.update(cx, |m, cx| m.take_snapshot(snap, cx));
+    let v = view(cx, &g);
+    until(cx, "lignes lues", |cx| {
+        v.read_with(cx, |v, _| {
+            v.current() == Some(0) && (0..5).all(|i| v.cache.get(i).is_some())
+        })
+    });
+    (g, v)
+}
+
+fn center_of(cx: &mut TestAppContext, g: &G, selector: &str) -> gpui::Point<gpui::Pixels> {
+    bounds_of(cx, g, selector)
+        .unwrap_or_else(|| panic!("{selector} absent"))
+        .center()
+}
+
+/// Glisser à la souris du centre de `from` jusqu'à `to`, bouton gauche tenu : un premier mouvement de
+/// 4 px (gpui part à 2 px), puis la cible, puis on lâche.
+fn drag_to(cx: &mut TestAppContext, g: &G, from: &str, to: gpui::Point<gpui::Pixels>) {
+    let start = center_of(cx, g, from);
+    let mut vcx = frame(cx, g.win.1);
+    let none = Modifiers::none();
+    vcx.simulate_mouse_down(start, MouseButton::Left, none);
+    vcx.simulate_mouse_move(start + point(px(4.), px(0.)), MouseButton::Left, none);
+    let mut vcx = frame(cx, g.win.1);
+    vcx.simulate_mouse_move(to, MouseButton::Left, none);
+    let mut vcx = frame(cx, g.win.1);
+    vcx.simulate_mouse_up(to, MouseButton::Left, none);
+    frame(cx, g.win.1);
+}
+
+fn previews(fake: &Fake) -> Vec<v1::GitMergePreview> {
+    fake.sent(|m| match m {
+        Method::GitMergePreview(p) => Some(p.clone()),
+        _ => None,
+    })
+}
+
+fn drop_state(cx: &mut TestAppContext, v: &Entity<GraphView>) -> Option<(Vec<String>, String)> {
+    v.read_with(cx, |v, _| {
+        (v.drop.as_ref()).map(|d| (d.choices.clone(), d.preview.clone()))
+    })
+}
+
+/// `feat` glissée de plus de 20 px sur la ligne de `main` : le menu, « Calcul de l'aperçu… » puis
+/// l'aperçu (`ours` : la ligne visée, `theirs` : `feat`, les sha vus) ; aucune `GitRefOp`. « Annuler » :
+/// le menu se ferme, rien n'est envoyé.
+#[gpui::test]
+fn drag_opens_menu_never_acts(cx: &mut TestAppContext) {
+    let (g, v) = drag_fake(cx);
+    painted(cx, &g);
+    let statuses = g.fake.asked("GitStatusGet");
+    g.fake.held.lock().unwrap().insert("GitMergePreview".into());
+    g.fake.reply(
+        "GitMergePreview",
+        response::Result::MergePreview(v1::MergePreview {
+            clean: true,
+            ..Default::default()
+        }),
+    );
+    let from = center_of(cx, &g, "graph-label-1-0");
+    let to = center_of(cx, &g, "graph-subject-3");
+    assert!((to - from).magnitude() >= 20., "plus de 20 px");
+    drag_to(cx, &g, "graph-label-1-0", to);
+    until(cx, "aperçu demandé", |_| previews(&g.fake).len() == 1);
+    assert_eq!(
+        drop_state(cx, &v),
+        Some((
+            vec![
+                "Fusionner feat dans main".to_owned(),
+                "Rebaser feat sur main".into(),
+                "Annuler".into()
+            ],
+            "Calcul de l'aperçu…".into()
+        ))
+    );
+    assert!(shown(cx, &g, "graph-drop-preview"), "aperçu dans le menu");
+    let p = &previews(&g.fake)[0];
+    assert_eq!(
+        (p.workspace_id.as_str(), p.ours.clone(), p.theirs.clone()),
+        ("lab", hex(&sha(3)), hex(&sha(1)))
+    );
+    g.fake.held.lock().unwrap().clear();
+    until(cx, "aperçu reçu", |cx| {
+        drop_state(cx, &v).is_some_and(|(_, p)| p == "Sans conflit")
+    });
+    assert!(ref_ops(&g.fake).is_empty(), "rien sans un choix");
+    let mut vcx = painted(cx, &g);
+    vcx.simulate_keystrokes("down down down enter");
+    until(cx, "menu fermé", |cx| drop_state(cx, &v).is_none());
+    frame(cx, g.win.1);
+    assert!(ref_ops(&g.fake).is_empty(), "« Annuler » : rien");
+    assert_eq!(g.fake.asked("GitStatusGet"), statuses, "aucun plan");
+}
+
+/// Un glisser de moins de 12 px : un clic sur la ligne de l'étiquette, ni menu ni aperçu.
+#[gpui::test]
+fn drag_under_12px_is_click(cx: &mut TestAppContext) {
+    let (g, v) = drag_fake(cx);
+    painted(cx, &g);
+    let from = center_of(cx, &g, "graph-label-1-0");
+    drag_to(cx, &g, "graph-label-1-0", from + point(px(8.), px(0.)));
+    until(cx, "ligne choisie", |cx| {
+        v.read_with(cx, |v, _| v.current() == Some(1))
+    });
+    assert_eq!(drop_state(cx, &v), None);
+    assert!(previews(&g.fake).is_empty());
+    assert!(ref_ops(&g.fake).is_empty());
+}
+
+/// Aperçu refusé : « Aperçu indisponible : configuration locale non approuvée », ou « Aperçu
+/// indisponible » pour un délai dépassé. Sur une ligne sans branche locale : rebaser sur son sha.
+#[gpui::test]
+fn preview_unavailable_text(cx: &mut TestAppContext) {
+    let (g, v) = drag_fake(cx);
+    painted(cx, &g);
+    g.fake.reply(
+        "GitMergePreview",
+        refused(
+            "merge_preview_unavailable",
+            "Preview unavailable: local configuration not approved",
+        ),
+    );
+    let to = center_of(cx, &g, "graph-subject-3");
+    drag_to(cx, &g, "graph-label-1-0", to);
+    until(cx, "refus dit", |cx| {
+        drop_state(cx, &v)
+            .is_some_and(|(_, p)| p == "Aperçu indisponible : configuration locale non approuvée")
+    });
+    let mut vcx = painted(cx, &g);
+    vcx.simulate_keystrokes("escape");
+    until(cx, "menu fermé", |cx| drop_state(cx, &v).is_none());
+    g.fake.reply(
+        "GitMergePreview",
+        refused(
+            "merge_preview_unavailable",
+            "Preview unavailable: timed out",
+        ),
+    );
+    let to = center_of(cx, &g, "graph-subject-4");
+    drag_to(cx, &g, "graph-label-1-0", to);
+    until(cx, "délai dit", |cx| {
+        drop_state(cx, &v).is_some_and(|(_, p)| p == "Aperçu indisponible")
+    });
+    let (choices, _) = drop_state(cx, &v).unwrap();
+    assert_eq!(
+        choices,
+        [
+            format!("Rebaser feat sur {}", &hex(&sha(4))[..7]),
+            "Annuler".to_owned()
+        ]
+    );
+    assert!(ref_ops(&g.fake).is_empty());
+}
+
+/// « Fusionner feat dans main » (déposée sur l'étiquette `main`) : le plan de la tâche 8, la fusion du
+/// sha vu de `feat` dans `lab`, où `main` est extraite.
+#[gpui::test]
+fn choose_merge_runs_plan(cx: &mut TestAppContext) {
+    let (g, v) = drag_fake(cx);
+    painted(cx, &g);
+    g.fake.reply(
+        "GitMergePreview",
+        response::Result::MergePreview(v1::MergePreview {
+            clean: false,
+            conflicted: vec!["a".into(), "b".into(), "c".into()],
+            truncated: false,
+        }),
+    );
+    let statuses = g.fake.asked("GitStatusGet");
+    let to = center_of(cx, &g, "graph-label-3-0");
+    drag_to(cx, &g, "graph-label-1-0", to);
+    until(cx, "aperçu", |cx| {
+        drop_state(cx, &v).is_some_and(|(_, p)| p == "3 fichiers en conflit probable")
+    });
+    assert!(ref_ops(&g.fake).is_empty());
+    let mut vcx = painted(cx, &g);
+    vcx.simulate_keystrokes("down enter");
+    until(cx, "fusion envoyée", |_| ref_ops(&g.fake).len() == 1);
+    let op = &ref_ops(&g.fake)[0];
+    assert_eq!(
+        (op.kind(), op.workspace_id.as_str(), op.target.clone()),
+        (v1::GitRefKind::Merge, "lab", hex(&sha(1)))
+    );
+    assert_eq!(
+        g.fake.asked("GitStatusGet"),
+        statuses + 1,
+        "espace relu avant le plan"
+    );
+}

@@ -5,6 +5,7 @@
 pub(crate) mod actions;
 pub(crate) mod cache;
 pub(crate) mod detail;
+pub(crate) mod drag;
 pub(crate) mod labels;
 pub(crate) mod menu;
 pub(crate) mod paint;
@@ -259,6 +260,11 @@ pub(crate) struct GraphView {
     pub(crate) last_space: Option<String>,
     /// Nœud de la ligne choisie : Maj-F10 y ouvre le menu, sous elle.
     row_focus: FocusHandle,
+    /// Point de l'appui sur une étiquette de branche : l'origine de son glisser.
+    pressed: crate::tab_drag::Pressed,
+    /// Menu ouvert par un dépôt de branche, et le rang du dernier.
+    pub(crate) drop: Option<drag::DropMenu>,
+    drop_seq: u64,
     /// Lignes bâties par la liste (tests : seules les visibles le sont).
     #[cfg(test)]
     pub(crate) built: usize,
@@ -323,6 +329,9 @@ impl GraphView {
             reopen_error: None,
             last_space: None,
             row_focus: cx.focus_handle(),
+            pressed: Default::default(),
+            drop: None,
+            drop_seq: 0,
             #[cfg(test)]
             built: 0,
             #[cfg(test)]
@@ -748,13 +757,22 @@ impl GraphView {
                     .on_drag(ResizeGraph, |_, _, _, cx| cx.new(|_| EmptyView)),
             );
         let (shown, hidden) = labels::labels(&r.refs, table, &self.space, labels::MAX);
+        // Cible d'un dépôt sur la ligne : sa première branche locale (montrée ou repliée).
+        let first_local = (r.refs.iter())
+            .filter_map(|&i| table.get(i as usize))
+            .find(|g| g.kind() == v1::GraphRefKind::Local)
+            .map(|g| g.name.clone());
+        let row_sha = r.sha.clone();
+        let wash = theme.drop_target;
         let chips = h_flex()
             .flex_none()
             .max_w(scaled(LABELS_MAX_W, cx))
             .overflow_hidden()
             .gap(scaled(4., cx))
-            .children(shown.into_iter().map(|l| {
-                div()
+            .children(shown.into_iter().enumerate().map(|(k, l)| {
+                let chip = div()
+                    .id(("graph-label", k))
+                    .debug_selector(move || format!("graph-label-{ix}-{k}"))
                     .flex_none()
                     .px(scaled(4., cx))
                     .rounded_sm()
@@ -762,7 +780,37 @@ impl GraphView {
                     .border_color(theme.border)
                     .text_color(fg)
                     .when(l.bold, |d| d.font_weight(FontWeight::BOLD))
-                    .child(format!("{} {}", l.icon, l.text))
+                    .child(format!("{} {}", l.icon, l.text));
+                let Some(full) = l.branch else {
+                    return chip;
+                };
+                // Branche locale : glissable, et cible d'un dépôt (lavis neutre ; le trait ambre est
+                // celui de la ligne).
+                let pressed = self.pressed.clone();
+                let dragged = drag::DraggedBranch {
+                    full: full.clone(),
+                    sha: row_sha.clone(),
+                    origin: pressed.clone(),
+                };
+                let (own, onto) = (row_sha.clone(), row_sha.clone());
+                chip.capture_any_mouse_down(move |e, _, _| {
+                    if e.button == MouseButton::Left {
+                        crate::tab_drag::press_pane(&pressed, e.position);
+                    }
+                })
+                .on_drag(dragged, |d, _, _, cx| drag::preview(d, cx))
+                .drag_over::<drag::DraggedBranch>(move |style, d, window, _| {
+                    if d.sha != own && d.started(window.mouse_position()) {
+                        style.bg(wash)
+                    } else {
+                        style
+                    }
+                })
+                .on_drop(cx.listener(
+                    move |v, d: &drag::DraggedBranch, window, cx| {
+                        v.dropped(d, onto.clone(), Some(full.clone()), window, cx)
+                    },
+                ))
             }))
             .when(hidden > 0, |c| {
                 c.child(div().text_color(muted).child(format!("+{hidden}")))
@@ -770,7 +818,20 @@ impl GraphView {
         let now = crate::source_control::banners::now_ms() / 1000;
         let tip: SharedString = absolute(r.time).into();
         let sha = hex(&r.sha);
+        // Trait de dépôt ambre sous la ligne visée, jamais sous la sienne.
+        let (ring, line) = (theme.ring, scaled(2., cx));
+        let own = row_sha.clone();
         let row = row
+            .drag_over::<drag::DraggedBranch>(move |style, d, window, _| {
+                if d.sha != own && d.started(window.mouse_position()) {
+                    style.border_b(line).border_color(ring)
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener(move |v, d: &drag::DraggedBranch, window, cx| {
+                v.dropped(d, row_sha.clone(), first_local.clone(), window, cx)
+            }))
             .child(column)
             .child(chips)
             .child(
@@ -957,6 +1018,7 @@ impl Render for GraphView {
             .children(authors)
             .children(banners)
             .child(self.render_split(body, cx))
+            .children(self.render_drop())
     }
 }
 

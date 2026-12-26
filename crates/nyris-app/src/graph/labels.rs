@@ -13,6 +13,8 @@ pub(crate) struct Label {
     pub icon: &'static str,
     pub text: String,
     pub bold: bool,
+    /// Nom complet d'une branche locale (glissable, cible d'un dépôt).
+    pub branch: Option<String>,
 }
 
 pub(crate) fn icon(kind: K) -> &'static str {
@@ -66,6 +68,7 @@ pub(crate) fn labels(
                 icon: icon(r.kind()),
                 text,
                 bold: mine && matches!(r.kind(), K::Local | K::Workspace),
+                branch: (r.kind() == K::Local).then(|| r.name.clone()),
             }
         })
         .collect();
@@ -107,7 +110,8 @@ mod tests {
             [Label {
                 icon: "⎇",
                 text: "main ⇄ origin/main".into(),
-                bold: true
+                bold: true,
+                branch: Some("refs/x/main".into()),
             }]
         );
         let (l, _) = labels(&[0, 1], &table, "api", MAX);
