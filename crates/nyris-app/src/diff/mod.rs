@@ -67,6 +67,10 @@ pub(crate) struct DiffTab {
     current: Option<usize>,
     /// Caractères cachés du patch montré (Trojan Source), échappés dans le texte rendu.
     hidden: usize,
+    /// Réglages de la lecture du patch montré (`-w`, fichier entier) : ses blocs ne s'indexent pas,
+    /// même si le réglage vient d'être coupé et que la relecture n'a pas encore répondu.
+    read_ws: bool,
+    read_whole: bool,
     /// Lectures lancées (tests : aucune relecture sans geste).
     pub(crate) reads: usize,
     _load: Task<()>,
@@ -151,6 +155,8 @@ impl DiffTab {
             images: None,
             current: None,
             hidden: 0,
+            read_ws: false,
+            read_whole: false,
             reads: 0,
             _load: Task::ready(()),
             _doc: observe,
@@ -191,10 +197,15 @@ impl DiffTab {
             whole_file: self.whole_file,
             ignore_whitespace: self.spec.ignore_ws,
         };
+        let read = (req.ignore_whitespace, req.whole_file);
         let task = crate::sidebar::call(cx, async move { conn.git_diff_file(req).await });
         self._load = cx.spawn(async move |this, cx| {
             let got = task.await;
-            this.update(cx, |t, cx| t.loaded(got, cx)).ok();
+            this.update(cx, |t, cx| {
+                (t.read_ws, t.read_whole) = read;
+                t.loaded(got, cx)
+            })
+            .ok();
         });
         cx.notify();
     }
@@ -226,7 +237,7 @@ impl DiffTab {
                     Err(_) => self.note = Some("Diff illisible".into()),
                 }
             }
-            Some(v1::diff_patch::Body::Binary(b)) if b.image && wide(&b.encoding).is_none() => {
+            Some(v1::diff_patch::Body::Binary(b)) if shows_image(b, &patch.path) => {
                 if let Some(conn) = self.doc.read(cx).conn.clone() {
                     let (leaf, ws) = (self.leaf.clone(), self.spec.workspace.clone());
                     let (old, split) = (self.spec.old_path.clone(), self.spec.split);
@@ -324,7 +335,8 @@ impl DiffTab {
     /// blob) ou `staged` ; jamais avec « Ignorer les espaces » ni « Afficher tout le fichier » (le démon
     /// relit en `-U3`, l'en-tête d'un bloc élargi ne correspondrait jamais).
     fn actions(&self) -> Option<Actions> {
-        if self.spec.ignore_ws || self.whole_file || self.state.is_none() {
+        let read_wide = self.read_ws || self.read_whole;
+        if self.spec.ignore_ws || self.whole_file || read_wide || self.state.is_none() {
             return None;
         }
         let patch = self.patch.as_ref()?;
@@ -627,7 +639,7 @@ impl DiffTab {
             )),
             v1::diff_patch::Body::Binary(b) => match wide(&b.encoding) {
                 Some(enc) => Some(format!("Fichier {enc} : affichage du texte en J9")),
-                None if b.image => None,
+                None if shows_image(b, &self.patch.as_ref()?.path) => None,
                 None => Some(format!(
                     "Fichier binaire — {} → {}",
                     size_text(b.old_size),
@@ -640,7 +652,13 @@ impl DiffTab {
 
     fn diff_element(&self, state: &Entity<DiffState>, cx: &mut Context<Self>) -> impl IntoElement {
         let patch = self.patch.as_ref();
-        let path: SharedString = patch.map(|p| p.path.clone()).unwrap_or_default().into();
+        // Chemin du fichier parsé (texte échappé) : celui sous lequel le kit range les lignes.
+        let path: SharedString = state
+            .read(cx)
+            .files()
+            .first()
+            .map(|f| f.path().clone())
+            .unwrap_or_default();
         let markers: Vec<DiffGutterMarker> = patch
             .map(|p| p.hunks.as_slice())
             .unwrap_or_default()
@@ -750,6 +768,12 @@ fn copy_command(command: &str, cx: &mut App) {
 }
 
 const OFFLINE: &str = "Hors ligne : le diff reviendra à la reconnexion";
+
+/// Binaire montré en images « Avant » / « Après » : une image d'un format décodable, hors svg
+/// (`image::format_of`) et hors encodage large.
+fn shows_image(b: &v1::DiffBinary, path: &str) -> bool {
+    b.image && wide(&b.encoding).is_none() && image::format_of(path).is_some()
+}
 
 /// « UTF-16 » / « UTF-32 » d'un encodage large signalé par le démon ; `None` sinon.
 fn wide(encoding: &str) -> Option<&'static str> {
@@ -1406,6 +1430,112 @@ pub(crate) mod tests {
                     .is_some_and(|n| n.contains("Ouvrir la vue de conflit"))
             })
         });
+    }
+
+    /// svg à `<use>` en éventail (5 niveaux de 10, 1,4 Ko) : un diff de texte, jamais d'image ni de
+    /// `GitBlobGet` ; un svg binaire (svgz) marqué image : « Fichier binaire », aucune image.
+    #[gpui::test]
+    fn svg_is_text_never_rendered(cx: &mut TestAppContext) {
+        let mut svg = String::from(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink"><defs><rect id="l0" width="1" height="1"/>"#,
+        );
+        for level in 1..=5 {
+            svg.push_str(&format!(r#"<g id="l{level}">"#));
+            for _ in 0..10 {
+                svg.push_str(&format!(r##"<use x:href="#l{}"/>"##, level - 1));
+            }
+            svg.push_str("</g>");
+        }
+        svg.push_str(r##"</defs><use x:href="#l5"/></svg>"##);
+        assert!(svg.len() < 1500, "{}", svg.len());
+        let text = format!(
+            "diff --git a/logo.svg b/logo.svg\n--- a/logo.svg\n+++ b/logo.svg\n@@ -1 +1 @@\n-<svg/>\n+{svg}\n"
+        );
+        let fan_out = v1::DiffPatch {
+            path: "logo.svg".into(),
+            body: Some(v1::diff_patch::Body::Text(text)),
+            hunks: vec![v1::HunkInfo {
+                old_start: 1,
+                old_lines: 1,
+                new_start: 1,
+                new_lines: 1,
+                line: 3,
+            }],
+            ..Default::default()
+        };
+        let svgz = v1::DiffPatch {
+            path: "logo.svg".into(),
+            old_blob: "a".repeat(40),
+            new_blob: "b".repeat(40),
+            body: Some(v1::diff_patch::Body::Binary(v1::DiffBinary {
+                old_size: 1024,
+                new_size: 2048,
+                image: true,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let leaf = LEAF.replace("src/app.rs", "logo.svg");
+        let d = diff_fake(
+            cx,
+            &leaf,
+            vec![
+                response::Result::DiffPatch(fan_out),
+                response::Result::DiffPatch(svgz),
+            ],
+        );
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        assert!(t.read_with(cx, |t, _| t.state.is_some() && t.images.is_none()));
+        t.update(cx, |t, cx| t.reload(cx));
+        loaded(cx, &t, 2);
+        assert!(t.read_with(cx, |t, _| t.images.is_none()));
+        assert_eq!(
+            t.read_with(cx, |t, _| t.body_text()).as_deref(),
+            Some("Fichier binaire — 1,0 Ko → 2,0 Ko")
+        );
+        let blobs = d.fake.sent(|m| match m {
+            Method::GitBlobGet(_) => Some(()),
+            _ => None,
+        });
+        assert!(blobs.is_empty());
+    }
+
+    /// Chemin à caractère caché : les marqueurs « ± » sont rangés sous le chemin du fichier parsé
+    /// (échappé), donc montrés.
+    #[gpui::test]
+    fn hunk_markers_on_hidden_path(cx: &mut TestAppContext) {
+        let mut p = text_patch();
+        if let Some(v1::diff_patch::Body::Text(t)) = &mut p.body {
+            *t = t.replace("src/app.rs", "src/a\u{202e}p.rs");
+        }
+        p.path = "src/a\u{202e}p.rs".into();
+        let d = diff_fake(cx, LEAF, vec![response::Result::DiffPatch(p)]);
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        assert!(shown(cx, &d, "diff-hunk-0-v-1"));
+    }
+
+    /// « Ignorer les espaces » coupé, relecture pas encore rendue : le patch `-w` montré n'a aucune
+    /// action de bloc.
+    #[gpui::test]
+    fn stale_ws_patch_has_no_actions(cx: &mut TestAppContext) {
+        let p = || response::Result::DiffPatch(text_patch());
+        let d = diff_fake(
+            cx,
+            LEAF,
+            vec![p(), p(), refused(crate::test_support::NO_REPLY, "")],
+        );
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        click(cx, &d, "diff-ws-v-1");
+        loaded(cx, &t, 2);
+        click(cx, &d, "diff-ws-v-1");
+        until(cx, "relecture partie", |_| reads(&d.fake).len() == 3);
+        assert!(!reads(&d.fake)[2].ignore_whitespace);
+        assert!(t.read_with(cx, |t, _| t.patch.is_some()));
+        assert!(!shown(cx, &d, "diff-stage-v-1"));
+        assert!(!shown(cx, &d, "diff-discard-v-1"));
     }
 
     #[gpui::test]

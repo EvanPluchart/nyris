@@ -35,8 +35,9 @@ pub(crate) struct ImageDiff {
     pub(crate) split: bool,
 }
 
-/// Format gpui de l'extension de `path` (svg compris) ; `None` : inconnu.
-fn format_of(path: &str) -> Option<ImageFormat> {
+/// Format gpui de l'extension de `path` ; `None` : inconnu. Jamais svg : un svg du dépôt est du
+/// texte, montré en diff ; son rendu (`use`, entités, marqueurs, filtres) n'a pas de budget.
+pub(crate) fn format_of(path: &str) -> Option<ImageFormat> {
     let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
     Some(match ext.as_str() {
         "png" => ImageFormat::Png,
@@ -45,16 +46,12 @@ fn format_of(path: &str) -> Option<ImageFormat> {
         "webp" => ImageFormat::Webp,
         "bmp" => ImageFormat::Bmp,
         "ico" => ImageFormat::Ico,
-        "svg" => ImageFormat::Svg,
         _ => return None,
     })
 }
 
 /// Pixels au plus d'une image décodée (largeur × hauteur) : au-delà, une bombe de décompression.
 const MAX_PIXELS: u64 = 40_000_000;
-/// Côté le plus long d'un svg rastérisé.
-const SVG_MAX_SIDE: f32 = 4096.;
-
 /// Largeur et hauteur lues dans l'en-tête (formats décodables par `image`).
 fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -64,43 +61,9 @@ fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         .ok()
 }
 
-/// Options de lecture d'un svg du dépôt : aucun `href` externe n'est jamais suivi (fichier local, ou
-/// chemin UNC sous Windows qui livrerait l'identité NTLM) ; `seen` voit chacun. Aucune image `data:`
-/// non plus : un raster embarqué serait décodé sans budget ; l'aperçu le perd.
-fn svg_options<'a>(seen: impl Fn(&str) + Send + Sync + 'a) -> usvg::Options<'a> {
-    let mut opt = usvg::Options::default();
-    opt.image_href_resolver.resolve_string = Box::new(move |href, _| {
-        seen(href);
-        None
-    });
-    opt.image_href_resolver.resolve_data = Box::new(|_, _, _| None);
-    opt
-}
-
-/// svg rastérisé par `resvg` en png, côté le plus long borné à `SVG_MAX_SIDE` ; gpui ne voit que ce
-/// png. Rend aussi la taille déclarée. svgz (gzip) refusé avant tout : `from_str` ne décompresse
-/// jamais ; le texte est borné par le démon (`BLOB_MAX`).
-fn rasterize_svg(data: &[u8], opt: &usvg::Options) -> Option<(Vec<u8>, (u32, u32))> {
-    if data.starts_with(&[0x1f, 0x8b]) {
-        return None;
-    }
-    let tree = usvg::Tree::from_str(std::str::from_utf8(data).ok()?, opt).ok()?;
-    let size = tree.size();
-    let scale = (SVG_MAX_SIDE / size.width().max(size.height())).min(1.);
-    let (w, h) = (
-        (size.width() * scale).ceil().max(1.) as u32,
-        (size.height() * scale).ceil().max(1.) as u32,
-    );
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
-    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
-    resvg::render(&tree, transform, &mut pixmap.as_mut());
-    let dims = (size.width().round() as u32, size.height().round() as u32);
-    Some((pixmap.encode_png().ok()?, dims))
-}
-
 /// Côté montré pour le blob `data` (`size` octets) du fichier `path`. Une image dont l'en-tête est
 /// illisible, ou de plus de `MAX_PIXELS`, n'est jamais décodée ; gif et webp : première image seule,
-/// réencodée en png ; svg : rastérisé ici.
+/// réencodée en png.
 pub(crate) fn prepare(path: &str, data: Vec<u8>, size: u64) -> Side {
     let too_large = || Side::Text(format!("Image trop volumineuse ({})", size_text(size)));
     let Some(format) = format_of(path) else {
@@ -111,12 +74,6 @@ pub(crate) fn prepare(path: &str, data: Vec<u8>, size: u64) -> Side {
         dims: Some(dims),
         size,
     };
-    if format == ImageFormat::Svg {
-        return match rasterize_svg(&data, &svg_options(|_| {})) {
-            Some((png, dims)) => shown(ImageFormat::Png, png, dims),
-            None => Side::Text("Image illisible".into()),
-        };
-    }
     let Some((w, h)) = dimensions(&data) else {
         return Side::Text("Image illisible".into());
     };
@@ -280,32 +237,7 @@ mod tests {
         out
     }
 
-    /// svg du dépôt : un `href` vers un fichier local ou un partage UNC n'est jamais résolu (le
-    /// résolveur le voit et refuse) ; le svg est quand même rastérisé.
-    #[test]
-    fn svg_hrefs_never_resolved() {
-        use std::sync::Mutex;
-        for href in ["file:///etc/passwd", r"\\host\share\x.png"] {
-            let svg = format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"><image href="{href}" width="4" height="2"/></svg>"#
-            );
-            let seen = Mutex::new(Vec::new());
-            let opt = svg_options(|h| seen.lock().unwrap().push(h.to_owned()));
-            let (png, dims) = rasterize_svg(svg.as_bytes(), &opt).expect("rastérisé");
-            drop(opt);
-            assert_eq!(seen.into_inner().unwrap(), [href]);
-            assert_eq!(dims, (4, 2));
-            assert_eq!(dimensions(&png), Some((4, 2)));
-        }
-        let side = prepare(
-            "logo.svg",
-            br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"/>"#.to_vec(),
-            60,
-        );
-        assert!(matches!(&side, Side::Shown { image, .. } if image.format == ImageFormat::Png));
-    }
-
-    /// CRC-32 (png, gzip).
+    /// CRC-32 (png).
     fn crc32(bytes: &[u8]) -> u32 {
         !bytes.iter().fold(!0u32, |mut c, &b| {
             c ^= u32::from(b);
@@ -329,35 +261,6 @@ mod tests {
         let crc = crc32(&header[12..29]);
         header[29..33].copy_from_slice(&crc.to_be_bytes());
         header
-    }
-
-    /// png embarqué en `data:` (une bombe) : jamais retenu, donc jamais décodé ; le svg reste
-    /// rastérisé sans lui.
-    #[test]
-    fn svg_embedded_raster_dropped() {
-        let href: String = bomb_png().iter().map(|b| format!("%{b:02X}")).collect();
-        let svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"><image href="data:image/png,{href}" width="4" height="2"/></svg>"#
-        );
-        let tree = usvg::Tree::from_str(&svg, &svg_options(|_| {})).unwrap();
-        assert!(tree.root().children().is_empty());
-        let side = prepare("logo.svg", svg.into_bytes(), 60);
-        assert!(matches!(&side, Side::Shown { image, .. } if image.format == ImageFormat::Png));
-    }
-
-    /// svgz (gzip) au nom `.svg` : refusé avant toute décompression.
-    #[test]
-    fn svgz_never_decompressed() {
-        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"/>"#;
-        // gzip à un bloc deflate stocké : en-tête, bloc final, CRC et taille.
-        let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 1];
-        let len = svg.len() as u16;
-        gz.extend(len.to_le_bytes());
-        gz.extend((!len).to_le_bytes());
-        gz.extend(svg);
-        gz.extend(crc32(svg).to_le_bytes());
-        gz.extend((svg.len() as u32).to_le_bytes());
-        assert_eq!(caption(&prepare("bombe.svg", gz, 90)), "Image illisible");
     }
 
     /// Bombe : un en-tête png de 10 000 × 5 000 (50 Mpx) n'est jamais décodé ; en-tête illisible :
@@ -385,7 +288,7 @@ mod tests {
         assert!(caption(&side).starts_with("2 × 3 px"));
     }
 
-    /// png de 2 × 3 modifié : deux `GitBlobGet` (index, puis worktree), « 2 × 3 px » sous chacun.
+    /// png de 2 × 3 modifié : deux `GitBlobGet` (index et worktree, dans un ordre quelconque), « 2 × 3 px » sous chacun.
     #[gpui::test]
     fn image_before_after(cx: &mut TestAppContext) {
         let data = png(2, 3);
@@ -429,15 +332,17 @@ mod tests {
                 })
             })
         });
-        let gets = d.fake.sent(|m| match m {
+        // Deux tâches indépendantes : l'ordre d'envoi n'est pas garanti.
+        let mut gets = d.fake.sent(|m| match m {
             Method::GitBlobGet(g) => Some((g.rev_or_stage.clone(), g.path.clone())),
             _ => None,
         });
+        gets.sort();
         assert_eq!(
             gets,
             [
-                (":0".to_owned(), "logo.png".to_owned()),
-                (String::new(), "logo.png".to_owned())
+                (String::new(), "logo.png".to_owned()),
+                (":0".to_owned(), "logo.png".to_owned())
             ]
         );
         let captions: Vec<String> = t.read_with(cx, |t, cx| {

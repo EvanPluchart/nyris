@@ -14,9 +14,6 @@ base64 = "0.22.1"
 gpui.workspace = true
 # En-têtes des icônes d'image lus par les décodeurs que GPUI emploie ; version déjà dans l'arbre.
 image = { version = "0.25.10", default-features = false, features = ["png", "webp", "gif", "jpeg", "bmp", "ico"] }
-# Aperçu d'un svg du dépôt rastérisé par l'app, aucun `href` externe suivi ; versions de gpui (Cargo.lock).
-resvg = { version = "0.49.0", default-features = false }
-usvg = { version = "0.49.0", default-features = false }
 # Coloration du diff (spec J5 §5.8) : surligneur tree-sitter du kit, 12 grammaires (JSON vient de la
 # feature de base), crates `tree-sitter*` en MIT. Aucun surligneur Nyris.
 gpui-kit = { workspace = true, features = [

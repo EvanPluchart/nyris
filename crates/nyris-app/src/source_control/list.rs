@@ -246,7 +246,10 @@ impl ScPanel {
                     return;
                 };
                 let mut spec = crate::diff::model::DiffSpec::file(&space, kind, &row.entry.path);
-                spec.old_path = Some(row.entry.old_path.clone()).filter(|p| !p.is_empty());
+                // L'ancien nom d'un renommage indexé : seul l'index le connaît ; en « Modifiés »,
+                // le côté « Avant » est l'index, sous le nouveau nom.
+                spec.old_path = Some(row.entry.old_path.clone())
+                    .filter(|p| !p.is_empty() && row.section == Section::Staged);
                 crate::diff::open_diff(spec, cx);
             }
             _ => {}
@@ -983,6 +986,29 @@ mod tests {
             until(cx, key, |cx| diff_tabs(cx, &o).0.len() == n + 1);
             let tabs = diff_tabs(cx, &o).0;
             assert_eq!(tabs.last().unwrap().1.source.kind(), kind, "{key}");
+        }
+    }
+
+    /// Renommé dans l'index puis modifié : « Modifiés » ouvre un diff sans ancien nom (l'index a déjà
+    /// le nouveau) ; « Indexés » le garde.
+    #[gpui::test]
+    fn old_path_only_for_staged(cx: &mut TestAppContext) {
+        let fake = git_fake(cx);
+        let mut renamed = entry("new.png", "R", "M");
+        renamed.old_path = "old.png".into();
+        set_status(&fake, vec![renamed]);
+        let o = opened(cx, &fake);
+        for (key, old) in [
+            ("changed:new.png", None),
+            ("staged:new.png", Some("old.png")),
+        ] {
+            let mut vcx = painted(cx, &o);
+            select(&mut vcx, &o, key);
+            let n = diff_tabs(cx, &o).0.len();
+            vcx.simulate_keystrokes("enter");
+            until(cx, key, |cx| diff_tabs(cx, &o).0.len() == n + 1);
+            let tabs = diff_tabs(cx, &o).0;
+            assert_eq!(tabs.last().unwrap().1.old_path.as_deref(), old, "{key}");
         }
     }
 

@@ -419,7 +419,8 @@ pub(crate) fn is_image(path: &str) -> bool {
         return false;
     };
     let ext = ext.to_ascii_lowercase();
-    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"].contains(&ext.as_str())
+    // Jamais svg : du texte, montré en diff ; son rendu n'a pas de budget (revue T5).
+    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"].contains(&ext.as_str())
 }
 
 /// Commande à copier (« Copier la commande git diff ») : `git diff <arguments de la source> -- <chemins>`.
@@ -1214,8 +1215,8 @@ index 1111111111111111111111111111111111111111..22222222222222222222222222222222
 
     #[test]
     fn images_and_command() {
-        assert!(is_image("a/B.PNG") && is_image("x.svg") && is_image("p.jpeg"));
-        assert!(!is_image("a.rs") && !is_image("png"));
+        assert!(is_image("a/B.PNG") && is_image("p.jpeg"));
+        assert!(!is_image("a.rs") && !is_image("png") && !is_image("x.svg"));
         let sa = SourceArgs {
             args: vec!["--cached".into()],
             old_rev: String::new(),
