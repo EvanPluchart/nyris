@@ -33,6 +33,10 @@ pub struct PathSnap {
     /// Droits d'un fichier ordinaire (`0o600` d'un `.env`) : remis tels quels.
     #[serde(default)]
     pub perm: Option<u32>,
+    /// Étapes de conflit d'avant (`(mode, sha, étape)`, étapes 1 à 3) : remises telles quelles, le
+    /// conflit revient.
+    #[serde(default)]
+    pub index_stages: Vec<(u32, String, u8)>,
 }
 
 /// Une ligne de `git_undo`.

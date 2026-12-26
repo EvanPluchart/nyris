@@ -727,6 +727,9 @@ async fn take_current_and_incoming() {
     assert_eq!(out(&repo, &["ls-files", "-u", "f"]), "");
     conn.git_undo(undo_req(&a.ws)).await.unwrap();
     assert_eq!(read(&repo, "f"), "résolu à la main\n");
+    // Le conflit revient : ses trois étapes, `UU`.
+    assert_eq!(out(&repo, &["ls-files", "-u", "f"]).lines().count(), 3);
+    assert_eq!(out(&repo, &["status", "--short", "f"]), "UU f");
     // Modifié ici, supprimé là-bas : garder l'entrant retire le fichier de l'index (et de l'arbre).
     let incoming = v1::ConflictSide::Incoming;
     let edited = format!("{}à la main\n", read(&repo, "h"));
@@ -736,6 +739,14 @@ async fn take_current_and_incoming() {
     assert!(!repo.join("h").exists());
     conn.git_undo(undo_req(&a.ws)).await.unwrap();
     assert_eq!(read(&repo, "h"), edited);
+    let stages: Vec<String> = out(&repo, &["ls-files", "-u", "h"])
+        .lines()
+        .map(|l| l.split(['\t', ' ']).nth(2).unwrap().to_owned())
+        .collect();
+    assert_eq!(stages, ["1", "2"]);
+    // La résolution à la main de `f` (sans marqueur) se marque résolue.
+    conn.git_stage(stage_req(&a.ws, &["f"])).await.unwrap();
+    assert_eq!(out(&repo, &["ls-files", "-u", "f"]), "");
     // Rebase : l'entrant est le commit de l'utilisateur.
     conn.git_stage(take(&r.ws, "g", incoming)).await.unwrap();
     assert_eq!(read(&other, "g"), "le mien\n");

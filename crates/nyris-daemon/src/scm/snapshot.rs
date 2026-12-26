@@ -243,13 +243,17 @@ async fn git_out(
     Ok(cmd.run(None, |_| {}).await?.stdout)
 }
 
-/// Entrées d'index (étape 0) des chemins `rels`, et ceux qu'il suit à une étape quelconque.
+/// Étapes de conflit d'un chemin : `(mode, sha, étape)`.
+type Stages = HashMap<String, Vec<(u32, String, u8)>>;
+
+/// Entrées d'index (étape 0) des chemins `rels`, leurs étapes de conflit (1 à 3), et les chemins qu'il
+/// suit à une étape quelconque.
 async fn index_of(
     ws: &Path,
     rels: &[&String],
     neutral: &Neutral,
-) -> Result<(HashMap<String, (u32, String)>, HashSet<String>), v1::Error> {
-    let (mut entries, mut tracked) = (HashMap::new(), HashSet::new());
+) -> Result<(HashMap<String, (u32, String)>, Stages, HashSet<String>), v1::Error> {
+    let (mut entries, mut stages, mut tracked) = (HashMap::new(), Stages::new(), HashSet::new());
     for chunk in rels.chunks(CHUNK) {
         let specs = chunk.iter().map(|r| format!(":(literal){r}")).collect();
         let read = Kind::Read(GIT_TIMEOUT);
@@ -264,14 +268,21 @@ async fn index_of(
                 continue;
             };
             tracked.insert(path.to_owned());
-            if stage == "0"
-                && let Ok(mode) = u32::from_str_radix(mode, 8)
-            {
-                entries.insert(path.to_owned(), (mode, sha.to_owned()));
+            let (Ok(mode), Ok(stage)) = (u32::from_str_radix(mode, 8), stage.parse::<u8>()) else {
+                continue;
+            };
+            match stage {
+                0 => {
+                    entries.insert(path.to_owned(), (mode, sha.to_owned()));
+                }
+                _ => stages
+                    .entry(path.to_owned())
+                    .or_default()
+                    .push((mode, sha.to_owned(), stage)),
             }
         }
     }
-    Ok((entries, tracked))
+    Ok((entries, stages, tracked))
 }
 
 /// Instantané des chemins `paths` de l'espace `ws` avant une écriture : un dossier (non suivi) est déplié
@@ -288,7 +299,7 @@ pub(crate) async fn take(
         .await
         .map_err(blocking_err)??;
     let rels: Vec<&String> = found.keys().collect();
-    let (index, tracked) = index_of(ws, &rels, neutral).await?;
+    let (index, stages, tracked) = index_of(ws, &rels, neutral).await?;
     let files: Vec<&String> = found
         .iter()
         .filter(|(_, d)| matches!(d, Disk::File { .. }))
@@ -349,6 +360,7 @@ pub(crate) async fn take(
             tracked: tracked.contains(rel),
             disk_hash: String::new(),
             perm,
+            index_stages: stages.get(rel).cloned().unwrap_or_default(),
         });
     }
     Ok(snaps)
@@ -536,6 +548,10 @@ pub(crate) async fn write_back(
             }
         };
         info.extend_from_slice(format!("{mode:o} {sha}\t{}\0", s.path).as_bytes());
+        // Conflit d'avant (aucune étape 0) : le chemin retiré ci-dessus (`mode` 0), puis chaque étape remise.
+        for (mode, sha, stage) in &s.index_stages {
+            info.extend_from_slice(format!("{mode:o} {sha} {stage}\t{}\0", s.path).as_bytes());
+        }
     }
     if !info.is_empty() {
         let args = ["update-index", "-z", "--index-info"];
