@@ -22,7 +22,8 @@ use serde_json::Value;
 
 use super::open_keymap_file;
 use crate::commands::{
-    commands, jump_commands, sidebar_commands, status_bar_commands, tab_bar_commands,
+    commands, jump_commands, sidebar_commands, source_control_commands, status_bar_commands,
+    tab_bar_commands,
 };
 use crate::keymap::conflicts::{BindingRef, Source, conflicts, normalize_keys};
 use crate::keymap::edit::{
@@ -752,6 +753,7 @@ fn rows(cx: &App) -> Vec<Row> {
     for command in commands()
         .into_iter()
         .chain(sidebar_commands())
+        .chain(source_control_commands())
         .chain(tab_bar_commands())
         .chain(jump_commands())
         .chain(status_bar_commands())
@@ -1351,6 +1353,35 @@ mod tests {
         assert_eq!(tab_bar_commands().len(), 1);
         assert!(palette.iter().all(|name| !name.starts_with("jump::")));
         assert!(palette.iter().all(|name| !name.starts_with("status_bar::")));
+    }
+
+    /// Les touches de la liste des modifications (`source_control::`) ont leurs lignes, contexte
+    /// `SourceControlList`, hors de la palette.
+    #[gpui::test]
+    fn source_control_keys_have_rows(cx: &mut TestAppContext) {
+        let (_h, _, cx) = setup(cx, None, false);
+        cx.update(|_, cx| {
+            let all = rows(cx);
+            for action in [
+                "source_control::ToggleStage",
+                "source_control::OpenEntryMenu",
+            ] {
+                let found: Vec<_> = all.iter().filter(|r| r.action == action).collect();
+                assert!(!found.is_empty(), "{action}");
+                assert!(
+                    found
+                        .iter()
+                        .all(|r| r.context.as_deref() == Some("SourceControlList")),
+                    "{action}"
+                );
+            }
+        });
+        let palette: HashSet<&str> = commands().iter().map(|c| c.action.name()).collect();
+        assert!(
+            palette
+                .iter()
+                .all(|name| !name.starts_with("source_control::"))
+        );
     }
 
     /// `status_bar::OpenMenu` a ses lignes (Maj-F10, Menu), contexte `StatusBar`.

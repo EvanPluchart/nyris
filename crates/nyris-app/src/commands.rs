@@ -1055,6 +1055,40 @@ pub fn sidebar_commands() -> Vec<CommandInfo> {
     ]
 }
 
+/// Clavier de la liste des modifications (`source_control::`, contexte `SourceControlList`) :
+/// rangé dans l'éditeur des raccourcis, jamais dans la palette.
+pub fn source_control_commands() -> Vec<CommandInfo> {
+    use crate::source_control::list::{
+        DiscardEntry, OpenEntry, OpenEntryMenu, OpenInSystemEditor, SelectFirst, SelectLast,
+        SelectNext, SelectPageDown, SelectPageUp, SelectPrev, ToggleStage,
+    };
+    let command = |action: Box<dyn Action>, label| CommandInfo {
+        action,
+        label,
+        category: "Git",
+        keywords: &[],
+    };
+    vec![
+        command(Box::new(ToggleStage), "Indexer ou retirer la ligne"),
+        command(Box::new(OpenEntry), "Ouvrir la ligne"),
+        command(
+            Box::new(OpenInSystemEditor),
+            "Ouvrir dans l'éditeur du système",
+        ),
+        command(
+            Box::new(DiscardEntry),
+            "Abandonner les modifications de la ligne",
+        ),
+        command(Box::new(OpenEntryMenu), "Menu de la ligne"),
+        command(Box::new(SelectPrev), "Ligne précédente"),
+        command(Box::new(SelectNext), "Ligne suivante"),
+        command(Box::new(SelectFirst), "Première ligne"),
+        command(Box::new(SelectLast), "Dernière ligne"),
+        command(Box::new(SelectPageUp), "Page précédente"),
+        command(Box::new(SelectPageDown), "Page suivante"),
+    ]
+}
+
 /// Clavier de la barre d'onglets (`tab_bar::`, contexte `TabBar`) : rangé dans l'éditeur des
 /// raccourcis, jamais dans la palette.
 pub fn tab_bar_commands() -> Vec<CommandInfo> {

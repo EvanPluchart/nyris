@@ -602,6 +602,10 @@ pub(crate) fn operation_step(space: &str, kind: v1::GitRefKind, window: &mut Win
 // (terminal compris), hors du contexte `SourceControl`.
 gpui::actions!(source_control, [UndoFromMenu]);
 
+/// Valider ou modifier depuis une fenêtre d'onglets, qui n'a pas de message.
+pub(crate) const FULL_WINDOW_ONLY: &str =
+    "Valider et modifier un commit se font dans une fenêtre complète, depuis Modifications";
+
 /// Commande « Git » de la palette, du menu ou d'un raccourci.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Command {
@@ -628,6 +632,13 @@ pub(crate) enum Command {
 pub(crate) fn run(shell: &Shell, command: Command, window: &mut Window, cx: &mut App) {
     use crate::right_bar::Panel;
     use v1::GitRemoteKind as Remote;
+    let message = matches!(
+        command,
+        Command::Commit | Command::CommitAndPush | Command::Amend
+    );
+    if message && shell.kind == crate::windows::doc::WinKind::Tabs {
+        return toast(Notification::info(FULL_WINDOW_ONLY), FULL_WINDOW_ONLY, cx);
+    }
     let bar = shell.right_shown(cx).cloned();
     let was_open = bar.as_ref().is_some_and(|b| b.read(cx).open);
     let space = shell.current_space(cx);
@@ -943,6 +954,8 @@ pub(crate) struct ScPanel {
     shell: WeakEntity<Shell>,
     /// Liste des fichiers (contexte `SourceControlList`) ; la région de la barre lui passe le focus.
     pub(crate) list_focus: FocusHandle,
+    /// Suivi par la ligne choisie, jamais gardé : le menu de la ligne s'y ouvre, sous elle.
+    row_focus: FocusHandle,
     pub(crate) scroll: UniformListScrollHandle,
     /// Message du commit (contexte `Input`, frère de la liste).
     pub(crate) message: Entity<TextareaState>,
@@ -971,7 +984,7 @@ impl ScPanel {
                 .auto_grow(3, 10)
                 .placeholder(commit_box::placeholder())
         });
-        let subs = vec![
+        let mut subs = vec![
             cx.subscribe_in(&message, window, |p, _, e: &InputEvent, window, cx| {
                 p.on_message(e, window, cx)
             }),
@@ -980,9 +993,15 @@ impl ScPanel {
                 window.focus(&p.list_focus, cx)
             }),
         ];
+        let row_focus = cx.focus_handle();
+        // Un clic sur la ligne, ou la fermeture de son menu, la focaliserait : la liste le reprend.
+        subs.push(cx.on_focus(&row_focus, window, |p, window, cx| {
+            window.focus(&p.list_focus, cx)
+        }));
         ScPanel {
             shell,
             list_focus: cx.focus_handle(),
+            row_focus,
             scroll: UniformListScrollHandle::new(),
             message,
             amend: false,

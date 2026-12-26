@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    Action, App, Context, ElementId, Entity, Hsla, MouseButton, Role, ScrollStrategy, Window,
-    actions, div, prelude::*, uniform_list,
+    Action, App, Context, ElementId, Entity, Hsla, MouseButton, Role, ScrollStrategy, WeakEntity,
+    Window, actions, div, prelude::*, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -362,8 +362,12 @@ impl ScPanel {
                 p.move_selection(cx, |_, n| n.saturating_sub(1))
             }))
             // Maj-F10, touche menu : le menu de la ligne choisie, celui du clic droit.
+            // Sous la ligne si elle est peinte (son propre déclencheur), sinon au bas de la liste.
             .on_action(cx.listener(|p, _: &OpenEntryMenu, window, cx| {
-                if p.selected_line(cx).is_some() {
+                if p.selected_line(cx).is_none() {
+                } else if p.row_focus.is_rendered(window) {
+                    p.row_focus.dispatch_action(&ShowContextMenu, window, cx);
+                } else {
                     window.dispatch_action(ShowContextMenu.boxed_clone(), cx);
                 }
             }))
@@ -375,13 +379,7 @@ impl ScPanel {
                     el.child(list)
                 }
             })
-            .context_menu({
-                let panel = cx.entity().downgrade();
-                move |menu, _, cx| match panel.upgrade() {
-                    Some(panel) => entry_menu(menu, &panel, cx),
-                    None => menu,
-                }
-            })
+            .context_menu(entry_menu_of(cx.entity().downgrade()))
     }
 
     fn render_line(
@@ -468,8 +466,15 @@ impl ScPanel {
             }
         }
         el = el.child(div().flex_1().min_w_0().truncate().child(label));
-        el.child(self.line_buttons(line, all, space, sides, group, cx))
-            .into_any_element()
+        let el = el.child(self.line_buttons(line, all, space, sides, group, cx));
+        if is_selected {
+            // Nœud de répartition de la ligne choisie : Maj-F10 y ouvre le menu, sous elle.
+            el.track_focus(&self.row_focus)
+                .context_menu(entry_menu_of(cx.entity().downgrade()))
+                .into_any_element()
+        } else {
+            el.into_any_element()
+        }
     }
 
     /// [+] [−] [↶] [✓] d'une ligne, libellés complets, montrés au survol (au clavier : les touches
@@ -579,6 +584,15 @@ impl ScPanel {
                 ));
         }
         row
+    }
+}
+
+fn entry_menu_of(
+    panel: WeakEntity<ScPanel>,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, cx| match panel.upgrade() {
+        Some(panel) => entry_menu(menu, &panel, cx),
+        None => menu,
     }
 }
 
@@ -832,6 +846,27 @@ mod tests {
         vcx.simulate_keystrokes("up enter");
         until(cx, "confirmation", |_| !confirms().is_empty());
         assert_eq!(confirms()[0].0, "Abandonner les modifications ?");
+    }
+
+    /// Maj-F10 ouvre le menu sous la ligne choisie, pas au bas de la liste : un clic juste sous
+    /// elle tombe sur sa première entrée (« Indexer »).
+    #[gpui::test]
+    fn keyboard_menu_opens_at_the_row(cx: &mut TestAppContext) {
+        let fake = git_fake(cx);
+        let files: Vec<_> = (0..8)
+            .map(|n| entry(&format!("f{n}.rs"), ".", "M"))
+            .collect();
+        set_status(&fake, files);
+        let o = opened(cx, &fake);
+        let mut vcx = painted(cx, &o);
+        select(&mut vcx, &o, "changed:f1.rs");
+        let row = vcx.debug_bounds("scm-line:changed:f1.rs").expect("ligne");
+        vcx.simulate_keystrokes("shift-f10");
+        let mut vcx = frame(cx, o.win.1);
+        let at = gpui::point(row.left() + px(12.), row.bottom() + px(12.));
+        vcx.simulate_click(at, gpui::Modifiers::none());
+        until(cx, "indexé", |_| stages(&fake).len() == 1);
+        assert_eq!(stages(&fake)[0], (vec!["f1.rs".to_owned()], false));
     }
 
     /// Entrée sur un fichier : l'éditeur du système, sur le chemin canonique dans l'espace ; un
