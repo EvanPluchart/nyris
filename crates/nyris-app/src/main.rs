@@ -1,6 +1,7 @@
 //! `nyris-app` : fenêtre de bureau de Nyris, connectée au démon.
 
 mod commands;
+mod conflict;
 mod daemon_link;
 mod daemon_state;
 mod dead_key;

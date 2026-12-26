@@ -225,7 +225,7 @@ impl ScPanel {
     }
 
     /// Entrée (double-clic) : un fichier ouvre son diff (Modifiés et non suivis : `unstaged`, Indexés :
-    /// `staged`) ; un fichier en conflit, l'éditeur du système (vue de conflit en J5b T10) ; un dossier
+    /// `staged`) ; un fichier en conflit, la vue de conflit ; un dossier
     /// se replie ou se déplie.
     pub(crate) fn open_entry(&mut self, cx: &mut Context<Self>) {
         match self.selected_line(cx) {
@@ -238,7 +238,7 @@ impl ScPanel {
             }
             Some((Line::File { row, .. }, _)) => {
                 let kind = match row.section {
-                    Section::Conflicts => return self.open_in_system(&row, cx),
+                    Section::Conflicts => return self.open_conflict(&row, cx),
                     Section::Staged => v1::DiffSourceKind::DiffSourceStaged,
                     Section::Changed | Section::Untracked => v1::DiffSourceKind::DiffSourceUnstaged,
                 };
@@ -253,6 +253,13 @@ impl ScPanel {
                 crate::diff::open_diff(spec, cx);
             }
             _ => {}
+        }
+    }
+
+    /// La vue de conflit du fichier (« Ouvrir », Entrée).
+    fn open_conflict(&self, row: &Row, cx: &mut Context<Self>) {
+        if let Some(space) = self.space(cx) {
+            crate::conflict::open_conflict(&space, &row.entry.path, cx);
         }
     }
 
@@ -488,7 +495,7 @@ impl ScPanel {
     }
 
     /// [+] [−] [↶] [✓] d'une ligne, libellés complets, montrés au survol (au clavier : les touches
-    /// de la liste). Un fichier en conflit (repli de J5a, avant la vue à 3 volets) : Ouvrir, Marquer
+    /// de la liste). Un fichier en conflit : Ouvrir (la vue de conflit), Marquer
     /// résolu, Garder l'actuel, Garder l'entrant, toujours montrés, arrêts de tabulation ; côtés
     /// nommés par `sides` (`current_label`, `incoming_label`) dans l'infobulle et AccessKit.
     fn line_buttons(
@@ -531,7 +538,7 @@ impl ScPanel {
             row = row.child(
                 button("scm-open", IconName::ExternalLink, open.clone())
                     .tooltip(open)
-                    .on_click(cx.listener(move |p, _, _, cx| p.open_in_system(&shown, cx))),
+                    .on_click(cx.listener(move |p, _, _, cx| p.open_conflict(&shown, cx))),
             );
         }
         let (s1, p1) = (space.to_owned(), paths.clone());
@@ -622,10 +629,22 @@ fn entry_menu(menu: PopupMenu, panel: &Entity<ScPanel>, cx: &App) -> PopupMenu {
     );
     if let Line::File { row, .. } = &line {
         let (shown, target) = (panel.downgrade(), row.clone());
+        let conflict = section == Section::Conflicts;
         menu = menu.item(PopupMenuItem::new("Ouvrir").on_click(move |_, _, cx| {
-            shown.update(cx, |p, cx| p.open_in_system(&target, cx)).ok();
+            shown
+                .update(cx, |p, cx| match conflict {
+                    true => p.open_conflict(&target, cx),
+                    false => p.open_in_system(&target, cx),
+                })
+                .ok();
         }));
-        if section == Section::Conflicts {
+        if conflict {
+            let (shown, target) = (panel.downgrade(), row.clone());
+            menu = menu.item(
+                PopupMenuItem::new("Ouvrir dans l'éditeur du système").on_click(move |_, _, cx| {
+                    shown.update(cx, |p, cx| p.open_in_system(&target, cx)).ok();
+                }),
+            );
             let op = p
                 .model(cx)
                 .and_then(|m| m.read(cx).status.as_ref()?.operation.clone())
@@ -666,7 +685,8 @@ thread_local! {
 /// sur macOS (LaunchServices, rôle « texte »). Ailleurs, pas d'ouvreur portable limité au texte :
 /// `None`, le fichier est montré. `path` vient de `safe_target` : absolu, il ne peut pas passer pour
 /// une option.
-// ponytail: remplacé par l'éditeur de conflits intégré (backlog l.215).
+/// Reste après la vue de conflit (J5b T10) : Alt-Entrée, l'entrée de menu « Ouvrir dans l'éditeur du
+/// système » et l'écran d'un conflit trop gros ou pas en UTF-8 y passent.
 pub(crate) fn text_editor(path: &Path) -> Option<std::process::Command> {
     #[cfg(target_os = "macos")]
     {

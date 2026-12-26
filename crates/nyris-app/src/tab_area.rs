@@ -832,6 +832,53 @@ impl TabArea {
     /// en cours, ou un onglet épinglé (même au repos), demandent **une** confirmation qui nomme les
     /// panneaux occupés. Puis une seule écriture.
     fn close_tabs(&mut self, tabs: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let leaves: Vec<String> = self.doc.read(cx).doc.as_ref().map_or(Vec::new(), |d| {
+            let tabs = tabs.iter().filter_map(|t| d.tab(t));
+            tabs.flat_map(|t| t.tree.leaf_ids())
+                .map(str::to_owned)
+                .collect()
+        });
+        let again = tabs.clone();
+        if self.ask_unsaved(&leaves, window, cx, move |area, window, cx| {
+            area.close_tabs_now(again.clone(), window, cx)
+        }) {
+            return;
+        }
+        self.close_tabs_now(tabs, window, cx);
+    }
+
+    /// Une vue de `leaves` porte des modifications non enregistrées (vue de conflit) : « Fermer
+    /// sans enregistrer ? », `then` une fois confirmé ; vrai si la question est posée.
+    fn ask_unsaved(
+        &self,
+        leaves: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> bool {
+        let unsaved = leaves.iter().any(|l| {
+            self.leaf_views
+                .get(l)
+                .is_some_and(|v| crate::view_slot::view_unsaved(v, cx))
+        });
+        if !unsaved {
+            return false;
+        }
+        let this = cx.weak_entity();
+        crate::source_control::confirm(
+            window,
+            cx,
+            "Fermer sans enregistrer ?".into(),
+            "Les modifications faites ici seront perdues.".into(),
+            "Fermer",
+            move |window, cx| {
+                this.update(cx, |area, cx| then(area, window, cx)).ok();
+            },
+        );
+        true
+    }
+
+    fn close_tabs_now(&mut self, tabs: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         if tabs.is_empty() || self.doc.update(cx, |doc, cx| doc.refused(cx)) {
             return;
         }
@@ -1090,7 +1137,7 @@ impl TabArea {
                 .and_then(|t| t.active_leaf())
                 .map(str::to_owned);
             if let Some(view) = view {
-                self.close_view(&view, cx);
+                self.close_view(&view, window, cx);
             }
             return;
         };
@@ -1152,8 +1199,15 @@ impl TabArea {
     }
 
     /// « Fermer » d'une vue : sa feuille retirée du document, une écriture ; aucun terminal en jeu.
-    fn close_view(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.doc.update(cx, |doc, cx| doc.close_view(id, cx));
+    /// Modifiée et pas enregistrée : confirmé d'abord (`ask_unsaved`).
+    pub(crate) fn close_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let leaf = id.to_owned();
+        let close = move |area: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+            area.doc.update(cx, |doc, cx| doc.close_view(&leaf, cx));
+        };
+        if !self.ask_unsaved(&[id.to_owned()], window, cx, close.clone()) {
+            close(self, window, cx);
+        }
     }
 
     /// ⌘⇧↩ : le panneau actif de l'onglet montré agrandi, ou revenu ; une écriture. Le focus reste
@@ -2094,8 +2148,10 @@ fn render_node(
             view, id, active, ..
         } => {
             let (owner, leaf) = (weak.clone(), id.clone());
-            let close = move |_: &mut Window, cx: &mut App| {
-                owner.update(cx, |area, cx| area.close_view(&leaf, cx)).ok();
+            let close = move |window: &mut Window, cx: &mut App| {
+                owner
+                    .update(cx, |area, cx| area.close_view(&leaf, window, cx))
+                    .ok();
             };
             let focus = slots.get(id).map(|(handle, _)| handle.clone());
             let leaf = v_flex()

@@ -26,6 +26,30 @@ pub fn format_notes(notes: &[NoteRef]) -> String {
     notes.iter().map(one).collect::<Vec<_>>().join("\n\n")
 }
 
+/// Blocs d'un fichier en conflit pour un agent : `File: <chemin>`, puis par bloc `(début, fin,
+/// texte)` une ligne `Lines: a-b` et le texte du bloc, marqueurs compris ; blocs séparés par une
+/// ligne vide.
+pub fn format_conflict(path: &str, blocks: &[(u32, u32, &str)]) -> String {
+    let mut out = format!("File: {}", escape(path, true));
+    for (at, (a, b, text)) in blocks.iter().enumerate() {
+        if at > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("\nLines: {a}-{b}\n"));
+        let text = text.replace("\r\n", "\n");
+        for c in text.strip_suffix('\n').unwrap_or(&text).chars() {
+            match c {
+                '\n' | '\t' => out.push(c),
+                c if crate::hidden::hidden(c) => {
+                    out.push_str(&format!("\\u{{{:x}}}", u32::from(c)))
+                }
+                c => out.push(c),
+            }
+        }
+    }
+    out
+}
+
 /// L'échappement d'Orca (`\\`, `\"`, `\r`, `\n`), étendu en `\u{…}` à tout autre caractère
 /// caché (`hidden::hidden` : contrôles et tabulation, fins de ligne, sens d'écriture, invisibles,
 /// blancs). Seule exemption : le corps garde les insécables d'un texte français (U+00A0, U+202F).
@@ -81,6 +105,25 @@ mod tests {
             "File: a\nLine: 1\nUser comment: \"un\"\n\nFile: b\nScope: file\nUser comment: \"deux\""
         );
         assert_eq!(format_notes(&[]), "");
+    }
+
+    /// Texte tel quel (CRLF en LF, tabulations gardées) ; chemin échappé entier ; dans un bloc,
+    /// les caractères cachés échappés : ni ligne forgée par le chemin, ni texte qui ment.
+    #[test]
+    fn format_conflict_cases() {
+        let block = "<<<<<<< HEAD\n\tours\n=======\ntheirs\n>>>>>>> feature\n";
+        assert_eq!(
+            format_conflict(
+                "src/app.rs",
+                &[(3, 7, block), (20, 24, "<<<<<<< a\r\n=======\r\n>>>>>>> b")]
+            ),
+            "File: src/app.rs\nLines: 3-7\n<<<<<<< HEAD\n\tours\n=======\ntheirs\n>>>>>>> feature\n\nLines: 20-24\n<<<<<<< a\n=======\n>>>>>>> b"
+        );
+        assert_eq!(
+            format_conflict("x\nFile: y", &[(1, 2, "a\u{202e}b\u{1b}[0m\n")]),
+            "File: x\\nFile: y\nLines: 1-2\na\\u{202e}b\\u{1b}[0m"
+        );
+        assert_eq!(format_conflict("a", &[]), "File: a");
     }
 
     /// Un chemin ou un corps qui porte une fin de ligne (`\n`, `\r`, U+0085, U+2028) ne forge ni

@@ -160,6 +160,7 @@ fn refusal_text(e: &ClientError) -> String {
         "invalid_argument" if message.ends_with("is a symbolic link: keep a side") => {
             "Lien symbolique en conflit : gardez un côté".into()
         }
+        "invalid_argument" if message == "not in conflict" => "Ce fichier n'est plus en conflit".into(),
         "invalid_argument" if message == "too many notes" => {
             "200 notes au plus par espace : résolvez-en ou supprimez-en".into()
         }

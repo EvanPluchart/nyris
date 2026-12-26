@@ -242,10 +242,24 @@ pub(crate) fn open_diff(spec: DiffSpec, cx: &mut App) {
 
 /// `open_diff` sans toast : son issue.
 pub(crate) fn open_tab(spec: DiffSpec, cx: &mut App) -> Opened {
+    let workspace = spec.workspace.clone();
+    let same = |e: &Map<String, Value>| spec_from_extra(e).is_some_and(|s| s.same_target(&spec));
+    open_view(&workspace, "diff", model::spec_to_extra(&spec), same, cx)
+}
+
+/// Un onglet de la vue `kind` (clés `extra`) dans le document de l'espace `workspace`, activé ; une
+/// feuille de même sorte dont les clés vérifient `same` existe déjà : elle est activée à la place.
+pub(crate) fn open_view(
+    workspace: &str,
+    kind: &str,
+    extra: Map<String, Value>,
+    same: impl Fn(&Map<String, Value>) -> bool,
+    cx: &mut App,
+) -> Opened {
     let Some(link) = Link::global(cx) else {
         return Opened::Missing;
     };
-    let name = layout::workspace_layout(&spec.workspace);
+    let name = layout::workspace_layout(workspace);
     let Some(doc) = link
         .read(cx)
         .docs()
@@ -260,11 +274,7 @@ pub(crate) fn open_tab(spec: DiffSpec, cx: &mut App) -> Opened {
         };
         let same = d.tabs.iter().find_map(|t| {
             t.tree.leaf_ids().into_iter().find(|l| {
-                t.tree.view_kind(l) == Some("diff")
-                    && t.tree
-                        .view_extra(l)
-                        .and_then(spec_from_extra)
-                        .is_some_and(|s| s.same_target(&spec))
+                t.tree.view_kind(l) == Some(kind) && t.tree.view_extra(l).is_some_and(&same)
             })
         });
         if let Some(leaf) = same.map(str::to_owned) {
@@ -278,10 +288,10 @@ pub(crate) fn open_tab(spec: DiffSpec, cx: &mut App) -> Opened {
         let uuid = uuid::Uuid::now_v7().simple().to_string();
         let leaf = format!("v-{}", &uuid[20..]);
         let node = Node::View {
-            view: "diff".into(),
+            view: kind.into(),
             id: leaf.clone(),
             active: true,
-            extra: model::spec_to_extra(&spec),
+            extra,
         };
         sd.update(cx, |d| {
             d.insert_tab(Tab::new(tab_id_for(&leaf), node), true);
@@ -1099,7 +1109,7 @@ const STALE: &str = "Diff périmé : le dépôt a changé";
 
 /// Un diff de `space` peut se relire sans geste : confiance lue, et pas un clone partiel, approuvé
 /// ou non (une lecture y récupérerait des objets). Non lue : non (fail closed).
-fn live_allowed(space: &str, cx: &App) -> bool {
+pub(crate) fn live_allowed(space: &str, cx: &App) -> bool {
     crate::source_control::location(space, cx)
         .and_then(|(_, trust)| trust)
         .is_some_and(|t| !t.partial)

@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 
 use crate::commands::ClosePane;
 use crate::graph::GraphView;
+use crate::conflict::ConflictTab;
 use crate::diff::DiffTab;
 use crate::space_doc::SpaceDoc;
 use crate::tab_area::TabArea;
@@ -31,6 +32,7 @@ pub(crate) fn kind_label(kind: &str) -> String {
         "editor" => "Éditeur",
         "diff" => "Diff",
         "graph" => "Graphe",
+        "conflict" => "Conflit",
         "pr" => "PR",
         "browser" => "Navigateur",
         "plugin" => "Plugin",
@@ -76,6 +78,13 @@ pub(crate) fn make_view(
             let (leaf, extra, doc) = (id.to_owned(), extra.clone(), doc.clone());
             Some(cx.new(|cx| DiffTab::new(leaf, &extra, doc, cx)).into())
         }
+        "conflict" => {
+            let (leaf, extra, doc) = (id.to_owned(), extra.clone(), doc.clone());
+            Some(
+                cx.new(|cx| ConflictTab::new(leaf, &extra, doc, window, cx))
+                    .into(),
+            )
+        }
         _ => None,
     }
 }
@@ -83,8 +92,18 @@ pub(crate) fn make_view(
 /// Focus d'une vue à l'ouverture ou à l'activation de son onglet : sa liste, pas sa place (sinon ↓
 /// n'y arrive pas) ; `None` : la place.
 pub(crate) fn view_focus(view: &AnyView, cx: &App) -> Option<FocusHandle> {
+    if let Ok(conflict) = view.clone().downcast::<ConflictTab>() {
+        return Some(conflict.read(cx).focus_target(cx));
+    }
     let diff = view.clone().downcast::<DiffTab>().ok()?;
     Some(diff.read(cx).focus_target(cx))
+}
+
+/// La vue porte des modifications non enregistrées : la fermer demande confirmation.
+pub(crate) fn view_unsaved(view: &AnyView, cx: &App) -> bool {
+    view.clone()
+        .downcast::<ConflictTab>()
+        .is_ok_and(|t| t.read(cx).unsaved(cx))
 }
 
 /// Titre propre d'une vue, tiré de sa seule feuille ; `None` : repli sur `kind_label`.
@@ -93,6 +112,14 @@ pub(crate) fn view_title(kind: &str, extra: &Map<String, Value>) -> Option<Strin
         "diff" => Some(crate::diff::model::title(
             &crate::diff::model::spec_from_extra(extra)?,
         )),
+        "conflict" => {
+            let path = extra.get("path")?.as_str()?;
+            let name = path.rsplit('/').next().unwrap_or(path);
+            Some(format!(
+                "Conflit : {}",
+                crate::terminal::hyperlink::display(name)
+            ))
+        }
         _ => None,
     }
 }
@@ -213,6 +240,18 @@ mod tests {
         );
         assert_eq!(view_title("chat", &file), None);
         assert_eq!(view_title("diff", &Map::new()), None);
+    }
+
+    #[test]
+    fn conflict_titled_from_leaf() {
+        let extra = serde_json::json!({"workspace": "lab", "path": "src/app.rs"});
+        let extra = extra.as_object().unwrap();
+        assert_eq!(
+            view_title("conflict", extra).as_deref(),
+            Some("Conflit : app.rs")
+        );
+        assert_eq!(view_title("conflict", &Map::new()), None);
+        assert_eq!(kind_label("conflict"), "Conflit");
     }
 
     #[test]
