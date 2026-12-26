@@ -211,7 +211,7 @@ impl GitCmd {
 
 /// `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>` de `config`, numérotées après celles
 /// héritées (`lookup`) ; rien si `config` est vide. Un compte hérité illisible est remplacé.
-pub(super) fn config_env(
+pub(crate) fn config_env(
     extra: &[(String, String)],
     config: &[(String, String)],
 ) -> Vec<(String, String)> {

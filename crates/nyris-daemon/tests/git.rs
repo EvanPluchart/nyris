@@ -2663,6 +2663,15 @@ async fn ref_ops_then_undo() {
             Box::new(|| read(&repo, "f") == "un\n"),
         ),
         (
+            "réinitialisation mixte",
+            Box::new(|| {}),
+            v1::GitRefOp {
+                target: "HEAD~1".into(),
+                ..req(K::ResetMixed, "")
+            },
+            Box::new(|| out(&repo, &["diff", "--cached"]).is_empty()),
+        ),
+        (
             "réinitialisation dure, non suivi écrasé",
             Box::new(|| {
                 common::git(&repo, &["checkout", "-q", "-b", "avec"]);
@@ -2988,26 +2997,45 @@ async fn ref_ops_follow_the_pull_model() {
     assert!(!witness.exists(), "crochet lancé par l'annulation");
     // Inclusion suivie dans l'arbre : extraction et annulation refusées, rien ne bouge.
     committed(&repo, "partage.cfg", "[core]\n\tabbrev = 12\n");
+    // Une ligne qui déplace l'arbre, faite avant l'inclusion.
+    let checkout = |name: &str| v1::GitRefOp {
+        name: name.into(),
+        ..ref_req(&a.ws, K::Checkout)
+    };
+    ref_op(&conn, &mut events, checkout("autre")).await.unwrap();
     common::git(&repo, &["config", "include.path", "../partage.cfg"]);
     let _ = conn.git_status_get(&a.ws).await;
     approve(&conn, &a).await;
-    let checkout = v1::GitRefOp {
-        name: "autre".into(),
-        ..ref_req(&a.ws, K::Checkout)
+    // Annulation qui déplace l'arbre : refusée ; son plan reste montré.
+    let dry = v1::GitUndo {
+        dry_run: true,
+        ..undo_req(&a.ws)
     };
-    let e = ref_op(&conn, &mut events, checkout).await.unwrap_err();
-    assert_eq!(e.code, "include_in_tree", "{}", e.message);
-    let tag = v1::GitRefOp {
-        name: "v1".into(),
-        ..ref_req(&a.ws, K::TagCreate)
-    };
-    ref_op(&conn, &mut events, tag).await.unwrap_err();
-    assert_eq!(out(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    assert!(!conn.git_undo(dry).await.unwrap().steps.is_empty());
     let e = conn.git_undo(undo_req(&a.ws)).await.unwrap_err();
     assert!(
         matches!(&e, ClientError::Daemon(e) if e.code == "include_in_tree"),
         "{e:?}"
     );
+    let e = ref_op(&conn, &mut events, checkout("main"))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "include_in_tree", "{}", e.message);
+    assert_eq!(out(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/autre");
+    let back = v1::GitRefOp {
+        target: "HEAD~1".into(),
+        ..ref_req(&a.ws, K::ResetKeep)
+    };
+    let e = ref_op(&conn, &mut events, back).await.unwrap_err();
+    assert_eq!(e.code, "include_in_tree", "{}", e.message);
+    // Ni l'arbre ni la configuration ne bougent : branches et tags passent, leur annulation aussi.
+    let tag = v1::GitRefOp {
+        name: "v1".into(),
+        ..ref_req(&a.ws, K::TagCreate)
+    };
+    ref_op(&conn, &mut events, tag).await.unwrap();
+    conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert!(out(&repo, &["tag", "-l", "v1"]).is_empty());
 }
 
 /// `stash pop` en conflit : succès (le statut montre les conflits), le stash reste, la ligne du journal est
@@ -3196,4 +3224,271 @@ async fn ref_op_cancelled_while_git_waits() {
     let next = tokio::time::timeout(Duration::from_secs(3), abort);
     next.await.expect("verrous gardés").unwrap();
     assert!(out(&repo, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_empty());
+}
+
+/// Exécutable `path` (hors de l'arbre) qui lance son premier argument avec `sh`.
+fn runner(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, "#!/bin/sh\nexec sh \"$1\"\n").unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Filtre approuvé dont un argument nu nomme un script que seule la branche extraite apporte : refusé
+/// (`use_terminal`), le script n'est jamais lancé.
+#[tokio::test]
+async fn operand_script_brought_by_the_op_refused() {
+    use v1::GitRefKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let witness = root.join("script lancé");
+    let run = root.join("bin").join("lanceur");
+    runner(&run);
+    std::fs::write(repo.join(".gitattributes"), "z filter=x\n").unwrap();
+    std::fs::write(repo.join("z"), "un\n").unwrap();
+    common::git(&repo, &["add", "."]);
+    common::git(&repo, &["commit", "-q", "-m", "filtre"]);
+    common::git(&repo, &["checkout", "-q", "-b", "evil"]);
+    script(&repo.join("tools/s.sh"), &witness, "cat");
+    std::fs::write(repo.join("z"), "deux\n").unwrap();
+    common::git(&repo, &["add", "."]);
+    common::git(&repo, &["commit", "-q", "-m", "script"]);
+    common::git(&repo, &["checkout", "-q", "main"]);
+    let smudge = format!("{} tools/s.sh", run.display());
+    common::git(&repo, &["config", "filter.x.smudge", &smudge]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    for kind in [K::Checkout, K::Merge, K::ResetHard] {
+        let req = v1::GitRefOp {
+            name: if kind == K::Checkout {
+                "evil".into()
+            } else {
+                String::new()
+            },
+            target: if kind == K::Checkout {
+                String::new()
+            } else {
+                "evil".into()
+            },
+            ..ref_req(&a.ws, kind)
+        };
+        let e = ref_op(&conn, &mut events, req).await.unwrap_err();
+        assert_eq!(e.code, "use_terminal", "{kind:?} : {}", e.message);
+    }
+    assert!(!witness.exists(), "script lancé");
+    assert!(!repo.join("tools").exists());
+}
+
+/// État d'une opération étrangère que git mènerait sans le montrer : stratégie sur la ligne de section du
+/// séquenceur, `update-refs` d'un rebase, fichier d'état inconnu. Continuer refusé (`use_terminal`).
+#[tokio::test]
+async fn foreign_operation_state_refused() {
+    use v1::GitRefKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "f", "base\n");
+    common::git(&repo, &["checkout", "-q", "-b", "b"]);
+    committed(&repo, "f", "entrant\n");
+    committed(&repo, "g", "g\n");
+    common::git(&repo, &["checkout", "-q", "main"]);
+    committed(&repo, "f", "actuel\n");
+    out(&repo, &["cherry-pick", "b~1", "b"]);
+    std::fs::write(repo.join("f"), "résolu\n").unwrap();
+    out(&repo, &["add", "f"]);
+    let opts = repo.join(".git/sequencer/opts");
+    std::fs::write(&opts, "[options] strategy = maison\n").unwrap();
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let e = ref_op(&conn, &mut events, ref_req(&a.ws, K::Continue))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "use_terminal", "section : {}", e.message);
+    std::fs::write(&opts, "[options]\n\tmaison = true\n").unwrap();
+    let e = ref_op(&conn, &mut events, ref_req(&a.ws, K::Continue))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "use_terminal", "clé inconnue : {}", e.message);
+    ref_op(&conn, &mut events, ref_req(&a.ws, K::Abort))
+        .await
+        .unwrap();
+    common::git(&repo, &["checkout", "-q", "b"]);
+    out(&repo, &["rebase", "main"]);
+    std::fs::write(repo.join("f"), "résolu\n").unwrap();
+    out(&repo, &["add", "f"]);
+    let state = repo.join(".git/rebase-merge");
+    std::fs::write(state.join("update-refs"), "refs/heads/main\n").unwrap();
+    let e = ref_op(&conn, &mut events, ref_req(&a.ws, K::Continue))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "use_terminal", "update-refs : {}", e.message);
+    std::fs::remove_file(state.join("update-refs")).unwrap();
+    std::fs::write(state.join("inconnu"), "x\n").unwrap();
+    let e = ref_op(&conn, &mut events, ref_req(&a.ws, K::Continue))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "use_terminal", "fichier inconnu : {}", e.message);
+    std::fs::remove_file(state.join("inconnu")).unwrap();
+    ref_op(&conn, &mut events, ref_req(&a.ws, K::Continue))
+        .await
+        .unwrap();
+}
+
+/// Nom de branche qui n'existe que sur le distant : `remote_only_branch`, rien ne bouge.
+#[tokio::test]
+async fn remote_only_branch_named() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "f", "un\n");
+    common::git(&repo, &["update-ref", "refs/remotes/origin/feat", "HEAD"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let req = v1::GitRefOp {
+        name: "feat".into(),
+        ..ref_req(&a.ws, v1::GitRefKind::Checkout)
+    };
+    let e = ref_op(&conn, &mut events, req).await.unwrap_err();
+    assert_eq!(e.code, "remote_only_branch", "{}", e.message);
+    assert_eq!(out(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+}
+
+/// `.env` ignoré ici, suivi sur l'autre branche : l'extraction refuse plutôt que de l'écraser ; une fusion
+/// ou un rebase qui l'écrasent le prennent en instantané, et les annuler le rend.
+#[tokio::test]
+async fn ignored_file_never_lost() {
+    use v1::GitRefKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, ".gitignore", ".env\n");
+    common::git(&repo, &["checkout", "-q", "-b", "other"]);
+    std::fs::write(repo.join(".env"), "TEAM=1\n").unwrap();
+    common::git(&repo, &["add", "-f", ".env"]);
+    common::git(&repo, &["commit", "-q", "-m", "env"]);
+    common::git(&repo, &["checkout", "-q", "main"]);
+    committed(&repo, "g", "g\n");
+    std::fs::write(repo.join(".env"), "MY_SECRET=local\n").unwrap();
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let checkout = v1::GitRefOp {
+        name: "other".into(),
+        ..ref_req(&a.ws, K::Checkout)
+    };
+    let _ = ref_op(&conn, &mut events, checkout).await;
+    assert_eq!(read(&repo, ".env"), "MY_SECRET=local\n", "extraction");
+    let merge = v1::GitRefOp {
+        target: "other".into(),
+        ..ref_req(&a.ws, K::Merge)
+    };
+    ref_op(&conn, &mut events, merge).await.unwrap();
+    conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert_eq!(
+        read(&repo, ".env"),
+        "MY_SECRET=local\n",
+        "annulation de la fusion"
+    );
+    let rebase = v1::GitRefOp {
+        target: "other".into(),
+        ..ref_req(&a.ws, K::Rebase)
+    };
+    ref_op(&conn, &mut events, rebase).await.unwrap();
+    assert_eq!(read(&repo, ".env"), "TEAM=1\n");
+    conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert_eq!(
+        read(&repo, ".env"),
+        "MY_SECRET=local\n",
+        "annulation du rebase"
+    );
+}
+
+/// Réinitialisation dure annulée pendant que git écrit (filtre lent, hors de l'arbre) : la ligne du
+/// journal et son instantané restent, l'annuler rend le fichier modifié.
+#[tokio::test]
+async fn cancelled_reset_keeps_its_row() {
+    use v1::GitRefKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let started = root.join("filtre lancé");
+    let slow = root.join("bin").join("lent");
+    script(&slow, &started, "sleep 5; cat");
+    committed(&repo, ".gitattributes", "z filter=x\n");
+    committed(&repo, "f", "un\n");
+    committed(&repo, "z", "un\n");
+    committed(&repo, "f", "deux\n");
+    committed(&repo, "z", "deux\n");
+    common::git(
+        &repo,
+        &["config", "filter.x.smudge", slow.to_str().unwrap()],
+    );
+    std::fs::write(repo.join("f"), "à moi\n").unwrap();
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let reset = v1::GitRefOp {
+        target: "HEAD~2".into(),
+        ..ref_req(&a.ws, K::ResetHard)
+    };
+    let op = conn.git_ref_op(reset).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !started.exists() {
+        assert!(std::time::Instant::now() < deadline, "filtre jamais lancé");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    conn.operation_cancel(&op).await.unwrap();
+    let e = outcome(&mut events, &op).await.unwrap_err();
+    assert_eq!(e.code, "cancelled", "{}", e.message);
+    common::git(&repo, &["config", "--unset", "filter.x.smudge"]);
+    approve(&conn, &a).await;
+    conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert_eq!(read(&repo, "f"), "à moi\n");
+}
+
+/// Abandonner et garder un côté écrivent l'arbre avec les filtres : un programme de la configuration dans
+/// l'arbre les refuse (`use_terminal`), le script n'est jamais lancé.
+#[tokio::test]
+async fn stage_writes_follow_the_tree_model() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let witness = root.join("filtre lancé");
+    let smudge = repo.join("tools/s.sh");
+    std::fs::create_dir_all(smudge.parent().unwrap()).unwrap();
+    std::fs::write(&smudge, "#!/bin/sh\ncat\n").unwrap();
+    std::fs::set_permissions(&smudge, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(repo.join(".gitattributes"), "f filter=x\n").unwrap();
+    std::fs::write(repo.join("f"), "base\n").unwrap();
+    common::git(&repo, &["add", "."]);
+    common::git(&repo, &["commit", "-q", "-m", "filtre"]);
+    common::git(&repo, &["checkout", "-q", "-b", "leur"]);
+    committed(&repo, "f", "entrant\n");
+    common::git(&repo, &["checkout", "-q", "main"]);
+    committed(&repo, "f", "actuel\n");
+    script(&smudge, &witness, "cat");
+    common::git(&repo, &["config", "filter.x.smudge", "./tools/s.sh"]);
+    let conn = home.desktop_git().await;
+    let a = approved(&conn, &repo).await;
+    std::fs::write(repo.join("f"), "sale\n").unwrap();
+    let e = code(conn.git_discard(discard_req(&a.ws, &["f"])).await);
+    assert_eq!(e, "use_terminal", "abandon");
+    common::git(&repo, &["config", "--unset", "filter.x.smudge"]);
+    std::fs::write(repo.join("f"), "actuel\n").unwrap();
+    out(&repo, &["merge", "leur"]);
+    common::git(&repo, &["config", "filter.x.smudge", "./tools/s.sh"]);
+    let _ = conn.git_status_get(&a.ws).await;
+    approve(&conn, &a).await;
+    let take = v1::GitStage {
+        take: v1::ConflictSide::Incoming as i32,
+        ..stage_req(&a.ws, &["f"])
+    };
+    let e = code(conn.git_stage(take).await);
+    assert_eq!(e, "use_terminal", "garder un côté");
+    assert!(!witness.exists(), "filtre lancé");
 }

@@ -312,7 +312,7 @@ pub(super) async fn fetch(projects: Arc<Projects>, checkout_id: String, path: Pa
         // processus extérieur, pas de récupération de fond non plus. Relevé de cette section.
         let main = Some(path.as_path());
         let refused =
-            super::remote::includes_in_tree(&path, main, &r.classified, &r.neutral, false).await;
+            super::remote::includes_in_tree(&path, main, &r.classified, &r.neutral, None).await;
         if refused.is_err() {
             return Ok(());
         }

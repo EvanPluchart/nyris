@@ -25,6 +25,8 @@ pub(crate) struct ConfigEntry {
     pub origin: String,
     pub key: String,
     pub value: String,
+    /// Haut de l'arbre d'où git lance la commande d'une clé de sous-module (`None` : l'emplacement relevé).
+    pub top: Option<PathBuf>,
 }
 
 /// `scope\0origin\0key\nvalue\0`… (une clé sans `=` n'a pas de `\n`). `None` : sortie qui n'a pas
@@ -67,6 +69,7 @@ pub(crate) fn parse_config_list(z: &[u8]) -> Option<Vec<ConfigEntry>> {
                 origin,
                 key,
                 value: strict(value)?,
+                top: None,
             })
         })
         .collect()
@@ -193,10 +196,6 @@ pub(crate) struct Classified {
     /// Cibles résolues de chaque inclusion de portée `local` ou `worktree` (imbriquées et à condition inactive
     /// comprises) : un tirer refuse si l'une est dans un arbre de travail (`remote::includes_in_tree`).
     pub include_targets: Vec<PathBuf>,
-    /// Programmes que nomment les clés exécutables, de confiance comprises (`command_paths` : le premier
-    /// mot, et tout autre mot à `/` qui existe) : un geste qui change l'arbre refuse si l'un est dans un
-    /// arbre de travail (`remote::includes_in_tree`), git le réécrirait avant de le lancer.
-    pub programs: Vec<PathBuf>,
     /// Clés exécutables de confiance (`system`, `global`, et `command` : l'environnement du démon), dans
     /// l'ordre de git.
     pub global: Vec<ConfigEntry>,
@@ -353,18 +352,11 @@ pub(crate) async fn classify(workspace: &Path, queue: Queue) -> Result<Classifie
         .keys
         .iter()
         .filter(|e| is_executable(&e.key, &e.value) || is_unknown_command(&e.key, &e.value));
-    let commands = commands
-        .map(|e| (true, e))
-        .chain(c.global.iter().map(|e| (false, e)));
     let mut scripts = Vec::new();
-    for (untrusted, e) in commands {
-        for (first, path) in command_paths(workspace, &e.value) {
-            if first || path.is_file() {
-                c.programs.push(path.clone());
-            }
-            if untrusted {
-                scripts.push((format!("program:{}={}", e.key, path.display()), path));
-            }
+    for e in commands {
+        let top = e.top.as_deref().unwrap_or(workspace);
+        for path in command_paths(top, &e.value) {
+            scripts.push((format!("program:{}={}", e.key, path.display()), path));
         }
     }
     hash_hooks(&mut c, dirs, targets, scripts).await?;
@@ -591,22 +583,91 @@ impl HookDir {
     }
 }
 
-/// Mots d'une commande de configuration (`value`, passée au shell depuis la racine de l'arbre `top`) qui
-/// nomment un chemin : ceux qui portent un `/`, relatifs à `top`, `~/` pris dans `HOME` ; vrai pour le
-/// premier mot, le programme. Un nom nu vient du `PATH`.
-/// ponytail: découpe naïve (blancs et ponctuation du shell) ; `~user`, `$VAR` ignorés. Un mot à `/` hors du
-/// premier qui n'existe pas encore (`sed s/a/b/`) n'est pas jugé : faux positifs sinon.
-pub(crate) fn command_paths(top: &Path, value: &str) -> Vec<(bool, PathBuf)> {
+/// Scripts qu'une commande de configuration (`value`, lancée depuis le haut de l'arbre `top`) peut nommer,
+/// hachés pour l'approbation : le premier mot s'il porte un `/`, et tout mot qui est un fichier ; `~/` pris
+/// dans `HOME`. Découpe large (blancs et ponctuation du shell) : `cd outils && sh s.sh` haché aussi.
+/// ponytail: `~user`, `$VAR` ignorés ; un geste qui change l'arbre refuse de toute façon ces formes
+/// (`command_words`).
+pub(crate) fn command_paths(top: &Path, value: &str) -> Vec<PathBuf> {
     let words = value.split(|c: char| c.is_whitespace() || ";|&()<>'\"`=".contains(c));
     let words = words.filter(|w| !w.is_empty()).enumerate();
     words
-        .filter(|(_, w)| w.contains('/'))
-        .filter_map(|(i, w)| match w.strip_prefix("~/") {
-            Some(rest) => std::env::var_os("HOME").map(|h| (i == 0, Path::new(&h).join(rest))),
-            None if w.starts_with('~') => None,
-            None => Some((i == 0, top.join(w))),
+        .filter_map(|(i, w)| {
+            let path = match w.strip_prefix("~/") {
+                Some(rest) => Path::new(&std::env::var_os("HOME")?).join(rest),
+                None if w.starts_with('~') => return None,
+                None => top.join(w.trim_start_matches("./")),
+            };
+            (i == 0 && w.contains('/') || path.is_file()).then_some(path)
         })
         .collect()
+}
+
+/// Programmes qui lancent du code venu d'ailleurs que leurs arguments : interprètes, lanceurs, outils qui
+/// lisent leur programme dans le dossier courant (l'arbre). Comparés au nom de base, en minuscules, chiffres
+/// et points de version retirés (`python3.12`, `perl5.30`, `node20`).
+const LAUNCHERS: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "env", "exec", "command", "nohup", "timeout",
+    "nice", "xargs", "busybox", "make", "just", "rake", "cargo", "go", "uv", "pipx", "bundle",
+    "java", "awk", "sed", "node", "deno", "bun", "perl", "ruby", "php", "npx", "npm", "pnpm",
+    "yarn", "git",
+];
+
+/// Commande d'une clé exécutable qu'un geste qui change l'arbre peut lancer, décomposée sans shell :
+/// `(programme, arguments à juger)`. Refus (`Err`, la raison) : un caractère hors de `[A-Za-z0-9 -_./%:+,@=]`
+/// (toute syntaxe du shell, guillemets, `\`, `~`, jokers, saut de ligne), un mot `cd`, un `=` dans le
+/// programme (`X=1 cmd`), un interprète ou un lanceur (`LAUNCHERS`, `python*`). Arguments à juger : ni
+/// option ni `%x` de git ; la valeur d'une option `--x=<v>`.
+pub(crate) fn command_words(value: &str) -> Result<(String, Vec<String>), String> {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || " \t-_./%:+,@=".contains(c);
+    if let Some(c) = value.chars().find(|c| !allowed(*c)) {
+        return Err(format!("shell syntax {c:?}"));
+    }
+    let mut words = value.split([' ', '\t']).filter(|w| !w.is_empty());
+    let program = words.next().ok_or("empty command")?;
+    if program.contains('=') {
+        return Err("environment assignment".into());
+    }
+    let base = program
+        .rsplit('/')
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let base = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    if LAUNCHERS.contains(&base) || base.starts_with("python") {
+        return Err(format!("interpreter or launcher '{program}'"));
+    }
+    let mut args = Vec::new();
+    for w in words {
+        if w == "cd" {
+            return Err("'cd'".into());
+        }
+        let arg = match w.strip_prefix('-') {
+            Some(option) => option.split_once('=').map_or("", |(_, v)| v),
+            None => w,
+        };
+        if !arg.is_empty() && !arg.starts_with('%') {
+            args.push(arg.to_owned());
+        }
+    }
+    Ok((program.to_owned(), args))
+}
+
+/// Clé exécutable qu'un geste qui change l'arbre lance : filtres, pilotes de fusion, extensions et transferts
+/// de `git-lfs`, programme de signature (une fusion, un cherry-pick signent après l'arbre changé), commande
+/// inconnue. Crochets, `fsmonitor`, éditeur : déjà coupés (`remote::tree_moving`) ; transport : aucun réseau
+/// hors du tirer, dont le `ssh` part avant l'arbre.
+pub(crate) fn runs_on_tree_moves(key: &str, value: &str) -> bool {
+    let (section, sub, name) = parts(key);
+    let runs = matches!(
+        (section.as_str(), sub, name.as_str()),
+        ("filter", Some(_), _)
+            | ("merge", Some(_), "driver")
+            | ("lfs", _, _)
+            | ("gpg", _, "program")
+            | ("gpg", Some(_), "defaultkeycommand")
+    );
+    runs && is_executable(key, value) || is_unknown_command(key, value)
 }
 
 /// Lit et hache les crochets de `dirs`, les cibles d'inclusion `includes` et les scripts `scripts`
@@ -799,14 +860,21 @@ fn path_lines(out: &[u8], n: usize, what: &Path) -> Result<Vec<PathBuf>, v1::Err
 /// Configuration propre (portées `local`, `worktree`) d'un sous-module, portée renommée `submodule`,
 /// origine rendue absolue (git la donne relative au dossier où il tourne : une inclusion se résout depuis
 /// elle).
-async fn own_config(cmd: GitCmd, what: &Path) -> Result<Vec<ConfigEntry>, v1::Error> {
+/// Clés locales et de worktree d'un sous-module, portée `submodule`, commandes lancées depuis `top`.
+async fn own_config(cmd: GitCmd, what: &Path, top: &Path) -> Result<Vec<ConfigEntry>, v1::Error> {
     let cwd = cmd.cwd.clone();
     let out = cmd.run(None, |_| {}).await?.stdout;
     let all = parse_config_list(&out).ok_or_else(|| unreadable(what))?;
     let own = all
         .into_iter()
         .filter(|e| matches!(e.scope.as_str(), "local" | "worktree"));
-    own.map(|e| absolute_origin(&cwd, e)).collect()
+    own.map(|e| {
+        absolute_origin(&cwd, e).map(|mut e| {
+            e.top = Some(top.to_path_buf());
+            e
+        })
+    })
+    .collect()
 }
 
 /// `e`, de portée `submodule`, origine rendue absolue depuis `cwd`.
@@ -953,7 +1021,7 @@ async fn survey_submodules(
                 count()?;
                 if configs.insert(canonical(&l.gitdir)) {
                     let cmd = offline(&sub, queue, os_args(&CONFIG_LIST), false);
-                    entries.extend(own_config(cmd, &sub).await?);
+                    entries.extend(own_config(cmd, &sub, &l.top).await?);
                 }
                 new_common(&l.common, &mut dirs, &mut modules);
                 if hooks.insert((canonical(&l.gitdir), canonical(&l.top))) {
@@ -982,15 +1050,8 @@ async fn survey_submodules(
             let message = format!("{}: {}", m.display(), e.message);
             err("git_hooks_unreadable", message)
         };
-        let mut args = vec![git_dir_arg(&m)];
-        args.extend(os_args(&CONFIG_LIST));
-        entries.extend(
-            own_config(offline(&m, queue, args, false), &m)
-                .await
-                .map_err(failed)?,
-        );
         // Haut de l'arbre du module (`core.worktree`, résolu par git) : un `core.hooksPath` relatif se lit
-        // de là, comme git quand il y entre ; sans arbre, le dossier du module.
+        // de là, comme git quand il y entre, et ses commandes s'y lancent ; sans arbre, le dossier du module.
         let mut args = vec![git_dir_arg(&m)];
         args.extend(os_args(&[
             "rev-parse",
@@ -999,6 +1060,13 @@ async fn survey_submodules(
         ]));
         let ran = offline(&m, queue, args, false).run(None, |_| {}).await;
         let top = module_top(ran.map(|out| out.stdout), &m)?;
+        let mut args = vec![git_dir_arg(&m)];
+        args.extend(os_args(&CONFIG_LIST));
+        entries.extend(
+            own_config(offline(&m, queue, args, false), &m, &top)
+                .await
+                .map_err(failed)?,
+        );
         let cwd = if top.is_dir() { top } else { m.clone() };
         let mut args = vec![git_dir_arg(&m)];
         let rest = [
@@ -1273,6 +1341,7 @@ mod tests {
             origin: "file:x".into(),
             key: key.into(),
             value: value.into(),
+            top: None,
         }
     }
 
@@ -1370,7 +1439,6 @@ local\0file:.git/config\0y.flag\0";
             hook_files: Vec::new(),
             partial: false,
             include_targets: Vec::new(),
-            programs: Vec::new(),
             global: vec![
                 entry("system", "credential.helper", "manager"),
                 entry("global", "credential.helper", "osxkeychain"),
@@ -1399,7 +1467,6 @@ local\0file:.git/config\0y.flag\0";
             hook_files: Vec::new(),
             partial: false,
             include_targets: Vec::new(),
-            programs: Vec::new(),
             global: vec![
                 entry("global", "credential.helper", "osxkeychain"),
                 entry("global", "credential.https://github.com.helper", ""),
@@ -1427,7 +1494,6 @@ local\0file:.git/config\0y.flag\0";
                 hook_files: Vec::new(),
                 partial: false,
                 include_targets: Vec::new(),
-                programs: Vec::new(),
                 global,
             };
             let env = neutralize(&c).env;
@@ -1462,7 +1528,6 @@ local\0file:.git/config\0y.flag\0";
             hook_files: Vec::new(),
             partial: false,
             include_targets: Vec::new(),
-            programs: Vec::new(),
             global: Vec::new(),
         };
         let n = neutralize(&c);
@@ -1546,6 +1611,85 @@ local\0file:.git/config\0y.flag\0";
         assert_ne!(target.1, "absent");
         assert_eq!(c.global[0].value, "osxkeychain");
         assert!(c.hooks.is_empty(), "{:?}", c.hooks);
+    }
+
+    /// Commandes que juge un geste qui change l'arbre : syntaxe du shell, interprète ou lanceur refusés ;
+    /// arguments à juger (ni option, ni `%x`, valeur d'une option `--x=`).
+    #[test]
+    fn tree_command_table() {
+        let refused = [
+            "sh ./tools/s.sh",
+            "sh tools/s.sh",
+            "env X=1 ./tools/s.sh",
+            "bash -c \"./tools/s.sh\"",
+            "sh $PWD/tools/s.sh",
+            "cd tools && sh s.sh",
+            "py\\thon -m mod",
+            "cat\npython3 -m mod",
+            "/usr/bin/pyth?n3 x",
+            "/bin/sh x",
+            "/usr/bin/env x",
+            "SH x",
+            "perl5.30 x",
+            "python3.12 -m mod",
+            "node20 x",
+            "X=1 cat",
+            "~/bin/x",
+            "make",
+            "xargs sh",
+            "awk -f prog.awk",
+            "java -jar x.jar",
+            "tool `id`",
+            "tool cd",
+            "",
+        ];
+        for value in refused {
+            assert!(command_words(value).is_err(), "accepté : {value:?}");
+        }
+        let words = |v: &str| command_words(v).unwrap();
+        assert_eq!(
+            words("git-lfs filter-process"),
+            ("git-lfs".into(), vec!["filter-process".into()])
+        );
+        assert_eq!(words("cat"), ("cat".into(), vec![]));
+        assert_eq!(words("mydriver %O %A %B --x"), ("mydriver".into(), vec![]));
+        let (program, args) = words("/usr/local/bin/tool --opt=./a %f b --flag -q");
+        assert_eq!(program, "/usr/local/bin/tool");
+        assert_eq!(args, ["./a", "b"]);
+    }
+
+    /// Commande d'un sous-module : résolue depuis le haut de son arbre, comme git qui y entre ; son script y
+    /// est haché.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn submodule_command_resolved_from_its_tree() {
+        use crate::projects::git::set_env;
+        use crate::projects::test_git::{isolated_env, repo, sh_git};
+        let dir = tempfile::tempdir().unwrap();
+        let src = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let outer = std::fs::canonicalize(dir.path()).unwrap().join("outer");
+        std::fs::create_dir(&outer).unwrap();
+        sh_git(&outer, &["init", "-q", "-b", "main"]);
+        let add = ["-c", "protocol.file.allow=always", "submodule", "add", "-q"];
+        sh_git(&outer, &[&add[..], &[src.to_str().unwrap(), "m"]].concat());
+        let sub = outer.join("m");
+        std::fs::create_dir_all(sub.join("tools")).unwrap();
+        std::fs::write(sub.join("tools/s.sh"), "#!/bin/sh\ncat\n").unwrap();
+        sh_git(&sub, &["config", "filter.x.smudge", "./tools/s.sh"]);
+        let c = classify(&outer, Queue::Status).await.unwrap();
+        let label = format!(
+            "program:filter.x.smudge={}",
+            sub.join("tools/s.sh").display()
+        );
+        let hashed = c.hook_files.iter().find(|(l, _)| *l == label);
+        assert!(
+            hashed.is_some_and(|(_, sum)| sum != "absent"),
+            "{:?}",
+            c.hook_files
+        );
+        let e = c.keys.iter().find(|e| e.key == "filter.x.smudge").unwrap();
+        assert_eq!(e.top.as_deref(), Some(sub.as_path()));
     }
 
     /// La configuration et les crochets d'un sous-module (`<common>/modules/<x>`) sont relevés, portée

@@ -32,6 +32,8 @@ pub(crate) const OP_STASH_POP: &str = "stash_pop";
 pub(crate) const OP_STASH_DROP: &str = "stash_drop";
 pub(crate) const OP_RESET: &str = "reset";
 pub(crate) const OP_RESET_HARD: &str = "reset_hard";
+/// Mixte : l'index revient avec HEAD ; l'annuler est un `reset --mixed`, jamais `--keep` (qui refuse).
+pub(crate) const OP_RESET_MIXED: &str = "reset_mixed";
 pub(crate) const OP_MERGE: &str = "merge";
 pub(crate) const OP_REBASE: &str = "rebase";
 pub(crate) const OP_CHERRY_PICK: &str = "cherry_pick";
@@ -62,6 +64,7 @@ pub(crate) fn label(op: &str, detail: &str) -> String {
         OP_STASH_DROP => "Stash supprimé".into(),
         OP_RESET => format!("Réinitialisation ({detail})"),
         OP_RESET_HARD => "Réinitialisation (hard)".into(),
+        OP_RESET_MIXED => "Réinitialisation (mixed)".into(),
         OP_MERGE => format!("Fusion de {detail}"),
         OP_REBASE => format!("Rebase sur {detail}"),
         OP_CHERRY_PICK => format!("Cherry-pick de {sha7}"),

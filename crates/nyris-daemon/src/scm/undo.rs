@@ -26,6 +26,8 @@ pub(crate) enum Step {
     DeleteHead(String),
     /// `reset --keep` : refuse plutôt que d'écraser un fichier modifié depuis.
     ResetKeep(String),
+    /// `reset --mixed` : HEAD et index reviennent, disque gardé (annule une réinitialisation mixte).
+    ResetMixed(String),
     /// Extraire `refs/heads/x`, ou détacher sur un sha.
     Checkout(String),
     DeleteRef(String),
@@ -130,8 +132,16 @@ pub(crate) fn plan(row: &UndoRow, now: &RefsNow) -> Result<Vec<Step>, v1::Error>
             Some(b) => Step::ResetSoft(b.clone()),
             None => unborn()?,
         }],
-        OP_MERGE | OP_REBASE | OP_CHERRY_PICK | OP_REVERT | OP_PULL | OP_RESET => vec![back()?],
+        OP_PULL => vec![back()?],
+        // Fichiers que la cible a écrasés (ignorés compris), pris en instantané avant : remis après.
+        OP_MERGE | OP_REBASE | OP_CHERRY_PICK | OP_REVERT | OP_RESET => {
+            let restore = (!row.snapshot.is_empty()).then_some(Step::Restore);
+            std::iter::once(back()?).chain(restore).collect()
+        }
         OP_RESET_HARD => vec![back()?, Step::Restore],
+        OP_RESET_MIXED => vec![Step::ResetMixed(
+            row.head_before.clone().ok_or_else(missing)?,
+        )],
         OP_CHECKOUT => {
             let before = of(HEAD).and_then(|r| r.before.clone());
             let before = before.or_else(|| row.head_before.clone());
@@ -187,7 +197,11 @@ fn safe(step: &Step) -> bool {
     let sha = |s: &str| super::catfile::is_sha(s);
     let branch = |n: &str| n.starts_with("refs/heads/") && journal::ref_ok(n);
     match step {
-        Step::ResetSoft(s) | Step::ResetKeep(s) | Step::StashPop(s) | Step::StashStore(s) => sha(s),
+        Step::ResetSoft(s)
+        | Step::ResetKeep(s)
+        | Step::ResetMixed(s)
+        | Step::StashPop(s)
+        | Step::StashStore(s) => sha(s),
         Step::Checkout(t) => branch(t) || sha(t),
         Step::DeleteRef(n) => journal::ref_ok(n),
         Step::SetRef(n, s) => journal::ref_ok(n) && sha(s),
@@ -260,6 +274,10 @@ fn describe(step: &Step, row: &UndoRow) -> String {
         Step::DeleteHead(_) => "Retirer le premier commit (les changements restent indexés)".into(),
         Step::ResetKeep(sha) => format!(
             "Revenir à {} (les fichiers modifiés sont gardés)",
+            sha7(sha)
+        ),
+        Step::ResetMixed(sha) => format!(
+            "Revenir à {} (l'index revient, les fichiers sont gardés)",
             sha7(sha)
         ),
         Step::Checkout(t) if t.starts_with("refs/heads/") => format!("Extraire {}", short(t)),
@@ -353,10 +371,16 @@ async fn run(
             write(ws, &args, neutral).await
         }
         Step::ResetKeep(sha) => write(ws, &["reset", "-q", "--keep", sha], neutral).await,
-        Step::Checkout(target) => match target.strip_prefix("refs/heads/") {
-            Some(branch) => write(ws, &["switch", "-q", "--no-guess", "--", branch], neutral).await,
-            None => write(ws, &["switch", "-q", "--detach", "--", target], neutral).await,
-        },
+        Step::ResetMixed(sha) => write(ws, &["reset", "-q", "--mixed", sha], neutral).await,
+        // Un fichier ignoré que la cible suit : refus, jamais écrasé.
+        Step::Checkout(target) => {
+            let switch = ["switch", "-q", "--no-overwrite-ignore"];
+            let args = match target.strip_prefix("refs/heads/") {
+                Some(branch) => [&switch[..], &["--no-guess", "--", branch]].concat(),
+                None => [&switch[..], &["--detach", "--", target]].concat(),
+            };
+            write(ws, &args, neutral).await
+        }
         Step::DeleteRef(name) => {
             let old = row.refs.iter().find(|r| &r.name == name);
             let old = old.and_then(|r| r.after.clone()).ok_or_else(stale)?;
@@ -484,7 +508,6 @@ async fn undo_locked(
     let _common = op
         .or_cancelled(git::common_lock(&ws, &neutral.env()))
         .await??;
-    super::refs::tree_gate(ctx, g, &neutral).await?;
     let names: Vec<String> = row.refs.iter().map(|r| r.name.clone()).collect();
     let (head, refs) = journal::values(&ws, &names, &neutral).await?;
     let operation = match super::status::git_dir(&ws) {
@@ -507,7 +530,7 @@ async fn undo_locked(
     let rewrites = steps.iter().any(|s| {
         matches!(
             s,
-            Step::ResetSoft(_) | Step::ResetKeep(_) | Step::DeleteHead(_)
+            Step::ResetSoft(_) | Step::ResetKeep(_) | Step::ResetMixed(_) | Step::DeleteHead(_)
         )
     });
     let already_pushed = match &row.head_after {
@@ -527,6 +550,18 @@ async fn undo_locked(
     };
     if req.dry_run {
         return Ok(plan);
+    }
+    // Seules les étapes que git écrit dans l'arbre passent par la barrière (`refs::tree_gate`) ; `Restore`
+    // écrit des octets, sans filtre, mais ses chemins arrivent.
+    let moves = |s: &Step| {
+        matches!(
+            s,
+            Step::ResetKeep(_) | Step::ResetMixed(_) | Step::Checkout(_) | Step::StashPop(_)
+        )
+    };
+    if steps.iter().any(moves) {
+        let incoming = incoming(&ws, &steps, &row, &neutral).await?;
+        super::refs::tree_gate(ctx, g, &neutral, &incoming).await?;
     }
     // Chemins modifiés depuis : refusés d'abord ; contenus des autres lus avant toute étape (un blob élagué
     // refuse tout sans rien avoir touché).
@@ -571,6 +606,32 @@ async fn undo_locked(
     ctx.projects.db().undo_delete(row.id).map_err(db_err)?;
     plan.done = true;
     Ok(plan)
+}
+
+/// Chemins que les étapes `steps` apportent dans l'arbre de `ws` : différence de HEAD à chaque cible, chemins
+/// d'un stash réappliqué, chemins remis.
+async fn incoming(
+    ws: &Path,
+    steps: &[Step],
+    row: &UndoRow,
+    n: &Neutral,
+) -> Result<super::remote::Incoming, v1::Error> {
+    let diff = ["diff", "--name-only", "-z", "--no-renames", "HEAD"];
+    let mut paths = Vec::new();
+    for step in steps {
+        paths.extend(match step {
+            Step::ResetKeep(t) | Step::ResetMixed(t) | Step::Checkout(t) => {
+                super::refs::names(ws, &[&diff[..], &[t.as_str(), "--"]].concat(), n).await?
+            }
+            Step::StashPop(sha) => {
+                let show = ["stash", "show", "--include-untracked", "--name-only", "-z"];
+                super::refs::names(ws, &[&show[..], &["--no-renames", sha]].concat(), n).await?
+            }
+            Step::Restore => row.snapshot.iter().map(|s| s.path.clone()).collect(),
+            _ => Vec::new(),
+        });
+    }
+    Ok(super::remote::Incoming::Paths(paths))
 }
 
 #[cfg(test)]
@@ -652,20 +713,23 @@ mod tests {
             .code,
             "invalid_argument"
         );
-        for op in [
-            OP_MERGE,
-            OP_REBASE,
-            OP_CHERRY_PICK,
-            OP_REVERT,
-            OP_PULL,
-            OP_RESET,
-        ] {
+        assert_eq!(planned(&row(OP_PULL, moved, main())), [ResetKeep(A.into())]);
+        for op in [OP_MERGE, OP_REBASE, OP_CHERRY_PICK, OP_REVERT, OP_RESET] {
             assert_eq!(
                 planned(&row(op, moved, main())),
-                [ResetKeep(A.into())],
+                [ResetKeep(A.into()), Restore],
                 "{op}"
             );
+            let bare = UndoRow {
+                snapshot: Vec::new(),
+                ..row(op, moved, main())
+            };
+            assert_eq!(planned(&bare), [ResetKeep(A.into())], "{op}");
         }
+        assert_eq!(
+            planned(&row(OP_RESET_MIXED, moved, main())),
+            [ResetMixed(A.into())]
+        );
         assert_eq!(
             planned(&row(OP_RESET_HARD, moved, main())),
             [ResetKeep(A.into()), Restore]

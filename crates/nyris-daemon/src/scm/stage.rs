@@ -260,6 +260,11 @@ pub(crate) async fn stage(ctx: &OpCtx, req: v1::GitStage) -> Result<(), v1::Erro
                     .partition(|(_, s)| s.contains(&wanted));
                 let present: Vec<String> = present.into_iter().map(|(p, _)| p).collect();
                 let absent: Vec<String> = absent.into_iter().map(|(p, _)| p).collect();
+                // Écrit l'arbre avec les filtres : modèle du tirer (`remote::tree_moving`, `refs::tree_gate`),
+                // les chemins écrits apportés.
+                let n = super::remote::tree_moving(&g);
+                let incoming = super::remote::Incoming::Paths(present.clone());
+                super::refs::tree_gate(ctx, &g, &n, &incoming).await?;
                 // Instantané d'abord : une résolution faite à la main dans l'éditeur revient par l'annulation.
                 let all: Vec<String> = present.iter().chain(&absent).cloned().collect();
                 let snap = snapshot::take(ws, &all, &n).await?;
@@ -281,6 +286,7 @@ pub(crate) async fn stage(ctx: &OpCtx, req: v1::GitStage) -> Result<(), v1::Erro
                     Ok::<_, v1::Error>(())
                 }
                 .await;
+                super::remote::reclassify(ctx, &g).await;
                 let finished = pending.finish(ctx).await;
                 wrote?;
                 finished?;
@@ -367,6 +373,10 @@ pub(crate) async fn discard(ctx: &OpCtx, req: v1::GitDiscard) -> Result<(), v1::
     if changed.is_empty() && untracked.is_empty() {
         return Ok(());
     }
+    // `restore` écrit l'arbre avec les filtres : modèle du tirer (`remote::tree_moving`, `refs::tree_gate`).
+    let n = super::remote::tree_moving(&g);
+    let incoming = super::remote::Incoming::Paths(changed.clone());
+    super::refs::tree_gate(ctx, &g, &n, &incoming).await?;
     let (root, list) = (ws.to_path_buf(), untracked.clone());
     let size = tokio::task::spawn_blocking(move || untracked_size(&root, &list))
         .await
@@ -404,6 +414,7 @@ pub(crate) async fn discard(ctx: &OpCtx, req: v1::GitDiscard) -> Result<(), v1::
             .map_err(|e| err("io", format!("discard: {e}")))?
     }
     .await;
+    super::remote::reclassify(ctx, &g).await;
     let finished = match pending {
         Some(p) => p.finish(ctx).await,
         None => Ok(()),

@@ -232,6 +232,7 @@ fn refusal_text(e: &ClientError) -> String {
             "Un programme de la configuration est dans l'arbre de travail : passez par un terminal".into()
         }
         "use_terminal" => "Opération commencée hors de Nyris avec des commandes à exécuter : continuez depuis un terminal".into(),
+        "remote_only_branch" => "Cette branche n'existe que sur le distant".into(),
         "upstream_name_differs" => {
             "La branche suivie porte un autre nom ; publiez sous le même nom".into()
         }
@@ -282,6 +283,9 @@ pub fn warning_text(code: &str) -> String {
         "base_refresh_failed" => "Branche de base locale non avancée : git a échoué".into(),
         "base_refresh_untrusted" => {
             "Branche de base locale non avancée : dépôt non approuvé".into()
+        }
+        "base_refresh_terminal" => {
+            "Branche de base locale non avancée : sa configuration lance un programme de l'arbre, avancez-la depuis un terminal".into()
         }
         "checkout_hook_failed" => "Le hook post-checkout a échoué ; l'espace est complet".into(),
         "setup_file_invalid" => {

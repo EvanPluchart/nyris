@@ -472,6 +472,7 @@ async fn create_worktree(
                 }
                 // L'espace part de la dernière base locale.
                 Some(Refresh::SkippedUntrusted) => Some("base_refresh_untrusted".into()),
+                Some(Refresh::SkippedTerminal) => Some("base_refresh_terminal".into()),
             });
             // L'avance a pu changer l'arbre (crochets suivis, cibles d'inclusion) : l'approbation prise
             // avant ne vaut peut-être plus. Relue ; un refus arrête la création.
@@ -518,6 +519,7 @@ async fn create_worktree(
     if let Some(from) = &origin.from {
         create_branch(op, repo, from, existing.is_some(), made, &env).await?;
     }
+    let env = tree_env(ctx, op, repo, checkout, made, env).await?;
     let entry = add(op, repo, made, &mut warnings, &env).await?;
     if existing.is_none()
         && let Some(base) = &origin.base
@@ -703,6 +705,58 @@ async fn create_branch(
         Err(e) if e.code == "git_failed" => absent(repo, &made.branch).await.and(Err(e)),
         Err(e) => Err(e),
     }
+}
+
+/// Modèle du tirer pour `worktree add`, qui écrit la branche dans le dossier réservé puis y lance filtres et
+/// `post-checkout` : relevé refait, commandes jugées depuis le nouvel arbre (`remote::programs_in_new_tree`,
+/// tous les chemins de la branche apportés), réglages de l'arbre (`remote::tree_set`). Crochets coupés si un
+/// `core.hooksPath` non de confiance les lit dans un arbre (la branche les apporte) ; ceux du dossier git,
+/// approuvés, tournent.
+async fn tree_env(
+    ctx: &OpCtx,
+    op: &OpHandle,
+    repo: &Path,
+    checkout: &CheckoutRow,
+    made: &Made,
+    env: Vec<(String, String)>,
+) -> Result<Vec<(String, String)>, v1::Error> {
+    let at = scm::read_location(
+        &ctx.projects,
+        repo.to_path_buf(),
+        checkout.id.clone(),
+        Queue::Interactive,
+    );
+    let at = op.or_cancelled(at).await??;
+    let reads = if at.approved {
+        scm::config::Neutral::default()
+    } else {
+        at.neutral.clone()
+    };
+    let branch = format!("refs/heads/{}", made.branch);
+    let tree = ["ls-tree", "-r", "-z", "--name-only", "--full-tree", &branch];
+    let listed = git::git_with(repo, &tree, &[], Mode::Read, &env).await?;
+    let paths = listed
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let incoming = scm::remote::Incoming::Paths(paths);
+    let judged =
+        scm::remote::programs_in_new_tree(repo, &made.path, &at.classified, &reads, &incoming);
+    op.or_cancelled(judged).await??;
+    let mut extra = scm::remote::tree_set();
+    if at
+        .classified
+        .hooks
+        .iter()
+        .any(|h| h.starts_with("core.hooksPath="))
+    {
+        extra.extend(scm::config::hooks_off(&at.classified));
+    }
+    let mut env = env;
+    let more = scm::exec::config_env(&env, &extra);
+    env.extend(more);
+    Ok(env)
 }
 
 /// `git worktree add` dans le dossier réservé ; rend notre worktree tel que git le liste, jamais celui qu'un
@@ -1928,6 +1982,18 @@ pub(crate) mod tests {
         }
     }
 
+    /// Script `<dir>/bin/<name>` (hors de tout arbre) qui exécute `body` : une commande de la configuration
+    /// sans syntaxe du shell (`scm::config::command_words`). Rend son chemin.
+    #[cfg(unix)]
+    fn script_outside(dir: &Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("bin").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    }
+
     /// Attend que la création ait réservé `path`.
     async fn reserved(path: &Path) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -2322,6 +2388,7 @@ pub(crate) mod tests {
             "if [ -e '{0}' ]; then exec cat; fi; echo $$ > '{0}.tmp'; mv '{0}.tmp' '{0}'; exec sleep 60",
             pid.display()
         );
+        let slow = script_outside(dir.path(), "lent", &slow);
         sh_git(&clone, &["config", "filter.lent.smudge", &slow]);
         let ctx = ctx(&project(dir.path(), "git", &clone), dir.path());
         workspaces(&ctx, dir.path(), r#"{"refresh_base_on_create":true}"#);
@@ -2372,8 +2439,15 @@ pub(crate) mod tests {
             std::fs::write(&path, script).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let smudge = format!("touch '{}'; cat", marker("smudge").display());
-        sh_git(&repo, &["config", "filter.x.smudge", &smudge]);
+        let smudge = dir.path().join("bin").join("smudge");
+        std::fs::create_dir_all(smudge.parent().unwrap()).unwrap();
+        let body = format!("#!/bin/sh\ntouch '{}'\ncat\n", marker("smudge").display());
+        std::fs::write(&smudge, body).unwrap();
+        std::fs::set_permissions(&smudge, std::fs::Permissions::from_mode(0o755)).unwrap();
+        sh_git(
+            &repo,
+            &["config", "filter.x.smudge", smudge.to_str().unwrap()],
+        );
         std::fs::write(repo.join(".gitattributes"), "f filter=x\n").unwrap();
         std::fs::write(repo.join("f"), "x\n").unwrap();
         sh_git(&repo, &["add", "-A"]);
@@ -2404,6 +2478,35 @@ pub(crate) mod tests {
         assert_eq!(e.code, "git_config_unknown", "{}", e.message);
         assert_eq!(fired(), [false; 3]);
         assert!(!dir.path().join("wt/repo/c").exists());
+    }
+
+    /// Approuvé, un filtre qui lance un script de l'arbre : `worktree add` l'écrirait depuis la branche puis le
+    /// lancerait. Refusé (`use_terminal`), sans dossier ni script lancé.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_add_refuses_in_tree_programs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let marker = dir.path().join("smudge");
+        let script = repo.join("tools").join("s.sh");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(repo.join(".gitattributes"), "f filter=x\n").unwrap();
+        std::fs::write(repo.join("f"), "x\n").unwrap();
+        sh_git(&repo, &["add", "-A"]);
+        sh_git(&repo, &["commit", "-q", "--no-verify", "-m", "f"]);
+        sh_git(&repo, &["config", "filter.x.smudge", "./tools/s.sh"]);
+        approve(&ctx, &repo).await;
+        let e = made(&ctx, request("a")).await.unwrap_err();
+        assert_eq!(e.code, "use_terminal", "{}", e.message);
+        assert!(!marker.exists(), "script lancé");
+        assert!(!dir.path().join("wt/repo/a").exists());
     }
 
     /// L'avance de la base apporte un crochet (`core.hooksPath` vers un dossier suivi) : l'approbation, prise
@@ -2459,6 +2562,7 @@ pub(crate) mod tests {
             started.display(),
             release.display()
         );
+        let slow = script_outside(dir.path(), "lent", &slow);
         sh_git(&clone, &["config", "filter.lent.smudge", &slow]);
         let marker = dir.path().join("pc");
         let hook = clone.join(".git/hooks/post-checkout");
@@ -2489,18 +2593,22 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let origin = repo(dir.path());
         git::set_env(isolated_env(dir.path()));
-        std::fs::write(origin.join("inclus.cfg"), "[x]\n\ty = 1\n").unwrap();
-        sh_git(&origin, &["add", "-A"]);
-        sh_git(&origin, &["commit", "-q", "--no-verify", "-m", "inclus"]);
+        // Hors de l'arbre : une inclusion dans l'arbre refuserait l'avance elle-même (`SkippedTerminal`).
+        let included = dir.path().join("inclus.cfg");
+        std::fs::write(&included, "[x]\n\ty = 1\n").unwrap();
         sh_git(dir.path(), &["clone", "-q", "repo", "clone"]);
         let clone = dir.path().join("clone");
-        sh_git(&clone, &["config", "include.path", "../inclus.cfg"]);
+        sh_git(
+            &clone,
+            &["config", "include.path", included.to_str().unwrap()],
+        );
         let (started, release) = (dir.path().join("parti"), dir.path().join("libre"));
         let slow = format!(
             "if [ -e '{0}' ]; then exec cat; fi; touch '{0}'; while [ ! -e '{1}' ]; do sleep 0.1; done; exec cat",
             started.display(),
             release.display()
         );
+        let slow = script_outside(dir.path(), "lent", &slow);
         sh_git(&clone, &["config", "filter.lent.smudge", &slow]);
         let marker = dir.path().join("pc");
         let hook = clone.join(".git/hooks/post-checkout");

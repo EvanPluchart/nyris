@@ -15,10 +15,10 @@ use super::exec::{GitCmd, Kind};
 use super::journal::{self, HEAD, Pending};
 use super::journal::{
     OP_BRANCH_CREATE, OP_BRANCH_DELETE, OP_BRANCH_RENAME, OP_CHECKOUT, OP_CHERRY_PICK, OP_MERGE,
-    OP_REBASE, OP_RESET, OP_RESET_HARD, OP_REVERT, OP_STASH_APPLY, OP_STASH_DROP, OP_STASH_POP,
-    OP_STASH_PUSH, OP_TAG_CREATE, OP_TAG_DELETE,
+    OP_REBASE, OP_RESET, OP_RESET_HARD, OP_RESET_MIXED, OP_REVERT, OP_STASH_APPLY, OP_STASH_DROP,
+    OP_STASH_POP, OP_STASH_PUSH, OP_TAG_CREATE, OP_TAG_DELETE,
 };
-use super::remote::read;
+use super::remote::{Incoming, read};
 use crate::projects::err;
 use crate::projects::git::{self, GIT_TIMEOUT};
 use crate::projects::operations::{self, OpCtx, OpHandle};
@@ -83,15 +83,16 @@ pub(crate) fn ref_args(
     let message = (!req.message.is_empty()).then_some(req.message.as_str());
     let args: Vec<&str> = match req.kind() {
         K::Checkout => match (optional("name", &req.name)?, target()?) {
-            (Some(n), _) => vec!["switch", "--no-guess", "--", n],
-            (None, Some(t)) => vec!["switch", "--detach", "--", t],
+            (Some(_), Some(_)) => return Err(bad("name and target are exclusive")),
+            (Some(n), None) => vec!["switch", "--no-overwrite-ignore", "--no-guess", "--", n],
+            (None, Some(t)) => vec!["switch", "--no-overwrite-ignore", "--detach", "--", t],
             (None, None) => return Err(bad("missing name")),
         },
         K::BranchCreate => {
             let (n, t) = (name()?, target()?);
             match (req.checkout, t) {
-                (true, None) => vec!["switch", "-c", n],
-                (true, Some(t)) => vec!["switch", "-c", n, "--", t],
+                (true, None) => vec!["switch", "--no-overwrite-ignore", "-c", n],
+                (true, Some(t)) => vec!["switch", "--no-overwrite-ignore", "-c", n, "--", t],
                 (false, t) => [&["branch", "--", n][..], t.as_slice()].concat(),
             }
         }
@@ -144,7 +145,13 @@ pub(crate) fn ref_args(
             };
             vec!["reset", mode, target()?.unwrap_or("HEAD"), "--"]
         }
-        K::Merge => vec!["merge", "--no-edit", "--", needed()?],
+        K::Merge => vec![
+            "merge",
+            "--no-edit",
+            "--no-overwrite-ignore",
+            "--",
+            needed()?,
+        ],
         K::Rebase => vec!["rebase", "--", needed()?],
         K::CherryPick => vec!["cherry-pick", "--no-edit", "--", needed()?],
         K::Revert => vec!["revert", "--no-edit", "--", needed()?],
@@ -190,7 +197,8 @@ fn journal_of(kind: v1::GitRefKind) -> Option<&'static str> {
         K::StashPop => OP_STASH_POP,
         K::StashDrop => OP_STASH_DROP,
         K::ResetHard => OP_RESET_HARD,
-        K::ResetSoft | K::ResetMixed | K::ResetKeep => OP_RESET,
+        K::ResetMixed => OP_RESET_MIXED,
+        K::ResetSoft | K::ResetKeep => OP_RESET,
         K::Merge => OP_MERGE,
         K::Rebase => OP_REBASE,
         K::CherryPick => OP_CHERRY_PICK,
@@ -248,7 +256,7 @@ fn refs_of(req: &v1::GitRefOp, branch: Option<&str>) -> Vec<String> {
 }
 
 /// Chemins de `ws` listés par `args` (`-z`) ; un nom non UTF-8 refuse (jamais un chemin approché).
-async fn names(ws: &Path, args: &[&str], n: &Neutral) -> Result<Vec<String>, v1::Error> {
+pub(crate) async fn names(ws: &Path, args: &[&str], n: &Neutral) -> Result<Vec<String>, v1::Error> {
     let mut cmd = GitCmd::new(ws, Queue::Interactive, Kind::Read(GIT_TIMEOUT), args);
     n.apply(&mut cmd);
     let out = cmd.run(None, |_| {}).await?.stdout;
@@ -260,55 +268,195 @@ async fn names(ws: &Path, args: &[&str], n: &Neutral) -> Result<Vec<String>, v1:
         .collect()
 }
 
-/// Chemins à prendre en instantané avant `req` (réinitialisation dure, application ou restauration d'un
-/// stash) : fichiers suivis modifiés (index ou disque), plus ceux que l'écriture apporte : non suivis
-/// qu'une réinitialisation dure écrase sans rien dire (ajoutés par la cible), chemins du stash.
+const DIFF: [&str; 5] = [
+    "diff",
+    "--name-only",
+    "-z",
+    "--no-renames",
+    "--ignore-submodules=all",
+];
+
+/// Cible de `req`, `HEAD` si vide.
+fn target_of(req: &v1::GitRefOp) -> &str {
+    match req.target.as_str() {
+        "" => "HEAD",
+        t => t,
+    }
+}
+
+/// Sha du commit `rev` (après `--end-of-options` : jamais une option).
+async fn commit_sha(ws: &Path, rev: &str, n: &Neutral) -> Result<String, v1::Error> {
+    let commit = format!("{rev}^{{commit}}");
+    let sha = read(
+        ws,
+        &["rev-parse", "--verify", "-q", "--end-of-options", &commit],
+        n,
+    )
+    .await;
+    sha.map_err(|_| err("invalid_argument", format!("{rev} is not a commit")))
+}
+
+/// Chemins que le commit `sha` change par rapport à son parent (`--root` : tous, s'il n'en a pas) ; `filter` :
+/// `--diff-filter`.
+async fn changed_by(
+    ws: &Path,
+    sha: &str,
+    filter: &str,
+    n: &Neutral,
+) -> Result<Vec<String>, v1::Error> {
+    let tree = [
+        "diff-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        "--no-renames",
+        "--no-commit-id",
+        "--root",
+    ];
+    names(ws, &[&tree[..], &[filter, sha]].concat(), n).await
+}
+
+/// Chemins à prendre en instantané avant `req` : fichiers suivis modifiés (index ou disque) d'une
+/// réinitialisation dure ou d'un stash appliqué, plus ce que l'écriture apporte par-dessus un fichier non suivi
+/// ou ignoré qui existe (git les écrase sans rien dire) : ajoutés par la cible (réinitialisation dure ou
+/// `--keep`, fusion, rebase), par le commit choisi, rendus par le commit inversé, chemins du stash.
 async fn snapshot_paths(
     req: &v1::GitRefOp,
     ws: &Path,
     n: &Neutral,
 ) -> Result<Vec<String>, v1::Error> {
     use v1::GitRefKind as K;
-    let diff = [
-        "diff",
-        "--name-only",
-        "-z",
-        "--no-renames",
-        "--ignore-submodules=all",
-    ];
-    let more = match req.kind() {
-        K::ResetHard => {
-            let target = req.target.as_str();
-            let target = if target.is_empty() { "HEAD" } else { target };
-            let args = [&diff[..], &["--diff-filter=A", "HEAD", target, "--"]].concat();
-            let added = names(ws, &args, n).await?;
-            added
-                .into_iter()
-                .filter(|p| std::fs::symlink_metadata(ws.join(p)).is_ok())
-                .collect()
+    let dirty = || async move { names(ws, &[&DIFF[..], &["HEAD", "--"]].concat(), n).await };
+    let added = |target: String| async move {
+        let args = [&DIFF[..], &["--diff-filter=A", "HEAD", &target, "--"]].concat();
+        names(ws, &args, n).await
+    };
+    let (mut paths, more) = match req.kind() {
+        K::ResetHard => (dirty().await?, added(target_of(req).to_owned()).await?),
+        // `merge --no-overwrite-ignore` ne protège que l'avance rapide (la stratégie `ort` écrase).
+        K::ResetKeep | K::Rebase | K::Merge => {
+            (Vec::new(), added(target_of(req).to_owned()).await?)
+        }
+        K::CherryPick => {
+            let sha = commit_sha(ws, &req.target, n).await?;
+            (
+                Vec::new(),
+                changed_by(ws, &sha, "--diff-filter=A", n).await?,
+            )
+        }
+        K::Revert => {
+            let sha = commit_sha(ws, &req.target, n).await?;
+            (
+                Vec::new(),
+                changed_by(ws, &sha, "--diff-filter=D", n).await?,
+            )
         }
         K::StashApply | K::StashPop => {
             let (entry, _) = stash_entry(&req.name)?;
-            let args = [
-                "stash",
-                "show",
-                "--include-untracked",
-                "--name-only",
-                "-z",
-                "--no-renames",
-                entry,
-            ];
-            names(ws, &args, n).await?
+            (dirty().await?, stash_paths(ws, entry, n).await?)
         }
         _ => return Ok(Vec::new()),
     };
-    let mut paths = names(ws, &[&diff[..], &["HEAD", "--"]].concat(), n).await?;
+    // Apportés : seulement ceux qu'un fichier occupe déjà (sinon rien à perdre).
+    let on_disk = |p: &String| std::fs::symlink_metadata(ws.join(p)).is_ok();
+    let stash = matches!(req.kind(), K::StashApply | K::StashPop);
     for p in more {
-        if !paths.contains(&p) {
+        if (stash || on_disk(&p)) && !paths.contains(&p) {
             paths.push(p);
         }
     }
     Ok(paths)
+}
+
+/// Chemins du stash `entry`, non suivis compris.
+async fn stash_paths(ws: &Path, entry: &str, n: &Neutral) -> Result<Vec<String>, v1::Error> {
+    let show = [
+        "stash",
+        "show",
+        "--include-untracked",
+        "--name-only",
+        "-z",
+        "--no-renames",
+    ];
+    names(ws, &[&show[..], &[entry]].concat(), n).await
+}
+
+/// Ce que `req` apporte dans l'arbre, pour la barrière (`tree_gate`) ; `None` : rien n'y change (branche,
+/// tag), pas de barrière. Extraire : tous les chemins de la cible (`ls-tree`) ; continuer, abandonner,
+/// passer : inconnus.
+async fn incoming_of(
+    req: &v1::GitRefOp,
+    ws: &Path,
+    n: &Neutral,
+) -> Result<Option<Incoming>, v1::Error> {
+    use v1::GitRefKind as K;
+    let diff_to = |target: String| async move {
+        names(ws, &[&DIFF[..], &["HEAD", &target, "--"]].concat(), n).await
+    };
+    let tree_of = |rev: String| async move {
+        let sha = commit_sha(ws, &rev, n).await?;
+        names(
+            ws,
+            &["ls-tree", "-r", "-z", "--name-only", "--full-tree", &sha],
+            n,
+        )
+        .await
+    };
+    let paths = match req.kind() {
+        K::Checkout if !req.name.is_empty() => tree_of(format!("refs/heads/{}", req.name)).await?,
+        K::Checkout => tree_of(req.target.clone()).await?,
+        K::BranchCreate if req.checkout && !req.target.is_empty() => {
+            tree_of(req.target.clone()).await?
+        }
+        K::BranchCreate if req.checkout => Vec::new(),
+        K::StashPush => names(ws, &[&DIFF[..], &["HEAD", "--"]].concat(), n).await?,
+        K::StashApply | K::StashPop => stash_paths(ws, stash_entry(&req.name)?.0, n).await?,
+        K::ResetSoft | K::ResetMixed | K::ResetHard | K::ResetKeep | K::Merge | K::Rebase => {
+            diff_to(target_of(req).to_owned()).await?
+        }
+        K::CherryPick | K::Revert => {
+            let sha = commit_sha(ws, &req.target, n).await?;
+            changed_by(ws, &sha, "--diff-filter=ACDMRT", n).await?
+        }
+        K::Continue | K::Abort | K::Skip => return Ok(Some(Incoming::Unknown)),
+        _ => return Ok(None),
+    };
+    Ok(Some(Incoming::Paths(paths)))
+}
+
+/// Extraire un nom qui n'est une branche que sur un distant : `remote_only_branch` (le panneau propose d'en
+/// créer une qui le suit) ; `--no-guess` ne la crée jamais seul.
+async fn remote_only(ws: &Path, name: &str, n: &Neutral) -> Result<(), v1::Error> {
+    let local = format!("refs/heads/{name}");
+    if read(
+        ws,
+        &["rev-parse", "--verify", "-q", "--end-of-options", &local],
+        n,
+    )
+    .await
+    .is_ok()
+    {
+        return Ok(());
+    }
+    let pattern = format!("refs/remotes/*/{name}");
+    let remote = read(
+        ws,
+        &[
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname:short)",
+            &pattern,
+        ],
+        n,
+    )
+    .await?;
+    match remote.is_empty() {
+        true => Ok(()),
+        false => Err(err(
+            "remote_only_branch",
+            format!("{remote} exists only on the remote"),
+        )),
+    }
 }
 
 /// Une entrée d'index en conflit (`ls-files -u`).
@@ -317,13 +465,20 @@ async fn unmerged(ws: &Path, n: &Neutral) -> Result<bool, v1::Error> {
 }
 
 /// Refus avant tout git qui met HEAD ou l'arbre sur un contenu venu d'ailleurs (opération de références,
-/// annulation) : une inclusion de configuration résolue dans un arbre (`remote::includes_in_tree`) →
-/// `include_in_tree` ; un programme de la configuration dans un arbre → `use_terminal`.
-pub(crate) async fn tree_gate(ctx: &OpCtx, g: &Gesture, n: &Neutral) -> Result<(), v1::Error> {
+/// annulation, indexation qui écrit l'arbre) : une inclusion de configuration résolue dans un arbre
+/// (`remote::includes_in_tree`) → `include_in_tree` ; une commande de la configuration que le geste lancerait
+/// depuis l'arbre, `incoming` compris → `use_terminal`.
+pub(crate) async fn tree_gate(
+    ctx: &OpCtx,
+    g: &Gesture,
+    n: &Neutral,
+    incoming: &Incoming,
+) -> Result<(), v1::Error> {
     let main = super::undo::checkout_of(ctx, &g.checkout_id)
         .ok()
         .map(|(m, _)| m);
-    let checked = super::remote::includes_in_tree(&g.path, main.as_deref(), &g.classified, n, true);
+    let checked =
+        super::remote::includes_in_tree(&g.path, main.as_deref(), &g.classified, n, Some(incoming));
     checked.await.map_err(|e| match e.code.as_str() {
         "pull_include_in_tree" => err("include_in_tree", e.message),
         _ => e,
@@ -369,19 +524,80 @@ fn state_file(path: &Path) -> Result<Option<String>, String> {
 }
 
 /// Avant `--continue` ou `--skip` : git mènerait la liste restante (`rebase-merge/git-rebase-todo`,
-/// `sequencer/todo`) que Nyris n'a jamais montrée. Seuls les verbes qui ne lancent rien passent (`exec`,
-/// `merge`, `label`, `reset`, `update-ref` refusés, comme toute ligne inconnue), et aucune stratégie de
-/// fusion choisie hors de Nyris (un `git-merge-<nom>`). Sinon `use_terminal`. `operation` : celle en cours.
-fn todo_gate(ws: &Path, operation: Option<&str>) -> Result<(), v1::Error> {
+/// `sequencer/todo`) et l'état laissé par qui a commencé l'opération, que Nyris n'a jamais montrés. Refus
+/// (`use_terminal`) :
+/// - un verbe qui lance quelque chose (`exec`, `merge`, `label`, `reset`, `update-ref`) ou inconnu ;
+/// - rebase : un fichier d'état hors de `REBASE_FILES`, un `update-refs` (branches hors du journal) ou un
+///   `autostash` non vides, une stratégie hors de `STRATEGIES` (un `git-merge-<nom>` du `PATH`) ;
+/// - séquenceur : `opts` que git ne lit pas (`config --file -`, sans `--includes`), une clé hors de `OPTS`,
+///   une stratégie hors de `STRATEGIES`.
+async fn todo_gate(ws: &Path, operation: Option<&str>, n: &Neutral) -> Result<(), v1::Error> {
     const REBASE: &[&str] = &[
         "pick", "p", "reword", "r", "edit", "e", "squash", "s", "fixup", "f", "drop", "d", "noop",
         "break", "b",
     ];
     const SEQUENCER: &[&str] = &["pick", "p", "revert"];
-    const STRATEGIES: &[&str] = &["ort", "recursive"];
+    const STRATEGIES: &[&str] = &["ort", "recursive", "resolve", "octopus", "ours", "subtree"];
+    // Relevés sur des arrêts réels (git 2.54 : options de `rebase`, `-i`, `edit`, `fixup`, `--exec`).
+    const REBASE_FILES: &[&str] = &[
+        "allow_rerere_autoupdate",
+        "amend",
+        "author-script",
+        "autostash",
+        "cdate_is_adate",
+        "current-fixups",
+        "done",
+        "drop_redundant_commits",
+        "end",
+        "git-rebase-todo",
+        "git-rebase-todo.backup",
+        "gpg_sign_opt",
+        "head-name",
+        "ignore_date",
+        "interactive",
+        "keep_redundant_commits",
+        "message",
+        "message-fixup",
+        "message-squash",
+        "msgnum",
+        "no-reschedule-failed-exec",
+        "onto",
+        "orig-head",
+        "patch",
+        "quiet",
+        "reschedule-failed-exec",
+        "rewritten-list",
+        "rewritten-pending",
+        "signoff",
+        "squash-onto",
+        "stopped-sha",
+        "strategy",
+        "strategy_opts",
+        "update-refs",
+        "verbose",
+    ];
+    // Relevées de `cherry-pick` et `revert` (`-x`, `-s`, `-X`, `-e`, `-n`, `--ff`, `--gpg-sign`…).
+    const OPTS: &[&str] = &[
+        "record-origin",
+        "signoff",
+        "allow-empty",
+        "allow-empty-message",
+        "keep-redundant-commits",
+        "drop-redundant-commits",
+        "strategy",
+        "strategy-option",
+        "allow-rerere-auto",
+        "default-msg-cleanup",
+        "edit",
+        "allow-ff",
+        "no-commit",
+        "gpg-sign",
+        "mainline",
+    ];
     let Some(git_dir) = super::status::git_dir(ws) else {
         return Ok(());
     };
+    let rebase = operation == Some("rebase");
     let (dir, todo, verbs) = match operation {
         Some("rebase") => (git_dir.join("rebase-merge"), "git-rebase-todo", REBASE),
         Some("cherry_pick" | "revert") => (git_dir.join("sequencer"), "todo", SEQUENCER),
@@ -411,19 +627,43 @@ fn todo_gate(ws: &Path, operation: Option<&str>) -> Result<(), v1::Error> {
         }
     }
     let custom = |s: &str| !STRATEGIES.contains(&s.trim());
-    if let Some(s) = text("strategy")?.filter(|s| custom(s)) {
-        return Err(refused(format!("merge strategy '{}'", s.trim())));
+    if rebase {
+        let entries = std::fs::read_dir(&dir).map_err(|e| refused(e.to_string()))?;
+        for entry in entries {
+            let name = entry.map_err(|e| refused(e.to_string()))?.file_name();
+            let known = name.to_str().is_some_and(|n| REBASE_FILES.contains(&n));
+            if !known {
+                return Err(refused(format!("state file {name:?}")));
+            }
+        }
+        for name in ["update-refs", "autostash"] {
+            if text(name)?.is_some_and(|s| !s.trim().is_empty()) {
+                return Err(refused(format!("rebase {name}")));
+            }
+        }
+        if let Some(s) = text("strategy")?.filter(|s| custom(s)) {
+            return Err(refused(format!("merge strategy '{}'", s.trim())));
+        }
+        return Ok(());
     }
-    if text("strategy_opts")?.is_some_and(|s| !s.trim().is_empty()) {
-        return Err(refused("merge strategy options".into()));
-    }
-    // `sequencer/opts`, format de configuration : `strategy = <nom>`.
-    for line in text("opts")?.unwrap_or_default().lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim().eq_ignore_ascii_case("strategy") && custom(value) {
-            return Err(refused(format!("merge strategy '{}'", value.trim())));
+    let Some(opts) = text("opts")? else {
+        return Ok(());
+    };
+    let list = ["config", "--file", "-", "--null", "--list"];
+    let mut cmd = GitCmd::new(ws, Queue::Interactive, Kind::Read(GIT_TIMEOUT), &list);
+    n.apply(&mut cmd);
+    cmd.stdin = Some(opts.into_bytes());
+    let out = cmd.run(None, |_| {}).await;
+    let out = out.map_err(|e| refused(format!("sequencer options: {}", e.message)))?;
+    for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let entry = String::from_utf8_lossy(entry);
+        let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
+        match key.strip_prefix("options.").filter(|k| OPTS.contains(k)) {
+            None => return Err(refused(format!("sequencer option '{key}'"))),
+            Some("strategy") if custom(value) => {
+                return Err(refused(format!("merge strategy '{value}'")));
+            }
+            Some(_) => {}
         }
     }
     Ok(())
@@ -476,7 +716,9 @@ pub(crate) async fn ref_op(
 }
 
 /// `req` sous le `write_lock` de l'espace ; relevé refait avant de le rendre, quelle que soit l'issue ;
-/// puis la ligne du journal, sous la barrière d'écriture (verrou rendu d'abord, comme `commit`).
+/// puis la ligne du journal, sous la barrière d'écriture (verrou rendu d'abord, comme `commit`). Git lancé :
+/// la ligne est écrite même s'il échoue ou est annulé (`seal` relève l'état réel ; rien n'a bougé : aucune
+/// ligne), son instantané gardé.
 async fn ran(
     ctx: &OpCtx,
     op: &OpHandle,
@@ -488,31 +730,32 @@ async fn ran(
     let out = locked(op, ctx, req, &g, label).await;
     super::remote::reclassify(ctx, &g).await;
     drop(lock);
-    if let Some(pending) = out? {
+    let (pending, outcome) = out?;
+    if let Some(pending) = pending {
         let _gate = ctx.writes.enter().await?;
         pending.finish(ctx).await?;
     }
-    Ok(())
+    outcome
 }
 
-/// Sous le verrou : verrou du dossier commun (branches, tags, `refs/stash` partagés), `tree_gate`,
-/// opération en cours (seuls continuer, abandonner, passer la mènent), journal et instantané, puis git
-/// (`Kind::Long`, sans éditeur, mené à sa fin : ni réseau ni crochet). Un conflit laissé (entrées `-u`
-/// apparues ; pour passer, toujours là) : succès, le statut relu montre le bandeau ; seuls l'application et
-/// la restauration d'un stash sont alors journalisées (la restauration en conflit garde son stash : une
-/// application). Rend la ligne à finir.
+/// Sous le verrou : verrou du dossier commun (branches, tags, `refs/stash` partagés), opération en cours
+/// (seuls continuer, abandonner, passer la mènent), nom seulement distant, barrière de l'arbre (`tree_gate`,
+/// gestes qui l'écrivent), état d'une opération étrangère (`todo_gate`), journal et instantané, puis git
+/// (`Kind::Long`, sans éditeur). Un conflit laissé (entrées `-u` apparues ; pour passer, toujours là) :
+/// succès, le statut relu montre le bandeau ; seuls l'application et la restauration d'un stash sont alors
+/// journalisées (la restauration en conflit garde son stash : une application). Rend la ligne à finir et
+/// l'issue de git ; `Err` : refusé avant git.
 async fn locked(
     op: &OpHandle,
     ctx: &OpCtx,
     req: &v1::GitRefOp,
     g: &Gesture,
     label: String,
-) -> Result<Option<Pending>, v1::Error> {
+) -> Result<(Option<Pending>, Result<(), v1::Error>), v1::Error> {
     use v1::GitRefKind as K;
     let (kind, ws) = (req.kind(), g.path.as_path());
     let n = super::remote::tree_moving(g);
     let _common = op.or_cancelled(git::common_lock(ws, &n.env())).await??;
-    tree_gate(ctx, g, &n).await?;
     let state = super::commit::operation(ws).await?;
     let step = matches!(kind, K::Continue | K::Abort | K::Skip);
     if !step && state.is_some() {
@@ -522,8 +765,14 @@ async fn locked(
         ));
     }
     let args = ref_args(req, state.as_deref())?;
+    if kind == K::Checkout && !req.name.is_empty() {
+        remote_only(ws, &req.name, &n).await?;
+    }
+    if let Some(incoming) = incoming_of(req, ws, &n).await? {
+        tree_gate(ctx, g, &n, &incoming).await?;
+    }
     if matches!(kind, K::Continue | K::Skip) {
-        todo_gate(ws, state.as_deref())?;
+        todo_gate(ws, state.as_deref(), &n).await?;
     }
     let conflicted = unmerged(ws, &n).await?;
     let mut pending = None;
@@ -546,22 +795,31 @@ async fn locked(
     op.check()?;
     op.progress(&label, None, "");
     // Annuler tue git (`Kind::Long`) : un git bloqué (signature attendant sa phrase secrète) ne garde
-    // jamais les verrous ; le relevé est refait par `ran` avant de les rendre.
-    let run = cmd.run(None, |line| op.progress(&label, None, line));
-    let Err(e) = op.or_cancelled(run).await? else {
-        return Ok(pending);
+    // jamais les verrous ; le relevé est refait par `ran` avant de les rendre. Git fini en même temps que
+    // l'annulation : son issue l'emporte (`biased`, git d'abord).
+    let mut run = std::pin::pin!(cmd.run(None, |line| op.progress(&label, None, line)));
+    let outcome = tokio::select! {
+        biased;
+        out = &mut run => out.map(drop),
+        () = op.cancelled() => Err(err("cancelled", "cancelled")),
     };
-    let left = unmerged(ws, &n).await.unwrap_or(false) && (!conflicted || kind == K::Skip);
+    let Err(e) = outcome else {
+        return Ok((pending, Ok(())));
+    };
+    let left = e.code != "cancelled"
+        && unmerged(ws, &n).await.unwrap_or(false)
+        && (!conflicted || kind == K::Skip);
     if !left {
-        return Err(e);
+        return Ok((pending, Err(e)));
     }
-    Ok(match kind {
+    let pending = match kind {
         K::StashApply => pending,
         K::StashPop => {
             pending.map(|p| p.journaled_as(OP_STASH_APPLY, journal::label(OP_STASH_APPLY, "")))
         }
         _ => None,
-    })
+    };
+    Ok((pending, Ok(())))
 }
 
 #[cfg(test)]
@@ -603,12 +861,24 @@ mod tests {
             (
                 req(K::Checkout, "feat", ""),
                 None,
-                &["switch", "--no-guess", "--", "feat"],
+                &[
+                    "switch",
+                    "--no-overwrite-ignore",
+                    "--no-guess",
+                    "--",
+                    "feat",
+                ],
             ),
             (
                 req(K::Checkout, "", "a1b2c3"),
                 None,
-                &["switch", "--detach", "--", "a1b2c3"],
+                &[
+                    "switch",
+                    "--no-overwrite-ignore",
+                    "--detach",
+                    "--",
+                    "a1b2c3",
+                ],
             ),
             (req(K::BranchCreate, "x", ""), None, &["branch", "--", "x"]),
             (
@@ -619,12 +889,12 @@ mod tests {
             (
                 with(req(K::BranchCreate, "x", ""), |r| r.checkout = true),
                 None,
-                &["switch", "-c", "x"],
+                &["switch", "--no-overwrite-ignore", "-c", "x"],
             ),
             (
                 with(req(K::BranchCreate, "x", "main"), |r| r.checkout = true),
                 None,
-                &["switch", "-c", "x", "--", "main"],
+                &["switch", "--no-overwrite-ignore", "-c", "x", "--", "main"],
             ),
             (
                 with(req(K::BranchRename, "a", ""), |r| r.new_name = "b".into()),
@@ -703,7 +973,7 @@ mod tests {
             (
                 req(K::Merge, "", "b"),
                 None,
-                &["merge", "--no-edit", "--", "b"],
+                &["merge", "--no-edit", "--no-overwrite-ignore", "--", "b"],
             ),
             (req(K::Rebase, "", "b"), None, &["rebase", "--", "b"]),
             (
@@ -776,6 +1046,7 @@ mod tests {
             req(K::BranchDelete, "-x", ""),
             req(K::TagCreate, "-x", ""),
             req(K::TagDelete, "", ""),
+            req(K::Checkout, "feat", "main"),
             req(K::StashApply, "main", ""),
             req(K::StashApply, "stash@{x}", ""),
             req(K::StashPop, "stash@{1}", ""),
