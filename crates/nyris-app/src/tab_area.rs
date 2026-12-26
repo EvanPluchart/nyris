@@ -8700,3 +8700,45 @@ mod drag_daemon_tests {
         assert_eq!(terminals(&mut h), before, "aucun terminal créé ni tué");
     }
 }
+
+/// Vues des feuilles (`leaf_views`) : gardées quand leur onglet est caché, retirées à la fermeture.
+#[cfg(test)]
+mod leaf_view_tests {
+    use gpui::TestAppContext;
+    use nyris_protocol::v1::response;
+
+    use crate::daemon_link::tests::until;
+    use crate::diff::tests::{LEAF, diff_fake, reads, tab, text_patch};
+
+    /// Onglet de diff caché puis remontré : même entité, aucun second `GitDiffFile`.
+    #[gpui::test]
+    fn leaf_view_kept_while_tab_hidden(cx: &mut TestAppContext) {
+        let d = diff_fake(cx, LEAF, vec![response::Result::DiffPatch(text_patch())]);
+        let t = tab(cx, &d);
+        until(cx, "lu", |cx| t.read_with(cx, |t, _| t.patch.is_some()));
+        let area = d.win.2.read_with(cx, |s, _| s.workspace.clone().unwrap());
+        let doc = area.read_with(cx, |a, _| a.doc.clone());
+        for shown in ["t-l1", "t-v-1"] {
+            doc.update(cx, |d, cx| d.activate(shown, cx));
+            cx.run_until_parked();
+            let same = area.read_with(cx, |a, _| {
+                a.leaf_views.get("v-1").map(|v| v.entity_id()) == Some(t.entity_id())
+            });
+            assert!(same, "{shown}");
+        }
+        assert_eq!(reads(&d.fake).len(), 1);
+    }
+
+    /// Feuille fermée : son entrée retirée.
+    #[gpui::test]
+    fn leaf_view_dropped_on_close(cx: &mut TestAppContext) {
+        let d = diff_fake(cx, LEAF, vec![response::Result::DiffPatch(text_patch())]);
+        tab(cx, &d);
+        let area = d.win.2.read_with(cx, |s, _| s.workspace.clone().unwrap());
+        let doc = area.read_with(cx, |a, _| a.doc.clone());
+        doc.update(cx, |d, cx| d.close_view("v-1", cx));
+        until(cx, "retirée", |cx| {
+            area.read_with(cx, |a, _| !a.leaf_views.contains_key("v-1"))
+        });
+    }
+}

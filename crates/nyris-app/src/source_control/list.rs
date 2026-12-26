@@ -224,8 +224,9 @@ impl ScPanel {
         stage(&space, paths, line.section() == Section::Staged, cx);
     }
 
-    /// Entrée : un fichier s'ouvre dans l'éditeur du système (J5a) ; un dossier se replie ou se
-    /// déplie.
+    /// Entrée (double-clic) : un fichier ouvre son diff (Modifiés et non suivis : `unstaged`, Indexés :
+    /// `staged`) ; un fichier en conflit, l'éditeur du système (vue de conflit en J5b T10) ; un dossier
+    /// se replie ou se déplie.
     pub(crate) fn open_entry(&mut self, cx: &mut Context<Self>) {
         match self.selected_line(cx) {
             Some((Line::Folder { section, path, .. }, _)) => {
@@ -235,7 +236,19 @@ impl ScPanel {
                 }
                 cx.notify();
             }
-            Some((Line::File { row, .. }, _)) => self.open_in_system(&row, cx),
+            Some((Line::File { row, .. }, _)) => {
+                let kind = match row.section {
+                    Section::Conflicts => return self.open_in_system(&row, cx),
+                    Section::Staged => v1::DiffSourceKind::DiffSourceStaged,
+                    Section::Changed | Section::Untracked => v1::DiffSourceKind::DiffSourceUnstaged,
+                };
+                let Some(space) = self.space(cx) else {
+                    return;
+                };
+                let mut spec = crate::diff::model::DiffSpec::file(&space, kind, &row.entry.path);
+                spec.old_path = Some(row.entry.old_path.clone()).filter(|p| !p.is_empty());
+                crate::diff::open_diff(spec, cx);
+            }
             _ => {}
         }
     }
@@ -244,30 +257,13 @@ impl ScPanel {
     /// dans le gestionnaire de fichiers ; sinon refusé (toast). Un fichier en conflit (des marqueurs :
     /// du texte), sûr, va à l'éditeur de texte du système (`text_editor`), quel que soit son type.
     fn open_in_system(&self, row: &Row, cx: &mut Context<Self>) {
-        let Some(space) = self.space(cx) else {
-            return;
-        };
-        let Some((ws, _)) = super::location(&space, cx) else {
-            return;
-        };
-        let target = safe_target(Path::new(&ws.path), &row.entry.path);
-        if row.section == Section::Conflicts
-            && let Some(Opened::File(path) | Opened::Reveal(path)) = &target
-            && let Some(command) = text_editor(path)
-        {
-            return launch(command, cx);
-        }
-        match target {
-            Some(Opened::File(path)) => cx.open_with_system(&path),
-            Some(Opened::Reveal(path)) => crate::terminal::hyperlink::reveal(path, cx),
-            None => {
-                let text = "Ouverture refusée : hors de l'espace, ou pas un fichier ordinaire";
-                super::toast(
-                    gpui_kit::component::notification::Notification::warning(text),
-                    text,
-                    cx,
-                );
-            }
+        if let Some(space) = self.space(cx) {
+            open_safely(
+                &space,
+                &row.entry.path,
+                row.section == Section::Conflicts,
+                cx,
+            );
         }
     }
 
@@ -435,9 +431,12 @@ impl ScPanel {
             .hover(move |el| el.bg(hover_bg))
             .on_click({
                 let key = select_key.clone();
-                cx.listener(move |p, _, window, cx| {
+                cx.listener(move |p, e: &gpui::ClickEvent, window, cx| {
                     p.selected = Some(key.clone());
                     window.focus(&p.list_focus, cx);
+                    if e.click_count() == 2 {
+                        p.open_entry(cx);
+                    }
                     cx.notify();
                 })
             })
@@ -679,6 +678,35 @@ pub(crate) fn text_editor(path: &Path) -> Option<std::process::Command> {
     }
 }
 
+/// Le fichier `rel` de l'espace `space` dans l'éditeur du système, s'il est sûr et inerte
+/// (`safe_target`) ; un autre type, montré dans le gestionnaire de fichiers ; sinon refusé (toast). Un
+/// fichier en conflit (`conflict` : des marqueurs, du texte), sûr, va à l'éditeur de texte du système
+/// (`text_editor`), quel que soit son type. Panneau, diff (J5b T5) et conflit (T10).
+pub(crate) fn open_safely(space: &str, rel: &str, conflict: bool, cx: &mut App) {
+    let Some((ws, _)) = super::location(space, cx) else {
+        return;
+    };
+    let target = safe_target(Path::new(&ws.path), rel);
+    if conflict
+        && let Some(Opened::File(path) | Opened::Reveal(path)) = &target
+        && let Some(command) = text_editor(path)
+    {
+        return launch(command, cx);
+    }
+    match target {
+        Some(Opened::File(path)) => cx.open_with_system(&path),
+        Some(Opened::Reveal(path)) => crate::terminal::hyperlink::reveal(path, cx),
+        None => {
+            let text = "Ouverture refusée : hors de l'espace, ou pas un fichier ordinaire";
+            super::toast(
+                gpui_kit::component::notification::Notification::warning(text),
+                text,
+                cx,
+            );
+        }
+    }
+}
+
 /// `command` lancé, attendu à part (pas de zombie) ; un échec : toast.
 #[cfg_attr(test, allow(unused_mut))]
 fn launch(mut command: std::process::Command, cx: &mut App) {
@@ -877,10 +905,120 @@ mod tests {
         assert_eq!(stages(&fake)[0], (vec!["f1.rs".to_owned()], false));
     }
 
-    /// Entrée sur un fichier : l'éditeur du système, sur le chemin canonique dans l'espace ; un
+    /// Feuilles de diff du document de `lab` : (onglet, spec), et l'onglet actif.
+    fn diff_tabs(
+        cx: &mut TestAppContext,
+        o: &super::super::tests::Opened,
+    ) -> (Vec<(String, crate::diff::model::DiffSpec)>, Option<String>) {
+        o.link.read_with(cx, |l, cx| {
+            let doc = l
+                .docs()
+                .find(|(n, _)| n.as_ref() == "ws:lab")
+                .map(|(_, d)| d.read(cx).doc.clone().unwrap())
+                .unwrap();
+            let tabs = doc
+                .tabs
+                .iter()
+                .filter_map(|t| {
+                    let leaf = t.tree.leaf_ids()[0];
+                    (t.tree.view_kind(leaf) == Some("diff")).then(|| {
+                        let extra = t.tree.view_extra(leaf).unwrap();
+                        (
+                            t.id.clone(),
+                            crate::diff::model::spec_from_extra(extra).unwrap(),
+                        )
+                    })
+                })
+                .collect();
+            (tabs, doc.active.clone())
+        })
+    }
+
+    /// Entrée sur un modifié : un onglet de diff `unstaged`, actif, qui lit le fichier ; sur un
+    /// indexé : `staged` ; sur un non suivi : `unstaged`.
+    #[gpui::test]
+    fn enter_opens_diff_tab(cx: &mut TestAppContext) {
+        use nyris_protocol::v1::DiffSourceKind as K;
+        let fake = git_fake(cx);
+        set_status(
+            &fake,
+            vec![
+                entry("src/app.rs", ".", "M"),
+                entry("b.rs", "A", "."),
+                entry("new.rs", "?", "?"),
+            ],
+        );
+        let o = opened(cx, &fake);
+        let mut vcx = painted(cx, &o);
+        select(&mut vcx, &o, "changed:src/app.rs");
+        vcx.simulate_keystrokes("enter");
+        until(cx, "onglet de diff", |cx| diff_tabs(cx, &o).0.len() == 1);
+        let (tabs, active) = diff_tabs(cx, &o);
+        assert_eq!(active.as_ref(), Some(&tabs[0].0));
+        let spec = &tabs[0].1;
+        assert_eq!(
+            (
+                spec.workspace.as_str(),
+                spec.path.as_deref(),
+                spec.source.kind()
+            ),
+            ("lab", Some("src/app.rs"), K::DiffSourceUnstaged)
+        );
+        until(cx, "diff lu", |_| {
+            fake.sent(|m| match m {
+                Method::GitDiffFile(f) => Some(f.path.clone()),
+                _ => None,
+            })
+            .contains(&"src/app.rs".to_owned())
+        });
+        assert!(vcx.opened_path().is_none(), "pas l'éditeur du système");
+        for (key, kind) in [
+            ("staged:b.rs", K::DiffSourceStaged),
+            ("untracked:new.rs", K::DiffSourceUnstaged),
+        ] {
+            let mut vcx = frame(cx, o.win.1);
+            select(&mut vcx, &o, key);
+            let n = diff_tabs(cx, &o).0.len();
+            vcx.simulate_keystrokes("enter");
+            until(cx, key, |cx| diff_tabs(cx, &o).0.len() == n + 1);
+            let tabs = diff_tabs(cx, &o).0;
+            assert_eq!(tabs.last().unwrap().1.source.kind(), kind, "{key}");
+        }
+    }
+
+    /// Même espace, source et fichier : l'onglet existant est activé, aucun second.
+    #[gpui::test]
+    fn same_diff_reuses_tab(cx: &mut TestAppContext) {
+        let fake = git_fake(cx);
+        set_status(&fake, vec![entry("src/app.rs", ".", "M")]);
+        let o = opened(cx, &fake);
+        let mut vcx = painted(cx, &o);
+        select(&mut vcx, &o, "changed:src/app.rs");
+        vcx.simulate_keystrokes("enter");
+        until(cx, "onglet de diff", |cx| diff_tabs(cx, &o).0.len() == 1);
+        let tab = diff_tabs(cx, &o).0[0].0.clone();
+        let doc = o.link.read_with(cx, |l, _| {
+            l.docs()
+                .find(|(n, _)| n.as_ref() == "ws:lab")
+                .map(|(_, d)| d.clone())
+                .unwrap()
+        });
+        doc.update(cx, |d, cx| d.activate("t-l1", cx));
+        cx.run_until_parked();
+        assert_eq!(diff_tabs(cx, &o).1.as_deref(), Some("t-l1"));
+        let mut vcx = frame(cx, o.win.1);
+        select(&mut vcx, &o, "changed:src/app.rs");
+        vcx.simulate_keystrokes("enter");
+        until(cx, "réactivé", |cx| {
+            diff_tabs(cx, &o).1.as_ref() == Some(&tab)
+        });
+        assert_eq!(diff_tabs(cx, &o).0.len(), 1);
+    }
+
+    /// Alt-Entrée sur un fichier : l'éditeur du système, sur le chemin canonique dans l'espace ; un
     /// chemin qui sort de l'espace n'est jamais passé au système.
     #[gpui::test]
-    fn enter_opens_system_editor(cx: &mut TestAppContext) {
+    fn alt_enter_opens_system_editor(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("lab");
         std::fs::create_dir_all(root.join("src")).unwrap();
@@ -909,10 +1047,10 @@ mod tests {
         let o = opened(cx, &fake);
         let mut vcx = painted(cx, &o);
         select(&mut vcx, &o, "changed:../secret.txt");
-        vcx.simulate_keystrokes("enter");
+        vcx.simulate_keystrokes("alt-enter");
         assert_eq!(vcx.opened_path(), None, "hors de l'espace : refusé");
         select(&mut vcx, &o, "changed:src/notes.md");
-        vcx.simulate_keystrokes("enter");
+        vcx.simulate_keystrokes("alt-enter");
         let want = root.join("src/notes.md").canonicalize().unwrap();
         assert_eq!(vcx.opened_path(), Some(want));
     }

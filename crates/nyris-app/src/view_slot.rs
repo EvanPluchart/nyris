@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 
 use crate::commands::ClosePane;
 use crate::graph::GraphView;
+use crate::diff::DiffTab;
 use crate::space_doc::SpaceDoc;
 use crate::tab_area::TabArea;
 use crate::tab_drag::{DraggedPane, Pressed, Preview, press_pane};
@@ -63,7 +64,6 @@ pub(crate) fn make_view(
     window: &mut Window,
     cx: &mut Context<TabArea>,
 ) -> Option<AnyView> {
-    let _ = window;
     match kind {
         "graph" => {
             let (leaf, extra, doc) = (id.to_owned(), extra.clone(), doc.clone());
@@ -72,6 +72,20 @@ pub(crate) fn make_view(
                     .into(),
             )
         }
+        "diff" => {
+            let (leaf, extra, doc) = (id.to_owned(), extra.clone(), doc.clone());
+            Some(cx.new(|cx| DiffTab::new(leaf, &extra, doc, cx)).into())
+        }
+        _ => None,
+    }
+}
+
+/// Titre propre d'une vue, tiré de sa seule feuille ; `None` : repli sur `kind_label`.
+pub(crate) fn view_title(kind: &str, extra: &Map<String, Value>) -> Option<String> {
+    match kind {
+        "diff" => Some(crate::diff::model::title(
+            &crate::diff::model::spec_from_extra(extra)?,
+        )),
         _ => None,
     }
 }
@@ -175,6 +189,24 @@ pub(crate) fn view_header(kind: &str, id: &str, pressed: &Pressed, cx: &App) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_title_cases() {
+        let extra = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let file = extra(serde_json::json!({
+            "workspace": "lab", "source": {"kind": "unstaged"}, "path": "src/app.rs"
+        }));
+        assert_eq!(view_title("diff", &file).as_deref(), Some("Δ app.rs"));
+        let all = extra(serde_json::json!({
+            "workspace": "lab", "source": {"kind": "unstaged"}, "files": 12
+        }));
+        assert_eq!(
+            view_title("diff", &all).as_deref(),
+            Some("Δ Modifications (12 fichiers)")
+        );
+        assert_eq!(view_title("chat", &file), None);
+        assert_eq!(view_title("diff", &Map::new()), None);
+    }
 
     #[test]
     fn kind_labels() {
@@ -393,6 +425,34 @@ pub(crate) mod daemon_tests {
         assert_eq!(
             f.area.read_with(f.cx, |a, cx| a.tab_title("G", cx)),
             "Graphe"
+        );
+    }
+
+    /// A{a | v-3 (diff)}, B{v-2 (chat)} : la fabrique ne bâtit que le diff ; le chat garde la place de
+    /// J4b, son texte et « Fermer ».
+    const DIFF_DOC: &str = r#"{"v":2,"tabs":[
+        {"id":"A","tree":{"split":"h","children":[{"terminal":"a","active":true},
+            {"view":"diff","id":"v-3","workspace":"lab","source":{"kind":"unstaged"},"path":"a.rs"}]}},
+        {"id":"B","tree":{"view":"chat","id":"v-2","active":true}}
+    ],"active":"A","mru":["B","A"]}"#;
+
+    #[gpui::test]
+    fn factory_builds_diff_only(cx: &mut TestAppContext) {
+        let mut f = fake(cx, DIFF_DOC, &["a"]);
+        f.wait("diff bâti", |f| {
+            f.area
+                .read_with(f.cx, |a, _| a.leaf_views.contains_key("v-3"))
+        });
+        let view = f.area.read_with(f.cx, |a, _| a.leaf_views["v-3"].clone());
+        assert!(view.downcast::<crate::diff::DiffTab>().is_ok());
+        let area = f.area.clone();
+        area.update_in(f.cx, |a, window, cx| a.activate("B".into(), window, cx));
+        f.wait("place du chat", |f| {
+            f.cx.debug_bounds("view-slot-close-v-2").is_some()
+        });
+        assert!(
+            !f.area
+                .read_with(f.cx, |a, _| a.leaf_views.contains_key("v-2"))
         );
     }
 

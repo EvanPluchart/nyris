@@ -90,6 +90,10 @@ pub(crate) fn error_text(e: &ClientError) -> String {
         "unsupported" => "Pas encore pris en charge par ce démon".into(),
         "too_large" => "Trop volumineux".into(),
         "not_a_git_repository" => "Pas un dépôt git".into(),
+        // `GitDiffFile` sur un fichier en conflit, quelle que soit sa lettre.
+        "conflicts" if message == "open the conflict view" => {
+            "Fichier en conflit : ouvrez la vue de conflit (« Ouvrir la vue de conflit »)".into()
+        }
         "conflicts" if message.contains("abort") => {
             "Abandonnez d'abord l'opération en cours".into()
         }

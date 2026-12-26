@@ -4,6 +4,7 @@ mod commands;
 mod daemon_link;
 mod daemon_state;
 mod dead_key;
+mod diff;
 mod floating;
 mod gpui_tokio;
 mod graph;
