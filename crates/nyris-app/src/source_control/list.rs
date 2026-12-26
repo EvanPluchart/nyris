@@ -639,6 +639,7 @@ mod tests {
     /// caché : refusé ; exécutable ou script : montré.
     #[test]
     fn safe_target_stays_inside_and_never_runs() {
+        const SHOT: &str = "Screenshot 2026-12-26 at 3.00.00\u{202f}PM.png";
         use super::{Opened, safe_target};
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("ws");
@@ -657,6 +658,7 @@ mod tests {
             "page.html",
             "Makefile",
             "data.weird",
+            SHOT,
         ] {
             std::fs::write(root.join(f), "x").unwrap();
         }
@@ -666,6 +668,8 @@ mod tests {
         let shown = |f: &str| Some(Opened::Reveal(canon(f)));
         assert_eq!(safe_target(&root, "notes.md"), file("notes.md"));
         assert_eq!(safe_target(&root, "pic.PNG"), file("pic.PNG"));
+        // U+202F avant PM (macOS) : un blanc, échappé à l'affichage, jamais refusé.
+        assert_eq!(safe_target(&root, SHOT), file(SHOT));
         for f in [
             "a.rs",
             "run.bat",

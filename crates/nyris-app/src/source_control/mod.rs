@@ -300,6 +300,8 @@ pub(crate) fn commit(space: &str, message: String, amend: bool, then: v1::GitThe
     if let Some(m) = model_of(space, cx) {
         m.update(cx, |m, cx| {
             m.committing = true;
+            m.in_flight = None;
+            m.sent = message.clone();
             m.error = None;
             cx.notify();
         });
@@ -318,24 +320,62 @@ pub(crate) fn commit(space: &str, message: String, amend: bool, then: v1::GitThe
             conn.git_commit(req).await
         },
         move |got, cx| match got {
-            Ok(op_id) => claim(&op_id, cx, move |outcome, cx| match outcome {
-                Ok(()) => {
-                    if let Some(m) = model_of(&ws, cx) {
-                        m.update(cx, |m, cx| {
-                            m.committing = false;
-                            m.draft = None;
-                            m.committed += 1;
-                            cx.notify();
-                        });
-                    }
-                    reread(&ws, cx);
-                    undo_toast(&ws, cx);
+            Ok(op_id) => {
+                if let Some(m) = model_of(&ws, cx) {
+                    m.update(cx, |m, _| {
+                        if m.committing {
+                            m.in_flight = Some(op_id.clone());
+                        }
+                    });
                 }
-                Err(e) => refused(&ws, &e, cx),
-            }),
+                let id = op_id.clone();
+                claim(&op_id, cx, move |outcome, cx| {
+                    let current = commit_done(&ws, &id, outcome.is_ok(), cx);
+                    match outcome {
+                        Ok(()) => {
+                            reread(&ws, cx);
+                            undo_toast(&ws, cx);
+                        }
+                        Err(e) if current => refused(&ws, &e, cx),
+                        // Issue d'une validation lâchée (connexion perdue) : son erreur, sans
+                        // toucher à la validation en cours.
+                        Err(e) => {
+                            if let Some(m) = model_of(&ws, cx) {
+                                m.update(cx, |m, cx| {
+                                    m.error = Some(error_text(&e));
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    }
+                })
+            }
             Err(e) => refused(&ws, &e, cx),
         },
     );
+}
+
+/// Issue de la validation `op_id` sur `space` : la validation en cours (`in_flight`) est finie ;
+/// réussie, texte inchangé depuis l'envoi (`draft`), le champ est remis (`committed`). L'issue
+/// d'une validation lâchée ne touche ni à l'en-cours ni au message tapé depuis. Rend « en cours ».
+fn commit_done(space: &str, op_id: &str, ok: bool, cx: &mut App) -> bool {
+    let Some(m) = model_of(space, cx) else {
+        return false;
+    };
+    m.update(cx, |m, cx| {
+        let current = m.in_flight.as_deref() == Some(op_id);
+        if current {
+            m.committing = false;
+            m.in_flight = None;
+            let unchanged = m.draft.as_ref().is_none_or(|d| *d == m.sent);
+            if ok && unchanged {
+                m.draft = None;
+                m.committed += 1;
+            }
+        }
+        cx.notify();
+        current
+    })
 }
 
 /// L'issue de l'opération `op_id`, réclamée une fois (`ProjectsModel::claim`).
@@ -705,7 +745,7 @@ pub(crate) fn commands(n: usize) -> String {
     }
 }
 
-/// `raw` masqué (`mask`, identité seulement) si `key` est une clé d'URL (`http.proxy`,
+/// `raw` à identité masquée, refait de l'URL analysée, si `key` est une clé d'URL (`http.proxy`,
 /// `remote.*.url`, `url.*.insteadOf`) et `raw` une URL entière avec identité, sans blanc, caractère
 /// caché ni caractère du shell ; sinon `None` : montrée entière.
 fn masked_url(key: &str, raw: &str) -> Option<String> {
@@ -714,11 +754,19 @@ fn masked_url(key: &str, raw: &str) -> Option<String> {
     let url_key = key == "http.proxy"
         || (key.starts_with("remote.") && key.ends_with(".url"))
         || (key.starts_with("url.") && key.ends_with(".insteadof"));
-    let plain = !raw
-        .chars()
-        .any(|c| c.is_whitespace() || SHELL.contains(c) || crate::terminal::hyperlink::hidden(c));
+    let plain = !raw.chars().any(|c| {
+        use crate::terminal::hyperlink::{blank, hidden};
+        c.is_whitespace() || SHELL.contains(c) || hidden(c) || blank(c)
+    });
     let url = url::Url::parse(raw).ok().filter(|_| url_key && plain)?;
-    (!url.username().is_empty() || url.password().is_some()).then(|| mask(raw))
+    // Fait de l'URL analysée (jamais d'un découpage au dernier `@`) : l'hôte montré est le sien.
+    (!url.username().is_empty() || url.password().is_some()).then(|| {
+        format!(
+            "{}://***@{}",
+            url.scheme(),
+            &url[url::Position::BeforeHost..]
+        )
+    })
 }
 
 /// Texte montré dans la confirmation : suite de 3 blancs ou plus (espaces, blancs Unicode, U+2800,

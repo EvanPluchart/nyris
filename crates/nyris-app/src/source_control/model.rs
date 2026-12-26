@@ -314,6 +314,10 @@ pub(crate) struct ScModel {
     pub draft: Option<String>,
     /// Validation partie (réponse ou issue attendue).
     pub committing: bool,
+    /// Opération de la validation en cours (`OperationStarted` reçu) et message envoyé : seule son
+    /// issue, texte inchangé, vide le champ.
+    pub in_flight: Option<String>,
+    pub sent: String,
     /// Validations faites : les panneaux qui montrent l'espace remettent leur champ.
     pub committed: u64,
     /// Validation partie quand la connexion s'est perdue : son issue ne viendra peut-être jamais.
@@ -332,6 +336,8 @@ impl ScModel {
             trust: false,
             draft: None,
             committing: false,
+            in_flight: None,
+            sent: String::new(),
             committed: 0,
             unknown: false,
             fetch: Task::ready(()),
@@ -347,6 +353,7 @@ impl ScModel {
         }
         self.fetch = Task::ready(());
         self.loading = false;
+        self.in_flight = None;
         if std::mem::take(&mut self.committing) {
             self.unknown = true;
         }
