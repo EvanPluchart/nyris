@@ -61,7 +61,7 @@ fn escape(text: &str, path: bool) -> String {
             '"' => out.push_str("\\\""),
             '\r' => out.push_str("\\r"),
             '\n' => out.push_str("\\n"),
-            '\u{a0}' | '\u{202f}' if !path => out.push(c),
+            c if !path && crate::hidden::french_space(c) => out.push(c),
             c if crate::hidden::hidden(c) => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
             c => out.push(c),
         }

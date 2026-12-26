@@ -321,11 +321,22 @@ pub(crate) fn visible(text: &str) -> (String, usize) {
 /// d'écriture, invisibles, blancs autres que l'espace. Gardés : `\n`, `\t`, `\r` suivi de `\n`.
 /// Règle unique de l'approbation et du diff.
 pub(crate) fn escape_hidden(text: &str) -> (String, usize) {
+    escape_hidden_but(text, |_| false)
+}
+
+/// `escape_hidden` qui garde les insécables d'un texte français (U+00A0, U+202F) : le résultat d'un
+/// conflit, qu'on édite, n'est pas en lecture seule pour une espace de typographie.
+pub(crate) fn escape_hidden_keeping_french_spaces(text: &str) -> (String, usize) {
+    escape_hidden_but(text, nyris_runtime::hidden::french_space)
+}
+
+fn escape_hidden_but(text: &str, keep: impl Fn(char) -> bool) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut hidden = 0;
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
-        let kept = matches!(c, '\n' | '\t' | ' ') || (c == '\r' && chars.peek() == Some(&'\n'));
+        let kept =
+            matches!(c, '\n' | '\t' | ' ') || keep(c) || (c == '\r' && chars.peek() == Some(&'\n'));
         if !kept && nyris_runtime::hidden::hidden(c) {
             hidden += 1;
             out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
@@ -831,6 +842,16 @@ pub(crate) mod tests {
             assert_eq!(v.scroll.max_offset().x, px(0.));
             assert!(v.scroll.max_offset().y > px(0.), "sur plusieurs lignes");
         });
+    }
+
+    /// Texte que l'on écrit (résultat d'un conflit) : U+00A0 et U+202F restent, le reste est échappé.
+    #[test]
+    fn french_spaces_are_kept_when_editing() {
+        assert_eq!(
+            escape_hidden_keeping_french_spaces("a\u{a0}b\u{202f}c\u{202e}\u{3000}"),
+            ("a\u{a0}b\u{202f}c\\u{202e}\\u{3000}".into(), 2)
+        );
+        assert_eq!(escape_hidden("a\u{a0}").1, 1);
     }
 
     /// Contrôles, sens d'écriture, invisibles, espaces exotiques : échappés et comptés ; accents,

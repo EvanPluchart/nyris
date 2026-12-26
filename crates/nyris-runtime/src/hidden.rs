@@ -22,6 +22,12 @@ pub fn blank(c: char) -> bool {
     (!c.is_ascii() && c.is_whitespace()) || c == '\u{2800}'
 }
 
+/// Espace insécable (U+00A0) ou fine insécable (U+202F) d'un texte français : cachée comme les autres
+/// blancs, mais gardée dans un texte que l'on écrit (corps d'une note, résultat d'un conflit).
+pub fn french_space(c: char) -> bool {
+    matches!(c, '\u{00a0}' | '\u{202f}')
+}
+
 /// Caractère caché : `format_char` ou `blank` (les blancs ASCII autres que l'espace sont des
 /// contrôles). Les appelants gardent ce qu'il leur faut (`\n`, `\t`).
 pub fn hidden(c: char) -> bool {

@@ -6,8 +6,9 @@
 //! symbolique compris) ou un fichier trop gros ont leur propre écran.
 //!
 //! Texte du dépôt, non fiable : montré par `escape_hidden` (caractères cachés en `\u{…}`), enregistré
-//! tel quel. Un résultat qui porte un caractère caché est montré échappé et en lecture seule : les
-//! boutons de bloc travaillent sur le texte brut, l'édition à la main passe par l'éditeur du système.
+//! tel quel. Les insécables d'un texte français (U+00A0, U+202F) restent des espaces ; un résultat qui
+//! porte un autre caractère caché est montré échappé et en lecture seule : les boutons de bloc
+//! travaillent sur le texte brut, l'édition à la main passe par « Ouvrir dans l'éditeur du système ».
 
 pub(crate) mod model;
 
@@ -34,7 +35,7 @@ use serde_json::{Map, Value};
 
 use crate::daemon_link::{Link, LinkEvent};
 use crate::diff::{DiffNextHunk, DiffPrevHunk, Opened};
-use crate::sidebar::trust::{escape_hidden, hidden_text};
+use crate::sidebar::trust::{escape_hidden_keeping_french_spaces as escape_hidden, hidden_text};
 use crate::source_control::{confirm, error_text, toast, undo_toast};
 use crate::space_doc::SpaceDoc;
 use crate::terminal::hyperlink::display;
@@ -143,6 +144,8 @@ pub(crate) struct ConflictTab {
     markers: Rc<RefCell<Vec<usize>>>,
     pub(crate) saving: bool,
     pub(crate) reading: bool,
+    /// Le démon a refusé de lire le conflit (`too_large`) : la note offre l'éditeur du système.
+    too_large: bool,
     /// Changé sur le disque pendant une modification : bandeau « Recharger ».
     pub(crate) stale: bool,
     _markers: LineDecorationCollection,
@@ -217,6 +220,7 @@ impl ConflictTab {
             markers,
             saving: false,
             reading: false,
+            too_large: false,
             stale: false,
             _markers: decorations,
             _change: change,
@@ -315,12 +319,14 @@ impl ConflictTab {
                 if matches!(code(&e), "unknown_method" | "unsupported") {
                     crate::daemon_link::old_daemon_toast(&text, cx);
                 }
+                self.too_large = code(&e) == "too_large";
                 self.conflict = None;
                 self.note = Some(text);
                 return cx.notify();
             }
         };
         self.note = None;
+        self.too_large = false;
         self.read_hash = c.read_hash.clone();
         self.bom = c.result.starts_with(BOM.as_bytes());
         let shown = |bytes: &[u8]| escape_hidden(&text_of(bytes)).0;
@@ -546,9 +552,9 @@ impl ConflictTab {
         cx.notify();
     }
 
-    /// Refus d'un enregistrement ou d'une résolution. Écrit avant l'échec : seule l'empreinte est
-    /// relue (le disque porte déjà le texte de l'éditeur) ; refusé avant toute écriture : rien ne
-    /// change, les modifications restent.
+    /// Refus d'un enregistrement ou d'une résolution. Écrit avant l'échec : l'empreinte est relue avec
+    /// le texte du disque (`rehash`) ; refusé avant toute écriture : rien ne change, les modifications
+    /// restent.
     fn refused(
         &mut self,
         e: ClientError,
@@ -609,16 +615,26 @@ impl ConflictTab {
         );
     }
 
-    /// Empreinte relue après une écriture faite (le texte montré est celui du disque).
+    /// Empreinte relue après une écriture faite, avec le texte du disque : adoptée si c'est celui qu'on
+    /// vient d'écrire. Sinon un tiers (un agent) a écrit entre-temps : l'empreinte reste l'ancienne, donc
+    /// le prochain enregistrement est refusé (`conflict_stale`), et le bandeau « Recharger » le dit.
     fn rehash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conn) = self.doc.read(cx).conn.clone() else {
             return;
         };
         let (ws, path) = (self.workspace.clone(), self.path.clone());
+        let wrote = self.saved.clone();
         let task = crate::sidebar::call(cx, async move { conn.git_conflict_get(&ws, &path).await });
         self._load = cx.spawn_in(window, async move |this, cx| {
             if let Ok(c) = task.await {
-                this.update(cx, |t, _| t.read_hash = c.read_hash).ok();
+                this.update(cx, |t, cx| {
+                    match c.utf8 && text_of(&c.result) == wrote {
+                        true => t.read_hash = c.read_hash,
+                        false => t.stale = true,
+                    }
+                    cx.notify();
+                })
+                .ok();
             }
         });
     }
@@ -797,6 +813,16 @@ impl ConflictTab {
             .child(self.mark_button(cx))
     }
 
+    /// « Ouvrir dans l'éditeur du système » : le fichier du conflit, par `safe_target`.
+    fn open_system(&self, _: &App) -> Button {
+        let (ws, path) = (self.workspace.clone(), self.path.clone());
+        button(
+            self.selector("open-system"),
+            "Ouvrir dans l'éditeur du système",
+        )
+        .on_click(move |_, _, cx| crate::source_control::list::open_safely(&ws, &path, true, cx))
+    }
+
     fn mark_button(&self, cx: &mut Context<Self>) -> Button {
         // Jamais `primary` : l'ambre est réservé au focus.
         button(self.selector("mark"), "Marquer résolu")
@@ -807,7 +833,8 @@ impl ConflictTab {
     /// Le résultat seul, ou les trois volets.
     fn panes(&self, three: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
         let [current, incoming, result] = self.titles();
-        let hidden = hidden_text(self.hidden).map(|text| self.bar(cx).child(text));
+        let hidden = hidden_text(self.hidden)
+            .map(|text| self.bar(cx).child(text).child(self.open_system(cx).ghost()));
         let top = three.then(|| {
             h_flex()
                 .h(scaled(TOP_HEIGHT, cx))
@@ -855,7 +882,10 @@ impl ConflictTab {
                     },
                 ))
             });
-            return self.screen(note.clone(), close.into_iter().collect(), cx);
+            // Trop gros pour la vue : le fichier reste ouvrable dans l'éditeur du système.
+            let open = (self.too_large && !self.reading).then(|| self.open_system(cx));
+            let buttons = open.into_iter().chain(close).collect();
+            return self.screen(note.clone(), buttons, cx);
         }
         let Some(c) = self.conflict.clone() else {
             return self.screen("Chargement du conflit…".into(), Vec::new(), cx);
@@ -864,14 +894,7 @@ impl ConflictTab {
             Mode::Three => self.panes(true, cx),
             Mode::Single { editable: true } => self.panes(false, cx),
             Mode::Single { editable: false } => {
-                let (ws, path) = (self.workspace.clone(), self.path.clone());
-                let open = button(
-                    self.selector("open-system"),
-                    "Ouvrir dans l'éditeur du système",
-                )
-                .on_click(move |_, _, cx| {
-                    crate::source_control::list::open_safely(&ws, &path, true, cx)
-                });
+                let open = self.open_system(cx);
                 let text = "Trop gros ou pas en UTF-8 pour être montré ici";
                 let mark = self.mark_button(cx);
                 self.screen(text.into(), vec![open, mark], cx)

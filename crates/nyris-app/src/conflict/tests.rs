@@ -299,11 +299,16 @@ fn written_error_rereads_hash(cx: &mut TestAppContext) {
             "this repository's configuration changed: approve it again; the file was written: reload it",
         ),
     );
-    d.fake.reply("GitConflictGet", hashed("h5"));
+    // Le disque porte bien ce qui vient d'être écrit : l'empreinte est adoptée.
+    let mut disk = uu();
+    disk.result = "écrit\n".into();
+    disk.read_hash = "h5".into();
+    d.fake.reply("GitConflictGet", got(disk));
     click(cx, &d, "conflict-mark-v-1");
     until(cx, "empreinte relue", |cx| {
         t.read_with(cx, |t, _| t.read_hash == "h5")
     });
+    assert!(!t.read_with(cx, |t, _| t.stale));
     assert_eq!(text(cx, &t), "écrit\n");
     assert!(!t.read_with(cx, |t, cx| t.unsaved(cx)));
     assert!(!gone(cx, &d));
@@ -321,6 +326,91 @@ fn written_error_rereads_hash(cx: &mut TestAppContext) {
         "pas écrit : rien relu"
     );
     assert!(t.read_with(cx, |t, cx| t.unsaved(cx)));
+}
+
+/// T10 tour 2, I1 : après un refus « écrit », un tiers (un agent) a réécrit le fichier avant la
+/// relecture : son empreinte n'est pas adoptée (la garde `conflict_stale` reste armée), le bandeau
+/// « Recharger » le dit, et le ⌘S suivant porte toujours l'ancienne empreinte.
+#[gpui::test]
+fn foreign_write_after_written_error_is_not_adopted(cx: &mut TestAppContext) {
+    let (d, t) = opened(cx, uu());
+    edit(cx, &d, &t, "écrit\n");
+    d.fake.reply(
+        "GitConflictResolve",
+        refused(
+            "git_trust_required",
+            "this repository's configuration changed: approve it again; the file was written: reload it",
+        ),
+    );
+    let mut foreign = uu();
+    foreign.result = "agent\n".into();
+    foreign.read_hash = "h7".into();
+    d.fake.reply("GitConflictGet", got(foreign));
+    click(cx, &d, "conflict-mark-v-1");
+    until(cx, "écriture d'un tiers vue", |cx| {
+        t.read_with(cx, |t, _| t.stale)
+    });
+    assert_eq!(t.read_with(cx, |t, _| t.read_hash.clone()), "h0");
+    assert_eq!(text(cx, &t), "écrit\n", "le texte d'ici reste");
+    assert!(shown(cx, &d, "conflict-reload-v-1"));
+    d.fake.reply(
+        "GitConflictResolve",
+        refused("conflict_stale", "file changed on disk since it was read"),
+    );
+    act(cx, &d, &t, ConflictSave);
+    until(cx, "refus", |_| resolves(&d.fake).len() == 2);
+    assert_eq!(resolves(&d.fake)[1].read_hash, "h0");
+}
+
+/// T10 tour 2, I2 : une espace insécable ou fine (U+00A0, U+202F : texte français) ne rend pas le
+/// résultat illisible ; il reste éditable, sans « Ouvrir dans l'éditeur du système ».
+#[gpui::test]
+fn french_spaces_keep_the_result_editable(cx: &mut TestAppContext) {
+    let raw = "prix\u{a0}: 3\u{202f}€\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> f\n";
+    let mut c = uu();
+    c.result = raw.as_bytes().to_vec();
+    let (d, t) = opened(cx, c);
+    assert_eq!(t.read_with(cx, |t, _| t.hidden), 0);
+    assert_eq!(text(cx, &t), raw);
+    assert_eq!(
+        t.read_with(cx, |t, cx| t.result.read(cx).value().to_string()),
+        raw,
+        "montrée telle quelle"
+    );
+    assert!(!shown(cx, &d, "conflict-open-system-v-1"));
+}
+
+/// T10 tour 2, I2 : tout autre caractère caché garde le résultat en lecture seule, mais la vue offre
+/// « Ouvrir dans l'éditeur du système » (`safe_target`).
+#[gpui::test]
+fn hidden_result_offers_the_system_editor(cx: &mut TestAppContext) {
+    let mut c = uu();
+    c.result = "a\u{202e}b\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> f\n".into();
+    let (d, t) = opened(cx, c);
+    assert_eq!(t.read_with(cx, |t, _| t.hidden), 1);
+    assert!(shown(cx, &d, "conflict-open-system-v-1"));
+}
+
+/// T10 tour 2, I2 : résultat trop gros (`too_large`) : « Fermer » et « Ouvrir dans l'éditeur du
+/// système ».
+#[gpui::test]
+fn too_large_offers_the_system_editor(cx: &mut TestAppContext) {
+    let d = diff_fake_setup(cx, LEAF, |fake| {
+        fake.reply("GitConflictGet", refused("too_large", "result too large"));
+    });
+    let area = d.win.2.read_with(cx, |s, _| s.workspace.clone().unwrap());
+    until(cx, "vue de conflit", |cx| {
+        area.read_with(cx, |a, _| a.leaf_views.contains_key("v-1"))
+    });
+    let t = area
+        .read_with(cx, |a, _| a.leaf_views["v-1"].clone())
+        .downcast::<ConflictTab>()
+        .unwrap();
+    until(cx, "refus", |cx| {
+        t.read_with(cx, |t, _| t.note.is_some() && !t.reading)
+    });
+    assert!(shown(cx, &d, "conflict-close-v-1"));
+    assert!(shown(cx, &d, "conflict-open-system-v-1"));
 }
 
 /// Supprimé côté entrant (UD) : « Garder le fichier » (`mark_resolved`, sans contenu) ou « Le
