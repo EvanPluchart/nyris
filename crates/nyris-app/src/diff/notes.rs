@@ -160,6 +160,8 @@ pub(crate) struct Composer {
     at: Option<DiffLinePosition>,
     shown_path: SharedString,
     editing: Option<String>,
+    /// Texte à l'ouverture : la saisie qui en diffère ne cède pas la place (`COMPOSING`).
+    initial: String,
     /// Envoyée, réponse attendue : un second « Ajouter la note » est ignoré.
     saving: bool,
     _enter: Subscription,
@@ -177,6 +179,10 @@ enum Card {
 }
 
 const COMPOSER_ID: &str = "note-composer";
+
+/// Une saisie changée ne cède pas la place à une autre.
+pub(crate) const COMPOSING: &str =
+    "Une note est en cours de saisie : ajoutez-la ou annulez-la d'abord";
 
 fn side_name(side: DiffSide) -> &'static str {
     match side {
@@ -269,7 +275,17 @@ impl DiffTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Une saisie changée est du texte de l'utilisateur : jamais remplacée sans lui.
+        if let Some(c) = &self.composer {
+            let typed = c.input.read(cx).value();
+            if !typed.trim().is_empty() && typed.as_ref() != c.initial {
+                c.input.read(cx).focus_handle(cx).focus(window, cx);
+                toast(Notification::warning(COMPOSING), COMPOSING, cx);
+                return;
+            }
+        }
         let body = body.to_owned();
+        let initial = body.clone();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(3, 12)
@@ -293,6 +309,7 @@ impl DiffTab {
             at,
             shown_path,
             editing,
+            initial,
             saving: false,
             _enter: enter,
         });
@@ -694,6 +711,7 @@ mod tests {
     use crate::diff::tests::{
         D, LEAF, click, diff_fake_with, loaded, long_patch, painted, shown, tab, text_patch,
     };
+    use crate::source_control::tests::toasts;
 
     fn note(id: &str, path: &str, side: &str, lines: (u32, u32), state: &str) -> v1::ReviewNote {
         v1::ReviewNote {
@@ -921,6 +939,36 @@ mod tests {
         until(cx, "supprimée", |_| note_sets(&d.fake).len() == 3);
         let delete = &note_sets(&d.fake)[2];
         assert!(delete.delete && delete.note.as_ref().unwrap().id == "n1");
+    }
+
+    /// « Modifier » d'une autre note pendant une saisie changée : la saisie reste (même note, texte
+    /// tapé gardé), un avis le dit ; inchangée, elle cède la place.
+    #[gpui::test]
+    fn edit_keeps_typed_text(cx: &mut TestAppContext) {
+        let n1 = note("n1", "src/app.rs", "new", (48, 48), "open");
+        let n2 = note("n2", "src/app.rs", "new", (50, 50), "open");
+        let (d, t) = opened(cx, vec![n1, n2]);
+        let editing = |cx: &mut TestAppContext| {
+            t.read_with(cx, |t, cx| {
+                let c = t.composer.as_ref().unwrap();
+                (c.editing.clone(), c.input.read(cx).value().to_string())
+            })
+        };
+        click(cx, &d, "diff-note-edit-n1-v-1");
+        click(cx, &d, "diff-note-edit-n2-v-1");
+        assert_eq!(
+            editing(cx).0.as_deref(),
+            Some("n2"),
+            "inchangée : remplacée"
+        );
+        let mut vcx = painted(cx, &d);
+        vcx.update(|w, cx| {
+            let input = t.read(cx).composer.as_ref().unwrap().input.clone();
+            input.update(cx, |s, cx| s.set_value("à garder", w, cx));
+        });
+        click(cx, &d, "diff-note-edit-n1-v-1");
+        assert_eq!(editing(cx), (Some("n2".to_owned()), "à garder".to_owned()));
+        assert!(toasts().contains(&COMPOSING.to_owned()));
     }
 
     /// Étagère : « 1 note ouverte », « 4 notes ouvertes », masquée à 0 ; « Tout résoudre » envoie les
