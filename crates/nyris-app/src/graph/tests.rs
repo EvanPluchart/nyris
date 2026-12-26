@@ -418,3 +418,32 @@ fn dates_in_french() {
     assert_eq!(unhex(&hex(&[0, 0xab, 0xff])), Some(vec![0, 0xab, 0xff]));
     assert_eq!(unhex("zz"), None);
 }
+
+/// Chemin réel : ⌘⇧H ouvre l'onglet (sa place prend le focus), ↓ atteint la liste du graphe.
+#[gpui::test]
+fn arrows_reach_graph_after_open(cx: &mut TestAppContext) {
+    let g = graph_fake(
+        cx,
+        None,
+        vec![
+            ("GitGraphOpen", info("g1", 3)),
+            ("GitGraphRows", rows("g1", 0, 3, 3)),
+        ],
+    );
+    let mut vcx = painted(cx, &g);
+    vcx.dispatch_action(OpenGitGraph);
+    vcx.run_until_parked();
+    let area = g.win.2.read_with(cx, |s, _| s.workspace.clone().unwrap());
+    until(cx, "vue du graphe", |cx| {
+        area.read_with(cx, |a, _| !a.leaf_views.is_empty())
+    });
+    let v = area
+        .read_with(cx, |a, _| a.leaf_views.values().next().cloned().unwrap())
+        .downcast::<GraphView>()
+        .unwrap();
+    loaded(cx, &v, 0);
+    let mut vcx = painted(cx, &g);
+    vcx.dispatch_action(SelectNext);
+    vcx.run_until_parked();
+    assert_eq!(v.read_with(cx, |v, _| v.current()), Some(0));
+}

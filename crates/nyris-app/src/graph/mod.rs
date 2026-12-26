@@ -676,7 +676,15 @@ impl GraphView {
 }
 
 impl Render for GraphView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Sa place (`ViewSlot`) prend le focus à l'activation de l'onglet : la liste le reprend, pour
+        // que ses touches (contexte `Graph`) l'atteignent ; ⌘W de la place reste sur le chemin.
+        let slot_focused = window
+            .focused(cx)
+            .is_some_and(|f| f != self.focus && f.contains(&self.focus, window));
+        if slot_focused {
+            cx.defer_in(window, |v, window, cx| window.focus(&v.focus, cx));
+        }
         let weak = cx.entity().downgrade();
         let retry = move |_: &mut Window, cx: &mut App| {
             weak.update(cx, |v, cx| {
@@ -713,7 +721,11 @@ impl Render for GraphView {
                 cx,
             ),
             (_, info) => {
-                let count = info.as_ref().map_or(SKELETON_ROWS, |i| i.ready as usize);
+                // Flux pas encore à sa première ligne : squelette, jamais un écran vide.
+                let count = match info {
+                    Some(i) if i.ready > 0 => i.ready as usize,
+                    _ => SKELETON_ROWS,
+                };
                 uniform_list(
                     "graph-rows",
                     count,
