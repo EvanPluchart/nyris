@@ -10,5 +10,6 @@ pub mod pty_host;
 mod scm;
 mod server;
 mod terminals;
+mod upkeep;
 
 pub use server::{DaemonError, run};

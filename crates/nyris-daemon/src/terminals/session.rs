@@ -25,6 +25,8 @@ use super::{Host, MESSAGE_BUDGET, checkpoint, error, logged, pty_host_error, una
 
 /// Morceaux de l'instantané envoyé à l'attachement.
 const CHUNK: usize = 64 * 1024;
+/// Une URL locale signalée au plus une fois par terminal à ce rythme (`Outputs::local_url`).
+const LOCAL_URL_EVERY: Duration = Duration::from_secs(5);
 /// Octets confiés à l'émulateur, pas encore traités : au-delà de `HIGH`, plus d'accusé au pty-host
 /// jusqu'à repasser sous `LOW` (contre-pression par PTY, comme Orca).
 const HIGH: usize = 256 * 1024;
@@ -223,6 +225,9 @@ pub(super) struct Outputs {
     pub db: Option<Arc<Mutex<crate::db::Db>>>,
     /// Terminaux tués à la demande à oublier, une fois leur sortie accusée.
     pub reap: mpsc::UnboundedSender<String>,
+    /// Une URL `localhost:<port>` vient de paraître : le service des ports relit (J5e). Pas le canal
+    /// `Activity`, qu'un serveur qui écrit son URL à chaque requête noierait.
+    pub local_url: Arc<tokio::sync::Notify>,
 }
 
 /// Persistance d'un terminal : son dossier `terminals_dir()/<id>`, son journal et l'état de son point de
@@ -368,6 +373,8 @@ impl Terminal {
             epoch: 0,
             clipboard: None,
             marks: Marks::default(),
+            local_url: out.local_url,
+            local_url_at: None,
         };
         std::thread::Builder::new()
             .name(format!("terminal-{id}"))
@@ -483,6 +490,17 @@ impl Terminal {
     }
 }
 
+/// `localhost:`, `127.0.0.1:` ou `[::1]:` suivi d'un chiffre. Une URL coupée entre deux tranches est
+/// manquée : le scan de 30 s la rattrape.
+pub(super) fn mentions_local_port(data: &[u8]) -> bool {
+    [&b"localhost:"[..], b"127.0.0.1:", b"[::1]:"]
+        .iter()
+        .any(|needle| {
+            data.windows(needle.len() + 1)
+                .any(|w| w.starts_with(needle) && w[needle.len()].is_ascii_digit())
+        })
+}
+
 fn event(kind: event::Kind) -> v1::Event {
     v1::Event { kind: Some(kind) }
 }
@@ -573,6 +591,9 @@ struct Session {
     /// Voir `View::clipboard`.
     clipboard: Option<(u64, Arc<str>)>,
     marks: Marks,
+    local_url: Arc<tokio::sync::Notify>,
+    /// Dernier signal d'URL locale de ce terminal.
+    local_url_at: Option<Instant>,
 }
 
 /// Repères de l'intégration au shell lus dans les octets du PTY. N'importe quel programme peut en écrire,
@@ -742,6 +763,14 @@ impl Session {
     /// noté l'émulateur nourri jusqu'à lui (curseur à sa place). Métadonnées à jour aussitôt, publication
     /// et base au plus à leur rythme.
     fn feed(&mut self, data: &[u8], end: u64) {
+        if mentions_local_port(data)
+            && self
+                .local_url_at
+                .is_none_or(|at| at.elapsed() >= LOCAL_URL_EVERY)
+        {
+            self.local_url_at = Some(Instant::now());
+            self.local_url.notify_one();
+        }
         if self.store.as_ref().is_none_or(|s| !s.broken) {
             self.journaled = end;
         }

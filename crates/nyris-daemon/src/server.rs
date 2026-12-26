@@ -51,6 +51,7 @@ const CAPABILITIES: &[&str] = &[
     nyris_protocol::CAP_LAYOUT_TABS,
     nyris_protocol::CAP_SETUP_TRUST_ONLY,
     nyris_protocol::CAP_GIT,
+    nyris_protocol::CAP_UPKEEP,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -176,6 +177,12 @@ pub(crate) async fn run_with(
             }
         })
     };
+    // Ports à l'écoute par espace (J5e).
+    let ports = tokio::spawn(crate::upkeep::ports::run(
+        projects.clone(),
+        terminals.local_url(),
+        crate::upkeep::ports::scan::scan,
+    ));
     let activity = {
         let terminals = terminals.clone();
         tokio::spawn(activity::run(
@@ -248,7 +255,9 @@ pub(crate) async fn run_with(
     state.writes.close().await;
     operations::abandon_launches(&ctx).await;
     state.terminals.wait_restored().await;
-    for task in [supervisor, watch, git_status, history, activity, setups] {
+    for task in [
+        supervisor, watch, git_status, history, activity, setups, ports,
+    ] {
         task.abort();
         let _ = task.await;
     }
@@ -306,6 +315,7 @@ pub(crate) struct ClientCaps {
     pub(crate) worktree: bool,
     pub(crate) layout_tabs: bool,
     pub(crate) git: bool,
+    pub(crate) upkeep: bool,
 }
 
 impl ClientCaps {
@@ -318,6 +328,7 @@ impl ClientCaps {
             worktree: has(nyris_protocol::CAP_WORKTREE),
             layout_tabs: has(nyris_protocol::CAP_LAYOUT_TABS),
             git: has(nyris_protocol::CAP_GIT),
+            upkeep: has(nyris_protocol::CAP_UPKEEP),
         }
     }
 
@@ -336,6 +347,7 @@ impl ClientCaps {
                 self.worktree
             }
             Some(v1::event::Kind::GitChanged(_)) => self.git,
+            Some(v1::event::Kind::UpkeepChanged(_)) => self.upkeep,
             Some(v1::event::Kind::LayoutChanged(l)) => {
                 // ponytail: une lecture JSON par événement et par connexion, à mettre en cache par
                 // version si les dispositions grossissent.
@@ -738,6 +750,7 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::GitUndo(_)
                 | Method::ReviewNoteSet(_)
                 | Method::GitConflictResolve(_)
+                | Method::PortKill(_)
         )
     )
 }
@@ -1030,12 +1043,15 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         Some(Method::ReviewNoteSet(r)) => {
             note_set(&state.projects, r).map_or_else(Error, response::Result::ReviewNotes)
         }
-        // Entretien (J5e) : contrat posé par la tâche 1, servi à partir de la tâche 2. Le démon
-        // n'annonce pas encore `workspace.upkeep.v1`, comme un démon qui ne connaît pas ces numéros.
+        // Entretien (J5e) : ports (tâche 2) ; un arrêt est un signal et une lecture d'identité, sans
+        // attente longue sous la barrière.
+        Some(Method::PortsList(r)) => {
+            response::Result::Ports(crate::upkeep::ports::list(&state.projects, r).await)
+        }
+        Some(Method::PortKill(r)) => ok(state.projects.upkeep.ports.kill(&r)),
+        // Espace disque et nettoyage : tâches 3 à 5.
         Some(
-            Method::PortsList(_)
-            | Method::PortKill(_)
-            | Method::SpaceScan(_)
+            Method::SpaceScan(_)
             | Method::SpaceReportGet(_)
             | Method::CleanupPolicySet(_)
             | Method::CleanupPreview(_)
@@ -1437,6 +1453,7 @@ mod tests {
             worktree: true,
             layout_tabs: true,
             git: true,
+            upkeep: true,
         };
         let none = ClientCaps::default();
         for event in [
@@ -1767,9 +1784,37 @@ mod tests {
             worktree: true,
             layout_tabs: true,
             git: false,
+            upkeep: true,
         };
         assert!(!others.forwards(&changed));
         assert!(ClientCaps::from_hello(&[nyris_protocol::CAP_GIT.into()]).git);
+    }
+
+    /// `UpkeepChanged` ne part qu'aux clients `workspace.upkeep.v1`.
+    #[test]
+    fn upkeep_changed_only_to_upkeep_clients() {
+        let changed = v1::Event {
+            kind: Some(v1::event::Kind::UpkeepChanged(v1::UpkeepChanged::default())),
+        };
+        let upkeep = ClientCaps::from_hello(&[nyris_protocol::CAP_UPKEEP.into()]);
+        assert!(upkeep.upkeep && upkeep.forwards(&changed));
+        let others = ClientCaps {
+            layout_named: true,
+            layout_workspace: true,
+            project: true,
+            worktree: true,
+            layout_tabs: true,
+            git: true,
+            upkeep: false,
+        };
+        assert!(!others.forwards(&changed));
+    }
+
+    /// `PortKill` passe par la barrière d'écriture ; `PortsList` non.
+    #[test]
+    fn port_kill_mutates() {
+        assert!(mutates(Some(&Method::PortKill(Default::default()))));
+        assert!(!mutates(Some(&Method::PortsList(Default::default()))));
     }
 
     /// `GitWatch` et `GitStatusGet` sont servis, hors de la barrière d'écriture : un ensemble suivi
@@ -2702,6 +2747,21 @@ mod tests {
             ack.capabilities
                 .iter()
                 .any(|c| c == nyris_protocol::CAP_GIT),
+            "{:?}",
+            ack.capabilities
+        );
+    }
+
+    /// `workspace.upkeep.v1` est annoncé, les ports étant servis (J5e, tâche 2).
+    #[tokio::test]
+    async fn hello_announces_upkeep_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (_client, ack, _phase) = accepted(&state, &[]).await;
+        assert!(
+            ack.capabilities
+                .iter()
+                .any(|c| c == nyris_protocol::CAP_UPKEEP),
             "{:?}",
             ack.capabilities
         );

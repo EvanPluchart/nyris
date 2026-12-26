@@ -77,6 +77,8 @@ pub(crate) struct Projects {
     pub(crate) operations: operations::Operations,
     /// Git de J5 : relevés des emplacements, version.
     pub(crate) scm: crate::scm::Scm,
+    /// Entretien des espaces (J5e) : ports à l'écoute.
+    pub(crate) upkeep: crate::upkeep::Upkeep,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -94,6 +96,7 @@ impl Projects {
             active: Mutex::default(),
             operations: operations::Operations::default(),
             scm: crate::scm::Scm::default(),
+            upkeep: crate::upkeep::Upkeep::default(),
         })
     }
 
@@ -200,8 +203,8 @@ impl Projects {
                     setup_state: w.setup_state.clone(),
                     setup_terminal_id: w.setup_terminal_id.clone().unwrap_or_default(),
                     git: self.scm.summary(&w.id),
-                    // Entretien (J5e) : les tâches 2 (ports) et 3 (espace disque) les branchent.
-                    ports: Vec::new(),
+                    ports: self.upkeep.ports.ports_of(&w.id),
+                    // Entretien (J5e) : la tâche 3 (espace disque) le branche.
                     disk_bytes: None,
                 }
             })
@@ -632,7 +635,7 @@ mod tests {
             ("main", "abc", true)
         );
         assert_eq!(w.links, ["https://exemple.test"]);
-        // Entretien (J5e) : ni port ni taille tant que les tâches 2 et 3 ne les branchent pas.
+        // Entretien (J5e) : aucun port sans scan, ni taille tant que la tâche 3 ne la branche pas.
         assert!(w.ports.is_empty());
         assert_eq!(w.disk_bytes, None);
         assert_eq!(w.visibility(), Visible);
