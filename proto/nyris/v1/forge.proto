@@ -90,6 +90,9 @@ message ReviewAction {
   // EDIT : champs modifiés par l'utilisateur, `title` et/ou `body` ; seuls ceux-là sont envoyés (un titre
   // seul ne renvoie jamais la description, que d'autres ont pu changer). Vide : refusé.
   repeated string edit_fields = 14;
+  // RERUN_FAILED : vérifications en échec que l'utilisateur a vues (`Check.id`) ; seules celles encore en
+  // échec sur `expected_head` sont relancées (GitHub : leur run, une fois ; GitLab : chaque job).
+  repeated string check_ids = 15;
 }
 // `dry_run` : réponse `ReviewDraft` ; sinon `OperationStarted`.
 message ReviewCreate {
@@ -176,7 +179,9 @@ message ReviewDraft {
   bool needs_push = 5;
   string closes = 6;
 }
-// `state` : `queued`, `running`, `success`, `failure`, `cancelled`, `timed_out` ou `skipped`.
+// `state` : `queued`, `running`, `success`, `failure`, `cancelled`, `timed_out` ou `skipped`. `id` : job
+// GitHub Actions ou GitLab (journal, relance) ; vide pour un statut de commit GitHub (sans journal). Dates
+// en ms depuis l'époque, 0 si inconnues ; `url` en https vers l'hôte, sinon vide.
 message Check {
   string id = 1;
   string name = 2;
@@ -187,6 +192,8 @@ message Check {
   string url = 7;
 }
 message Checks { repeated Check checks = 1; string head_sha = 2; }
+// `text` : les `tail_lines` (défaut et maximum 150) dernières lignes des 256 derniers Kio, séquences de
+// terminal retirées, jetons masqués, jamais écrit en base ; `truncated` : début manquant.
 message CheckLog { string check_id = 1; string text = 2; bool truncated = 3; }
 message WorkItem {
   string provider = 1;

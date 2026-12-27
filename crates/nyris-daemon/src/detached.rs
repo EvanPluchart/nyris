@@ -31,6 +31,10 @@ pub(crate) enum Capture {
     /// `TooLarge` (jamais un JSON tronqué) et le fichier est vidé en route (le disque reste borné). stderr
     /// comme `Merged`.
     Split { stdout_max: u64 },
+    /// Journal (`gh` / `glab`) : stdout dans son propre fichier, `disk_max` octets au plus ; au-delà, le
+    /// téléchargement est abandonné aussitôt (`TooLarge`, le processus finit seul, jamais signalé). Rendu :
+    /// les `keep + 1` derniers octets au plus, lus par `seek` (un de plus que `keep` : le début manque).
+    Tail { disk_max: u64, keep: u64 },
 }
 
 #[derive(Debug)]
@@ -84,9 +88,12 @@ pub(crate) async fn run_detached<H: Send + 'static>(
             // Une seule description de fichier pour les deux sorties : une même position, rien d'écrasé.
             (out.try_clone().map_err(RunError::Io)?, out)
         }
-        Capture::Split { stdout_max } => {
+        Capture::Split {
+            stdout_max: max, ..
+        }
+        | Capture::Tail { disk_max: max, .. } => {
             let err = sink(format!("{id}.err"), NET_LOG_MAX).map_err(RunError::Io)?;
-            let out = sink(format!("{id}.out"), stdout_max).map_err(RunError::Io)?;
+            let out = sink(format!("{id}.out"), max).map_err(RunError::Io)?;
             (out, err)
         }
     };
@@ -144,6 +151,10 @@ pub(crate) async fn run_detached<H: Send + 'static>(
             && bound_to(&out.bound, out.max)
         {
             too_large = true;
+            // Journal trop gros : lâché ici, `Running` attend la vraie fin.
+            if matches!(capture, Capture::Tail { .. }) {
+                return Err(RunError::TooLarge);
+            }
         }
         if let Some(status) = ended {
             break status;
@@ -159,6 +170,20 @@ pub(crate) async fn run_detached<H: Send + 'static>(
     let stdout = match running.sinks.get(1) {
         None => Vec::new(),
         Some(_) if too_large => return Err(RunError::TooLarge),
+        Some(out) if let Capture::Tail { keep, .. } = capture => {
+            let mut tail = Vec::new();
+            let mut file = std::fs::File::open(&out.path).map_err(RunError::Io)?;
+            let len = file.metadata().map_err(RunError::Io)?.len();
+            std::io::Seek::seek(
+                &mut file,
+                std::io::SeekFrom::Start(len.saturating_sub(keep + 1)),
+            )
+            .map_err(RunError::Io)?;
+            file.take(keep + 1)
+                .read_to_end(&mut tail)
+                .map_err(RunError::Io)?;
+            tail
+        }
         Some(out) => {
             let mut stdout = Vec::new();
             std::fs::File::open(&out.path)
@@ -323,6 +348,31 @@ mod tests {
         assert!(out.stdout.iter().all(|&b| b == b'x'));
         assert_eq!(out.stderr, b"erreur\n");
         assert!(std::fs::read_dir(tmp.path()).unwrap().next().is_none());
+    }
+
+    /// `Tail` : seuls les `keep + 1` derniers octets sont relus ; au-delà de `disk_max`, `TooLarge` aussitôt
+    /// (sans attendre la fin), le processus finit seul et ses fichiers partent ensuite.
+    #[tokio::test]
+    async fn tail_keeps_the_end_and_abandons_past_disk_max() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tail = Capture::Tail {
+            disk_max: 100_000,
+            keep: 10,
+        };
+        let run = |script: &str| run_detached(sh(script), tmp.path(), tail, None, None, (), |_| {});
+        let out = run("head -c 50000 /dev/zero | tr '\\0' x; printf fin-du-log")
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, b"xfin-du-log");
+        assert_eq!(run("printf court").await.unwrap().stdout, b"court");
+        let at = std::time::Instant::now();
+        let r = run("head -c 200000 /dev/zero; sleep 3").await;
+        assert!(matches!(r, Err(RunError::TooLarge)), "{r:?}");
+        assert!(at.elapsed() < Duration::from_secs(2), "attendu la fin");
+        until("fichiers effacés", || {
+            std::fs::read_dir(tmp.path()).unwrap().next().is_none()
+        })
+        .await;
     }
 
     /// stdout au-delà de la borne : `TooLarge`, jamais une sortie tronquée ; fichiers effacés.

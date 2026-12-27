@@ -1195,6 +1195,247 @@ mod cadence {
         assert_eq!(again.head_ref, "refs/nyris/merge-requests/origin/7/head");
     }
 
+    /// Jeton semé dans le journal de CI.
+    const LOG_TOKEN: &str = "ghp_a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2";
+
+    /// Journal de plus de 256 Kio : lignes datées et colorées, un jeton, un marqueur, puis la dernière ligne.
+    fn big_log() -> String {
+        let mut log = String::new();
+        let mut i = 0;
+        while log.len() < 300 * 1024 {
+            log.push_str(&format!(
+                "2026-01-01T00:00:00Z ligne {i} \u{1b}[31mrouge\u{1b}[0m\n"
+            ));
+            i += 1;
+        }
+        log.push_str(&format!(
+            "echo {LOG_TOKEN}\nMARQUEUR-JOURNAL-7f3\nfin du journal\n"
+        ));
+        log
+    }
+
+    async fn job_log(f: &Forged, p: &str, id: &str) -> Result<v1::CheckLog, String> {
+        let req = v1::CheckLogGet {
+            project_id: p.into(),
+            check_id: id.into(),
+            tail_lines: 0,
+        };
+        f.conn
+            .check_log_get(req)
+            .await
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// `CheckLogGet` (job 4242, `actions/jobs/4242/logs`) : les 150 dernières lignes, couleurs retirées, jeton
+    /// masqué, `truncated` ; un `check_id` hors chiffres (chemin REST) refusé sans appel.
+    #[tokio::test]
+    async fn log_redacted() {
+        let mut rules = gh_rules(json!([]));
+        rules.as_array_mut().unwrap().insert(
+            0,
+            json!({ "cli": "gh", "args": ["repos/o/r/actions/jobs/4242/logs"], "stdout": big_log() }),
+        );
+        let f = forged(rules).await;
+        let (p, _) = project(&f, None).await;
+        let log = job_log(&f, &p, "4242").await.unwrap();
+        assert!(log.truncated);
+        assert_eq!(log.text.lines().count(), 150);
+        assert!(
+            log.text.ends_with("MARQUEUR-JOURNAL-7f3\nfin du journal"),
+            "{}",
+            log.text
+        );
+        assert!(!log.text.contains(LOG_TOKEN) && log.text.contains("echo ***"));
+        assert!(!log.text.contains('\u{1b}') && log.text.contains(" rouge\n"));
+        let before = calls(&f.state).len();
+        for bad in ["../../user/keys", "12a", "", "123456789012345678901"] {
+            let got = job_log(&f, &p, bad).await.unwrap_err();
+            assert!(got.contains("invalid_argument"), "{bad} : {got}");
+        }
+        assert_eq!(calls(&f.state).len(), before, "rien d'appelé");
+    }
+
+    /// Après `CheckLogGet`, aucune ligne du journal sur le disque du démon : ni en base (WAL compris), ni
+    /// dans un fichier de sortie oublié.
+    #[tokio::test]
+    async fn log_never_in_db() {
+        let mut rules = gh_rules(json!([]));
+        rules.as_array_mut().unwrap().insert(
+            0,
+            json!({ "cli": "gh", "args": ["repos/o/r/actions/jobs/4242/logs"], "stdout": big_log() }),
+        );
+        let f = forged(rules).await;
+        let (p, _) = project(&f, None).await;
+        let log = job_log(&f, &p, "4242").await.unwrap();
+        assert!(log.text.contains("MARQUEUR-JOURNAL-7f3"));
+        fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = e.path();
+                match path.is_dir() {
+                    true if path.ends_with("faux") => {}
+                    true => files(&path, out),
+                    false => out.push(path),
+                }
+            }
+        }
+        let mut all = Vec::new();
+        files(&f.root, &mut all);
+        assert!(all.iter().any(|p| p.ends_with("nyris.db")), "{all:?}");
+        for path in all {
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("MARQUEUR-JOURNAL-7f3"), "{}", path.display());
+        }
+    }
+
+    /// Arrêt pendant `CheckLogGet` (`gh` bloqué sur le journal) : le démon sort dans le budget, le faux `gh`
+    /// finit seul (jamais signalé).
+    #[tokio::test]
+    async fn shutdown_during_check_log_returns_within_budget() {
+        let mut rules = gh_rules(json!([]));
+        rules.as_array_mut().unwrap().insert(
+            0,
+            json!({ "cli": "gh", "args": ["actions/jobs/4242/logs"], "wait_for": "suite",
+                    "stdout": "journal\n" }),
+        );
+        let mut f = forged(rules).await;
+        let (p, _) = project(&f, None).await;
+        let other = connect(&f.home.paths, v1::ClientKind::Desktop)
+            .await
+            .unwrap();
+        let req = v1::CheckLogGet {
+            project_id: p,
+            check_id: "4242".into(),
+            tail_lines: 0,
+        };
+        let pending = tokio::spawn(async move { other.check_log_get(req).await });
+        f.until_call("actions/jobs/4242/logs").await;
+        f.stop().await;
+        assert!(pending.await.unwrap().is_err());
+        let ended = || std::fs::read_to_string(f.state.join("ended.jsonl")).unwrap_or_default();
+        let before = ended().lines().count();
+        std::fs::write(f.state.join("suite"), "").unwrap();
+        let deadline = Instant::now() + WAIT;
+        while ended().lines().count() == before {
+            assert!(Instant::now() < deadline, "faux gh tué : jamais fini");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// RERUN_FAILED, GitHub : vérifications de la tête vue relues ; parmi celles que l'utilisateur a vues, les
+    /// jobs Actions encore en échec font relancer leur run, une fois chacun (`gh run rerun <run> --failed`) ;
+    /// ni un job réussi, ni une vérification sans run Actions. GitLab : `POST …/jobs/<id>/retry` pour chaque
+    /// job encore en échec du pipeline de tête. Écritures jamais réessayées.
+    #[tokio::test]
+    async fn rerun_failed_argv() {
+        let run = |id: u64, name: &str, conclusion: &str, run: u64| {
+            json!({ "id": id, "name": name, "status": "completed", "conclusion": conclusion,
+                    "html_url": format!("https://github.com/o/r/actions/runs/{run}/job/{id}"),
+                    "details_url": format!("https://github.com/o/r/actions/runs/{run}/job/{id}") })
+        };
+        let mut other = run(5, "externe", "failure", 0);
+        other["details_url"] = json!("https://ci.example/5");
+        other["html_url"] = json!("https://ci.example/5");
+        let runs = json!({ "total_count": 5, "check_runs": [
+            run(1, "test", "failure", 900), run(2, "lint", "timed_out", 900),
+            run(3, "build", "cancelled", 901), run(4, "doc", "success", 902), other ] });
+        let mut rules = gh_rules(json!([pull(7, "main")]));
+        let r = rules.as_array_mut().unwrap();
+        for (i, rule) in [
+            json!({ "cli": "gh", "args": ["run", "rerun"], "stdout": "" }),
+            json!({ "cli": "gh", "args": ["/check-runs"], "status": 200, "stdout": runs.to_string() }),
+            json!({ "cli": "gh", "args": ["/status"], "status": 200, "stdout": "{\"statuses\":[]}" }),
+            json!({ "cli": "gh", "args": ["repos/o/r/pulls/7"], "status": 200,
+                    "stdout": pull(7, "main").to_string() }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            r.insert(i, rule);
+        }
+        let f = forged(rules).await;
+        let (p, ws) = project(&f, None).await;
+        tracked(&f);
+        f.conn.git_status_get(&ws).await.unwrap();
+        select(&f.conn, &ws).await;
+        until_review(&f, &ws).await;
+        let head = "a".repeat(40);
+        let req = v1::ReviewAction {
+            project_id: p,
+            number: 7,
+            kind: v1::ReviewActionKind::RerunFailed.into(),
+            expected_head: head.clone(),
+            check_ids: ["1", "2", "3", "4", "5"].map(String::from).to_vec(),
+            ..Default::default()
+        };
+        f.conn.review_action(req).await.unwrap();
+        let reruns: Vec<Vec<String>> = calls(&f.state)
+            .into_iter()
+            .filter(|c| c["args"][0] == "run")
+            .map(|c| serde_json::from_value(c["args"].clone()).unwrap())
+            .collect();
+        let want = |run: &str| {
+            ["run", "rerun", run, "--failed", "--repo=github.com/o/r"]
+                .map(String::from)
+                .to_vec()
+        };
+        assert_eq!(reruns, [want("900"), want("901")]);
+        assert_eq!(f.forge_calls(&format!("commits/{head}/check-runs")), 1);
+
+        let mut m = mr("main", HEAD, HEAD);
+        m["head_pipeline"] = json!({ "id": 55, "sha": HEAD, "status": "failed" });
+        let jobs = json!([
+            { "id": 11, "name": "test", "stage": "test", "status": "failed" },
+            { "id": 12, "name": "lint", "stage": "test", "status": "success" },
+            { "id": 13, "name": "deploy", "stage": "deploy", "status": "canceled" } ]);
+        let mut rules = glab_rules(&m);
+        rules.as_array_mut().unwrap().insert(
+            0,
+            json!({ "cli": "glab", "args": ["pipelines/55/jobs"], "status": 200, "stdout": jobs.to_string() }),
+        );
+        let f = forged_with(&["glab"], rules).await;
+        let (p, _) = gitlab_ready(&f).await;
+        let checks = f
+            .conn
+            .checks_get(v1::ChecksGet {
+                project_id: p.clone(),
+                number: 7,
+            })
+            .await
+            .unwrap();
+        let seen: Vec<(&str, &str, &str)> = checks
+            .checks
+            .iter()
+            .map(|c| (c.id.as_str(), c.state.as_str(), c.stage.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("11", "failure", "test"),
+                ("12", "success", "test"),
+                ("13", "cancelled", "deploy")
+            ]
+        );
+        let req = v1::ReviewAction {
+            project_id: p,
+            number: 7,
+            kind: v1::ReviewActionKind::RerunFailed.into(),
+            expected_head: HEAD.into(),
+            check_ids: ["11", "12", "13"].map(String::from).to_vec(),
+            ..Default::default()
+        };
+        f.conn.review_action(req).await.unwrap();
+        let retries = glab_args(&f, "/retry");
+        assert_eq!(retries.len(), 2, "{retries:?}");
+        for (a, id) in retries.iter().zip(["11", "13"]) {
+            assert_eq!(
+                &a[..2],
+                ["api", &format!("projects/g%2Fsub%2Fp/jobs/{id}/retry")]
+            );
+            assert!(a.iter().any(|x| x == "--method=POST"), "{a:?}");
+        }
+    }
+
     /// Arrêt pendant une lecture de la cadence dont `gh` ne finit pas : le démon sort sous 5 s ; le faux
     /// `gh` n'est pas tué.
     #[tokio::test]

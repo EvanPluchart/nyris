@@ -641,7 +641,7 @@ fn rollup(commits: Option<GqlCommits>, decision: Option<String>) -> (String, Str
 }
 
 /// `2026-01-02T03:04:05Z` en ms depuis l'époque ; illisible : 0.
-fn rfc3339_ms(s: &str) -> i64 {
+pub(crate) fn rfc3339_ms(s: &str) -> i64 {
     s.parse::<jiff::Timestamp>()
         .map_or(0, |t| t.as_millisecond())
 }

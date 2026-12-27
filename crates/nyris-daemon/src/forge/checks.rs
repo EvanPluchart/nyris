@@ -1,0 +1,522 @@
+//! Vérifications d'une PR (GitHub) ou d'une MR (GitLab) : `ChecksGet` (bras 74), `CheckLogGet` (bras 75) et
+//! les écritures de `RERUN_FAILED` (tâche 7).
+//!
+//! Noms, états et URL viennent de l'hébergeur : lus par types, bornés, gardés bruts (l'app échappe). Un
+//! journal est pire : gros et plein de séquences de terminal. Il passe par un fichier temporaire du cœur
+//! détaché (`LOG_DISK_MAX` au plus, effacé ensuite), seule sa fin est relue (`LOG_KEEP`), puis ses
+//! séquences de terminal sont retirées et ses jetons masqués ici. Rien n'en est écrit en base.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use nyris_protocol::v1;
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::budget::Bucket;
+use super::cadence::{ITEMS_MAX, encode, https};
+use super::exec::{Cli, LOG_KEEP};
+use super::github::{Write, bytes_max, rfc3339_ms};
+use super::poll::RepoKey;
+use super::review::{self, Ctx};
+use crate::projects::err;
+use crate::projects::redact::redact;
+
+/// Lignes de journal rendues par défaut et au plus.
+const TAIL_LINES: u32 = 150;
+/// Nom ou étape gardés, en octets.
+const NAME_MAX: usize = 256;
+
+/// Identifiant de job (GitHub Actions ou GitLab) venu du client : il va dans un chemin REST.
+pub(crate) fn id_ok(id: &str) -> bool {
+    (1..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Une vérification lue, et le run GitHub Actions qui la relance (aucun : statut de commit, autre app).
+#[derive(Debug, PartialEq)]
+pub(crate) struct Found {
+    pub check: v1::Check,
+    pub run: Option<u64>,
+}
+
+/// En échec au sens des relances (celui d'Orca, `isBrokenCheck`).
+fn failed(check: &v1::Check) -> bool {
+    matches!(check.state.as_str(), "failure" | "cancelled" | "timed_out")
+}
+
+/// `ChecksGet` : vérifications de la tête actuelle de la PR ou MR `number`.
+pub(crate) async fn get(ctx: &Ctx, req: v1::ChecksGet) -> Result<v1::Checks, v1::Error> {
+    if req.number == 0 {
+        return Err(err("invalid_argument", "number required"));
+    }
+    let (key, bin) = review::admitted(ctx, &req.project_id).await?;
+    let (head, pipeline) = match review::cli_of(&key) {
+        Cli::Gh => (
+            review::pull(ctx, &bin, &key, req.number).await?.pr.head_sha,
+            None,
+        ),
+        Cli::Glab => {
+            let d = review::mr(ctx, &bin, &key, req.number).await?;
+            (d.full.pr.head_sha, d.pipeline)
+        }
+    };
+    let found = of_head(ctx, &bin, &key, &head, pipeline).await?;
+    Ok(v1::Checks {
+        checks: found.into_iter().map(|f| f.check).collect(),
+        head_sha: head,
+    })
+}
+
+/// Vérifications de la tête `head` : GitHub, check-runs et statuts (fusionnés par nom) ; GitLab, jobs du
+/// pipeline de tête `pipeline` (aucun : rien).
+async fn of_head(
+    ctx: &Ctx,
+    bin: &Path,
+    key: &RepoKey,
+    head: &str,
+    pipeline: Option<u64>,
+) -> Result<Vec<Found>, v1::Error> {
+    if !review::sha_ok(head) {
+        return Err(err("forge_failed", "pull request without a readable head"));
+    }
+    let read = |path: String| review::read(ctx, bin, key, vec!["api".into(), path], Bucket::Core);
+    match review::cli_of(key) {
+        Cli::Gh => {
+            let base = format!("repos/{}/commits/{head}", key.repo);
+            let runs = read(format!("{base}/check-runs?per_page=100")).await?;
+            let statuses = read(format!("{base}/status?per_page=100")).await?;
+            Ok(merge(&runs.body, &statuses.body, key))
+        }
+        Cli::Glab => match pipeline {
+            None => Ok(Vec::new()),
+            Some(id) => {
+                let path = format!(
+                    "projects/{}/pipelines/{id}/jobs?per_page=100",
+                    encode(&key.repo)
+                );
+                Ok(jobs(&read(path).await?.body, &key.host))
+            }
+        },
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CheckRuns {
+    check_runs: Vec<Value>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CheckRun {
+    id: u64,
+    name: Option<String>,
+    status: Option<String>,
+    conclusion: Option<String>,
+    started_at: Option<String>,
+    completed_at: Option<String>,
+    html_url: Option<String>,
+    details_url: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Combined {
+    statuses: Vec<Value>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Status {
+    context: Option<String>,
+    state: Option<String>,
+    target_url: Option<String>,
+    created_at: Option<String>,
+    updated_at: Option<String>,
+}
+
+fn time(s: &Option<String>) -> i64 {
+    s.as_deref().map_or(0, rfc3339_ms)
+}
+
+/// Objet JSON lu par types ; autre chose (liste, texte) : rien.
+fn object<T: for<'de> Deserialize<'de> + Default>(body: &[u8]) -> T {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .filter(Value::is_object)
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
+/// Éléments lisibles d'une liste (un élément mal formé ne retire que lui), `ITEMS_MAX` au plus.
+fn items<T: for<'de> Deserialize<'de>>(list: Vec<Value>) -> impl Iterator<Item = T> {
+    list.into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .take(ITEMS_MAX)
+}
+
+/// Check-runs (`commits/<tête>/check-runs`) puis statuts (`commits/<tête>/status`), fusionnés par nom : un
+/// nom déjà vu (check-run, ou statut plus ancien) n'est pas repris.
+fn merge(runs: &[u8], statuses: &[u8], key: &RepoKey) -> Vec<Found> {
+    let mut out: Vec<Found> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |found: Found| {
+        if !found.check.name.is_empty() && seen.insert(found.check.name.clone()) {
+            out.push(found);
+        }
+    };
+    for r in items::<CheckRun>(object::<CheckRuns>(runs).check_runs) {
+        let state = match (r.status.as_deref(), r.conclusion.as_deref()) {
+            (Some("completed"), Some("success" | "neutral")) => "success",
+            (Some("completed"), Some("skipped" | "stale")) => "skipped",
+            (Some("completed"), Some("cancelled")) => "cancelled",
+            (Some("completed"), Some("timed_out")) => "timed_out",
+            (Some("completed"), _) => "failure",
+            (Some("in_progress"), _) => "running",
+            _ => "queued",
+        };
+        let url = https(r.html_url.as_deref().unwrap_or_default(), &key.host);
+        let details = r.details_url.as_deref().unwrap_or_default();
+        push(Found {
+            run: actions_run(details, key).or_else(|| actions_run(&url, key)),
+            check: v1::Check {
+                id: match r.id {
+                    0 => String::new(),
+                    id => id.to_string(),
+                },
+                name: bytes_max(r.name.as_deref().unwrap_or_default(), NAME_MAX),
+                state: state.into(),
+                stage: String::new(),
+                started_at: time(&r.started_at),
+                finished_at: time(&r.completed_at),
+                url,
+            },
+        });
+    }
+    for st in items::<Status>(object::<Combined>(statuses).statuses) {
+        let state = match st.state.as_deref() {
+            Some("success") => "success",
+            Some("failure" | "error") => "failure",
+            Some("pending") => "running",
+            _ => "queued",
+        };
+        push(Found {
+            run: None,
+            check: v1::Check {
+                id: String::new(),
+                name: bytes_max(st.context.as_deref().unwrap_or_default(), NAME_MAX),
+                state: state.into(),
+                stage: String::new(),
+                started_at: time(&st.created_at),
+                finished_at: time(&st.updated_at),
+                url: https(st.target_url.as_deref().unwrap_or_default(), &key.host),
+            },
+        });
+    }
+    out
+}
+
+/// Run GitHub Actions d'une URL de job `https://<hôte>/<dépôt>/actions/runs/<run>/job/<job>` de ce dépôt.
+fn actions_run(url: &str, key: &RepoKey) -> Option<u64> {
+    let url = https(url, &key.host);
+    let path = url.strip_prefix("https://")?.split_once('/')?.1;
+    let rest = path
+        .get(..key.repo.len())
+        .filter(|r| r.eq_ignore_ascii_case(&key.repo))?;
+    let run = path[rest.len()..]
+        .strip_prefix("/actions/runs/")?
+        .split('/')
+        .next()?;
+    run.parse().ok().filter(|_| id_ok(run))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Job {
+    id: u64,
+    name: Option<String>,
+    stage: Option<String>,
+    status: Option<String>,
+    failure_reason: Option<String>,
+    started_at: Option<String>,
+    finished_at: Option<String>,
+    web_url: Option<String>,
+}
+
+/// Jobs d'un pipeline GitLab (`pipelines/:id/jobs`), étape (`stage`) gardée.
+fn jobs(body: &[u8], host: &str) -> Vec<Found> {
+    let list: Vec<Value> = serde_json::from_slice(body).unwrap_or_default();
+    list.into_iter()
+        .filter_map(|v| serde_json::from_value::<Job>(v).ok())
+        .filter(|j| j.id > 0)
+        .take(ITEMS_MAX)
+        .map(|j| {
+            let state = match (j.status.as_deref(), j.failure_reason.as_deref()) {
+                (Some("success"), _) => "success",
+                (Some("failed"), Some("job_execution_timeout")) => "timed_out",
+                (Some("failed"), _) => "failure",
+                (Some("canceled" | "canceling"), _) => "cancelled",
+                (Some("skipped"), _) => "skipped",
+                (Some("running"), _) => "running",
+                _ => "queued",
+            };
+            Found {
+                run: None,
+                check: v1::Check {
+                    id: j.id.to_string(),
+                    name: bytes_max(j.name.as_deref().unwrap_or_default(), NAME_MAX),
+                    state: state.into(),
+                    stage: bytes_max(j.stage.as_deref().unwrap_or_default(), NAME_MAX),
+                    started_at: time(&j.started_at),
+                    finished_at: time(&j.finished_at),
+                    url: https(j.web_url.as_deref().unwrap_or_default(), host),
+                },
+            }
+        })
+        .collect()
+}
+
+/// Écritures de `RERUN_FAILED` (tête déjà vérifiée = `expected_head` par `review::act`) : vérifications de
+/// cette tête relues ; parmi les `check_ids` vus, celles encore en échec. GitHub : `gh run rerun <run>
+/// --failed`, une fois par run ; GitLab : `POST …/jobs/<id>/retry` par job. Aucune : `invalid_argument`.
+pub(crate) async fn rerun_writes(
+    ctx: &Ctx,
+    bin: &Path,
+    key: &RepoKey,
+    req: &v1::ReviewAction,
+    pipeline: Option<u64>,
+) -> Result<Vec<Write>, v1::Error> {
+    let found = of_head(ctx, bin, key, &req.expected_head, pipeline).await?;
+    let wanted = found
+        .iter()
+        .filter(|f| failed(&f.check) && req.check_ids.contains(&f.check.id));
+    let mut writes: Vec<Write> = Vec::new();
+    for f in wanted {
+        let w = match review::cli_of(key) {
+            Cli::Gh => match f.run {
+                Some(run) => Write {
+                    args: ["run", "rerun", &run.to_string(), "--failed"]
+                        .map(String::from)
+                        .to_vec(),
+                    stdin: None,
+                    api: false,
+                },
+                None => continue,
+            },
+            Cli::Glab => Write {
+                args: vec![
+                    "api".into(),
+                    format!("projects/{}/jobs/{}/retry", encode(&key.repo), f.check.id),
+                    "--method=POST".into(),
+                ],
+                stdin: None,
+                api: true,
+            },
+        };
+        if !writes.contains(&w) {
+            writes.push(w);
+        }
+    }
+    match writes.is_empty() {
+        true => Err(err("invalid_argument", "no failed check to rerun: reload")),
+        false => Ok(writes),
+    }
+}
+
+/// `CheckLogGet` : fin du journal du job `check_id`.
+pub(crate) async fn log(ctx: &Ctx, req: v1::CheckLogGet) -> Result<v1::CheckLog, v1::Error> {
+    if !id_ok(&req.check_id) {
+        return Err(err("invalid_argument", "check_id: 1 to 20 digits"));
+    }
+    let (key, bin) = review::admitted(ctx, &req.project_id).await?;
+    let path = match review::cli_of(&key) {
+        Cli::Gh => format!("repos/{}/actions/jobs/{}/logs", key.repo, req.check_id),
+        Cli::Glab => format!("projects/{}/jobs/{}/trace", encode(&key.repo), req.check_id),
+    };
+    let call = super::exec::ForgeCall {
+        include: false,
+        log: true,
+        ..review::forge_call(&bin, &key, vec!["api".into(), path], Bucket::Core)
+    };
+    let out = ctx.forge.run(call).await?;
+    let lines = match req.tail_lines {
+        0 => TAIL_LINES,
+        n => n.min(TAIL_LINES),
+    };
+    let (text, truncated) = tail(&out.body, lines);
+    Ok(v1::CheckLog {
+        check_id: req.check_id,
+        text,
+        truncated,
+    })
+}
+
+/// Fin d'un journal (au plus `LOG_KEEP + 1` octets : un de plus dit que le début manque) : sa première ligne
+/// coupée retirée (un jeton coupé échapperait à `redact`), séquences de terminal retirées, CRLF en LF, les
+/// `lines` dernières lignes, jetons masqués. Vrai : quelque chose manque.
+fn tail(body: &[u8], lines: u32) -> (String, bool) {
+    let keep = usize::try_from(LOG_KEEP).unwrap_or(usize::MAX);
+    let mut truncated = body.len() > keep;
+    let mut bytes = &body[body.len().saturating_sub(keep)..];
+    if truncated {
+        let at = bytes
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(bytes.len(), |i| i + 1);
+        bytes = &bytes[at..];
+    }
+    let text =
+        nyris_runtime::hidden::strip_ansi(&String::from_utf8_lossy(bytes)).replace("\r\n", "\n");
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    let n = usize::try_from(lines.max(1)).unwrap_or(usize::MAX);
+    let start = text.rmatch_indices('\n').nth(n - 1).map(|(i, _)| i + 1);
+    truncated |= start.is_some();
+    (redact(&text[start.unwrap_or(0)..], None), truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn key() -> RepoKey {
+        RepoKey {
+            provider: "github".into(),
+            host: "github.com".into(),
+            repo: "o/r".into(),
+        }
+    }
+
+    /// Check-runs et statuts fusionnés par nom (le check-run gagne) ; états, run Actions (même dépôt
+    /// seulement), URL https vers l'hôte ; éléments illisibles écartés.
+    #[test]
+    fn merge_check_runs_and_statuses() {
+        let job = |run: u64, id: u64| format!("https://github.com/o/r/actions/runs/{run}/job/{id}");
+        let runs = json!({ "check_runs": [
+            { "id": 1, "name": "test", "status": "completed", "conclusion": "failure",
+              "started_at": "2026-01-02T03:04:05Z", "completed_at": "2026-01-02T03:05:05Z",
+              "html_url": job(900, 1), "details_url": job(900, 1) },
+            { "id": 2, "name": "lint", "status": "in_progress", "conclusion": null,
+              "html_url": "https://evil.example/x", "details_url": "https://github.com/autre/r/actions/runs/5/job/2" },
+            { "id": 3, "name": "ci", "status": "completed", "conclusion": "neutral" },
+            null, "texte", { "id": 4, "name": "", "status": "queued" } ] });
+        let statuses = json!({ "statuses": [
+            { "context": "ci", "state": "failure" },
+            { "context": "deploy", "state": "pending", "target_url": "https://github.com/o/r/d",
+              "created_at": "2026-01-02T03:04:05Z" } ] });
+        let got = merge(
+            runs.to_string().as_bytes(),
+            statuses.to_string().as_bytes(),
+            &key(),
+        );
+        let rows: Vec<(&str, &str, &str, Option<u64>)> = got
+            .iter()
+            .map(|f| {
+                (
+                    f.check.id.as_str(),
+                    f.check.name.as_str(),
+                    f.check.state.as_str(),
+                    f.run,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("1", "test", "failure", Some(900)),
+                ("2", "lint", "running", None),
+                ("3", "ci", "success", None),
+                ("", "deploy", "running", None),
+            ]
+        );
+        assert_eq!(got[0].check.url, job(900, 1));
+        assert_eq!(got[0].check.finished_at - got[0].check.started_at, 60_000);
+        assert_eq!(got[1].check.url, "");
+        assert_eq!(got[3].check.url, "https://github.com/o/r/d");
+        assert!(merge(b"[]", b"\"x\"", &key()).is_empty());
+    }
+
+    /// Les 150 dernières lignes des 256 derniers Kio, première ligne coupée retirée ; un petit journal
+    /// tel quel ; couleurs retirées, CRLF en LF, jetons masqués.
+    #[test]
+    fn tail_150_of_256k() {
+        let mut log = String::new();
+        let mut i = 0;
+        while log.len() < 400 * 1024 {
+            log.push_str(&format!("ligne {i:06}\r\n"));
+            i += 1;
+        }
+        let (text, truncated) = tail(&log.as_bytes()[log.len() - LOG_KEEP as usize - 1..], 150);
+        assert!(truncated);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 150);
+        assert_eq!(lines[149], format!("ligne {:06}", i - 1));
+        assert_eq!(lines[0], format!("ligne {:06}", i - 150));
+        // Plus de lignes demandées que les 256 Kio n'en ont : la première, coupée, part quand même.
+        let (all, _) = tail(
+            &log.as_bytes()[log.len() - LOG_KEEP as usize - 1..],
+            u32::MAX,
+        );
+        assert!(all.starts_with("ligne "), "{}", &all[..20]);
+        assert!(all.lines().count() > 150);
+        let small =
+            "\u{1b}[31mrouge\u{1b}[0m\r\njeton ghp_a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2\nfin\n";
+        assert_eq!(
+            tail(small.as_bytes(), 150),
+            ("rouge\njeton ***\nfin".to_owned(), false)
+        );
+        assert_eq!(tail(small.as_bytes(), 1), ("fin".to_owned(), true));
+        assert_eq!(tail(b"", 150), (String::new(), false));
+    }
+
+    /// GitLab : jobs du pipeline, étape gardée, délai dépassé distingué ; liste illisible : rien.
+    #[test]
+    fn gitlab_jobs() {
+        let body = json!([
+            { "id": 11, "name": "test", "stage": "test", "status": "failed",
+              "web_url": "https://gitlab.example.com/g/p/-/jobs/11" },
+            { "id": 12, "name": "long", "stage": "test", "status": "failed",
+              "failure_reason": "job_execution_timeout" },
+            { "id": 13, "name": "deploy", "stage": "deploy", "status": "manual" },
+            { "id": 0, "name": "x" }, "texte" ]);
+        let got = jobs(body.to_string().as_bytes(), "gitlab.example.com");
+        let rows: Vec<(&str, &str, &str)> = got
+            .iter()
+            .map(|f| {
+                (
+                    f.check.id.as_str(),
+                    f.check.state.as_str(),
+                    f.check.stage.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("11", "failure", "test"),
+                ("12", "timed_out", "test"),
+                ("13", "queued", "deploy")
+            ]
+        );
+        assert_eq!(got[0].check.url, "https://gitlab.example.com/g/p/-/jobs/11");
+        assert!(jobs(b"{}", "h").is_empty());
+    }
+
+    /// Un `check_id` va dans un chemin REST : chiffres seulement (1 à 20).
+    #[test]
+    fn check_id_path_refused() {
+        for bad in [
+            "",
+            "../../user/keys",
+            "1/../2",
+            "12a",
+            "-1",
+            "123456789012345678901",
+            "１",
+        ] {
+            assert!(!id_ok(bad), "{bad}");
+        }
+        assert!(id_ok("4242") && id_ok("12345678901234567890"));
+    }
+}

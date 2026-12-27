@@ -1055,13 +1055,19 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             Err(e) => Err(e),
         }
         .map_or_else(Error, |()| Done(v1::Empty {})),
+        // Vérifications et journal : lectures de geste, hors de la barrière.
+        Some(Method::ChecksGet(r)) => match git_ready(&state) {
+            Ok(()) => crate::forge::checks::get(&review_ctx(&state).await, r).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, response::Result::Checks),
+        Some(Method::CheckLogGet(r)) => match git_ready(&state) {
+            Ok(()) => crate::forge::checks::log(&review_ctx(&state).await, r).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, response::Result::CheckLog),
         // `forge.v1` : contrat posé, servi tâche par tâche.
-        Some(
-            Method::ReviewCreate(_)
-            | Method::ChecksGet(_)
-            | Method::CheckLogGet(_)
-            | Method::WorkItemSearch(_),
-        ) => forge_unsupported(),
+        Some(Method::ReviewCreate(_) | Method::WorkItemSearch(_)) => forge_unsupported(),
         // Hors de la barrière : demande la lecture et rend aussitôt (la cadence lit en fond).
         Some(Method::ForgeRefresh(r)) => ok(crate::forge::cadence::refresh(
             &state.projects,

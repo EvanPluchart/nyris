@@ -759,6 +759,7 @@ impl Reader<'_> {
             bucket,
             intent: Intent::Read,
             include: true,
+            log: false,
         }
     }
 

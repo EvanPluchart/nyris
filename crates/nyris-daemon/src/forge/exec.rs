@@ -35,6 +35,10 @@ const SLOTS: usize = 4;
 const CALL_DEADLINE: Duration = Duration::from_secs(30);
 /// stdout gardé d'un appel (une lecture d'API), sous `MAX_FRAME_LEN` ; au-delà, `too_large`.
 pub(crate) const STDOUT_MAX: u64 = 8 * 1024 * 1024;
+/// Journal de CI sur le disque : au-delà, le téléchargement est abandonné (`too_large`).
+pub(crate) const LOG_DISK_MAX: u64 = 64 * 1024 * 1024;
+/// Fin de journal relue (le cœur détaché en rend un octet de plus : le début manque).
+pub(crate) const LOG_KEEP: u64 = 256 * 1024;
 /// En-têtes lus au plus dans une sortie `--include`.
 const HEADERS_MAX: usize = 64 * 1024;
 /// Attentes avant chaque réessai d'une lecture (erreur réseau, 5xx).
@@ -99,6 +103,8 @@ pub(crate) struct ForgeCall {
     /// `--include` ajouté par l'exécuteur : ligne d'état et en-têtes lus en tête de stdout. Sans lui, stdout
     /// est un corps, même s'il commence par `HTTP/`.
     pub include: bool,
+    /// stdout est un journal : `LOG_DISK_MAX` sur le disque, seule sa fin relue (`Capture::Tail`).
+    pub log: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,12 +381,25 @@ impl Forge {
             .args(args)
             .env_clear()
             .envs(forge_env(inherited, &call.host, &self.dir));
+        let (capture, max) = match call.log {
+            true => (
+                Capture::Tail {
+                    disk_max: LOG_DISK_MAX,
+                    keep: LOG_KEEP,
+                },
+                LOG_DISK_MAX,
+            ),
+            false => (
+                Capture::Split {
+                    stdout_max: STDOUT_MAX,
+                },
+                STDOUT_MAX,
+            ),
+        };
         let ran = run_detached(
             cmd,
             &self.dir.join("out"),
-            Capture::Split {
-                stdout_max: STDOUT_MAX,
-            },
+            capture,
             call.stdin.clone(),
             Some(CALL_DEADLINE),
             permit,
@@ -407,7 +426,7 @@ impl Forge {
             Err(RunError::TooLarge) => {
                 return Err(sent(err(
                     "too_large",
-                    format!("forge output over {STDOUT_MAX} bytes"),
+                    format!("forge output over {max} bytes"),
                 )));
             }
         };
@@ -1009,6 +1028,7 @@ pub(crate) mod tests {
             bucket: Bucket::Core,
             intent: Intent::Read,
             include: false,
+            log: false,
         }
     }
 

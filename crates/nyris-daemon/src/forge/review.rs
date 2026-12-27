@@ -23,6 +23,7 @@ use nyris_protocol::v1;
 
 use super::budget::Bucket;
 use super::cadence::{ITEMS_MAX, Upstream, cache_row, link_number, net_allowed, upstream_of};
+use super::checks;
 use super::exec::{Cli, CliOutput, Forge, ForgeCall, Intent, host_ok, repo_ok};
 use super::github::{self, Full, PAGES_MAX};
 use super::gitlab;
@@ -236,7 +237,11 @@ async fn act(
     {
         return Err(err("invalid_argument", "description too long to edit here"));
     }
+    let pipeline = detail.as_ref().and_then(|d| d.pipeline);
     let writes = match &detail {
+        _ if req.kind() == v1::ReviewActionKind::RerunFailed => {
+            checks::rerun_writes(ctx, bin, key, req, pipeline).await?
+        }
         Some(d) => gitlab_writes(ctx, bin, key, req, d).await?,
         None => {
             if req.kind() == v1::ReviewActionKind::AutoMerge && full.node_id.is_empty() {
@@ -396,7 +401,19 @@ fn check(a: &v1::ReviewAction, cli: Cli) -> Result<(), v1::Error> {
         return bad("expected_head: 40 or 64 hexadecimal characters");
     }
     match kind {
-        K::Unspecified | K::RerunFailed => Err(unsupported()),
+        K::Unspecified => Err(unsupported()),
+        // Liée à la tête vue et aux vérifications vues : rien d'autre n'est relancé.
+        K::RerunFailed => {
+            let many = a.check_ids.is_empty() || a.check_ids.len() > super::cadence::ITEMS_MAX;
+            match (
+                a.expected_head.is_empty(),
+                many || !a.check_ids.iter().all(|i| checks::id_ok(i)),
+            ) {
+                (true, _) => bad("expected_head required"),
+                (_, true) => bad("check_ids: 1 to 100 job ids"),
+                _ => Ok(()),
+            }
+        }
         K::Rebase if cli == Cli::Gh => Err(unsupported()),
         K::Edit => {
             let known = a
@@ -487,7 +504,7 @@ fn thread_ok(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'=' | b'-'))
 }
 
-fn sha_ok(sha: &str) -> bool {
+pub(super) fn sha_ok(sha: &str) -> bool {
     matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -506,7 +523,7 @@ fn unsupported() -> v1::Error {
     err("unsupported", "not implemented yet")
 }
 
-fn cli_of(key: &RepoKey) -> Cli {
+pub(super) fn cli_of(key: &RepoKey) -> Cli {
     match key.provider.as_str() {
         "gitlab" => Cli::Glab,
         _ => Cli::Gh,
@@ -514,7 +531,7 @@ fn cli_of(key: &RepoKey) -> Cli {
 }
 
 /// `gh` ou `glab`, d'après l'hébergeur du dépôt.
-fn bin_of(ctx: &Ctx, key: &RepoKey) -> Result<PathBuf, v1::Error> {
+pub(super) fn bin_of(ctx: &Ctx, key: &RepoKey) -> Result<PathBuf, v1::Error> {
     let cli = cli_of(key);
     let bin = match cli {
         Cli::Gh => &ctx.gh,
@@ -522,6 +539,16 @@ fn bin_of(ctx: &Ctx, key: &RepoKey) -> Result<PathBuf, v1::Error> {
     };
     bin.clone()
         .ok_or_else(|| err("forge_cli_missing", format!("{} not found", cli.name())))
+}
+
+/// Dépôt du projet, emplacement approuvé, CLI présent : ce qu'il faut avant toute lecture de geste.
+pub(super) async fn admitted(ctx: &Ctx, project_id: &str) -> Result<(RepoKey, PathBuf), v1::Error> {
+    let (key, _) = repo_of(&ctx.projects, project_id)?;
+    if !net_allowed(&ctx.projects, locations(&ctx.projects, project_id)).await {
+        return Err(trust_required());
+    }
+    let bin = bin_of(ctx, &key)?;
+    Ok((key, bin))
 }
 
 /// Emplacement d'une page : dossier, checkout, espace (vide : le projet).
@@ -563,7 +590,10 @@ fn which(projects: &Projects, req: &v1::ReviewGet) -> Result<(String, u32, Place
 }
 
 /// Hébergeur du projet (`Project.forge`), revérifié. Rend aussi le distant choisi.
-fn repo_of(projects: &Projects, project_id: &str) -> Result<(RepoKey, String), v1::Error> {
+pub(super) fn repo_of(
+    projects: &Projects,
+    project_id: &str,
+) -> Result<(RepoKey, String), v1::Error> {
     let known = projects.db().projects().map_err(db_err)?;
     if !known.iter().any(|p| p.id == project_id) {
         return Err(err("unknown_project", "no such project"));
@@ -588,7 +618,7 @@ fn repo_of(projects: &Projects, project_id: &str) -> Result<(RepoKey, String), v
 }
 
 /// `(dossier, checkout)` de chaque emplacement du projet, comme la cadence : ses checkouts.
-fn locations(projects: &Projects, project_id: &str) -> Vec<(PathBuf, String)> {
+pub(super) fn locations(projects: &Projects, project_id: &str) -> Vec<(PathBuf, String)> {
     let checkouts = projects.db().checkouts().unwrap_or_default();
     checkouts
         .into_iter()
@@ -597,7 +627,12 @@ fn locations(projects: &Projects, project_id: &str) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-fn forge_call(bin: &Path, key: &RepoKey, args: Vec<String>, bucket: Bucket) -> ForgeCall {
+pub(super) fn forge_call(
+    bin: &Path,
+    key: &RepoKey,
+    args: Vec<String>,
+    bucket: Bucket,
+) -> ForgeCall {
     ForgeCall {
         cli: cli_of(key),
         bin: bin.to_path_buf(),
@@ -609,10 +644,11 @@ fn forge_call(bin: &Path, key: &RepoKey, args: Vec<String>, bucket: Bucket) -> F
         bucket,
         intent: Intent::Read,
         include: true,
+        log: false,
     }
 }
 
-async fn read(
+pub(super) async fn read(
     ctx: &Ctx,
     bin: &Path,
     key: &RepoKey,
@@ -623,7 +659,7 @@ async fn read(
 }
 
 /// `pulls/N`, lu pour la page ou une action.
-async fn pull(ctx: &Ctx, bin: &Path, key: &RepoKey, n: u32) -> Result<Full, v1::Error> {
+pub(super) async fn pull(ctx: &Ctx, bin: &Path, key: &RepoKey, n: u32) -> Result<Full, v1::Error> {
     let args = vec!["api".into(), github::pull_path(&key.repo, n)];
     let out = read(ctx, bin, key, args, Bucket::Core).await?;
     github::parse_full(&out.body, &key.host)
@@ -632,7 +668,12 @@ async fn pull(ctx: &Ctx, bin: &Path, key: &RepoKey, n: u32) -> Result<Full, v1::
 }
 
 /// `merge_requests/:iid`, lu pour la page ou une action.
-async fn mr(ctx: &Ctx, bin: &Path, key: &RepoKey, iid: u32) -> Result<gitlab::Detail, v1::Error> {
+pub(super) async fn mr(
+    ctx: &Ctx,
+    bin: &Path,
+    key: &RepoKey,
+    iid: u32,
+) -> Result<gitlab::Detail, v1::Error> {
     let args = vec!["api".into(), gitlab::mr_path(&key.repo, iid)];
     let out = read(ctx, bin, key, args, Bucket::Core).await?;
     gitlab::parse_detail(&out.body, &key.host, &key.repo)
@@ -676,7 +717,7 @@ async fn store(ctx: &Ctx, key: &RepoKey, full: &Full, s: &v1::ReviewSummary) {
 }
 
 /// Emplacement à approuver et non approuvé (ou relevé en échec) : ni page ni action (SPEC BOUNDARY).
-fn trust_required() -> v1::Error {
+pub(super) fn trust_required() -> v1::Error {
     err(
         "git_trust_required",
         "this repository runs commands: approve it to see its pull requests",
@@ -2046,6 +2087,49 @@ pub(crate) mod tests {
             e.calls()[from..]
                 .iter()
                 .any(|c| args(c).contains(&"projects/g%2Fp0/merge_requests/7/rebase".to_owned()))
+        );
+    }
+
+    /// RERUN_FAILED : tête vue et vérifications vues exigées, identifiants de job en chiffres ; une
+    /// vérification vue qui n'est plus en échec ne relance rien (`invalid_argument`, rien d'écrit).
+    #[tokio::test]
+    async fn rerun_failed_bound_to_what_was_seen() {
+        let rerun = |head: &str, ids: &[&str]| v1::ReviewAction {
+            expected_head: head.into(),
+            check_ids: ids.iter().map(|i| (*i).to_owned()).collect(),
+            ..act_req(K::RerunFailed)
+        };
+        for (req, message) in [
+            (rerun("", &["1"]), "expected_head required"),
+            (rerun(A, &[]), "check_ids: 1 to 100 job ids"),
+            (
+                rerun(A, &["../../user/keys"]),
+                "check_ids: 1 to 100 job ids",
+            ),
+        ] {
+            assert_eq!(check(&req, Cli::Gh).unwrap_err().message, message);
+        }
+        let runs = json!({ "check_runs": [{ "id": 1, "name": "t", "status": "completed",
+            "conclusion": "success",
+            "details_url": "https://github.com/o/r/actions/runs/9/job/1" }] });
+        let mut r = rules(json!({}));
+        let r = r.as_array_mut().unwrap();
+        r.insert(
+            0,
+            json!({ "args": ["/check-runs"], "status": 200, "stdout": runs.to_string() }),
+        );
+        r.insert(
+            0,
+            json!({ "args": ["/status?"], "status": 200, "stdout": "{}" }),
+        );
+        let e = ready(Value::Null).await;
+        e.rules(Value::Array(r.clone()));
+        let ctx = ctx_of(&e, WriteGate::default());
+        let got = action(&ctx, rerun(A, &["1"])).await.unwrap_err();
+        assert_eq!(got.message, "no failed check to rerun: reload");
+        assert!(
+            e.calls().iter().all(|c| args(c)[0] != "run"),
+            "rien de relancé"
         );
     }
 

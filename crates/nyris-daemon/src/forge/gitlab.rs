@@ -72,6 +72,7 @@ struct Mr {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Pipeline {
+    id: u64,
     status: String,
 }
 
@@ -219,6 +220,8 @@ pub(crate) struct Detail {
     pub checks: String,
     /// `detailed_merge_status` `need_rebase`.
     pub needs_rebase: bool,
+    /// Identifiant du pipeline de tête (ses jobs : vérifications, relances).
+    pub pipeline: Option<u64>,
 }
 
 fn hex(s: Option<String>) -> String {
@@ -262,6 +265,7 @@ pub(crate) fn parse_detail(body: &[u8], host: &str, repo: &str) -> Option<Detail
         can_merge: m.user.is_some_and(|u| u.can_merge),
         checks: checks.unwrap_or_else(|| "none".to_owned()),
         needs_rebase: m.detailed_merge_status.as_deref() == Some("need_rebase"),
+        pipeline: m.head_pipeline.as_ref().map(|p| p.id).filter(|id| *id > 0),
     })
 }
 

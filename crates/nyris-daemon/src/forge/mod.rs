@@ -8,6 +8,7 @@
 
 pub(crate) mod budget;
 pub(crate) mod cadence;
+pub(crate) mod checks;
 pub(crate) mod detect;
 pub(crate) mod exec;
 mod github;
@@ -172,6 +173,7 @@ fn hostless(cli: Cli, bin: PathBuf, args: &[&str]) -> ForgeCall {
         bucket: Bucket::Core,
         intent: Intent::Read,
         include: false,
+        log: false,
     }
 }
 

@@ -176,6 +176,9 @@ fn refusal_text(e: &ClientError) -> String {
         "invalid_argument" if message == "draft mark not found in the title" => {
             "Aucune marque de brouillon dans le titre".into()
         }
+        "invalid_argument" if message == "no failed check to rerun: reload" => {
+            "Plus aucune vérification en échec à relancer : rechargez".into()
+        }
         "invalid_argument" if message == "rebase not needed" => {
             "Rebase inutile : la branche est déjà à jour avec sa cible".into()
         }
@@ -486,6 +489,7 @@ mod tests {
             ("auto-merge needs a running pipeline", "pipeline en cours"),
             ("rebase not needed", "Rebase inutile"),
             ("draft mark not found in the title", "brouillon"),
+            ("no failed check to rerun: reload", "relancer"),
             ("merge_method: merge | squash", "Rebaser la branche"),
         ] {
             assert!(
