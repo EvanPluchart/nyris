@@ -292,7 +292,7 @@ pub(crate) fn buttons_el(
             .on_click(cx.listener(move |_, _, _, cx| {
                 // Sur une carte : le clic n'active pas l'espace.
                 cx.stop_propagation();
-                cx.emit(SidebarEvent::Pending(action.clone()))
+                cx.emit(SidebarEvent::Pending(Box::new(action.clone())))
             }))
     };
     buttons(op).into_iter().map(button).collect()

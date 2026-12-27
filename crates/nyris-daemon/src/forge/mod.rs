@@ -14,6 +14,7 @@ pub(crate) mod detect;
 pub(crate) mod exec;
 mod github;
 mod gitlab;
+pub(crate) mod items;
 pub(crate) mod poll;
 pub(crate) mod review;
 

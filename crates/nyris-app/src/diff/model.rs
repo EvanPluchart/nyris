@@ -282,7 +282,7 @@ pub(crate) fn file_label(path: &str, adds: usize, dels: usize) -> String {
 /// « Copier la commande git diff » : `git diff`, les arguments de la source (ceux du démon,
 /// `scm::diff::source_args`), `-w` si le patch montré a été lu sans les espaces, `--`, l'ancien
 /// chemin d'un renommage puis le chemin. Non suivi : `git diff --no-index -- /dev/null <chemin>`.
-/// Chaque mot variable est cité pour le shell de l'OS (`quote_path`, règles d'Orca). `None` : un mot
+/// Chaque mot variable est cité pour le shell de l'OS (`quote_word`, règles d'Orca). `None` : un mot
 /// qu'aucune citation ne protège, une base de branche pas lue, une source sans commande.
 /// `old_rev` : celui du patch lu (base de la branche, parent d'un commit, résolus par le démon).
 pub(crate) fn git_command(
@@ -325,7 +325,16 @@ pub(crate) fn git_command(
     };
     let mut words: Vec<String> = vec!["git".into(), "diff".into()];
     words.extend(flags.iter().map(|f| f.to_string()));
-    let quote = |w: &str| crate::terminal::clipboard::quote_path(w, windows);
+    // Un mot à caractère caché passe tel quel : `copy_command` refuse alors toute la commande, avec
+    // un toast qui dit pourquoi (au lieu d'un bouton absent).
+    // Contrôle : `None`, comme avant.
+    let quote = |w: &str| {
+        let control = w.chars().any(char::is_control);
+        match !control && w.chars().any(nyris_runtime::hidden::format_char) {
+            true => Some(w.to_owned()),
+            false => nyris_runtime::quote::quote_word(w, windows),
+        }
+    };
     for r in &revs {
         words.push(quote(r)?);
     }

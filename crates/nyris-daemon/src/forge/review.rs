@@ -743,7 +743,12 @@ pub(super) async fn mr(
 }
 
 /// PR ou MR relue après une écriture.
-async fn reread(ctx: &Ctx, bin: &Path, key: &RepoKey, n: u32) -> Result<Full, v1::Error> {
+pub(super) async fn reread(
+    ctx: &Ctx,
+    bin: &Path,
+    key: &RepoKey,
+    n: u32,
+) -> Result<Full, v1::Error> {
     match cli_of(key) {
         Cli::Gh => pull(ctx, bin, key, n).await,
         Cli::Glab => Ok(mr(ctx, bin, key, n).await?.full),
@@ -871,7 +876,7 @@ pub(crate) fn ref_ok(name: &str) -> bool {
 
 /// Espace de noms des références d'une PR (`pull`, GitHub) ou d'une MR (`merge-requests`, GitLab), chez
 /// l'hébergeur comme sous `refs/nyris/`.
-fn ref_ns(key: &RepoKey) -> &'static str {
+pub(super) fn ref_ns(key: &RepoKey) -> &'static str {
     match cli_of(key) {
         Cli::Gh => "pull",
         Cli::Glab => "merge-requests",
@@ -880,7 +885,7 @@ fn ref_ns(key: &RepoKey) -> &'static str {
 
 /// Références de la PR `n` de `remote` : (tête, base ou `None` si la branche de base est refusée), et les
 /// refspecs de leur récupération. `None` : distant refusé.
-fn ref_names(
+pub(super) fn ref_names(
     ns: &str,
     remote: &str,
     n: u32,
@@ -983,7 +988,7 @@ async fn base_in(root: &Path, sha: &str, base: &str) -> bool {
 
 /// `fetch` des refspecs : relevé sous `status_lock`, lâché avant le réseau ; crochets coupés, jamais dans
 /// les sous-modules ; neutralisé si non approuvé ; `no_net` : rien (faux). Un geste : jamais tué.
-async fn fetch(
+pub(super) async fn fetch(
     projects: &Projects,
     root: PathBuf,
     checkout: String,

@@ -618,15 +618,15 @@ mod cadence {
         std::fs::create_dir(&gitbin).unwrap();
         std::os::unix::fs::symlink(git.trim(), gitbin.join("git")).unwrap();
         let path = std::env::join_paths([bin, gitbin, "/usr/bin".into(), "/bin".into()]).unwrap();
-        // Faux `ssh` (`GIT_SSH`, que git lit faute de `GIT_SSH_COMMAND`) : sert le dépôt nu nommé dans
-        // `ssh-target` (`ssh_push`), jamais le réseau ; sans cible, échoue.
+        // Faux `ssh` (`GIT_SSH`, que git lit faute de `GIT_SSH_COMMAND`) : sert (envoi et récupération) le
+        // dépôt nu nommé dans `ssh-target` (`ssh_push`), jamais le réseau ; sans cible, échoue.
         let ssh = root.join("fake-ssh.sh");
         let target = root.join("ssh-target");
         let before = root.join("ssh-before");
         std::fs::write(
             &ssh,
             format!(
-                "#!/bin/sh\n[ -f '{b}' ] && sh '{b}'\n[ -f '{t}' ] || exit 1\nexec git receive-pack \"$(cat '{t}')\"\n",
+                "#!/bin/sh\n[ -f '{b}' ] && sh '{b}'\n[ -f '{t}' ] || exit 1\ncase \"$*\" in *upload-pack*) exec git upload-pack \"$(cat '{t}')\";; esac\nexec git receive-pack \"$(cat '{t}')\"\n",
                 b = before.display(),
                 t = target.display()
             ),
@@ -1506,6 +1506,356 @@ mod cadence {
             "{done:?}"
         );
         assert_eq!(linked_review(&snapshot(&f.conn).await, &ws), "github:9");
+    }
+
+    /// `WorkspaceCreate` mené à sa fin : son issue.
+    async fn ws_until_done(f: &Forged, req: v1::WorkspaceCreate) -> v1::operation_done::Outcome {
+        let mut events = f.conn.events();
+        let op = f.conn.workspace_create(req).await.unwrap();
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(v1::event::Kind::OperationDone(d)) = events.recv().await.unwrap().kind
+                    && d.op_id == op
+                {
+                    return d.outcome.expect("issue");
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("création d'espace jamais finie : {}", log(&f.home)))
+    }
+
+    fn ws_result(done: v1::operation_done::Outcome) -> v1::OperationResult {
+        match done {
+            v1::operation_done::Outcome::Result(r) => r,
+            other => panic!("espace attendu : {other:?}"),
+        }
+    }
+
+    fn workspace(s: &v1::ProjectSnapshot, ws: &str) -> v1::Workspace {
+        s.workspaces.iter().find(|w| w.id == ws).unwrap().clone()
+    }
+
+    /// Projet dont `origin` est `ssh://git@github.com/o/r`, servi par le faux `ssh` depuis un dépôt nu qui
+    /// porte `main`, la branche `feat` (un commit de plus, absent du dépôt local) et `refs/pull/7/head` (le
+    /// même commit) : (projet, commit de la PR).
+    /// `yaml` : (`orca.yaml` de `main`, celui de la PR), suivis.
+    async fn review_project(f: &Forged, yaml: Option<(&str, &str)>) -> (String, String) {
+        let (bare, _) = ssh_push(f, "distant.git", "github.com/o/r", "");
+        let fetch = ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+        let (p, _) = project_at(f, "ssh://git@github.com/o/r", &[fetch]).await;
+        let repo = f.root.join("app").join("repo");
+        let commit = |file: Option<&str>| {
+            if let Some(text) = file {
+                std::fs::write(repo.join("orca.yaml"), text).unwrap();
+                common::git(&repo, &["add", "orca.yaml"]);
+            }
+            common::git(&repo, &["commit", "-q", "--allow-empty", "-m", "c"]);
+        };
+        if let Some((main, _)) = yaml {
+            commit(Some(main));
+        }
+        commit(yaml.map(|(_, pr)| pr));
+        let sha = head_sha(f);
+        let to = bare.to_str().unwrap();
+        let refs = [
+            "HEAD~1:refs/heads/main",
+            "HEAD:refs/heads/feat",
+            "HEAD:refs/pull/7/head",
+        ];
+        common::git(&repo, &[&["push", "-q", to][..], &refs[..]].concat());
+        common::git(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
+        (p, sha)
+    }
+
+    /// PR 7 de `o/r`, tête `feat` à `sha` dans `head_repo`.
+    fn pull7(head_repo: &str, sha: &str) -> Value {
+        json!({ "cli": "gh", "args": ["repos/o/r/pulls/7"], "status": 200, "stdout": json!({
+            "number": 7, "title": "Ajoute la page\u{202e}", "state": "open", "draft": false,
+            "html_url": "https://github.com/o/r/pull/7", "body": "", "user": { "login": "octo" },
+            "base": { "ref": "main", "sha": "c".repeat(40), "repo": { "full_name": "o/r" } },
+            "head": { "ref": "feat", "sha": sha, "repo": { "full_name": head_repo } } }).to_string() })
+    }
+
+    fn with_first(first: Value) -> Value {
+        let mut rules = gh_rules(json!([]));
+        rules.as_array_mut().unwrap().insert(0, first);
+        rules
+    }
+
+    fn from(p: &str, review: &str, issue: &str) -> v1::WorkspaceCreate {
+        v1::WorkspaceCreate {
+            project_id: p.into(),
+            from_review: review.into(),
+            from_issue: issue.into(),
+            ..Default::default()
+        }
+    }
+
+    fn in_ws(w: &v1::Workspace, args: &[&str]) -> Option<String> {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&w.path)
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    /// PR du même dépôt : tête récupérée (`origin/feat`, commit vérifié), espace sur `feat` qui la suit
+    /// (pousser met la PR à jour), nommé d'après le titre (caractère caché retiré), lié à `github:7`.
+    #[tokio::test]
+    async fn workspace_from_same_repo_review() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (p, sha) = review_project(&f, None).await;
+        f.rules(with_first(pull7("o/r", &sha)));
+        let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
+        let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
+        assert_eq!(w.linked_review, "github:7");
+        assert_eq!(
+            in_ws(&w, &["rev-parse", "HEAD"]).as_deref(),
+            Some(sha.as_str())
+        );
+        assert_eq!(
+            in_ws(&w, &["branch", "--show-current"]).as_deref(),
+            Some("feat")
+        );
+        assert_eq!(
+            in_ws(&w, &["rev-parse", "--abbrev-ref", "@{u}"]).as_deref(),
+            Some("origin/feat")
+        );
+        assert_eq!(w.display_name, "Ajoute la page");
+    }
+
+    /// PR d'un fork : `refs/pull/7/head` récupérée sous `refs/nyris/`, jamais l'URL du fork en distant ;
+    /// branche `pr-7` au commit vérifié, sans amont, et la note. Un `pr-7` déjà pris : `pr-7-2`.
+    #[tokio::test]
+    async fn workspace_from_fork_review() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (p, sha) = review_project(&f, None).await;
+        f.rules(with_first(pull7("pirate/r", &sha)));
+        let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
+        let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
+        assert_eq!(w.linked_review, "github:7");
+        assert_eq!(
+            in_ws(&w, &["rev-parse", "HEAD"]).as_deref(),
+            Some(sha.as_str())
+        );
+        assert_eq!(
+            in_ws(&w, &["branch", "--show-current"]).as_deref(),
+            Some("pr-7")
+        );
+        assert_eq!(
+            in_ws(&w, &["rev-parse", "--abbrev-ref", "@{u}"]),
+            None,
+            "aucun amont"
+        );
+        assert!(
+            w.comment
+                .contains("PR d'un fork : pousser demande les droits du fork"),
+            "{w:?}"
+        );
+        assert_eq!(in_ws(&w, &["remote"]).as_deref(), Some("origin"));
+        assert_eq!(
+            in_ws(&w, &["rev-parse", "refs/nyris/pull/origin/7/head"]).as_deref(),
+            Some(sha.as_str())
+        );
+        let again = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
+        let w2 = workspace(&snapshot(&f.conn).await, &again.workspace_id);
+        assert_eq!(
+            in_ws(&w2, &["branch", "--show-current"]).as_deref(),
+            Some("pr-7-2")
+        );
+    }
+
+    /// Tête de l'hébergeur ≠ commit récupéré : `forge_moved`, aucun espace.
+    #[tokio::test]
+    async fn review_workspace_head_verified() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (p, _) = review_project(&f, None).await;
+        f.rules(with_first(pull7("pirate/r", &"b".repeat(40))));
+        match ws_until_done(&f, from(&p, "github:7", "")).await {
+            v1::operation_done::Outcome::Error(e) => assert_eq!(e.code, "forge_moved"),
+            other => panic!("échec attendu : {other:?}"),
+        }
+        let s = snapshot(&f.conn).await;
+        assert_eq!(s.workspaces.iter().filter(|w| w.kind != "main").count(), 0);
+    }
+
+    /// Espace d'une PR : son `orca.yaml` (de la branche de la PR) ne part pas sur « toujours pour ce
+    /// projet » ni sur une approbation d'un autre contenu ; `setup_trust_mismatch`, rien lancé.
+    #[tokio::test]
+    async fn review_workspace_setup_needs_exact_approval() {
+        let f = forged(gh_rules(json!([]))).await;
+        let marker = f.root.join("lance");
+        let pr_yaml = format!("scripts:\n  setup: |\n    touch '{}'\n", marker.display());
+        let main_yaml = "scripts:\n  setup: |\n    true\n";
+        let (p, sha) = review_project(&f, Some((main_yaml, &pr_yaml))).await;
+        f.rules(with_first(pull7("pirate/r", &sha)));
+        let preview = f
+            .conn
+            .workspace_create_preview(v1::WorkspaceCreatePreview {
+                project_id: p.clone(),
+                name: "x".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // « Toujours pour ce projet », retenu par une création ordinaire.
+        let always = v1::WorkspaceCreate {
+            project_id: p.clone(),
+            name: "x".into(),
+            setup: "run".into(),
+            approved_setup_hash: preview.setup.unwrap().hash,
+            always_trust: true,
+            ..Default::default()
+        };
+        ws_result(ws_until_done(&f, always).await);
+        let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
+        assert_eq!(r.setup_skipped, "setup_trust_mismatch", "{r:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!marker.exists(), "setup de la PR lancé");
+    }
+
+    fn issue_rule(n: u32, url: &str) -> Value {
+        json!({ "cli": "gh", "args": [format!("repos/o/r/issues/{n}")], "status": 200, "stdout": json!({
+            "number": n, "title": "Corrige la page", "state": "open", "html_url": url,
+            "user": { "login": "octo" } }).to_string() })
+    }
+
+    /// Issue : nom tiré du titre, branche par les règles de J3c, lien `github:5`.
+    #[tokio::test]
+    async fn workspace_from_issue() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (p, _) = project(&f, None).await;
+        f.rules(with_first(issue_rule(5, "https://github.com/o/r/issues/5")));
+        let r = ws_result(ws_until_done(&f, from(&p, "", "github:5")).await);
+        let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
+        assert_eq!(w.linked_issue, "github:5");
+        assert_eq!(w.linked_review, "");
+        assert!(w.path.ends_with("Corrige-la-page"), "{w:?}");
+        assert!(
+            in_ws(&w, &["branch", "--show-current"])
+                .unwrap()
+                .ends_with("Corrige-la-page"),
+            "{w:?}"
+        );
+    }
+
+    /// Historique et écran du terminal `id`.
+    async fn screen(conn: &Connection, id: &str) -> String {
+        use nyris_runtime::client::TerminalUpdate;
+        let mut stream = conn.terminal_attach(id, 0, 0).await.unwrap();
+        let Some(TerminalUpdate::Snapshot(s)) =
+            tokio::time::timeout(WAIT, stream.next()).await.unwrap()
+        else {
+            panic!("instantané attendu");
+        };
+        let grid = s.primary.unwrap_or_default();
+        let rows = grid.scrollback.iter().rev().chain(&grid.rows);
+        let text = |r: &v1::Row| r.runs.iter().map(|r| r.text.as_str()).collect::<String>();
+        rows.map(text).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Onglet `#n` de l'espace `ws`.
+    async fn issue_terminal(conn: &Connection, ws: &str) -> String {
+        let list = conn.terminal_list().await.unwrap();
+        list.into_iter()
+            .find(|t| t.workspace_id == ws && t.tab_title.starts_with('#'))
+            .expect("onglet de l'issue")
+            .terminal_id
+    }
+
+    /// `issueCommand` (`.orca/issue-command`, qui passe avant `orca.yaml`) : non approuvée, l'onglet `#5`
+    /// s'ouvre sans commande ; approuvée dans le dialogue (empreinte de l'aperçu), la commande part à
+    /// l'invite, numéro et URL cités ; une URL avec `'` est refusée (validateur), jamais citée.
+    #[tokio::test]
+    async fn issue_command_quoted_at_prompt() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (p, _) = project(&f, None).await;
+        let repo = f.root.join("app").join("repo");
+        std::fs::create_dir(repo.join(".orca")).unwrap();
+        std::fs::write(repo.join("orca.yaml"), "issueCommand: echo perdu\n").unwrap();
+        std::fs::write(
+            repo.join(".orca/issue-command"),
+            "printf 'nyris-%s\\n' {{issue}} {{artifact_url}}\n",
+        )
+        .unwrap();
+        let mut rules = gh_rules(json!([]));
+        let list = rules.as_array_mut().unwrap();
+        list.insert(0, issue_rule(5, "https://github.com/o/r/issues/5"));
+        list.insert(0, issue_rule(6, "https://github.com/o/r/issues/6'x"));
+        f.rules(rules);
+        let preview = f
+            .conn
+            .workspace_create_preview(v1::WorkspaceCreatePreview {
+                project_id: p.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let info = preview.issue_command.expect("issueCommand montrée");
+        assert_eq!(
+            (info.file.as_str(), info.script.as_str(), info.trusted),
+            (
+                ".orca/issue-command",
+                "printf 'nyris-%s\\n' {{issue}} {{artifact_url}}",
+                false
+            )
+        );
+        // Non approuvée : onglet sans commande.
+        let r = ws_result(ws_until_done(&f, from(&p, "", "github:5")).await);
+        assert!(
+            r.warnings.contains(&"issue_command_not_run".to_owned()),
+            "{r:?}"
+        );
+        // Approuvée dans le dialogue : écrite à l'invite.
+        let mut req = from(&p, "", "github:5");
+        req.approved_issue_hash = info.hash.clone();
+        let r = ws_result(ws_until_done(&f, req).await);
+        assert!(r.warnings.is_empty(), "{r:?}");
+        let id = issue_terminal(&f.conn, &r.workspace_id).await;
+        let deadline = Instant::now() + WAIT;
+        let text = loop {
+            let text = screen(&f.conn, &id).await;
+            if text.contains("nyris-https://github.com/o/r/issues/5") {
+                break text;
+            }
+            assert!(Instant::now() < deadline, "commande jamais écrite : {text}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert!(text.contains("nyris-5"), "{text}");
+        // URL avec `'` : refusée, l'onglet s'ouvre sans commande.
+        let r = ws_result(ws_until_done(&f, from(&p, "", "github:6")).await);
+        assert!(
+            r.warnings.contains(&"issue_command_refused".to_owned()),
+            "{r:?}"
+        );
+    }
+
+    /// `Shutdown` pendant la lecture de la PR (faux `gh` qui attend) : le démon sort dans le budget.
+    #[tokio::test]
+    async fn shutdown_during_review_workspace_returns_within_budget() {
+        let mut f = forged(gh_rules(json!([]))).await;
+        let (p, sha) = review_project(&f, None).await;
+        let mut rule = pull7("o/r", &sha);
+        rule["wait_for"] = json!("suite");
+        f.rules(with_first(rule));
+        let _op = f
+            .conn
+            .workspace_create(from(&p, "github:7", ""))
+            .await
+            .unwrap();
+        f.until_call("repos/o/r/pulls/7").await;
+        let started = Instant::now();
+        f.stop().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+        std::fs::write(f.state.join("suite"), "").unwrap();
     }
 
     /// `Shutdown` pendant la création (`gh` bloqué sur le `POST`, après la poussée) : le démon sort dans le

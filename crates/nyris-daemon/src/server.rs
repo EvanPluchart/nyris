@@ -943,12 +943,7 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             .await
             .map_or_else(Error, response::Result::OrcaImportReport),
         Some(Method::OperationCancel(c)) => ok(operations::cancel(&state.projects, &c.op_id)),
-        // Espace depuis une PR ou un ticket : tâche 11.
-        Some(Method::WorkspaceCreate(r))
-            if !r.from_review.is_empty() || !r.from_issue.is_empty() =>
-        {
-            forge_unsupported()
-        }
+        // Depuis une PR ou un ticket (T11) : l'hébergeur n'est lu que dans la tâche de l'opération.
         Some(Method::WorkspaceCreate(r)) => op(create::start(&state.op_ctx(), r).await),
         Some(Method::WorkspaceCreatePreview(r)) => op(create::preview(&state.op_ctx(), r).await),
         Some(Method::RefSearch(r)) => op(bases::search(&state.op_ctx(), r).await),
@@ -1074,8 +1069,12 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             }
             Err(e) => Err(e),
         }),
-        // `forge.v1` : contrat posé, servi tâche par tâche.
-        Some(Method::WorkItemSearch(_)) => forge_unsupported(),
+        // Recherche du dialogue « Nouvel espace » : lecture de geste, hors de la barrière.
+        Some(Method::WorkItemSearch(r)) => match git_ready(&state) {
+            Ok(()) => crate::forge::items::search(&review_ctx(&state).await, r).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, response::Result::WorkItems),
         // Hors de la barrière : demande la lecture et rend aussitôt (la cadence lit en fond).
         Some(Method::ForgeRefresh(r)) => ok(crate::forge::cadence::refresh(
             &state.projects,
@@ -1133,14 +1132,6 @@ async fn review_ctx(state: &State) -> crate::forge::review::Ctx {
         gh: locate(Cli::Gh, &state.terminals).await,
         glab: locate(Cli::Glab, &state.terminals).await,
     }
-}
-
-/// Requête `forge.v1` que le démon ne sert pas encore.
-fn forge_unsupported() -> response::Result {
-    response::Result::Error(v1::Error {
-        code: "unsupported".into(),
-        message: "not implemented yet".into(),
-    })
 }
 
 /// Plus long corps de note de revue, rogné.
@@ -1976,12 +1967,10 @@ mod tests {
         }
     }
 
-    /// Méthodes de `forge.v1` pas encore servies (`WorkItemSearch`) : routées, `unsupported` tant que sa
-    /// tâche ne la sert pas (`ChecksGet` et `CheckLogGet` le sont depuis T7, `ReviewCreate` depuis T10, qui
-    /// passe par la barrière d'écriture). Un `WorkspaceCreate` depuis une PR ou un ticket aussi, jusqu'à la
-    /// tâche 11.
+    /// `WorkItemSearch` (hors de la barrière) et `WorkspaceCreate` depuis une PR ou un ticket (sous elle,
+    /// l'hébergeur lu dans la tâche) sont servis depuis T11 : plus aucun `unsupported`.
     #[tokio::test]
-    async fn forge_requests_routed_but_unsupported() {
+    async fn forge_requests_routed() {
         let dir = tempfile::tempdir().unwrap();
         let state = bare_state(dir.path());
         let methods = [
@@ -2005,7 +1994,7 @@ mod tests {
             assert_eq!(mutates(Some(&method)), writes, "{method:?}");
             let (request, mut rx) = request_of(&state, method).await;
             request.await;
-            assert_eq!(error_code(reply(rx.recv().await.unwrap())), "unsupported");
+            assert_ne!(error_code(reply(rx.recv().await.unwrap())), "unsupported");
         }
     }
 

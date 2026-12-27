@@ -329,7 +329,9 @@ impl Shell {
                 SidebarEvent::Activate(id) => shell.activate_workspace(id, true, window, cx),
                 SidebarEvent::Rename { id, name } => menu::commit_rename(shell, id, name, cx),
                 SidebarEvent::ShowProject(id) => menu::show_project(shell, id, cx),
-                SidebarEvent::Pending(action) => pending::run(shell, action.clone(), window, cx),
+                SidebarEvent::Pending(action) => {
+                    pending::run(shell, (**action).clone(), window, cx)
+                }
                 SidebarEvent::ReviewSetup(id) => setup_invite::review(shell, id, window, cx),
                 SidebarEvent::IgnoreSetup(id) => setup_invite::ignore(shell, id, cx),
                 SidebarEvent::Delete(id) => delete::delete_workspace(shell, id, true, window, cx),

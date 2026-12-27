@@ -462,7 +462,7 @@ async fn proposed_base(ctx: &OpCtx, plan: &Plan, g: &Gesture, n: &Neutral) -> St
 
 /// `work` mené à sa fin ; annulé : l'opération s'abandonne (`OpHandle::abandon`), puis le vrai résultat
 /// est attendu quand même (un `gh` n'est jamais signalé, une écriture lancée a pu aboutir).
-async fn guarded<T>(op: &OpHandle, work: impl Future<Output = T>) -> T {
+pub(super) async fn guarded<T>(op: &OpHandle, work: impl Future<Output = T>) -> T {
     let mut work = pin!(work);
     tokio::select! {
         biased;

@@ -46,6 +46,8 @@ pub(crate) struct RepoConfig {
     pub shared_directories: Vec<String>,
     /// `(name, command)`, premier de chaque nom.
     pub commands: Vec<(String, String)>,
+    /// `issueCommand`, brut : `issue_command` le valide.
+    pub issue_command: Option<String>,
 }
 
 /// Onglet de `defaultTabs` ; gardé s'il a un titre, une commande ou une couleur valide (sa place
@@ -128,6 +130,7 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<RepoConfig, String> {
             .filter_map(|d| text_of(Some(d)))
             .collect(),
         commands,
+        issue_command: text_of(field(root, "issueCommand")),
     })
 }
 
@@ -294,6 +297,46 @@ pub(crate) fn config_file(root: &Path) -> Option<(&'static str, PathBuf)> {
 pub(crate) fn read(root: &Path) -> Option<Result<RepoConfig, String>> {
     let (file, path) = config_file(root)?;
     Some(read_text(&path).and_then(|text| parse(file, &text)))
+}
+
+/// Surcharge de `issueCommand`, relative à la racine (Orca `issue-command-file.ts`) : passe avant le
+/// fichier du dépôt.
+pub(crate) const ISSUE_FILE: &str = ".orca/issue-command";
+
+/// `issueCommand` de `root` : (fichier d'où il vient, commande). `.orca/issue-command` d'abord (fichier
+/// ordinaire, ni lui ni `.orca` liens symboliques, `MAX_FIELD` octets, rogné, vide : ignoré), sinon la clé
+/// du fichier du dépôt. Une ligne, sans caractère de contrôle : sinon l'erreur, en français. Aucun : `None`.
+/// Lit le disque (bloquant) ; l'empreinte de confiance (`trust::ISSUE_KIND`) couvre la commande rendue.
+pub(crate) fn issue_command(root: &Path) -> Option<Result<(String, String), String>> {
+    let dir = root.join(".orca");
+    let linked = |p: &Path| {
+        p.symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+    };
+    let path = root.join(ISSUE_FILE);
+    let found = if linked(&dir) || linked(&path) {
+        None
+    } else if path.is_file() {
+        match read_text(&path) {
+            Ok(text) if text.len() > MAX_FIELD => return Some(Err(TOO_BIG.into())),
+            Ok(text) => Some(text.trim().to_owned()).filter(|t| !t.is_empty()),
+            Err(e) => return Some(Err(e)),
+        }
+        .map(|t| (ISSUE_FILE.to_owned(), t))
+    } else {
+        None
+    };
+    let found = match found {
+        Some(f) => f,
+        None => match read(root)? {
+            Ok(c) => (c.file, c.issue_command?),
+            Err(e) => return Some(Err(e)),
+        },
+    };
+    if found.1.chars().any(char::is_control) {
+        return Some(Err("issueCommand contient un caractère de contrôle".into()));
+    }
+    Some(Ok(found))
 }
 
 /// Texte UTF-8 d'un fichier du dépôt, `MAX_FILE` octets au plus, sans BOM. Fichier régulier seulement,
@@ -751,6 +794,34 @@ commands:
         let path = dir.join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    /// `.orca/issue-command` passe avant la clé `issueCommand` ; vide, lien symbolique ou absent : la clé.
+    #[test]
+    fn issue_command_override_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(issue_command(root), None);
+        write(root, "orca.yaml", "issueCommand: claude {{artifact_url}}\n");
+        let got = || issue_command(root).unwrap().unwrap();
+        assert_eq!(
+            got(),
+            ("orca.yaml".into(), "claude {{artifact_url}}".into())
+        );
+        write(root, ISSUE_FILE, "  codex {{issue}}\n");
+        assert_eq!(got(), (ISSUE_FILE.into(), "codex {{issue}}".into()));
+        write(root, ISSUE_FILE, " \n");
+        assert_eq!(got().0, "orca.yaml", "surcharge vide ignorée");
+        write(root, ISSUE_FILE, "a\nb");
+        assert!(issue_command(root).unwrap().is_err(), "deux lignes");
+        #[cfg(unix)]
+        {
+            let other = tempfile::tempdir().unwrap();
+            write(other.path(), "issue-command", "rm -rf ~");
+            std::fs::remove_dir_all(root.join(".orca")).unwrap();
+            std::os::unix::fs::symlink(other.path(), root.join(".orca")).unwrap();
+            assert_eq!(got().0, "orca.yaml", "dossier lié ignoré");
+        }
     }
 
     #[test]

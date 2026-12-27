@@ -1,5 +1,7 @@
 //! Dialogue « Détails de l'espace » (spec §5.11) : nom affiché (le dossier garde son nom), note,
-//! liens bruts (une ligne chacun, sans état ni requête réseau).
+//! liens bruts (une ligne chacun), PR et issue liées (J5d T11, « Délier »). Une URL de PR ou d'issue
+//! du dépôt du projet parmi les liens montre son titre et son état (`WorkItemSearch` direct, lu à
+//! l'ouverture : un geste).
 
 use std::sync::Arc;
 
@@ -12,7 +14,10 @@ use nyris_protocol::v1;
 use nyris_runtime::client::Connection;
 
 use super::form::{self, Form, FormView};
-use super::plan;
+use super::{call, plan};
+
+/// Références (URL de PR ou d'issue parmi les liens) lues au plus à l'ouverture.
+const REFERENCES: usize = 5;
 
 /// Liens tapés : une ligne par lien, espaces retirés, lignes vides écartées, doublons retirés (le
 /// premier gardé). Le texte reste brut.
@@ -39,6 +44,7 @@ pub(crate) fn request(
     name: &str,
     note: &str,
     links: &str,
+    (review, issue): (&str, &str),
 ) -> Option<v1::WorkspaceUpdate> {
     let name = name.trim();
     // Nom inchangé : rien, sauf un vide resté épinglé. Un nom non épinglé (import d'Orca) le reste.
@@ -51,6 +57,9 @@ pub(crate) fn request(
         display_name_pinned: named.then_some(!name.is_empty()),
         comment: (note != ws.comment.trim_end()).then(|| note.to_owned()),
         links: (links != ws.links).then_some(v1::StringList { items: links }),
+        // `""` : délier ; une autre forme, le démon la refuse.
+        linked_review: (review.trim() != ws.linked_review).then(|| review.trim().to_owned()),
+        linked_issue: (issue.trim() != ws.linked_issue).then(|| issue.trim().to_owned()),
         ..Default::default()
     };
     let unchanged = v1::WorkspaceUpdate {
@@ -79,10 +88,20 @@ struct Details {
     name: Entity<InputState>,
     note: Entity<TextareaState>,
     links: Entity<TextareaState>,
+    review: Entity<InputState>,
+    issue: Entity<InputState>,
+    /// URL de PR ou d'issue des liens, et ce que l'hébergeur en dit (lu à l'ouverture).
+    references: Vec<(String, v1::WorkItem)>,
     form: Form,
     /// « Nom affiché » prend le focus à la première image.
     focus: bool,
-    _subs: [gpui::Subscription; 3],
+    _subs: [gpui::Subscription; 5],
+}
+
+/// Lien qui désigne une PR, une MR ou une issue (`https`, `/pull/`, `/issues/`,
+/// `/-/merge_requests/`) : le démon ne la lit que si elle est du dépôt du projet.
+fn reference(link: &str) -> bool {
+    crate::jump::model::item_query(link) && link.starts_with("https://")
 }
 
 impl Details {
@@ -109,6 +128,16 @@ impl Details {
         };
         let note = area(ws.comment.clone(), cx);
         let links = area(ws.links.join("\n"), cx);
+        let line = |text: &str, hint: &str, window: &mut Window, cx: &mut Context<Self>| {
+            let (text, hint) = (text.to_owned(), hint.to_owned());
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(hint)
+                    .default_value(text)
+            })
+        };
+        let review = line(&ws.linked_review, "github:412", window, cx);
+        let issue = line(&ws.linked_issue, "github:7", window, cx);
         // ⌘Entrée / ctrl-Entrée enregistre de chaque champ ; Entrée seule fait une ligne (note, liens).
         let on = |e: &InputEvent, v: &mut Self, window: &mut Window, cx: &mut Context<Self>| match e
         {
@@ -129,13 +158,48 @@ impl Details {
             }),
             cx.subscribe_in(&note, window, move |v, _, e, w, cx| on(e, v, w, cx)),
             cx.subscribe_in(&links, window, move |v, _, e, w, cx| on(e, v, w, cx)),
+            cx.subscribe_in(&review, window, move |v, _, e, w, cx| on(e, v, w, cx)),
+            cx.subscribe_in(&issue, window, move |v, _, e, w, cx| on(e, v, w, cx)),
         ];
+        let wanted: Vec<String> = ws
+            .links
+            .iter()
+            .filter(|l| reference(l))
+            .take(REFERENCES)
+            .cloned()
+            .collect();
+        for link in wanted {
+            let (conn, project) = (conn.clone(), ws.project_id.clone());
+            let req = v1::WorkItemSearch {
+                project_id: project,
+                query: link.clone(),
+                kinds: Vec::new(),
+            };
+            let found = call(cx, async move { conn.work_item_search(req).await });
+            cx.spawn(async move |this, cx| {
+                let Ok(found) = found.await else {
+                    return;
+                };
+                let Some(item) = found.items.into_iter().next() else {
+                    return;
+                };
+                this.update(cx, |v, cx| {
+                    v.references.push((link, item));
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
         Self {
             conn,
             ws: ws.clone(),
             name,
             note,
             links,
+            review,
+            issue,
+            references: Vec::new(),
             form: Form::default(),
             focus: true,
             _subs: subs,
@@ -157,6 +221,7 @@ impl FormView for Details {
             &self.name.read(cx).value(),
             &self.note.read(cx).value(),
             &self.links.read(cx).value(),
+            (&self.review.read(cx).value(), &self.issue.read(cx).value()),
         );
         let Some(req) = req else {
             return self.form.close(window, cx);
@@ -175,6 +240,40 @@ impl FormView for Details {
             window,
             cx,
         );
+    }
+}
+
+impl Details {
+    /// « PR liée » / « Issue liée » : champ (`github:412`) et « Délier », qui le vide.
+    fn linked_row(
+        &self,
+        text: &'static str,
+        id: &'static str,
+        input: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        let cleared = input.clone();
+        v_flex()
+            .gap_1()
+            .child(div().text_sm().text_color(muted).child(text))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(input).aria_label(text)))
+                    .child(
+                        Button::new(("details-unlink", id.len()))
+                            .label("Délier")
+                            .accessibility_label(format!("Délier : {text}"))
+                            .ghost()
+                            .debug_selector(move || format!("details-unlink-{id}"))
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                cleared.update(cx, |i, cx| i.set_value("", window, cx));
+                                v.form.error = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 }
 
@@ -203,6 +302,11 @@ impl Render for Details {
             .enumerate()
             .map(|(i, link)| {
                 let url = link.clone();
+                let found = self.references.iter().find(|(l, _)| *l == link);
+                let shown = match found {
+                    Some((_, item)) => super::new_workspace::item_line(item),
+                    None => crate::terminal::hyperlink::display(&link),
+                };
                 h_flex()
                     .gap_2()
                     .child(
@@ -212,7 +316,7 @@ impl Render for Details {
                             .truncate()
                             .text_xs()
                             .text_color(muted)
-                            .child(link),
+                            .child(shown),
                     )
                     .child(
                         Button::new(("details-open", i))
@@ -245,6 +349,8 @@ impl Render for Details {
             .child(Textarea::new(&self.links).aria_label("Liens"))
             .child(help("Un lien par ligne."))
             .children(open)
+            .child(self.linked_row("PR liée", "review", &self.review.clone(), cx))
+            .child(self.linked_row("Issue liée", "issue", &self.issue.clone(), cx))
             .children(self.form.error_el("details", cx))
     }
 }
@@ -289,17 +395,24 @@ mod tests {
 
     #[test]
     fn empty_name_returns_to_auto() {
-        let req = request(&ws(), "  ", "note", "https://a.test").unwrap();
+        let req = request(&ws(), "  ", "note", "https://a.test", ("", "")).unwrap();
         assert_eq!(req.display_name.as_deref(), Some(""));
         assert_eq!(req.display_name_pinned, Some(false));
-        let req = request(&ws(), " 🚀 tâche ", "note", "https://a.test").unwrap();
+        let req = request(&ws(), " 🚀 tâche ", "note", "https://a.test", ("", "")).unwrap();
         assert_eq!(req.display_name.as_deref(), Some("🚀 tâche"));
         assert_eq!(req.display_name_pinned, Some(true));
     }
 
     #[test]
     fn unchanged_fields_not_sent() {
-        let req = request(&ws(), "Ancien", "autre note\n\n", " https://a.test \n").unwrap();
+        let req = request(
+            &ws(),
+            "Ancien",
+            "autre note\n\n",
+            " https://a.test \n",
+            ("", ""),
+        )
+        .unwrap();
         assert_eq!(req.workspace_id, "w1");
         assert_eq!(req.display_name, None);
         assert_eq!(req.display_name_pinned, None);
@@ -307,7 +420,7 @@ mod tests {
         assert_eq!(req.links, None);
         assert_eq!(req.status, None);
         // Note aux espaces de fin près, et liens tous effacés : envoyés vides, pas omis.
-        let req = request(&ws(), "Ancien", "note \n", "").unwrap();
+        let req = request(&ws(), "Ancien", "note \n", "", ("", "")).unwrap();
         assert_eq!(req.comment, None);
         assert_eq!(req.links, Some(v1::StringList { items: vec![] }));
         // Nom importé non épinglé, seule la note change : il n'est pas épinglé en passant.
@@ -315,15 +428,42 @@ mod tests {
             display_name_pinned: false,
             ..ws()
         };
-        let req = request(&unpinned, "Ancien", "autre", "https://a.test").unwrap();
+        let req = request(&unpinned, "Ancien", "autre", "https://a.test", ("", "")).unwrap();
         assert_eq!((req.display_name, req.display_name_pinned), (None, None));
+    }
+
+    /// PR et issue liées : changées, envoyées ; vidées (« Délier »), envoyées vides ; inchangées, omises.
+    #[test]
+    fn linked_fields_sent_when_changed() {
+        let linked = v1::Workspace {
+            linked_review: "github:412".into(),
+            linked_issue: "github:7".into(),
+            ..ws()
+        };
+        let req = request(
+            &linked,
+            "Ancien",
+            "note",
+            "https://a.test",
+            ("", " github:7 "),
+        );
+        let req = req.unwrap();
+        assert_eq!(req.linked_review.as_deref(), Some(""));
+        assert_eq!(req.linked_issue, None);
+        let same = ("github:412", "github:7");
+        assert_eq!(
+            request(&linked, "Ancien", "note", "https://a.test", same),
+            None
+        );
+        assert!(reference("https://github.com/o/r/pull/412"));
+        assert!(!reference("https://a.test") && !reference("#412"));
     }
 
     /// Rien de changé (aux espaces près) : aucune requête.
     #[test]
     fn nothing_changed_sends_nothing() {
         assert_eq!(
-            request(&ws(), " Ancien ", "note \n", "https://a.test\n"),
+            request(&ws(), " Ancien ", "note \n", "https://a.test\n", ("", "")),
             None
         );
     }

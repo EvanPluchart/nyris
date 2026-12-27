@@ -21,10 +21,11 @@ use super::naming::{
 };
 use super::operations::{self, OpCtx, OpHandle};
 use super::runner::{start_setup, target};
-use super::trust::Setup;
+use super::trust::{self, Setup};
 use super::{GitFacts, Projects, err, lock, path_key};
 use super::{default_tabs, shared_files};
 use crate::db::{CheckoutRow, Db, WorkspaceRow, now_ms};
+use crate::forge::items::{IssueStart, ReviewStart};
 use crate::scm;
 use crate::scm::admission::Queue;
 use crate::terminals::home_dir;
@@ -62,13 +63,41 @@ pub(crate) async fn preview(
         };
     }
     let (setup, _) = main_setup(ctx, &checkout, folder).await?;
+    let issue_command = match folder {
+        true => None,
+        false => issue_info(ctx, &checkout).await,
+    };
     Ok(v1::response::Result::CreatePreview(v1::CreatePreview {
         name: p.display,
         branch,
         path: p.path.display().to_string(),
         base_ref,
         setup: Some(setup),
+        issue_command,
     }))
+}
+
+/// `issueCommand` du checkout principal : fichier, commande avant substitution, empreinte, approuvée ou
+/// non (empreinte exacte seulement). Fichier refusé : `file_error`. Aucun : `None`.
+async fn issue_info(ctx: &OpCtx, checkout: &CheckoutRow) -> Option<v1::SetupInfo> {
+    let root = PathBuf::from(&checkout.path);
+    let found = tokio::task::spawn_blocking(move || super::config::issue_command(&root))
+        .await
+        .ok()??;
+    Some(match found {
+        Ok((file, command)) => v1::SetupInfo {
+            source: "file".into(),
+            hash: trust::hash(&command),
+            trusted: trust::issue_trusted(&ctx.projects.db(), &checkout.id, &file, &command),
+            file,
+            script: command,
+            ..Default::default()
+        },
+        Err(e) => v1::SetupInfo {
+            file_error: e,
+            ..Default::default()
+        },
+    })
 }
 
 /// Setup du checkout principal, et s'il est local seul (`Setup::local_only`). Projet dossier :
@@ -319,15 +348,186 @@ async fn create(
     let _serial = op.or_cancelled(serial).await?;
     // Relu : l'attente a pu être longue.
     let (checkout, folder) = checkout_kind(&ctx.projects.db(), &req.project_id)?;
+    let sourced = !req.from_review.is_empty() || !req.from_issue.is_empty();
+    if folder && sourced {
+        return Err(err(
+            "invalid_argument",
+            "a folder project has no review or issue workspace",
+        ));
+    }
     if folder {
         return create_folder(ctx, op, req, &checkout).await;
     }
+    let item = item_of(ctx, op, req, &checkout).await?;
+    let req = &item_request(req, item.as_ref(), Path::new(&checkout.path)).await?;
     let mut made = None;
-    let outcome = create_worktree(ctx, op, req, &checkout, &mut made).await;
+    let outcome = create_worktree(ctx, op, req, &checkout, &mut made, item.as_ref()).await;
     if let (Err(_), Some(made)) = (&outcome, made) {
         undo(ctx, &checkout, made).await;
     }
     outcome
+}
+
+/// PR (tête récupérée et vérifiée, et sa référence locale) ou issue d'où part l'espace.
+enum Item {
+    Review(ReviewStart, String),
+    Issue(IssueStart),
+}
+
+/// Lecture de l'hébergeur dans la tâche de l'opération (jamais sous la barrière d'écriture), menée à sa
+/// fin même annulée.
+async fn item_of(
+    ctx: &OpCtx,
+    op: &OpHandle,
+    req: &v1::WorkspaceCreate,
+    checkout: &CheckoutRow,
+) -> Result<Option<Item>, v1::Error> {
+    use crate::forge::exec::{Cli, locate};
+    let (review, issue) = (req.from_review.trim(), req.from_issue.trim());
+    if review.is_empty() && issue.is_empty() {
+        return Ok(None);
+    }
+    if !review.is_empty() && !issue.is_empty() {
+        return Err(err(
+            "invalid_argument",
+            "from_review or from_issue, not both",
+        ));
+    }
+    op.progress("Lecture de l'hébergeur", None, "");
+    let rc = crate::forge::review::Ctx {
+        forge: crate::forge::exec::forge(),
+        projects: ctx.projects.clone(),
+        writes: ctx.writes.clone(),
+        gh: locate(Cli::Gh, &ctx.terminals).await,
+        glab: locate(Cli::Glab, &ctx.terminals).await,
+    };
+    if !review.is_empty() {
+        let place = (Path::new(&checkout.path), checkout.id.as_str());
+        let started = crate::forge::items::review_start(&rc, op, &req.project_id, place, review);
+        let (start, fetched) = started.await?;
+        return Ok(Some(Item::Review(start, fetched)));
+    }
+    let start = crate::forge::items::issue_start(&rc, op, &req.project_id, issue).await?;
+    Ok(Some(Item::Issue(start)))
+}
+
+/// Note d'un espace sur la PR d'un fork, sans amont.
+const FORK_NOTE: &str = "PR d'un fork : pousser demande les droits du fork";
+
+/// Titre de l'hébergeur en nom d'espace : sans caractère caché, 80 caractères au plus.
+fn title_name(title: &str) -> String {
+    let kept: String = title
+        .chars()
+        .map(|c| {
+            if nyris_runtime::hidden::hidden(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(80)
+        .collect();
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// La demande que la création mène : nom tiré du titre (sauf nom saisi) ; PR du même dépôt, sa branche de
+/// tête (existante) ; fork, `pr-<n>` (suffixée si prise), sans amont, et la note ; issue, branche tirée du
+/// nom (règles de J3c).
+async fn item_request(
+    req: &v1::WorkspaceCreate,
+    item: Option<&Item>,
+    repo: &Path,
+) -> Result<v1::WorkspaceCreate, v1::Error> {
+    let mut r = req.clone();
+    let title = match item {
+        None => return Ok(r),
+        Some(Item::Review(s, _)) => &s.title,
+        Some(Item::Issue(i)) => &i.title,
+    };
+    if r.name.trim().is_empty() {
+        r.name = title_name(title);
+    }
+    match item {
+        Some(Item::Review(s, _)) if !s.fork => {
+            r.branch.clone_from(&s.head);
+            r.existing_branch = true;
+        }
+        Some(Item::Review(s, _)) => {
+            r.existing_branch = false;
+            r.branch = String::new();
+            for k in 1..=100 {
+                let name = match k {
+                    1 => format!("pr-{}", s.number),
+                    k => format!("pr-{}-{k}", s.number),
+                };
+                if absent(repo, &name).await.is_ok() {
+                    r.branch = name;
+                    break;
+                }
+            }
+            if r.branch.is_empty() {
+                return Err(err("branch_exists", "no free pr-<n> branch"));
+            }
+            r.comment = match r.comment.trim() {
+                "" => FORK_NOTE.to_owned(),
+                c => format!("{c}\n{FORK_NOTE}"),
+            };
+        }
+        _ => {
+            r.branch = String::new();
+            r.existing_branch = false;
+        }
+    }
+    Ok(r)
+}
+
+/// Départ d'un espace sur une PR : même dépôt, la branche locale de tête si elle existe (libre), sinon
+/// la tête récupérée, suivie ; fork, une branche neuve au commit vérifié, sans amont. Base : celle de la
+/// PR chez le distant, si connue.
+async fn review_origin(repo: &Path, s: &ReviewStart, fetched: &str) -> Result<Origin, v1::Error> {
+    let base = match s.base.is_empty() {
+        true => None,
+        false => {
+            let at = format!("refs/remotes/{}/{}", s.remote, s.base);
+            bases::pin(repo, &at).await.ok()
+        }
+    };
+    if s.fork {
+        let at = Base {
+            name: s.sha.clone(),
+            rev: s.sha.clone(),
+            remote: None,
+        };
+        return Ok(Origin {
+            base,
+            existing: None,
+            from: Some(at),
+        });
+    }
+    let local = format!("refs/heads/{}", s.head);
+    let list = git::worktrees(repo).await?;
+    if let Some(w) = list.iter().find(|w| w.branch.as_ref() == Some(&local)) {
+        let message = format!("{} is checked out at {}", s.head, w.path.display());
+        return Err(err("branch_exists", message));
+    }
+    if bases::commit(repo, &local).await?.is_some() {
+        return Ok(Origin {
+            base,
+            existing: Some(ExistingBranch {
+                branch: s.head.clone(),
+                track: None,
+            }),
+            from: None,
+        });
+    }
+    Ok(Origin {
+        base,
+        existing: Some(ExistingBranch {
+            branch: s.head.clone(),
+            track: Some(fetched.to_owned()),
+        }),
+        from: Some(bases::pin(repo, fetched).await?),
+    })
 }
 
 fn asked(req: &v1::WorkspaceCreate) -> v1::WorkspaceCreatePreview {
@@ -409,9 +609,13 @@ async fn create_worktree(
     req: &v1::WorkspaceCreate,
     checkout: &CheckoutRow,
     made: &mut Option<Made>,
+    item: Option<&Item>,
 ) -> Result<v1::OperationResult, v1::Error> {
     let repo = Path::new(&checkout.path);
     let mut warnings: Vec<String> = Vec::new();
+    // Contenu d'une PR (du fork ou non) : crochets du nouveau worktree et setup coupés tant que
+    // l'utilisateur n'a pas approuvé ce contenu-là.
+    let strict = matches!(item, Some(Item::Review(..)));
 
     // Avant tout git du dépôt : configuration exécutable neutralisée tant que l'emplacement n'est pas
     // approuvé ; illisible, ou une clé que Nyris ne sait pas neutraliser : refus, aucun git ne tourne.
@@ -430,7 +634,12 @@ async fn create_worktree(
         }
     };
     let mut env = env_of(&location);
-    let origin = op.or_cancelled(origin(repo, req, checkout)).await??;
+    let origin = match item {
+        Some(Item::Review(s, fetched)) => {
+            op.or_cancelled(review_origin(repo, s, fetched)).await??
+        }
+        _ => op.or_cancelled(origin(repo, req, checkout)).await??,
+    };
     let (home, asked) = (home_dir(), asked(req));
     let first = plan(&ctx.projects, &ctx.settings, Path::new(&home), &asked);
     let first = op.or_cancelled(first).await??;
@@ -454,7 +663,8 @@ async fn create_worktree(
             tracing::warn!(base = %from.name, "base non récupérée : {message}");
             warnings.push("base_fetch_failed".into());
         }
-        if existing.is_none() && workspace_settings(&ctx.settings).refresh_base_on_create {
+        if existing.is_none() && !strict && workspace_settings(&ctx.settings).refresh_base_on_create
+        {
             // Dans sa propre tâche : annulée, l'opération finit, et git n'est coupé nulle part.
             let (root, base) = (repo.to_path_buf(), from.clone());
             let (projects, id) = (ctx.projects.clone(), checkout.id.clone());
@@ -519,7 +729,7 @@ async fn create_worktree(
     if let Some(from) = &origin.from {
         create_branch(op, repo, from, existing.is_some(), made, &env).await?;
     }
-    let env = tree_env(ctx, op, repo, checkout, env).await?;
+    let env = tree_env(ctx, op, repo, checkout, env, strict).await?;
     let entry = add(op, repo, made, &mut warnings, &env).await?;
     if existing.is_none()
         && let Some(base) = &origin.base
@@ -552,10 +762,18 @@ async fn create_worktree(
     let ws = {
         let _gate = ctx.writes.enter().await?;
         op.check()?;
-        let id = ctx
-            .projects
-            .db()
-            .in_transaction(|db| write_metadata(db, row.clone()));
+        let links = match item {
+            Some(Item::Review(s, _)) => (Some(s.link.as_str()), None),
+            Some(Item::Issue(i)) => (None, Some(i.link.as_str())),
+            None => (None, None),
+        };
+        let id = ctx.projects.db().in_transaction(|db| {
+            let id = write_metadata(db, row.clone())?;
+            if links != (None, None) {
+                db.set_links(&id, links.0, links.1)?;
+            }
+            Ok(id)
+        });
         let id = id.map_err(db_err)?;
         lock(&ctx.projects.git).insert(id.clone(), GitFacts::from(&entry));
         ctx.projects.changed();
@@ -563,11 +781,16 @@ async fn create_worktree(
     };
 
     op.progress("Setup", None, "");
-    let setup = run_setup(ctx, op, req, checkout, &ws, &mut warnings).await?;
+    let setup = run_setup(ctx, op, req, checkout, &ws, &mut warnings, strict).await?;
     // Sans attendre la fin du setup ; créés avant la fin de l'opération, l'espace activé les montre.
     if op.check().is_ok() {
         let tabs = default_tabs::open(ctx, &ws, &setup.tabs, setup.approved).await;
         warnings.extend(tabs);
+    }
+    if let Some(Item::Issue(issue)) = item
+        && op.check().is_ok()
+    {
+        warnings.extend(issue_tab(ctx, req, checkout, &ws, issue).await);
     }
     Ok(v1::OperationResult {
         project_id: req.project_id.clone(),
@@ -576,6 +799,66 @@ async fn create_worktree(
         setup_skipped: setup.skipped,
         ..Default::default()
     })
+}
+
+/// Onglet `#<n>` d'un espace créé depuis une issue : `issueCommand` du checkout principal, développé
+/// (`quote::issue_command` : URL validée et numéro, cités) et écrit à la première invite, si cette
+/// commande exacte est approuvée (dans le dialogue : `approved_issue_hash`, alors retenue) ; sinon
+/// l'onglet s'ouvre sans commande (`issue_command_not_run`, `issue_command_refused`).
+async fn issue_tab(
+    ctx: &OpCtx,
+    req: &v1::WorkspaceCreate,
+    checkout: &CheckoutRow,
+    ws: &WorkspaceRow,
+    issue: &IssueStart,
+) -> Vec<String> {
+    let root = PathBuf::from(&checkout.path);
+    let found = tokio::task::spawn_blocking(move || super::config::issue_command(&root)).await;
+    let (file, command) = match found.ok().flatten() {
+        None => return Vec::new(),
+        Some(Ok(found)) => found,
+        Some(Err(e)) => {
+            tracing::warn!(workspace = %ws.id, "issueCommand refusée : {e}");
+            return vec!["issue_command_refused".into()];
+        }
+    };
+    let hash = trust::hash(&command);
+    let mut trusted = trust::issue_trusted(&ctx.projects.db(), &checkout.id, &file, &command);
+    if !trusted
+        && req.approved_issue_hash == hash
+        && let Ok(_gate) = ctx.writes.enter().await
+    {
+        let db = ctx.projects.db();
+        let added = db.trust_add(&checkout.id, &file, trust::ISSUE_KIND, &hash, now_ms());
+        trusted = added.is_ok();
+    }
+    let windows = cfg!(windows);
+    let expanded = nyris_runtime::quote::issue_command(
+        &command,
+        &issue.url,
+        &issue.host,
+        issue.number,
+        windows,
+    );
+    let mut warnings = Vec::new();
+    let command = match (trusted, expanded) {
+        (_, None) => {
+            warnings.push("issue_command_refused".into());
+            None
+        }
+        (false, Some(_)) => {
+            warnings.push("issue_command_not_run".into());
+            None
+        }
+        (true, Some(c)) => Some(c),
+    };
+    let tab = super::config::Tab {
+        title: Some(format!("#{}", issue.number)),
+        command,
+        color: None,
+    };
+    warnings.extend(default_tabs::open(ctx, ws, &[tab], true).await);
+    warnings
 }
 
 /// D'où part un espace.
@@ -717,6 +1000,7 @@ async fn tree_env(
     repo: &Path,
     checkout: &CheckoutRow,
     env: Vec<(String, String)>,
+    strict: bool,
 ) -> Result<Vec<(String, String)>, v1::Error> {
     let at = scm::read_location(
         &ctx.projects,
@@ -725,7 +1009,7 @@ async fn tree_env(
         Queue::Interactive,
     );
     let at = op.or_cancelled(at).await??;
-    if at.approved {
+    if at.approved && !strict {
         return Ok(env);
     }
     let mut n = at.neutral.clone();
@@ -847,6 +1131,7 @@ async fn run_setup(
     checkout: &CheckoutRow,
     ws: &WorkspaceRow,
     warnings: &mut Vec<String>,
+    strict: bool,
 ) -> Result<SetupOutcome, v1::Error> {
     let hooks = LocalHooks::from_json(&checkout.hook_settings_json);
     let (skip, ask) = match (req.setup.as_str(), hooks.setup_run_policy.as_str()) {
@@ -868,6 +1153,20 @@ async fn run_setup(
     };
     if setup.file_invalid() && !skip {
         warnings.push("setup_file_invalid".into());
+    }
+    // Espace d'une PR : seul le contenu exact approuvé dans le dialogue part, jamais « toujours » ni une
+    // approbation passée (le fichier vient de la branche de la PR).
+    let exact = setup.needs_trust() && setup.content_hash() == req.approved_setup_hash;
+    if strict && setup.needs_trust() && !exact {
+        let skipped = match skip || setup.is_empty() {
+            true => String::new(),
+            false => "setup_trust_mismatch".to_owned(),
+        };
+        return Ok(SetupOutcome {
+            skipped,
+            approved: false,
+            tabs: setup.tabs().to_vec(),
+        });
     }
     let skipped = if skip {
         // Setup local décoché, commandes d'onglet approuvées dans la même invite : la confiance est

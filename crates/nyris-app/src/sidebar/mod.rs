@@ -368,6 +368,12 @@ pub fn warning_text(code: &str) -> String {
         "default_tabs_not_run" => {
             "Commandes des onglets par défaut non lancées : contenu non approuvé".into()
         }
+        "issue_command_not_run" => {
+            "Commande d'issue non lancée : approuvez-la dans le dialogue de création".into()
+        }
+        "issue_command_refused" => {
+            "Commande d'issue refusée : fichier illisible, ou URL ou numéro impossibles à citer".into()
+        }
         "shared_dir_not_ignored" => "Dossier partagé non ignoré par git : pas de lien".into(),
         "shared_dir_link_failed" => "Dossier partagé non lié".into(),
         "include_budget_exceeded" => {

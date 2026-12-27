@@ -53,7 +53,7 @@ pub enum SidebarEvent {
     /// Projet masqué à remontrer (« Afficher », Entrée sur sa ligne).
     ShowProject(String),
     /// Bouton d'une ligne en attente, ou d'une suppression sur sa carte (J3c).
-    Pending(PendingAction),
+    Pending(Box<PendingAction>),
     /// « Revoir » et « Ignorer » de l'invite de setup du projet (J3c).
     ReviewSetup(String),
     IgnoreSetup(String),
@@ -603,7 +603,7 @@ impl SidebarView {
         window.focus(&self.focus_handle, cx);
         if let MenuItem::Pending(button) = item {
             let action = pending::menu_action(&key, button, self.model.read(cx).snapshot());
-            return cx.emit(SidebarEvent::Pending(action));
+            return cx.emit(SidebarEvent::Pending(Box::new(action)));
         }
         if let Some(id) = key.strip_prefix("ext:") {
             return match item {
@@ -3746,7 +3746,7 @@ mod tests {
         s.cx.update(|_, cx| {
             cx.subscribe(&view, move |_, e: &SidebarEvent, _| {
                 if let SidebarEvent::Pending(a) = e {
-                    seen.borrow_mut().push(a.clone());
+                    seen.borrow_mut().push((**a).clone());
                 }
             })
             .detach()
