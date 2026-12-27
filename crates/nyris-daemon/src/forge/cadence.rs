@@ -283,6 +283,8 @@ pub(crate) struct Poller {
     hosts: HashMap<String, Arc<Mutex<Host>>>,
     /// Espaces déjà amorcés depuis `review_cache`.
     seeded: HashSet<String>,
+    /// Par espace : l'amont (`<distant>/<branche>`) sous lequel son résumé a été revérifié en local.
+    checked: HashMap<String, String>,
     pending: Requests,
 }
 
@@ -297,6 +299,7 @@ impl Poller {
             },
             hosts: HashMap::new(),
             seeded: HashSet::new(),
+            checked: HashMap::new(),
             pending: Requests::default(),
         }
     }
@@ -316,6 +319,7 @@ impl Poller {
         let repos = gather(projects, live);
         sweep(projects, &repos);
         self.seed(&repos).await;
+        self.recheck(&repos).await;
         let known: HashSet<&str> = repos
             .iter()
             .flat_map(|r| r.projects.iter().map(String::as_str))
@@ -403,6 +407,43 @@ impl Poller {
         for (_, host, jobs) in self.plan(now, live).await {
             run_jobs(&self.ctx, &host, jobs).await;
         }
+    }
+
+    /// Hors tour (cadence coupée, PR fusionnée, espace `Other`, dépôt non approuvé) : le résumé d'un espace
+    /// dont l'amont a changé est revérifié en local (`holds` : hôte, dépôt et branche de l'amont relus, aucun
+    /// appel), et retiré s'il ne tient plus. Un tour en cours sur l'hôte revérifie lui-même.
+    async fn recheck(&mut self, repos: &[Repo]) {
+        let projects = self.ctx.projects.clone();
+        let mut seen = HashSet::new();
+        for r in repos {
+            for s in &r.spaces {
+                seen.insert(s.id.clone());
+                let (Some(review), Some(summary)) =
+                    (projects.reviewed(&s.id).review, projects.scm.summary(&s.id))
+                else {
+                    continue;
+                };
+                if self.checked.get(&s.id) == Some(&summary.upstream) {
+                    continue;
+                }
+                let mut m = Memo::default();
+                if let Some(host) = self.hosts.get(&r.key.host) {
+                    let Ok(st) = host.try_lock() else { continue };
+                    if let Some(owner) = st.repos.get(&r.key).and_then(|x| x.owner.get(&s.id)) {
+                        m.owner.insert(s.id.clone(), owner.clone());
+                    }
+                }
+                self.checked.insert(s.id.clone(), summary.upstream.clone());
+                let remotes = git::remote_urls(&s.root).await.unwrap_or_default();
+                let up = upstream_of(Some(summary), &remotes, self.ctx.forge, &r.key.host);
+                if !holds(&r.key, &review, s, &up, &m) {
+                    let mut cur = projects.reviewed(&s.id);
+                    cur.review = None;
+                    set_reviewed(&projects, &s.id, &s.checkout_id, cur);
+                }
+            }
+        }
+        self.checked.retain(|id, _| seen.contains(id));
     }
 
     /// Amorce depuis `review_cache` (`stale: true` jusqu'à la première lecture) chaque espace sans résumé :

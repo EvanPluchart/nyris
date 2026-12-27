@@ -703,6 +703,35 @@ async fn upstream_switch_under_cap_not_kept() {
     );
 }
 
+/// Sans aucun tour (`forge.refresh = off`), un changement de branche détache la PR retenue : l'identité
+/// est revérifiée en local (amont relu, aucun appel), pas par l'URL seule.
+#[tokio::test]
+async fn branch_switch_without_round_detaches() {
+    let mut e = env("github", 1, github_rules());
+    select(&e, "w0");
+    e.step().await;
+    assert_eq!(e.review("w0").map(|r| r.number), Some(7));
+    let off = json!("off");
+    e.projects.db().setting_put("forge.refresh", &off).unwrap();
+    e.fake.forge.advance(60_000);
+    e.step().await;
+    let calls = e.calls().len();
+    assert_eq!(
+        e.review("w0").map(|r| r.number),
+        Some(7),
+        "même branche : gardée"
+    );
+    let status = v1::GitStatus {
+        upstream: "origin/other".into(),
+        ..Default::default()
+    };
+    e.projects.scm.record(&e.projects, "w0", "c0", status);
+    e.fake.forge.advance(60_000);
+    e.step().await;
+    assert_eq!(e.review("w0"), None);
+    assert_eq!(e.calls().len(), calls, "aucun appel");
+}
+
 /// Sonde C : l'espace suit un fork (`moi/r`) ; le cache de `o/r` n'amorce pas sa PR de même branche.
 #[tokio::test]
 async fn seed_skips_fork_upstream() {

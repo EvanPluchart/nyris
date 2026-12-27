@@ -323,7 +323,10 @@ pub(crate) fn parse_full(body: &[u8], host: &str) -> Option<Full> {
         node_id: short(&page.node_id),
         // Borné par la sortie de l'appel ; coupé à `BODY_MAX` par la page (`take`).
         body: page.body.unwrap_or_default(),
-        base: bytes_max(&page.base.branch, 255),
+        // Écartée, jamais coupée : un préfixe nommerait une autre branche.
+        base: Some(page.base.branch)
+            .filter(|b| b.len() <= 255)
+            .unwrap_or_default(),
         base_sha: Some(page.base.sha)
             .filter(|s| sha_ok(s))
             .unwrap_or_default(),
@@ -541,12 +544,14 @@ impl Page {
                 if login.is_empty() {
                     continue;
                 }
-                let state = rv.state.to_ascii_lowercase();
+                let state = match rv.state.as_str() {
+                    "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" | "DISMISSED" | "PENDING" => {
+                        rv.state.to_ascii_lowercase()
+                    }
+                    _ => String::new(),
+                };
                 r.reviewers.retain(|x| x.login != login);
-                r.reviewers.push(v1::Reviewer {
-                    login,
-                    state: short(&state),
-                });
+                r.reviewers.push(v1::Reviewer { login, state });
             }
             r.participants = pull
                 .participants
@@ -641,7 +646,7 @@ fn rfc3339_ms(s: &str) -> i64 {
 }
 
 /// Corps coupé à `BODY_MAX` octets, sur un caractère.
-fn capped(s: &str) -> String {
+pub(crate) fn capped(s: &str) -> String {
     bytes_max(s, BODY_MAX)
 }
 
@@ -728,7 +733,15 @@ pub(crate) fn write_of(repo: &str, a: &v1::ReviewAction, full: &Full) -> Option<
         K::Reply => graphql(REPLY, json!({ "id": a.thread_id, "body": a.body })),
         K::ResolveThread => graphql(RESOLVE, json!({ "id": a.thread_id })),
         K::UnresolveThread => graphql(UNRESOLVE, json!({ "id": a.thread_id })),
-        K::Edit => api(pulls, "PATCH", &json!({ "title": a.title, "body": a.body })),
+        // Description envoyée seulement si changée par rapport à la copie de la page (jamais une copie
+        // coupée : `review::act` refuse d'abord une description trop longue changée).
+        K::Edit => {
+            let mut patch = json!({ "title": a.title });
+            if a.body != capped(&full.body) {
+                patch["body"] = json!(a.body);
+            }
+            api(pulls, "PATCH", &patch)
+        }
         K::Reviewers => {
             let mut args = vec!["pr".to_owned(), "edit".into(), num];
             if !a.add_reviewers.is_empty() {
@@ -962,7 +975,8 @@ mod tests {
             "pullRequest": {
                 "reviewDecision": "CHANGES_REQUESTED",
                 "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "PENDING" } } }] },
-                "latestReviews": { "nodes": [{ "author": { "login": "rev" }, "state": "CHANGES_REQUESTED" }] },
+                "latestReviews": { "nodes": [{ "author": { "login": "rev" }, "state": "CHANGES_REQUESTED" },
+                                             { "author": { "login": "x" }, "state": "\u{202e}WEIRD" }] },
                 "participants": { "nodes": [{ "login": "octo" }, { "login": "rev" }] },
                 "reviewThreads": { "pageInfo": { "hasNextPage": true, "endCursor": "Y3Vyc29y" },
                     "nodes": [thread("T1", json!(12), false), thread("T2", json!(9), true)] } } } } });
@@ -999,7 +1013,7 @@ mod tests {
             .iter()
             .map(|x| (x.login.as_str(), x.state.as_str()))
             .collect();
-        assert_eq!(reviewers, [("rev", "changes_requested")]);
+        assert_eq!(reviewers, [("rev", "changes_requested"), ("x", "")]);
         assert_eq!(r.participants, ["octo", "rev"]);
         assert_eq!(r.threads.len(), 3);
         let t2 = &r.threads[1];
@@ -1012,6 +1026,11 @@ mod tests {
         );
         assert_eq!(r.comments[0].id, "99");
         assert_eq!(r.comments[0].url, "", "lien vers un autre hôte");
+        // Base trop longue : écartée, jamais coupée (un préfixe nommerait une autre branche).
+        let mut long = full_json("");
+        long["base"]["ref"] = json!("b".repeat(256));
+        let long = parse_full(long.to_string().as_bytes(), "github.com").unwrap();
+        assert_eq!(long.base, "");
     }
 
     /// Corps coupés à 64 Kio (sur un caractère), 4 Mio au plus en tout : au-delà, `truncated`.

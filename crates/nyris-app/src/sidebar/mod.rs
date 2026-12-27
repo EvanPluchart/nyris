@@ -161,6 +161,12 @@ fn refusal_text(e: &ClientError) -> String {
             "Lien symbolique en conflit : gardez un côté".into()
         }
         "invalid_argument" if message == "not in conflict" => "Ce fichier n'est plus en conflit".into(),
+        "invalid_argument" if message == "description too long to edit here" => {
+            "Description trop longue pour être modifiée ici : modifiez-la sur l'hébergeur".into()
+        }
+        "invalid_argument" if message == "unknown thread: reload the page" => {
+            "Fil inconnu : rechargez la page".into()
+        }
         "invalid_argument" if message == "too many notes" => {
             "200 notes au plus par espace : résolvez-en ou supprimez-en".into()
         }
@@ -456,6 +462,10 @@ mod tests {
             .contains("sous-module")
         );
         assert!(text("git_failed", "nothing to commit").starts_with("Rien à valider"));
+        assert!(
+            text("invalid_argument", "description too long to edit here")
+                .contains("sur l'hébergeur")
+        );
     }
 
     /// Identifiants d'URL jamais montrés, où qu'ils soient dans le texte ; une adresse scp sans mot

@@ -19,6 +19,7 @@ use tokio::sync::{Notify, Semaphore};
 
 use super::budget::{Bucket, Budget, Etags};
 use super::detect::Hosts;
+use super::poll::RepoKey;
 use crate::db::now_ms;
 use crate::detached::{Capture, RunError, run_detached};
 use crate::projects::err;
@@ -127,6 +128,9 @@ pub(crate) struct Forge {
     etags: Mutex<Etags>,
     /// Relectures demandées à la cadence (`refresh_project`, `after_push`).
     requests: Mutex<Requests>,
+    /// Fils lus par la page de chaque PR : `(hôte, dépôt en minuscules, numéro)` → identifiants. Une
+    /// réponse ou une résolution ne vise qu'un fil de cette liste.
+    threads: Mutex<HashMap<(String, String, u32), HashSet<String>>>,
     /// Réveille la cadence : une demande est arrivée.
     pub(crate) wake: Notify,
     /// Avance de l'horloge (tests : l'horloge du test, budgets et cadence compris).
@@ -175,6 +179,7 @@ impl Forge {
             hosts: Mutex::default(),
             etags: Mutex::default(),
             requests: Mutex::default(),
+            threads: Mutex::default(),
             wake: Notify::new(),
             skew: AtomicI64::new(0),
             #[cfg(test)]
@@ -217,6 +222,32 @@ impl Forge {
     #[cfg(test)]
     pub(crate) fn peek_refresh(&self, project_id: &str) -> bool {
         self.requests().projects.contains(project_id)
+    }
+
+    /// Fils lus à l'instant par la page de la PR `number` de `key` (remplacent les précédents).
+    pub(crate) fn threads_fetched(&self, key: &RepoKey, number: u32, ids: Vec<String>) {
+        let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+        // ponytail: tout oublié au-delà de 64 PR ; une page rouverte relit ses fils.
+        if threads.len() >= 64 {
+            threads.clear();
+        }
+        let k = (
+            key.host.to_ascii_lowercase(),
+            key.repo.to_ascii_lowercase(),
+            number,
+        );
+        threads.insert(k, ids.into_iter().collect());
+    }
+
+    /// `id` est un fil lu par la page de la PR `number` de `key`.
+    pub(crate) fn thread_known(&self, key: &RepoKey, number: u32, id: &str) -> bool {
+        let threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+        let k = (
+            key.host.to_ascii_lowercase(),
+            key.repo.to_ascii_lowercase(),
+            number,
+        );
+        threads.get(&k).is_some_and(|ids| ids.contains(id))
     }
 
     /// Demandes en attente, vidées.
@@ -597,14 +628,6 @@ pub(crate) fn login_ok(login: &str) -> bool {
     FORM.is_match(login)
 }
 
-/// Numéro de PR, MR, ticket ou exécution passé en argument : entier décimal positif sans zéro de tête.
-#[allow(dead_code, reason = "numéros venus du client, tâche 5")]
-pub(crate) fn number_ok(number: &str) -> bool {
-    !number.starts_with('0')
-        && number.bytes().all(|b| b.is_ascii_digit())
-        && number.parse::<u32>().is_ok_and(|n| n > 0)
-}
-
 /// Environnement d'un appel vers `host`, d'après l'environnement hérité.
 fn forge_env(
     inherited: impl Iterator<Item = (OsString, OsString)>,
@@ -614,7 +637,7 @@ fn forge_env(
     let host = host.to_ascii_lowercase();
     let gitlab_com = host == "gitlab.com";
     // Sans hôte (`auth status`) : gh n'appelle que les hôtes de sa configuration et github.com.
-    let github = host.is_empty() || host == "github.com" || host.ends_with(".ghe.com");
+    let github = host.is_empty() || host == "github.com";
     let mut env: Vec<(OsString, OsString)> = inherited
         .filter(|(k, _)| {
             let Some(k) = k.to_str() else { return true };
@@ -650,10 +673,11 @@ const KEPT: &[&str] = &[
     "GIT_CONFIG_SYSTEM",
     "GIT_CONFIG_NOSYSTEM",
 ];
-/// Jetons de `gh` : passés vers github.com et `*.ghe.com` seulement (gh les enverrait aussi à
-/// `github.localhost`, et l'hôte vient du dépôt).
+/// Jetons de `gh` : passés vers github.com seulement (gh les enverrait aussi à `*.ghe.com` et
+/// `github.localhost`, et l'hôte vient du dépôt ; GHE.com : `gh auth login --hostname`).
 const GITHUB_TOKENS: &[&str] = &["GH_TOKEN", "GITHUB_TOKEN"];
-/// Jetons que `glab` envoie à tout hôte : passés vers gitlab.com seulement (l'hôte vient du dépôt).
+/// Jetons de `glab` : passés vers gitlab.com seulement (l'hôte vient du dépôt). glab 1.140 ne les envoie
+/// qu'aux hôtes de sa configuration ; les versions plus anciennes, à tout hôte.
 const GITLAB_TOKENS: &[&str] = &["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"];
 /// Retirés aussi, sans préfixe.
 const DROPPED: &[&str] = &[
@@ -1080,10 +1104,6 @@ pub(crate) mod tests {
         for bad in ["", "-x", "a b", "a/b", "é", &"a".repeat(256)] {
             assert!(!login_ok(bad), "{bad:?}");
         }
-        assert!(number_ok("1") && number_ok("4294967295"));
-        for bad in ["", "0", "01", "-1", "4294967296", "1e3", " 1"] {
-            assert!(!number_ok(bad), "{bad:?}");
-        }
     }
 
     fn vars(list: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
@@ -1218,9 +1238,14 @@ pub(crate) mod tests {
         ] {
             assert!(!gh.contains_key(k), "{k} gardé");
         }
-        // Les jetons de `gh` : vers github.com et `*.ghe.com` seulement (`github.localhost` écoute en local).
-        assert!(env("acme.ghe.com").contains_key("GH_TOKEN"));
-        for host in ["github.localhost", "ghe.example.com", "gitlab.com"] {
+        // Les jetons de `gh` : vers github.com seulement (`*.ghe.com` : `gh auth login --hostname`).
+        assert!(env("github.com").contains_key("GH_TOKEN"));
+        for host in [
+            "acme.ghe.com",
+            "github.localhost",
+            "ghe.example.com",
+            "gitlab.com",
+        ] {
             let e = env(host);
             assert!(
                 !e.contains_key("GH_TOKEN") && !e.contains_key("GITHUB_TOKEN"),

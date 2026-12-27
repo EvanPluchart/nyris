@@ -824,7 +824,8 @@ mod cadence {
     }
 
     /// `ReviewAction COMMENT` en vol (`gh` bloqué sur le `POST`), puis `Shutdown` : le démon sort dans le
-    /// budget de 5 s, l'action rend `db`, le faux `gh` finit seul (témoin de fin écrit).
+    /// budget de 5 s, l'action rend `forge_uncertain` (l'écriture lancée a pu aboutir, jamais « rien
+    /// d'écrit »), le faux `gh` finit seul (témoin de fin écrit).
     #[tokio::test]
     async fn shutdown_during_review_action_returns_within_budget() {
         let mut rules = gh_rules(json!([pull(7, "main")]));
@@ -859,8 +860,10 @@ mod cadence {
         f.until_call("--method=POST").await;
         f.stop().await;
         match pending.await.unwrap() {
-            Err(nyris_runtime::client::ClientError::Daemon(e)) => assert_eq!(e.code, "db"),
-            other => panic!("refus db attendu : {other:?}"),
+            Err(nyris_runtime::client::ClientError::Daemon(e)) => {
+                assert_eq!(e.code, "forge_uncertain")
+            }
+            other => panic!("état incertain attendu : {other:?}"),
         }
         let ended = || std::fs::read_to_string(f.state.join("ended.jsonl")).unwrap_or_default();
         let before = ended().lines().count();

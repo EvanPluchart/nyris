@@ -17,6 +17,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nyris_protocol::v1;
 
@@ -84,6 +85,8 @@ pub(crate) async fn get(ctx: &Ctx, req: v1::ReviewGet) -> Result<v1::Review, v1:
         }
         page.review.truncated |= p == PAGES_MAX;
     }
+    let ids = page.review.threads.iter().map(|t| t.id.clone()).collect();
+    ctx.forge.threads_fetched(&key, number, ids);
     let summary = page.review.summary.clone().unwrap_or(summary);
     store(ctx, &key, &full, &summary).await;
     refs(ctx, &mut page.review, place, &remote, &full).await;
@@ -91,22 +94,39 @@ pub(crate) async fn get(ctx: &Ctx, req: v1::ReviewGet) -> Result<v1::Review, v1:
 }
 
 /// `ReviewAction` (bras 72), hors de `mutates()`.
-pub(crate) async fn action(ctx: &Ctx, req: v1::ReviewAction) -> Result<(), v1::Error> {
+pub(crate) async fn action(ctx: &Ctx, mut req: v1::ReviewAction) -> Result<(), v1::Error> {
     drop(ctx.writes.enter().await?);
     check(&req)?;
+    req.expected_head.make_ascii_lowercase();
     let (key, _) = repo_of(&ctx.projects, &req.project_id)?;
+    // Un fil vient du client : il doit être l'un de ceux que la page de cette PR a lus (identifiant global,
+    // il viserait sinon la PR d'un autre dépôt).
+    if matches!(
+        req.kind(),
+        v1::ReviewActionKind::Reply
+            | v1::ReviewActionKind::ResolveThread
+            | v1::ReviewActionKind::UnresolveThread
+    ) && !ctx.forge.thread_known(&key, req.number, &req.thread_id)
+    {
+        return Err(err("invalid_argument", "unknown thread: reload the page"));
+    }
     if !net_allowed(&ctx.projects, locations(&ctx.projects, &req.project_id)).await {
         return Err(trust_required());
     }
     let bin = ctx.gh.clone().ok_or_else(cli_missing)?;
     let closing = ctx.writes.closing();
+    let launched = Arc::new(AtomicBool::new(false));
     let work = {
-        let ctx = ctx.clone();
-        tokio::spawn(async move { act(&ctx, &bin, &key, &req).await })
+        let (ctx, launched) = (ctx.clone(), launched.clone());
+        tokio::spawn(async move { act(&ctx, &bin, &key, &req, &launched).await })
     };
     tokio::select! {
         done = work => done.map_err(|e| err("forge_failed", format!("review action interrupted: {e}")))?,
-        () = closing => Err(err("db", "daemon shutting down")),
+        // Écriture lancée : elle finit seule et a pu aboutir.
+        () = closing => match launched.load(Ordering::SeqCst) {
+            true => Err(err("forge_uncertain", "daemon shutting down during a write")),
+            false => Err(err("db", "daemon shutting down")),
+        },
     }
 }
 
@@ -116,12 +136,20 @@ async fn act(
     bin: &Path,
     key: &RepoKey,
     req: &v1::ReviewAction,
+    launched: &AtomicBool,
 ) -> Result<(), v1::Error> {
     let full = pull(ctx, bin, key, req.number).await?;
     let spaces = attached(ctx, &req.project_id, key, &full).await?;
     let head = &full.pr.head_sha;
     if !req.expected_head.is_empty() && !req.expected_head.eq_ignore_ascii_case(head) {
         return Err(err("invalid_argument", "head moved"));
+    }
+    // Jamais une description coupée (la page la borne à `BODY_MAX`) : changée alors qu'elle dépasse, refus.
+    if req.kind() == v1::ReviewActionKind::Edit
+        && full.body.len() > github::BODY_MAX
+        && req.body != github::capped(&full.body)
+    {
+        return Err(err("invalid_argument", "description too long to edit here"));
     }
     if req.kind() == v1::ReviewActionKind::AutoMerge && full.node_id.is_empty() {
         return Err(err("forge_failed", "pull request without a node id"));
@@ -139,6 +167,7 @@ async fn act(
         include: w.api,
         ..gh_call(bin, key, w.args, bucket)
     };
+    launched.store(true, Ordering::SeqCst);
     if let Err(e) = ctx.forge.run(call).await {
         // Un avis ou une fusion liés à la tête vue (`commit_id`, `sha`) refusés par l'hébergeur : la tête a
         // pu bouger entre-temps. Relue (lecture), une autre tête donne « head moved » ; rien n'est réessayé.
@@ -536,9 +565,24 @@ async fn refs(ctx: &Ctx, review: &mut v1::Review, place: Place, remote: &str, fu
     let projects = ctx.projects.clone();
     let mut operands = vec![remote.to_owned()];
     operands.extend(specs);
+    let want = full.pr.head_sha.clone();
     tokio::spawn(async move {
-        match fetch(&projects, root, checkout.clone(), operands).await {
-            Ok(true) => review_changed(&projects, ws, checkout),
+        match fetch(&projects, root.clone(), checkout.clone(), operands).await {
+            // Seulement si la tête récupérée est celle de la PR : sinon la page rechargée relancerait un
+            // `fetch` à chaque ouverture.
+            Ok(true) => {
+                let got = git::git(
+                    &root,
+                    &["rev-parse", "--verify", "-q", &head],
+                    &[],
+                    Mode::Read,
+                )
+                .await
+                .unwrap_or_default();
+                if !want.is_empty() && got.trim().eq_ignore_ascii_case(&want) {
+                    review_changed(&projects, ws, checkout);
+                }
+            }
             Ok(false) => {}
             Err(e) => tracing::debug!(code = %e.code, "références de PR non récupérées"),
         }
@@ -635,6 +679,113 @@ pub(crate) mod tests {
         e
     }
 
+    /// Le dépôt GitHub de `p0`.
+    fn key_or() -> RepoKey {
+        RepoKey {
+            provider: "github".into(),
+            host: "github.com".into(),
+            repo: "o/r".into(),
+        }
+    }
+
+    /// Un fil se répond ou se résout seulement s'il est l'un de ceux lus par le démon pour cette PR (même
+    /// hôte, dépôt et numéro), jamais d'après le seul identifiant du client : sinon `invalid_argument`,
+    /// rien d'appelé.
+    #[tokio::test]
+    async fn thread_must_be_one_fetched_for_this_review() {
+        let e = ready(json!({})).await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        let reply = || v1::ReviewAction {
+            body: "ok".into(),
+            thread_id: "PRRT_kw1".into(),
+            ..act_req(K::Reply)
+        };
+        let resolve = || v1::ReviewAction {
+            thread_id: "PRRT_kw1".into(),
+            ..act_req(K::ResolveThread)
+        };
+        let before = e.calls().len();
+        for req in [reply(), resolve()] {
+            assert_eq!(
+                action(&ctx, req).await.unwrap_err().code,
+                "invalid_argument"
+            );
+        }
+        e.fake
+            .forge
+            .threads_fetched(&key_or(), 8, vec!["PRRT_kw1".into()]);
+        let other = RepoKey {
+            repo: "o/autre".into(),
+            ..key_or()
+        };
+        e.fake
+            .forge
+            .threads_fetched(&other, 7, vec!["PRRT_kw1".into()]);
+        assert_eq!(
+            action(&ctx, reply()).await.unwrap_err().code,
+            "invalid_argument"
+        );
+        assert_eq!(e.calls().len(), before, "rien d'appelé");
+        // La page lue nomme le fil : la réponse part.
+        let page = json!({ "data": { "repository": { "pullRequest": { "reviewThreads": {
+            "pageInfo": { "hasNextPage": false },
+            "nodes": [{ "id": "PRRT_kw1", "path": "a", "line": 1, "diffSide": "RIGHT",
+                        "comments": { "nodes": [] } }] } } } } });
+        let mut r = rules(json!({}));
+        let r = r.as_array_mut().unwrap();
+        r.insert(
+            0,
+            json!({ "args": ["reviewThreads"], "status": 200, "stdout": page.to_string() }),
+        );
+        r.insert(
+            0,
+            json!({ "args": ["issues/7/comments?"], "status": 200, "stdout": "[]" }),
+        );
+        e.rules(Value::Array(r.clone()));
+        let req = v1::ReviewGet {
+            workspace_id: "w0".into(),
+            ..Default::default()
+        };
+        get(&ctx, req).await.unwrap();
+        action(&ctx, reply()).await.unwrap();
+    }
+
+    /// `Edit` n'envoie jamais une description coupée : copie de la page inchangée → le titre seul ;
+    /// description changée alors que la page l'a coupée (> 64 Kio) → refus, rien d'écrit.
+    #[tokio::test]
+    async fn edit_never_sends_a_cut_description() {
+        let e = ready(json!({})).await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        let long = "é".repeat(40_000);
+        let mut pr = full(7, "feat");
+        pr["body"] = json!(long);
+        let mut r = rules(json!({}));
+        r[3] = json!({ "args": ["repos/o/r/pulls/7"], "status": 200, "stdout": pr.to_string() });
+        e.rules(r);
+        let page_copy = github::capped(&long);
+        assert!(page_copy.len() < long.len());
+        let edit = |body: &str| v1::ReviewAction {
+            title: "Nouveau titre".into(),
+            body: body.into(),
+            ..act_req(K::Edit)
+        };
+        action(&ctx, edit(&page_copy)).await.unwrap();
+        let patches = || -> Vec<Value> {
+            e.calls()
+                .into_iter()
+                .filter(|c| args(c).iter().any(|a| a == "--method=PATCH"))
+                .collect()
+        };
+        let sent: Value = serde_json::from_str(patches()[0]["stdin"].as_str().unwrap()).unwrap();
+        assert_eq!(sent, json!({ "title": "Nouveau titre" }), "titre seul");
+        let refused = action(&ctx, edit("court")).await.unwrap_err();
+        assert_eq!(
+            (refused.code.as_str(), refused.message.as_str()),
+            ("invalid_argument", "description too long to edit here")
+        );
+        assert_eq!(patches().len(), 1, "rien d'écrit");
+    }
+
     pub(crate) fn act_req(kind: K) -> v1::ReviewAction {
         v1::ReviewAction {
             project_id: "p0".into(),
@@ -658,6 +809,9 @@ pub(crate) mod tests {
     async fn actions_argv_and_stdin() {
         let e = ready(json!({})).await;
         let ctx = ctx_of(&e, WriteGate::default());
+        e.fake
+            .forge
+            .threads_fetched(&key_or(), 7, vec!["PRRT_kw1".into()]);
         let body = |i: usize| format!("CORPS-{i} `$(rm -rf ~)` --approve");
         let mut cases: Vec<(v1::ReviewAction, &[&str], &[&str])> = Vec::new();
         let mut push = |kind: K,
@@ -819,7 +973,8 @@ pub(crate) mod tests {
         let ctx = ctx_of(&e, WriteGate::default());
         let mut req = act_req(K::AutoMerge);
         req.merge_method = "rebase".into();
-        req.expected_head = A.into();
+        // En majuscules : envoyée en minuscules.
+        req.expected_head = A.to_ascii_uppercase();
         action(&ctx, req.clone()).await.unwrap();
         let calls = e.calls();
         let w = calls
@@ -869,29 +1024,31 @@ pub(crate) mod tests {
         assert_eq!(e.calls().len(), before, "aucun appel");
     }
 
-    /// La tête bouge entre la relecture et l'avis : GitHub refuse le `commit_id` (422), la PR relue a une
-    /// autre tête → « head moved », jamais un avis posé ailleurs ni réessayé.
+    /// La tête bouge entre la relecture et la fusion : GitHub refuse le `sha` (409), la PR relue a une autre
+    /// tête → « head moved », jamais réessayé. (Un avis, lui, est accepté sur un commit qui n'est plus la
+    /// tête : son lien au commit vu tient au contrôle d'avant l'écriture.)
     #[tokio::test]
-    async fn approve_head_moved_during_write() {
-        let e = ready(json!({ "wait_for": "suite", "exit": 1, "status": 422,
-                              "stderr": "gh: Unprocessable Entity (HTTP 422)" }))
+    async fn merge_head_moved_during_write() {
+        let e = ready(json!({ "wait_for": "suite", "exit": 1, "status": 409,
+                              "stderr": "gh: Head branch was modified. (HTTP 409)" }))
         .await;
         let ctx = ctx_of(&e, WriteGate::default());
-        let mut req = act_req(K::Approve);
+        let mut req = act_req(K::Merge);
+        req.merge_method = "merge".into();
         req.expected_head = A.into();
         let pending = tokio::spawn(async move { action(&ctx, req).await });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !e
             .calls()
             .iter()
-            .any(|c| args(c).iter().any(|a| a == "--method=POST"))
+            .any(|c| args(c).iter().any(|a| a == "--method=PUT"))
         {
-            assert!(std::time::Instant::now() < deadline, "POST jamais lancé");
+            assert!(std::time::Instant::now() < deadline, "PUT jamais lancé");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         let mut moved = full(7, "feat");
         moved["head"]["sha"] = json!(B);
-        let mut r = rules(json!({ "exit": 1, "status": 422 }));
+        let mut r = rules(json!({ "exit": 1, "status": 409 }));
         r[3] = json!({ "args": ["repos/o/r/pulls/7"], "status": 200, "stdout": moved.to_string() });
         e.rules(r);
         std::fs::write(e.fake.path("suite"), "").unwrap();
@@ -903,7 +1060,7 @@ pub(crate) mod tests {
         let posts = e
             .calls()
             .iter()
-            .filter(|c| args(c).iter().any(|a| a == "--method=POST"))
+            .filter(|c| args(c).iter().any(|a| a == "--method=PUT"))
             .count();
         assert_eq!(posts, 1, "jamais réessayé");
     }
