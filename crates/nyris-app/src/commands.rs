@@ -134,6 +134,7 @@ actions!(
         ClearFilters,
         ToggleRightSidebar,
         ShowSourceControl,
+        TogglePortsPanel,
         GitFetch,
         GitPull,
         GitPush,
@@ -860,6 +861,18 @@ fn git_commands() -> Vec<CommandInfo> {
             &["git", "changements", "index", "panneau", "scm"],
         ),
         command(
+            Box::new(TogglePortsPanel),
+            "Ouvrir Ports",
+            &[
+                "ports",
+                "serveur",
+                "localhost",
+                "écoute",
+                "processus",
+                "panneau",
+            ],
+        ),
+        command(
             Box::new(OpenGitGraph),
             "Ouvrir le graphe",
             &["git", "graphe", "historique", "commits", "log"],
@@ -1345,9 +1358,10 @@ mod tests {
         // publier, valider, valider et pousser, modifier, remiser, restaurer, annuler, continuer,
         // abandonner, passer (17) ; J5b : ouvrir les modifications de l'espace, de la branche, indexées et
         // en onglets, envoyer les notes, bloc suivant et précédent, noter la ligne, retour à la ligne, côte
-        // à côte, ignorer les espaces (11) ; J5c : ouvrir le graphe, accélérer le graphe (2).
+        // à côte, ignorer les espaces (11) ; J5c : ouvrir le graphe, accélérer le graphe (2) ; J5e : ouvrir
+        // Ports (1).
         let git = list.iter().filter(|c| c.category == "Git").count();
-        assert_eq!(git, 30);
+        assert_eq!(git, 31);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

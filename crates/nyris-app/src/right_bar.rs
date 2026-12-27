@@ -6,12 +6,13 @@
 //! `right-sidebar/layout/right-sidebar-width.ts` (minimum 220 px, 320 px laissés à la zone entre
 //! les deux barres, bande de 40 px comptée avec la barre de gauche).
 
-use gpui::{App, Context, Entity, FocusHandle, Role, Window, div, prelude::*};
+use gpui::{AnyView, App, Context, Entity, FocusHandle, Role, Window, div, prelude::*};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, v_flex};
 use nyris_ui::zoom::scaled;
 
 use crate::daemon_link::Link;
+use crate::ports_panel::PortsPanel;
 use crate::source_control::ScPanel;
 use crate::windows::doc::RightState;
 
@@ -29,32 +30,46 @@ pub(crate) fn clamp_width(w: f32, window: f32, left: f32) -> f32 {
     MIN_WIDTH.max(w.min(window - MIN_REST - left))
 }
 
-/// Panneaux de la barre, dans l'ordre de la bande. Revue (J5d) et Ports (J5e) viennent avec leur
-/// plan.
+/// Panneaux de la barre, dans l'ordre de la bande (spec : Modifications, Revue, Ports). Revue vient
+/// avec J5d.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Panel {
     Changes,
+    Ports,
 }
 
 impl Panel {
-    pub(crate) const ALL: [Panel; 1] = [Panel::Changes];
+    pub(crate) const ALL: [Panel; 2] = [Panel::Changes, Panel::Ports];
 
     /// Clé dans `ui.windows`.
     pub(crate) fn id(self) -> &'static str {
         match self {
             Panel::Changes => "changes",
+            Panel::Ports => "ports",
         }
     }
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Panel::Changes => "Modifications",
+            Panel::Ports => "Ports",
         }
     }
 
     fn icon(self) -> IconName {
         match self {
             Panel::Changes => IconName::GitBranch,
+            Panel::Ports => IconName::Server,
+        }
+    }
+
+    /// Le démon le sert : Ports demande `workspace.upkeep.v1` ; sans lui, ni icône ni panneau.
+    pub(crate) fn available(self, cx: &App) -> bool {
+        match self {
+            Panel::Changes => true,
+            Panel::Ports => Link::global(cx)
+                .and_then(|l| l.read(cx).connection())
+                .is_some_and(|c| c.supports(nyris_protocol::CAP_UPKEEP)),
         }
     }
 }
@@ -71,6 +86,8 @@ pub(crate) struct RightBar {
     pub(crate) window_id: String,
     /// Panneau « Modifications » de la fenêtre.
     pub(crate) changes: Entity<ScPanel>,
+    /// Panneau « Ports » de la fenêtre.
+    pub(crate) ports: Entity<PortsPanel>,
 }
 
 impl RightBar {
@@ -79,6 +96,7 @@ impl RightBar {
         focus: FocusHandle,
         state: Option<&RightState>,
         changes: Entity<ScPanel>,
+        ports: Entity<PortsPanel>,
     ) -> Self {
         let mut bar = RightBar {
             open: false,
@@ -87,6 +105,7 @@ impl RightBar {
             focus,
             window_id,
             changes,
+            ports,
         };
         bar.restore(state);
         bar
@@ -104,6 +123,23 @@ impl RightBar {
             .find(|p| p.id() == state.panel)
             .unwrap_or(Panel::Changes);
         self.width = state.width;
+    }
+
+    /// Le panneau montré : l'enregistré, ou Modifications si le démon ne sert pas celui-là (l'état
+    /// enregistré n'est pas réécrit pour autant).
+    pub(crate) fn current(&self, cx: &App) -> Panel {
+        if self.panel.available(cx) {
+            self.panel
+        } else {
+            Panel::Changes
+        }
+    }
+
+    /// Ports vient d'être montré : relu.
+    fn opened(&self, cx: &mut Context<Self>) {
+        if self.open && self.current(cx) == Panel::Ports {
+            self.ports.update(cx, |p, cx| p.stale(cx));
+        }
     }
 
     /// L'état écrit dans l'enregistrement de la fenêtre (une écriture d'`ui.windows`, différée).
@@ -126,6 +162,7 @@ impl RightBar {
     pub(crate) fn toggle(&mut self, cx: &mut Context<Self>) {
         self.open = !self.open;
         self.save(cx);
+        self.opened(cx);
     }
 
     /// Ouverte sur `panel`, qui prend le focus.
@@ -133,6 +170,7 @@ impl RightBar {
         self.open = true;
         self.panel = panel;
         self.save(cx);
+        self.opened(cx);
         window.focus(&self.focus, cx);
     }
 
@@ -142,6 +180,7 @@ impl RightBar {
             self.open = true;
             self.panel = panel;
             self.save(cx);
+            self.opened(cx);
         }
     }
 
@@ -159,7 +198,7 @@ impl RightBar {
 pub(crate) fn band(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
     let (open, shown) = {
         let b = bar.read(cx);
-        (b.open, b.panel)
+        (b.open, b.current(cx))
     };
     let theme = cx.theme();
     let (ring, transparent) = (theme.ring, theme.transparent);
@@ -176,50 +215,60 @@ pub(crate) fn band(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
         .py(scaled(6., cx))
         .border_l_1()
         .border_color(theme.border)
-        .children(Panel::ALL.map(|panel| {
-            let selected = open && shown == panel;
-            let bar = bar.clone();
-            div()
-                .id(panel.id())
-                .debug_selector(move || format!("right-bar-tab-{}", panel.id()))
-                .role(Role::Tab)
-                .aria_label(panel.label())
-                .aria_selected(selected)
-                .size(scaled(28., cx))
-                // Au clavier : arrêt de tabulation, Entrée ou Espace (clic natif) ; anneau de focus.
-                .tab_index(0)
-                .border_1()
-                .border_color(transparent)
-                .focus_visible(move |tab| tab.border_color(ring))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_md()
-                .text_color(if selected {
-                    theme.foreground
-                } else {
-                    theme.muted_foreground
-                })
-                .when(selected, |tab| tab.bg(theme.secondary))
-                .hover(|tab| tab.bg(theme.secondary_hover))
-                .child(Icon::new(panel.icon()).small())
-                .on_click(move |_, window, cx| {
-                    bar.update(cx, |b, cx| {
-                        if b.open && b.panel == panel {
-                            b.toggle(cx)
+        .children(
+            Panel::ALL
+                .into_iter()
+                .filter(|p| p.available(cx))
+                .map(|panel| {
+                    let selected = open && shown == panel;
+                    let bar = bar.clone();
+                    div()
+                        .id(panel.id())
+                        .debug_selector(move || format!("right-bar-tab-{}", panel.id()))
+                        .role(Role::Tab)
+                        .aria_label(panel.label())
+                        .aria_selected(selected)
+                        .size(scaled(28., cx))
+                        // Au clavier : arrêt de tabulation, Entrée ou Espace (clic natif) ; anneau de focus.
+                        .tab_index(0)
+                        .border_1()
+                        .border_color(transparent)
+                        .focus_visible(move |tab| tab.border_color(ring))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .text_color(if selected {
+                            theme.foreground
                         } else {
-                            b.show(panel, window, cx)
-                        }
-                    })
-                })
-        }))
+                            theme.muted_foreground
+                        })
+                        .when(selected, |tab| tab.bg(theme.secondary))
+                        .hover(|tab| tab.bg(theme.secondary_hover))
+                        .child(Icon::new(panel.icon()).small())
+                        .on_click(move |_, window, cx| {
+                            bar.update(cx, |b, cx| {
+                                if b.open && b.current(cx) == panel {
+                                    b.toggle(cx)
+                                } else {
+                                    b.show(panel, window, cx)
+                                }
+                            })
+                        })
+                }),
+        )
 }
 
 /// La zone du panneau montré : un `TabPanel` nommé, son en-tête puis son contenu.
 pub(crate) fn panel(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
-    let (panel, changes) = {
+    let (panel, view) = {
         let b = bar.read(cx);
-        (b.panel, b.changes.clone())
+        let panel = b.current(cx);
+        let view = match panel {
+            Panel::Changes => AnyView::from(b.changes.clone()),
+            Panel::Ports => AnyView::from(b.ports.clone()),
+        };
+        (panel, view)
     };
     v_flex()
         .id("right-bar-panel")
@@ -237,9 +286,7 @@ pub(crate) fn panel(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(panel.label()),
         )
-        .child(div().flex_1().min_h_0().child(match panel {
-            Panel::Changes => changes,
-        }))
+        .child(div().flex_1().min_h_0().child(view))
 }
 
 #[cfg(test)]

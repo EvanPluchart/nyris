@@ -15,6 +15,7 @@ mod keymap;
 mod menus;
 mod palette;
 mod parking;
+mod ports_panel;
 mod regions;
 mod right_bar;
 mod settings;

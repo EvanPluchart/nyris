@@ -251,6 +251,8 @@ mod tests {
         assert!(fires("ctrl-shift-tab", "ctrl-shift-tab", &fr));
         // ⌘J (J4d) : une lettre, même touche en AZERTY.
         assert!(fires("cmd-j", "cmd-j", &fr));
+        // ⌘⇧I (J5e) : une lettre, Maj gardée, même touche en AZERTY.
+        assert!(fires("cmd-shift-i", "cmd-shift-i", &fr));
         assert!(fires("ctrl-n", "ctrl-n", &fr));
         // Menu de la barre d'état (J4d) : touche de fonction, hors disposition.
         assert!(fires("shift-f10", "shift-f10", &fr));

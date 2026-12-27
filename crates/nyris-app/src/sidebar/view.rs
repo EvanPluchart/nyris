@@ -1435,6 +1435,21 @@ impl SidebarView {
                 .into_any_element(),
             None => title.into_any_element(),
         };
+        // Compteur de ports (J5e), en fin du bloc : ligne 2, ou ligne 1 d'une carte compacte.
+        let ports = card::ports_label(ws.ports.len()).map(|text| {
+            let key = format!("card-ports-ws:{}", ws.id);
+            div()
+                .debug_selector(move || key)
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(muted)
+                .child(text)
+        });
+        let (ports1, ports2) = if compact {
+            (ports, None)
+        } else {
+            (None, ports)
+        };
         let line1 = h_flex()
             .w_full()
             .min_w_0()
@@ -1446,7 +1461,8 @@ impl SidebarView {
             })
             .when(ws.unread, |l| {
                 l.child(div().text_xs().text_color(theme.primary).child("●"))
-            });
+            })
+            .children(ports1);
         let line2 = (!compact).then(|| {
             let key = format!("card-line2-ws:{}", ws.id);
             let line = div().debug_selector(move || key).w_full().min_w_0();
@@ -1489,7 +1505,8 @@ impl SidebarView {
                                 cx.stop_propagation();
                                 v.toggle(&fold, cx);
                             }))
-                    })),
+                    }))
+                    .children(ports2),
             }
         });
         let compact_tip: Option<SharedString> = compact
@@ -2025,6 +2042,9 @@ fn card_label(ws: &v1::Workspace, snap: &v1::ProjectSnapshot) -> String {
         } else {
             String::new()
         },
+        card::ports_label(ws.ports.len())
+            .map(|n| format!("{n} à l'écoute"))
+            .unwrap_or_default(),
         ws.gone_at
             .map(|_| "dossier introuvable".into())
             .unwrap_or_default(),
@@ -2101,6 +2121,27 @@ mod tests {
         ] {
             assert_eq!(card_label(&ws(setup), &snap), want);
         }
+    }
+
+    /// Ports de l'espace lus par AccessKit : « 3 ports à l'écoute » ; aucun : rien.
+    #[test]
+    fn card_label_tells_the_ports() {
+        let snap = v1::ProjectSnapshot::default();
+        let ws = |ports: Vec<u32>| v1::Workspace {
+            display_name: "x".into(),
+            branch: "b".into(),
+            live_terminals: 1,
+            ports,
+            ..Default::default()
+        };
+        assert_eq!(
+            card_label(&ws(vec![3000, 5173, 8080]), &snap),
+            "x, branche b, 1 terminal actif, 3 ports à l'écoute"
+        );
+        assert_eq!(
+            card_label(&ws(Vec::new()), &snap),
+            "x, branche b, 1 terminal actif"
+        );
     }
 
     struct S<'a> {
