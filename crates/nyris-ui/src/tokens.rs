@@ -93,12 +93,12 @@ impl NyrisTokens {
             over(theme.danger, LINE_ALPHA, bg),
         );
         Self {
-            agent_working: theme.primary,
+            agent_working: theme.ring,
             agent_waiting: theme.danger,
             agent_done: theme.success,
             agent_idle: theme.muted_foreground,
-            relaunched_bg: theme.primary.opacity(0.15),
-            relaunched_fg: theme.primary,
+            relaunched_bg: theme.ring.opacity(0.15),
+            relaunched_fg: theme.ring,
             daemon_ok: theme.success,
             daemon_down: theme.danger,
             graph_lanes: std::array::from_fn(|i| {

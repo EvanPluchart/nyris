@@ -1460,7 +1460,7 @@ impl SidebarView {
                 l.child(div().text_xs().text_color(muted).child("★"))
             })
             .when(ws.unread, |l| {
-                l.child(div().text_xs().text_color(theme.primary).child("●"))
+                l.child(div().text_xs().text_color(theme.ring).child("●"))
             })
             .children(ports1);
         let line2 = (!compact).then(|| {
@@ -1850,7 +1850,7 @@ fn dot_el(dot: Dot, theme: &Theme) -> impl IntoElement {
     let color = match dot {
         Dot::Live => theme.success,
         Dot::Asleep => theme.muted_foreground,
-        Dot::SetupRunning => theme.primary,
+        Dot::SetupRunning => theme.ring,
         Dot::SetupFailed => theme.danger,
     };
     div()

@@ -124,13 +124,16 @@ mod tests {
         ("tab.active.foreground", "tab.active.background", 4.5),
         // Onglet survolé (J4b).
         ("tab.foreground", "list.hover.background", 4.5),
-        // Pastille non lue, sur la barre et sur l'onglet actif : élément graphique.
-        ("primary.background", "tab_bar.background", 3.0),
-        ("primary.background", "tab.active.background", 3.0),
+        // Pastille non lue (ambre, `ring`), sur la barre et sur l'onglet actif : élément graphique.
+        ("ring", "tab_bar.background", 3.0),
+        ("ring", "tab.active.background", 3.0),
         // L'ambre sert de texte (liens, statut « travaille ») : il doit passer sur le fond et le panneau.
-        ("primary.background", "background", 4.5),
-        ("primary.background", "sidebar.background", 4.5),
-        ("primary.background", "list.active.background", 4.5),
+        ("ring", "background", 4.5),
+        ("ring", "sidebar.background", 4.5),
+        ("ring", "list.active.background", 4.5),
+        // `primary`, neutre : case cochée, interrupteur, bouton principal (élément graphique).
+        ("primary.background", "background", 3.0),
+        ("primary.background", "popover.background", 3.0),
         ("primary.foreground", "primary.background", 4.5),
         ("danger.background", "sidebar.background", 4.5),
         ("danger.background", "list.active.background", 4.5),
@@ -270,6 +273,23 @@ mod tests {
                     rgb_of(amber),
                     "{name} : drop_target.background = {amber}"
                 );
+            }
+        }
+    }
+
+    /// Une case cochée et un interrupteur activé se peignent en `primary` (gpui-component) : neutre, jamais
+    /// l'ambre (`ring`), réservé au focus, au non-lu, au setup en cours et au trait de dépôt.
+    #[test]
+    fn checked_state_is_not_amber() {
+        for name in [DARK_THEME, LIGHT_THEME] {
+            let colors = &theme(name)["colors"];
+            let rgb_of = |key: &str| colors[key].as_str().and_then(parse_hex_alpha).unwrap().0;
+            for key in [
+                "primary.background",
+                "primary.hover.background",
+                "primary.active.background",
+            ] {
+                assert_ne!(rgb_of(key), rgb_of("ring"), "{name} : {key} ambre");
             }
         }
     }

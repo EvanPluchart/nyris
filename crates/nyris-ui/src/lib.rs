@@ -341,19 +341,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         init_and_settle(cx, ThemeChoice::Dark, dir.path());
         let dark = cx.update(|cx| tokens(cx).agent_working);
-        assert_eq!(
-            rgb_u8(dark),
-            atelier_color(DARK_THEME, "primary.background")
-        );
+        assert_eq!(rgb_u8(dark), atelier_color(DARK_THEME, "ring"));
         cx.update(|cx| set_theme_choice(ThemeChoice::Light, None, cx));
         cx.update(|cx| {
             let light = tokens(cx).agent_working;
             assert_ne!(light, dark);
-            assert_eq!(light, cx.theme().primary);
-            assert_eq!(
-                rgb_u8(light),
-                atelier_color(LIGHT_THEME, "primary.background")
-            );
+            assert_eq!(light, cx.theme().ring);
+            assert_eq!(rgb_u8(light), atelier_color(LIGHT_THEME, "ring"));
         });
     }
 }

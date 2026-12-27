@@ -295,7 +295,7 @@ pub(crate) fn overlay(shell: &Shell, cx: &mut Context<Shell>) -> Option<impl Int
         theme.list_active,
         theme.list_active_border,
         theme.muted_foreground,
-        theme.primary,
+        theme.ring,
     );
     let rows: Vec<_> = info
         .into_iter()

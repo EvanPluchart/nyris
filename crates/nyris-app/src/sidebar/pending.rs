@@ -242,14 +242,14 @@ pub(crate) fn paint(
     let buttons = op.map(|op| buttons_el(op, cx)).unwrap_or_default();
     let (dot, dot_color) = match error {
         Some(_) => (Dot::SetupFailed, theme.danger),
-        None => (Dot::SetupRunning, theme.primary),
+        None => (Dot::SetupRunning, theme.ring),
     };
     let bar = percent.map(|n| {
         div().h(px(2.)).w_full().bg(theme.muted).child(
             div()
                 .h_full()
                 .w(gpui::relative(n.min(100) as f32 / 100.))
-                .bg(theme.primary),
+                .bg(theme.ring),
         )
     });
     base.child(
