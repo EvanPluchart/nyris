@@ -458,7 +458,7 @@ async fn delete_target(ctx: &OpCtx, t: &v1::CleanupTarget) -> Result<v1::Cleanup
     let check = match check {
         Ok(v1::response::Result::DeleteCheck(check)) => check,
         Ok(_) => return skip(ctx, t, Some(fresh), KeepCause::GitUnknown),
-        Err(e) => return refused(ctx, t, fresh, e),
+        Err(e) => return refused(ctx, t, fresh, e).await,
     };
     // `delete` fermerait aussi les terminaux au repos : un terminal vivant garde l'espace.
     let cause = if check.live_terminals > 0 {
@@ -495,7 +495,7 @@ async fn delete_target(ctx: &OpCtx, t: &v1::CleanupTarget) -> Result<v1::Cleanup
     let op = match started {
         Ok(v1::response::Result::OperationStarted(s)) => s.op_id,
         Ok(_) => return skip(ctx, t, Some(fresh), KeepCause::GitUnknown),
-        Err(e) => return refused(ctx, t, fresh, e),
+        Err(e) => return refused(ctx, t, fresh, e).await,
     };
     let outcome = tokio::select! {
         biased;
@@ -510,7 +510,7 @@ async fn delete_target(ctx: &OpCtx, t: &v1::CleanupTarget) -> Result<v1::Cleanup
                 ..ws_done(ws, "deleted", None)
             })
         }
-        Some(Err(e)) => refused(ctx, t, fresh, e),
+        Some(Err(e)) => refused(ctx, t, fresh, e).await,
         // Issue perdue, mais l'espace est parti : sa ligne aussi (sa branche : inconnue, dite gardée).
         None if matches!(ctx.projects.db().workspace(ws), Ok(None)) => {
             forget_item(ctx, ws);
@@ -521,8 +521,10 @@ async fn delete_target(ctx: &OpCtx, t: &v1::CleanupTarget) -> Result<v1::Cleanup
 }
 
 /// Refus de `delete::check`, de `delete::start` ou de l'opération : la cible est sautée avec sa cause
-/// (`conflict` : `busy`), issue `failed` ; `db` (arrêt) arrête le lot.
-fn refused(
+/// (`conflict` : `busy`), issue `failed` ; `db` (arrêt) arrête le lot. Un refus durable (sous-module, git) est
+/// rangé comme un refus de l'utilisateur : plus proposé tant que les preuves ne changent pas (m7) ; `busy`,
+/// passager, ne l'est pas.
+async fn refused(
     ctx: &OpCtx,
     t: &v1::CleanupTarget,
     fresh: v1::CleanupCandidate,
@@ -543,6 +545,9 @@ fn refused(
         _ => KeepCause::GitUnknown,
     };
     let mut done = skip(ctx, t, Some(fresh), cause)?;
+    if cause != KeepCause::Busy {
+        dismiss(ctx, std::slice::from_ref(t)).await?;
+    }
     done.outcome = "failed".into();
     Ok(done)
 }

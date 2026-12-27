@@ -1025,4 +1025,16 @@ async fn submodule_never_forced() {
     // L2 : la suppression refusée par git n'est pas une carte en échec pour l'utilisateur.
     let snapshot = b.conn.project_list().await.unwrap();
     assert!(snapshot.operations.is_empty(), "{:?}", snapshot.operations);
+    // m7 : refusée par git, la cible n'est plus proposée tant que ses preuves ne changent pas.
+    let plan = b.announced(b.conn.cleanup_preview(true)).await.unwrap();
+    let again = plan.items.iter().find(|c| c.workspace_id == "w").unwrap();
+    assert!(again.dismissed, "reproposée : {again:?}");
+    common::git(
+        &wt,
+        &["commit", "-q", "--allow-empty", "--no-verify", "-m", "neuf"],
+    );
+    common::git(&wt, &["push", "-q", "origin", "w"]);
+    let plan = b.announced(b.conn.cleanup_preview(true)).await.unwrap();
+    let again = plan.items.iter().find(|c| c.workspace_id == "w").unwrap();
+    assert!(!again.dismissed, "preuves changées : {again:?}");
 }
