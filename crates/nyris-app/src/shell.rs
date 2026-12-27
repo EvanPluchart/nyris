@@ -5767,6 +5767,12 @@ mod daemon_tests {
             .unwrap();
         let claude = dir.path().join("claude");
         std::fs::copy(bash, &claude).unwrap();
+        // macOS 27 tue au lancement la copie d'un binaire système (SIGKILL) : signature ad hoc.
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("/usr/bin/codesign")
+            .args(["-f", "-s", "-"])
+            .arg(&claude)
+            .output();
         let frozen = r#"[ -z "$NYRIS_HOOK" ] || "$NYRIS_HOOK" hook claude >/dev/null 2>&1 || : # nyris-agent-hook"#
             .replace('\'', r"'\''");
         let gates = dir.path().display().to_string();

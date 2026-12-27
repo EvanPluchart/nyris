@@ -239,6 +239,12 @@ fn fake_agent(home: &Path, script: &str) -> String {
             .find(|s| Path::new(s).is_file())
             .unwrap();
         std::fs::copy(shell, &claude).unwrap();
+        // macOS 27 tue au lancement la copie d'un binaire système (SIGKILL) : signature ad hoc.
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("/usr/bin/codesign")
+            .args(["-f", "-s", "-"])
+            .arg(&claude)
+            .output();
     }
     let frozen = FROZEN.replace('\'', r"'\''");
     let body = format!(
