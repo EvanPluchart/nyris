@@ -102,6 +102,8 @@ pub(crate) const WATCHED_VIEWS: &[&str] = &["diff", "conflict", "graph", "review
 
 /// Texte du toast « Démon trop ancien » d'un démon sans `git.v1` (barre de droite absente).
 pub(crate) const NO_GIT: &str = "Démon trop ancien : git indisponible";
+/// Démon sans `agent.v1` (J6a) : pastilles d'agents masquées (spec J6 §3).
+pub(crate) const NO_AGENT: &str = "Démon trop ancien : états des agents indisponibles";
 /// Démon sans `workspace.upkeep.v1` (J5e) : ni panneau Ports ni compteurs.
 pub(crate) const NO_UPKEEP: &str = "Démon trop ancien : ports indisponibles";
 
@@ -113,7 +115,7 @@ thread_local! {
 }
 
 /// Toast « Démon trop ancien » (`text`), avec « Redémarrer le démon » : à chaque connexion à un
-/// démon sans `layout.tabs.v1` ou sans `git.v1`, et à chaque geste qu'il fait refuser. Un seul à la
+/// démon sans `layout.tabs.v1`, `git.v1` ou `agent.v1`, et à chaque geste qu'il fait refuser. Un seul à la
 /// fois (même identifiant).
 pub(crate) fn old_daemon_toast(text: &str, cx: &mut App) {
     struct OldDaemon;
@@ -587,7 +589,8 @@ impl Link {
 
     /// Connexion faite : projets relus d'abord (5 s au plus), pour que la coquille sache quel espace
     /// brancher (`LinkEvent::Connected`) ; puis les autres documents s'y rattachent. Démon sans
-    /// `layout.tabs.v1` : le toast « Démon trop ancien » de J4 ; sinon, sans `git.v1` : celui de git.
+    /// `layout.tabs.v1` : le toast « Démon trop ancien » de J4 ; sinon, sans `git.v1` : celui de git ;
+    /// sinon, sans `agent.v1` : celui des agents. Un seul à la fois.
     /// Rend les chargements, que la boucle attend.
     pub(crate) fn connected(
         &mut self,
@@ -603,6 +606,8 @@ impl Link {
             old_daemon_toast(crate::space_doc::ReadOnly::OldDaemon.text(), cx);
         } else if !conn.supports(nyris_protocol::CAP_GIT) {
             old_daemon_toast(NO_GIT, cx);
+        } else if !conn.supports(nyris_protocol::CAP_AGENT) {
+            old_daemon_toast(NO_AGENT, cx);
         }
         for model in self.scm.values() {
             model.update(cx, |m, cx| m.reconnected(cx));
