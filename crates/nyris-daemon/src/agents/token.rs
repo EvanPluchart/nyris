@@ -36,7 +36,6 @@ pub(crate) fn hash(token: &[u8]) -> [u8; 32] {
 }
 
 /// `got` est le jeton dont `stored` est l'empreinte (comparaison à temps constant).
-#[allow(dead_code)] // Appelant : tâche 8 (retiré alors).
 pub(crate) fn check(stored: &[u8; 32], got: &[u8]) -> bool {
     nyris_runtime::token::matches(stored, &hash(got))
 }

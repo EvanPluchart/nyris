@@ -966,6 +966,30 @@ pub const IDENTITY_VARS: [&str; 4] = [
     "NYRIS_WORKSPACE_ID",
 ];
 
+/// Invite normalisée avant son empreinte (`AgentHookEvent.prompt_hash`) : CRLF → LF, espaces et
+/// tabulations de fin de ligne retirés. Partagée par `nyris hook` et la livraison (J6e).
+pub fn normalize_prompt(prompt: &str) -> String {
+    prompt
+        .replace("\r\n", "\n")
+        .split('\n')
+        .map(|l| l.trim_end_matches([' ', '\t']))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Empreinte d'une ligne écrite (attribution, spec §5.14) : 64 premiers bits du SHA-256 de la ligne sans
+/// espaces de fin ; `None` pour une ligne de moins de 4 caractères non blancs (`}`, `*/`). Partagée par
+/// `nyris hook` et `AttributionGet` (J6e).
+pub fn line_hash(line: &str) -> Option<u64> {
+    use sha2::{Digest, Sha256};
+    let line = line.trim_end();
+    if line.chars().filter(|c| !c.is_whitespace()).count() < 4 {
+        return None;
+    }
+    let digest = Sha256::digest(line.as_bytes());
+    Some(u64::from_be_bytes(digest[..8].try_into().ok()?))
+}
+
 /// Hexadécimal en minuscules.
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()

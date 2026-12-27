@@ -187,7 +187,7 @@ fn spool_rejects_traversal_and_symlink() {
     assert_eq!(std::fs::read_to_string(&witness).unwrap(), "intact");
 }
 
-/// Fichier d'attente de 1 Mio : la ligne suivante est refusée.
+/// Fichier d'attente plein (le hook garde une marge sous le 1 Mio du démon) : la ligne est refusée.
 #[test]
 fn spool_capped() {
     let dir = tempfile::tempdir().unwrap();
@@ -202,4 +202,36 @@ fn spool_capped() {
     let (code, _, _) = run(dir.path(), &nyris(), &["hook", "claude"], &env, EVENT);
     assert_eq!(code, 0);
     assert_eq!(std::fs::metadata(&file).unwrap().len(), 1 << 20);
+}
+
+/// stdin laissé ouvert par l'agent : le hook n'attend pas plus d'une seconde, et sort avec 0.
+#[test]
+fn hook_never_waits_on_open_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(nyris())
+        .args(["hook", "claude"])
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("NYRIS_HOME", dir.path().join("data"))
+        .env("NYRIS_TERMINAL_ID", TERMINAL)
+        .env("NYRIS_AGENT_TOKEN", TOKEN)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _stdin = child.stdin.take();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "hook bloqué sur stdin"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(0));
+    assert!(!spool_file(dir.path()).exists(), "rien lu, rien envoyé");
 }

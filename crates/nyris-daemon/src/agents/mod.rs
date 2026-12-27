@@ -3,9 +3,13 @@
 
 pub(crate) mod detect;
 pub(crate) mod foreground;
+pub(crate) mod hooks;
 pub(crate) mod settings;
+pub(crate) mod spool;
 pub(crate) mod token;
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,12 +26,21 @@ const DETECT_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 /// Clé de `daemon_settings` des réglages d'agent importés d'Orca (tâche 11).
 pub(crate) const ORCA_SETTINGS_KEY: &str = "agents.orca";
 
+/// Vidage périodique du dossier d'attente, tant qu'il n'est pas vide.
+const SPOOL_EVERY: Duration = Duration::from_secs(5);
+
 /// Agents du démon (dans `State`).
 pub(crate) struct Agents {
     terminals: Arc<Terminals>,
     db: Arc<Mutex<Db>>,
+    /// `$NYRIS_HOME/agents/spool`.
+    spool_dir: PathBuf,
+    /// Réception des hooks, par terminal.
+    reception: Mutex<HashMap<String, hooks::Reception>>,
+    /// Dernier événement appliqué, par terminal (la machine d'état le reprend en tâche 10).
+    last_event: Mutex<HashMap<String, v1::AgentHookEvent>>,
     /// Processus au premier plan de chaque terminal.
-    #[allow(dead_code)] // Lu en tâches 8 et 9 (retiré alors).
+    #[allow(dead_code)] // Lu en tâche 9 (retiré alors).
     pub(crate) foreground: foreground::ForegroundCache,
     /// Dernière détection, son instant (horloge de tokio) et si l'environnement de connexion était
     /// établi : une détection faite avant (`PATH` du démon, minimal pour une app lancée du Finder) est
@@ -36,10 +49,17 @@ pub(crate) struct Agents {
 }
 
 impl Agents {
-    pub(crate) fn new(terminals: Arc<Terminals>, db: Arc<Mutex<Db>>) -> Arc<Agents> {
+    pub(crate) fn new(
+        terminals: Arc<Terminals>,
+        db: Arc<Mutex<Db>>,
+        data_dir: &std::path::Path,
+    ) -> Arc<Agents> {
         Arc::new(Agents {
             terminals,
             db,
+            spool_dir: data_dir.join("agents").join("spool"),
+            reception: Mutex::default(),
+            last_event: Mutex::default(),
             foreground: foreground::ForegroundCache::default(),
             detection: Mutex::new(None),
         })
@@ -137,6 +157,59 @@ impl Agents {
         }
     }
 
+    /// Groupe au premier plan de `id`, quel qu'il soit, lu au plus `max_age` plus tôt.
+    pub(crate) async fn foreground_pid(&self, id: &str, max_age: Duration) -> Option<u32> {
+        let terminals = self.terminals.clone();
+        let read = |id: String| async move { terminals.foreground_name(&id).await };
+        self.foreground.pid(read, id, max_age).await
+    }
+
+    /// Un événement appliqué passe à l'état du terminal (machine d'état : tâche 10).
+    fn apply(&self, ev: v1::AgentHookEvent, _now_ms: i64) {
+        let mut last = self.last_event.lock().unwrap_or_else(|e| e.into_inner());
+        last.insert(ev.terminal_id.clone(), ev);
+    }
+
+    /// Relit le dossier d'attente (seulement `only` s'il est donné) et passe chaque événement par
+    /// `accept` ; un refus est journalisé, jamais rejoué.
+    pub(crate) async fn drain_spool(self: &Arc<Self>, only: Option<String>) {
+        let dir = self.spool_dir.clone();
+        let Ok(events) =
+            tokio::task::spawn_blocking(move || spool::drain(&dir, only.as_deref())).await
+        else {
+            return;
+        };
+        for ev in events {
+            let id = ev.terminal_id.clone();
+            match self.accept(ev, crate::db::now_ms()).await {
+                Ok(how) => tracing::debug!(terminal = id, ?how, "hook rejoué"),
+                Err(e) => tracing::debug!(terminal = id, code = e.code, "hook rejoué refusé"),
+            }
+        }
+    }
+
+    /// Dossier d'attente : vidé au démarrage, puis toutes les 5 s tant qu'il n'est pas vide, jusqu'à
+    /// l'abandon de la tâche (arrêt du démon).
+    pub(crate) async fn spool_loop(self: Arc<Self>) {
+        let mut every = tokio::time::interval(SPOOL_EVERY);
+        loop {
+            every.tick().await;
+            let dir = self.spool_dir.clone();
+            let pending = tokio::task::spawn_blocking(move || spool::pending(&dir))
+                .await
+                .unwrap_or(false);
+            if pending {
+                self.drain_spool(None).await;
+            }
+        }
+    }
+
+    /// Un `AgentHookEvent` de `id` vient d'être reçu : son dossier d'attente est vidé derrière lui.
+    pub(crate) fn after_hook(self: &Arc<Self>, id: &str) {
+        let (agents, id) = (self.clone(), id.to_owned());
+        tokio::spawn(async move { agents.drain_spool(Some(id)).await });
+    }
+
     /// Groupe au premier plan de `id` s'il est un agent du catalogue, lu au plus `max_age` plus tôt.
     #[allow(dead_code)] // Appelants : tâches 8 et 9 (retiré alors).
     pub(crate) async fn foreground_agent(
@@ -184,7 +257,7 @@ pub(crate) mod tests {
     pub(crate) fn bare(dir: &std::path::Path) -> Arc<Agents> {
         let db = Arc::new(Mutex::new(crate::db::open(&dir.join("nyris.db")).unwrap()));
         let terminals = crate::terminals::tests::bare_with_settings(dir.join("settings.json"));
-        Agents::new(Arc::new(terminals), db)
+        Agents::new(Arc::new(terminals), db, dir)
     }
 
     /// Défaut : `agents.default` installé et activé, sinon `claude`, sinon le premier installé.

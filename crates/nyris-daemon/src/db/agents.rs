@@ -1,7 +1,5 @@
 //! Agents en base (J6a, migration `0011`) : empreinte du jeton d'agent de chaque terminal, lignes écrites
 //! par un agent. Les autres tables de J6 n'ont pas de code ici (J6b à J6e).
-// Appelants hors test : tâches 6 (jeton) et 8 (réception) ; retiré à la tâche 8.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use rusqlite::{OptionalExtension, params};
 
@@ -88,6 +86,18 @@ impl Db {
             )?;
         }
         tx.commit()
+    }
+}
+
+#[cfg(test)]
+impl Db {
+    /// Lignes d'agent de l'espace `ws` : (chemin, nombre d'empreintes), par chemin.
+    pub(crate) fn agent_lines_of(&self, ws: &str) -> rusqlite::Result<Vec<(String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path, count(*) FROM agent_lines WHERE workspace_id = ?1 GROUP BY path ORDER BY path",
+        )?;
+        let rows = stmt.query_map([ws], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
     }
 }
 

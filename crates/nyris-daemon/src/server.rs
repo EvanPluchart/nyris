@@ -198,7 +198,9 @@ pub(crate) async fn run_with(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
     let (shutdown, mut shutdown_requests) = mpsc::channel(1);
-    let agents = crate::agents::Agents::new(terminals.clone(), db.clone());
+    let agents = crate::agents::Agents::new(terminals.clone(), db.clone(), &paths.data_dir);
+    // Dossier d'attente des hooks : vidé maintenant, puis toutes les 5 s tant qu'il n'est pas vide.
+    let spool = tokio::spawn(agents.clone().spool_loop());
     let state = Arc::new(State {
         token,
         host_id,
@@ -260,6 +262,9 @@ pub(crate) async fn run_with(
     // continuent.
     // Veille, activité et suivi des setups aussi, avant de lâcher la base.
     operations::shutdown(&ctx).await;
+    // Rejeu du dossier d'attente des hooks arrêté avant la barrière : il écrit en base (jetons, lignes).
+    spool.abort();
+    let _ = spool.await;
     state.writes.close().await;
     operations::abandon_launches(&ctx).await;
     state.terminals.wait_restored().await;
@@ -1092,8 +1097,21 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         // Agents (J6a). Le catalogue lit le disque (détection, réglages) : hors du runtime.
         Some(Method::AgentCatalogGet(_)) => agent_catalog(&state, false).await,
         Some(Method::AgentDetect(r)) => agent_catalog(&state, r.force).await,
-        Some(Method::AgentStatesGet(_) | Method::AgentHookEvent(_)) => {
+        Some(Method::AgentStatesGet(_)) => {
             Error(projects::err("unsupported", "not implemented yet"))
+        }
+        // Sous la barrière d'écriture (`mutates`) ; jeté (`Stale`, `NotForeground`, `Ignored`) est un
+        // succès. Son dossier d'attente est vidé derrière lui.
+        Some(Method::AgentHookEvent(ev)) => {
+            let id = ev.terminal_id.clone();
+            match state.agents.accept(*ev, crate::db::now_ms()).await {
+                Ok(how) => {
+                    tracing::debug!(terminal = id, ?how, "hook reçu");
+                    state.agents.after_hook(&id);
+                    Done(v1::Empty {})
+                }
+                Err(e) => Error(e),
+            }
         }
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
@@ -1624,7 +1642,7 @@ mod tests {
         let db = Arc::new(Mutex::new(db::open(&dir.join("nyris.db")).unwrap()));
         let terminals = Arc::new(crate::terminals::tests::bare().0);
         let projects = Projects::new(db.clone(), terminals.event_sender());
-        let agents = crate::agents::Agents::new(terminals.clone(), db.clone());
+        let agents = crate::agents::Agents::new(terminals.clone(), db.clone(), dir);
         Arc::new(State {
             token: [0; 32],
             host_id: "h".into(),

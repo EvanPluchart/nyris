@@ -170,6 +170,9 @@ fn refusal_text(e: &ClientError) -> String {
         "orca_busy" => "Orca écrit en ce moment : réessayez".into(),
         "orca_unreadable" => "Profil Orca illisible".into(),
         "unknown_method" => "Démon trop ancien".into(),
+        // J6a : refus d'un événement de hook d'agent.
+        "bad_agent_token" => "Jeton d'agent refusé : relancez le terminal".into(),
+        "not_an_agent_terminal" => "Ce terminal n'est pas connu du démon".into(),
         // J3c (C22).
         "setup_decision_required" => "Script de setup non approuvé".into(),
         "branch_exists" => "Cette branche existe déjà ou est extraite ailleurs".into(),

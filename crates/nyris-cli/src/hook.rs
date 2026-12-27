@@ -35,10 +35,9 @@ const TEXT_MAX: usize = 1024;
 const PATH_MAX: usize = 4096;
 /// Titre tiré de l'invite, en caractères.
 const TITLE_MAX: usize = 48;
-/// Une ligne de moins de caractères non blancs n'est pas empreinte (`}`, `*/`).
-const LINE_MIN: usize = 4;
-/// Fichier d'attente d'un terminal, au plus.
-pub(crate) const SPOOL_FILE_MAX: u64 = 1 << 20;
+/// Fichier d'attente d'un terminal, au plus : sous le plafond du démon (1 Mio, au-delà le fichier est
+/// effacé sans lecture), avec la marge de hooks simultanés qui auraient tous vu de la place.
+pub(crate) const SPOOL_FILE_MAX: u64 = (1 << 20) - (256 << 10);
 /// Dossier d'attente, au plus.
 pub(crate) const SPOOL_DIR_MAX: u64 = 16 << 20;
 /// Un envoi de `statusLine` par terminal au plus, dans cet intervalle.
@@ -79,15 +78,9 @@ pub(crate) fn run(args: Vec<OsString>) {
     let Ok(paths) = Paths::resolve() else {
         return;
     };
-    let mut raw = Vec::new();
-    if io::stdin()
-        .take(STDIN_MAX + 1)
-        .read_to_end(&mut raw)
-        .is_err()
-        || raw.len() as u64 > STDIN_MAX
-    {
+    let Some(raw) = read_stdin() else {
         return;
-    }
+    };
     let Some(mut ev) = reduce(&agent, mode, &raw, &env) else {
         return;
     };
@@ -102,9 +95,31 @@ pub(crate) fn run(args: Vec<OsString>) {
     ev.agent_pid = nyris_runtime::proc::own_parent()
         .and_then(nyris_runtime::proc::parent_pid)
         .unwrap_or_default();
-    if !send(&paths, ev.clone()) {
+    // Un `statusLine` est périssable : jamais au dossier d'attente (il le remplirait toutes les 15 s).
+    if !send(&paths, ev.clone()) && mode == Mode::Event {
         let _ = spool(&spool_dir(&paths), &terminal, &ev);
     }
+}
+
+/// Délai de lecture de stdin : un agent qui laisserait stdin ouvert ne retient pas le hook.
+const STDIN_WAIT: Duration = Duration::from_secs(1);
+
+/// L'événement sur stdin, `STDIN_MAX` au plus, en `STDIN_WAIT` au plus ; `None` : stdin est un terminal
+/// (le hook volerait des frappes), trop long, en erreur ou en retard (le fil de lecture meurt avec le
+/// processus).
+fn read_stdin() -> Option<Vec<u8>> {
+    use std::io::IsTerminal;
+    if io::stdin().is_terminal() {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut raw = Vec::new();
+        let read = io::stdin().take(STDIN_MAX + 1).read_to_end(&mut raw);
+        let _ = tx.send(read.map(|_| raw));
+    });
+    let raw = rx.recv_timeout(STDIN_WAIT).ok()?.ok()?;
+    (raw.len() as u64 <= STDIN_MAX).then_some(raw)
 }
 
 fn now_ms() -> i64 {
@@ -165,15 +180,7 @@ fn text(v: &Value, key: &str, max: usize) -> String {
         .unwrap_or_default()
 }
 
-/// Invite normalisée : CRLF → LF, espaces et tabulations de fin de ligne retirés.
-pub(crate) fn normalize_prompt(prompt: &str) -> String {
-    prompt
-        .replace("\r\n", "\n")
-        .split('\n')
-        .map(|l| l.trim_end_matches([' ', '\t']))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use nyris_runtime::agents::{line_hash, normalize_prompt};
 
 /// Titre tiré de l'invite : la première ligne non vide, `TITLE_MAX` caractères au plus, coupée au mot.
 pub(crate) fn prompt_title(prompt: &str) -> String {
@@ -218,10 +225,7 @@ pub(crate) fn reduce(
             .unwrap_or_default(),
         _ => text(&v, "model", TEXT_MAX),
     };
-    let title = match text(&v, "session_title", TEXT_MAX) {
-        t if t.is_empty() => text(&v, "title", TEXT_MAX),
-        t => t,
-    };
+    let title = text(&v, "session_title", TEXT_MAX);
     let config_dir = match agent {
         "claude" => env("CLAUDE_CONFIG_DIR"),
         "codex" => env("CODEX_HOME"),
@@ -238,7 +242,7 @@ pub(crate) fn reduce(
         permission_mode: text(&v, "permission_mode", TEXT_MAX),
         model,
         source: text(&v, "source", TEXT_MAX),
-        reason: text(&v, "reason", TEXT_MAX),
+        reason: text(&v, "reason", MESSAGE_MAX),
         notification_type: text(&v, "notification_type", TEXT_MAX),
         message: text(&v, "message", MESSAGE_MAX),
         session_title: title,
@@ -288,19 +292,15 @@ pub(crate) fn reduce(
     Some(ev)
 }
 
-/// Empreinte d'une ligne : 64 premiers bits du SHA-256 de la ligne sans espaces de fin ; `None` pour
-/// une ligne de moins de `LINE_MIN` caractères non blancs.
-pub(crate) fn line_hash(line: &str) -> Option<u64> {
-    let line = line.trim_end();
-    if line.chars().filter(|c| !c.is_whitespace()).count() < LINE_MIN {
-        return None;
-    }
-    let digest = Sha256::digest(line.as_bytes());
-    Some(u64::from_be_bytes(digest[..8].try_into().ok()?))
-}
+/// Empreintes gardées par événement, au plus : au-delà, l'événement dépasserait son plafond et elles
+/// seraient jetées ; le calcul s'arrête là (une écriture de 5 Mio ne coûte pas 400 000 SHA-256).
+const HASHES_MAX: usize = 6000;
 
 fn hashes_of(text: &str) -> Vec<u64> {
-    text.lines().filter_map(line_hash).collect()
+    text.lines()
+        .filter_map(line_hash)
+        .take(HASHES_MAX)
+        .collect()
 }
 
 /// Empreintes des lignes écrites par un outil d'écriture, par fichier : Claude `Write` (`content`),

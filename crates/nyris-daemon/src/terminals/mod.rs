@@ -1925,6 +1925,11 @@ pub(crate) mod tests {
     }
 
     /// Sortie notée du terminal `id`, sans évènement.
+    /// Terminal connu rattaché à l'espace `workspace_id`.
+    pub(crate) fn set_workspace(terminals: &Terminals, id: &str, workspace_id: &str) {
+        terminals.get(id).unwrap().meta().workspace_id = Some(workspace_id.into());
+    }
+
     pub(crate) fn set_exit(terminals: &Terminals, id: &str, code: i32) {
         terminals.get(id).unwrap().meta().exit = Some(Some(code));
     }
