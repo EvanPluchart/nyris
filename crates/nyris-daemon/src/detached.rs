@@ -369,9 +369,11 @@ mod tests {
         // sans attendre la fin (sans quoi l'attente bornée échoue), quelle que soit la charge.
         let gate = tempfile::tempdir().unwrap();
         let go = gate.path().join("go");
+        // Le dossier de la porte parti (test en échec avant de la poser) : le processus finit aussi.
         let script = format!(
-            "head -c 200000 /dev/zero; while [ ! -e '{}' ]; do sleep 0.05; done",
-            go.display()
+            "head -c 200000 /dev/zero; while [ ! -e '{}' ] && [ -d '{}' ]; do sleep 0.05; done",
+            go.display(),
+            gate.path().display()
         );
         let r = tokio::time::timeout(Duration::from_secs(60), run(&script))
             .await

@@ -743,8 +743,11 @@ mod tests {
         vcx.run_until_parked();
         assert!(painted(cx, &win, "review-preview-hidden"));
         assert_eq!(
-            crate::sidebar::trust::visible("a\u{202e}b"),
-            ("a\\u{202e}b".to_owned(), 1)
+            crate::review::panel::preview_body("a\u{202e}b"),
+            (
+                "a\\u{202e}b".to_owned(),
+                Some("1 caractère caché, montré en \\u{…}".to_owned())
+            )
         );
         assert!(inputs(&fake).is_empty());
     }

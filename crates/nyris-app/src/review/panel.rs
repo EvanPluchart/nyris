@@ -801,6 +801,13 @@ fn open_log(space: &str, id: &str, name: &str, window: &mut Window, cx: &mut App
     });
 }
 
+/// Corps de l'aperçu : le texte, caractères cachés échappés (`trust::visible`), et l'avis de leur
+/// nombre.
+pub(crate) fn preview_body(text: &str) -> (String, Option<String>) {
+    let (shown, hidden) = visible(text);
+    (shown, hidden_text(hidden))
+}
+
 /// Aperçu d'un envoi d'échecs d'une PR venue d'un fork : le texte exact, caractères cachés
 /// montrés, et « Envoyer » ou « Annuler ».
 pub(crate) fn preview(
@@ -809,8 +816,7 @@ pub(crate) fn preview(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let (shown, hidden) = visible(&text);
-    let notice = hidden_text(hidden);
+    let (shown, notice) = preview_body(&text);
     let send = std::rc::Rc::new(send);
     window.open_dialog(cx, move |dialog, _, cx| {
         let theme = cx.theme();

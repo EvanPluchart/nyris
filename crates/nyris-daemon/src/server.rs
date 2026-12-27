@@ -1968,7 +1968,8 @@ mod tests {
         }
     }
 
-    /// Méthodes 71–77 de `forge.v1` : routées, chacune `unsupported` tant que sa tâche ne la sert pas ;
+    /// Méthodes de `forge.v1` pas encore servies (`ReviewCreate`, `WorkItemSearch`) : routées, chacune
+    /// `unsupported` tant que sa tâche ne la sert pas (`ChecksGet` et `CheckLogGet` le sont depuis T7) ;
     /// seule `ReviewCreate` passe par la barrière d'écriture (`ReviewAction` attend `gh` hors d'elle).
     /// Un `WorkspaceCreate` depuis une PR ou un ticket aussi, jusqu'à la tâche 11.
     #[tokio::test]
@@ -1977,8 +1978,6 @@ mod tests {
         let state = bare_state(dir.path());
         let methods = [
             (Method::ReviewCreate(Default::default()), true),
-            (Method::ChecksGet(Default::default()), false),
-            (Method::CheckLogGet(Default::default()), false),
             (Method::WorkItemSearch(Default::default()), false),
             (
                 Method::WorkspaceCreate(v1::WorkspaceCreate {
