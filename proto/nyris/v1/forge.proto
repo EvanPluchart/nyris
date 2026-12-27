@@ -34,6 +34,9 @@ message ReviewSummary {
   bool stale = 9;
   string head_branch = 10;
   bool fork = 11;
+  // Tête de la PR (sha) à la lecture ; vide : inconnue. Le nettoyage (règle « PR fusionnée ») ne
+  // compte une PR fusionnée que si cette tête est le HEAD de l'espace.
+  string head_sha = 12;
 }
 
 message IssueSummary {
@@ -51,8 +54,14 @@ message IssueSummary {
 // `cached` (J5d T12) : les PR ouvertes du cache seules (`open_reviews`, sans `hosts`) ; ni détection, ni
 // sonde, ni réseau : lisible hors d'un geste (étiquettes du graphe). Emplacement à approuver : aucune.
 message ForgeStatus { string project_id = 1; bool cached = 2; }
-// `workspace_id` : sa PR (`Workspace.review`) ; sinon `project_id` + `number`.
-message ReviewGet { string workspace_id = 1; string project_id = 2; uint32 number = 3; }
+// `workspace_id` : sa PR (`Workspace.review`) ; sinon `project_id` + `number`. `refresh` : relecture
+// sur événement (page ou panneau déjà lus), en lecture de fond (plancher du budget), pas de geste.
+message ReviewGet {
+  string workspace_id = 1;
+  string project_id = 2;
+  uint32 number = 3;
+  bool refresh = 4;
+}
 enum ReviewActionKind {
   REVIEW_ACTION_KIND_UNSPECIFIED = 0;
   REVIEW_ACTION_KIND_COMMENT = 1;
@@ -121,7 +130,8 @@ message ReviewCreate {
   // T10 tour 1 : dépôt de tête confirmé (`ReviewDraft.head_repo`), exigé hors `dry_run`.
   string expected_head_repo = 11;
 }
-message ChecksGet { string project_id = 1; uint32 number = 2; }
+// `refresh` : comme `ReviewGet.refresh`, relecture sur événement en lecture de fond.
+message ChecksGet { string project_id = 1; uint32 number = 2; bool refresh = 3; }
 message CheckLogGet { string project_id = 1; string check_id = 2; uint32 tail_lines = 3; }
 // `kinds` : `pr`, `issue`.
 message WorkItemSearch { string project_id = 1; string query = 2; repeated string kinds = 3; }
@@ -191,6 +201,9 @@ message Review {
   // Sha de `base_ref` au moment de la lecture (vide sans `base_ref`) : l'app diffe
   // `base_ref_sha...head_sha`, des shas immuables, jamais des noms de référence qui bougent.
   string base_ref_sha = 20;
+  // Base non vérifiable ici (nom de branche refusé, ou branche récupérée qui ne contient pas la base de la
+  // PR) : ni `head_ref` ni `base_ref`, l'app le dit au lieu d'attendre la récupération.
+  bool base_unverified = 21;
 }
 message ReviewDraft {
   string title = 1;

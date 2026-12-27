@@ -22,7 +22,7 @@ use nyris_protocol::v1;
 use nyris_ui::zoom::scaled;
 use serde_json::{Map, Value, json};
 
-use super::conversation::{Convo, HEAD_MOVED, Prepared};
+use super::conversation::{Convo, FILES_MOVED, HEAD_MOVED, Prepared};
 use super::{error_text, one_line, open_url, state_glyph, state_word};
 use crate::daemon_link::{Link, LinkEvent};
 use crate::diff::DiffTab;
@@ -138,6 +138,17 @@ pub(crate) fn project_forge(project: &str, cx: &App) -> Option<v1::ForgeRef> {
 }
 
 /// Espaces vivants du projet `project`.
+/// `checkout` est un emplacement du projet `project` (instantané de la liaison).
+fn holds_checkout(project: &str, checkout: &str, cx: &App) -> bool {
+    let Some(link) = Link::global(cx) else {
+        return false;
+    };
+    let projects = link.read(cx).projects.read(cx);
+    projects.snapshot().is_some_and(|s| {
+        (s.projects.iter()).any(|p| p.id == project && p.checkouts.iter().any(|c| c.id == checkout))
+    })
+}
+
 fn spaces_of(project: &str, cx: &App) -> Vec<v1::Workspace> {
     let Some(link) = Link::global(cx) else {
         return Vec::new();
@@ -278,15 +289,19 @@ impl ReviewPage {
         }
         let changed = match e {
             LinkEvent::Connected { .. } => true,
-            // Un `GitChanged` sans espace vient d'une lecture par projet (références de la PR).
+            // Un `GitChanged` sans espace vient d'un emplacement (références de la PR, PR ouvertes du
+            // dépôt) : seulement un emplacement de ce projet.
             LinkEvent::Event(v1::Event {
                 kind: Some(v1::event::Kind::GitChanged(c)),
             }) => {
+                let project = &self.leaf.project;
                 c.kinds.iter().any(|k| k == "review" || k == "checks")
-                    && (c.workspace_id.is_empty()
-                        || spaces_of(&self.leaf.project, cx)
+                    && match c.workspace_id.is_empty() {
+                        true => holds_checkout(project, &c.checkout_id, cx),
+                        false => spaces_of(project, cx)
                             .iter()
-                            .any(|w| w.id == c.workspace_id))
+                            .any(|w| w.id == c.workspace_id),
+                    }
             }
             _ => false,
         };
@@ -296,8 +311,14 @@ impl ReviewPage {
         }
     }
 
-    /// Relit la PR et ses vérifications (geste, ou événement sur une page déjà lue).
+    /// Relit la PR et ses vérifications sur un geste.
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
+        self.read(false, cx);
+    }
+
+    /// Relit la PR et ses vérifications ; `refresh` : sur un événement, en lecture de fond (plancher du
+    /// budget), et un refus garde la PR lue.
+    fn read(&mut self, refresh: bool, cx: &mut Context<Self>) {
         self.stale = false;
         self.loaded = true;
         self.reads += 1;
@@ -310,10 +331,12 @@ impl ReviewPage {
             workspace_id: String::new(),
             project_id: project.clone(),
             number,
+            refresh,
         };
         let checks = v1::ChecksGet {
             project_id: project,
             number,
+            refresh,
         };
         let task = crate::sidebar::call(cx, async move {
             let review = conn.review_get(get).await;
@@ -325,7 +348,7 @@ impl ReviewPage {
                 return;
             };
             this.update(cx, |p, cx| {
-                p.take(review.map_err(|e| error_text(&e)), checks, cx)
+                p.take(review.map_err(|e| error_text(&e)), checks, refresh, cx)
             })
             .ok();
         });
@@ -336,6 +359,7 @@ impl ReviewPage {
         &mut self,
         review: Result<v1::Review, String>,
         checks: Result<v1::Checks, nyris_runtime::client::ClientError>,
+        refresh: bool,
         cx: &mut Context<Self>,
     ) {
         if let Ok(r) = &review {
@@ -344,7 +368,9 @@ impl ReviewPage {
                 *b != r.base
                     || (!sha.is_empty() && !r.base_ref_sha.is_empty() && *sha != r.base_ref_sha)
             });
-            self.moved |= head_moved || base_moved;
+            // Ce que dit la dernière lecture : une relecture sans changement l'éteint (la page renvoie
+            // alors à « Fichiers » tant que le diff n'est pas vu).
+            self.moved = head_moved || base_moved;
             self.last_head = Some(r.head_sha.clone());
             let sha = match (&self.last_base, r.base_ref_sha.is_empty()) {
                 (Some((_, old)), true) => old.clone(),
@@ -356,9 +382,13 @@ impl ReviewPage {
             self.prepared = Prepared::of(r);
             self.convo.loaded(r);
         }
-        self.review = Some(review);
-        self.checks = Some(checks.map_err(|e| error_text(&e)));
-        self.ensure_files(cx);
+        super::settle(&mut self.review, review, refresh);
+        super::settle(
+            &mut self.checks,
+            checks.map_err(|e| error_text(&e)),
+            refresh,
+        );
+        self.ensure_files(false, cx);
         cx.notify();
     }
 
@@ -389,7 +419,7 @@ impl ReviewPage {
 
     pub(crate) fn select(&mut self, tab: PageTab, cx: &mut Context<Self>) {
         self.tab = tab;
-        self.ensure_files(cx);
+        self.ensure_files(true, cx);
         if let (PageTab::Files, Some(Ok(r))) = (tab, &self.review)
             && !r.base_ref_sha.is_empty()
             && !r.head_sha.is_empty()
@@ -401,8 +431,10 @@ impl ReviewPage {
 
     /// Onglet « Fichiers » montré, PR lue avec ses références : le diff `base_ref_sha...head_sha`, par
     /// shas immuables, dans l'espace principal du projet (refait si l'un d'eux change). Le lien du diff
-    /// garde la tête de son diff (`PrLink.head`), jamais une tête relue depuis ; fils à jour.
-    fn ensure_files(&mut self, cx: &mut Context<Self>) {
+    /// garde la tête de son diff (`PrLink.head`), jamais une tête relue depuis ; fils à jour. Hors d'un
+    /// geste (`gesture` faux : une relecture), un diff ouvert n'est pas remplacé (un brouillon de
+    /// commentaire de ligne y vit) : la page dit de rouvrir l'onglet.
+    fn ensure_files(&mut self, gesture: bool, cx: &mut Context<Self>) {
         if self.tab != PageTab::Files {
             return;
         }
@@ -415,7 +447,11 @@ impl ReviewPage {
             return;
         };
         let key = (space.clone(), r.base_ref_sha.clone(), r.head_sha.clone());
-        if self.files.as_ref().is_none_or(|(k, _)| *k != key) {
+        let replace = match &self.files {
+            None => true,
+            Some((k, _)) => gesture && *k != key,
+        };
+        if replace {
             let mut spec = DiffSpec::file(&space, v1::DiffSourceKind::DiffSourceRange, "");
             spec.path = None;
             spec.source.a = r.base_ref_sha.clone();
@@ -489,9 +525,9 @@ impl ReviewPage {
             })
     }
 
-    /// Tête ou base changée depuis une lecture précédente, son diff pas encore ouvert.
+    /// Tête ou base changée à la dernière lecture (réussie), son diff pas encore ouvert.
     pub(crate) fn moved(&self, cx: &App) -> bool {
-        self.moved && !self.approvable(cx)
+        self.moved && matches!(self.review, Some(Ok(_))) && !self.approvable(cx)
     }
 
     /// Résumé montré : celui de la PR lue, sinon celui de la cadence (espace sur cette PR).
@@ -529,7 +565,7 @@ impl Render for ReviewPage {
             cx.default_global::<Gestures>().0.remove(&key);
             self.reload(cx);
         } else if self.stale && forge.is_some() {
-            self.reload(cx);
+            self.read(true, cx);
         }
         if let Some(ask) = self.convo.retry_ready(&self.review) {
             cx.defer_in(window, move |p, window, cx| p.ask(ask, window, cx));
@@ -595,7 +631,10 @@ impl Render for ReviewPage {
                 .py(scaled(4., cx))
                 .text_sm()
                 .text_color(cx.theme().warning)
-                .child(HEAD_MOVED)
+                .child(match self.tab {
+                    PageTab::Files => FILES_MOVED,
+                    _ => HEAD_MOVED,
+                })
         });
         let body = match self.tab {
             PageTab::Conversation => self.conversation(window, cx),
@@ -736,6 +775,14 @@ impl ReviewPage {
         let text = match &self.review {
             None => "Lecture…",
             Some(Err(_)) => "PR illisible : voir « Conversation »",
+            Some(Ok(r)) if r.base_unverified => {
+                return note(
+                    "review-base-unverified",
+                    super::conversation::BASE_UNVERIFIED,
+                    cx,
+                )
+                .into_any_element();
+            }
             Some(Ok(r)) if r.head_ref.is_empty() || r.base_ref_sha.is_empty() => {
                 "Récupération des références de la PR…"
             }
@@ -1094,6 +1141,70 @@ pub(crate) mod tests {
         assert_eq!(sent(&p)[0].expected_head, NEW_HEAD);
     }
 
+    /// La bannière « La PR a changé » suit la dernière lecture : rien au-dessus d'une lecture en échec ; une
+    /// relecture sans nouveau changement l'éteint, la page renvoie alors à « Fichiers ».
+    #[gpui::test]
+    fn moved_follows_last_read(cx: &mut TestAppContext) {
+        let p = page_fake(cx, LEAF, review(false));
+        let page = loaded(cx, &p);
+        let _ = files_loaded(cx, &p, &page);
+        p.review.lock().unwrap().head_sha = NEW_HEAD.into();
+        page.update(cx, |pg, cx| pg.reload(cx));
+        until(cx, "B lue", |cx| {
+            page.read_with(
+                cx,
+                |pg, _| matches!(&pg.review, Some(Ok(r)) if r.head_sha == NEW_HEAD),
+            )
+        });
+        click(cx, &p, "review-tab-conversation");
+        assert!(painted(cx, &p, "review-head-moved"));
+        (p.fake.replies.lock().unwrap())
+            .entry("ReviewGet".into())
+            .or_default()
+            .push_back(crate::source_control::tests::refused(
+                "forge_offline",
+                "offline",
+            ));
+        page.update(cx, |pg, cx| pg.reload(cx));
+        until(cx, "lecture en échec", |cx| {
+            page.read_with(cx, |pg, _| matches!(pg.review, Some(Err(_))))
+        });
+        assert!(
+            !painted(cx, &p, "review-head-moved"),
+            "au-dessus d'une erreur"
+        );
+        page.update(cx, |pg, cx| pg.reload(cx));
+        until(cx, "relue", |cx| {
+            page.read_with(cx, |pg, _| matches!(pg.review, Some(Ok(_))))
+        });
+        assert!(!painted(cx, &p, "review-head-moved"));
+        assert!(painted(cx, &p, "review-diff-unseen"));
+    }
+
+    /// Tête changée pendant que « Fichiers » est montré : le diff ouvert reste (un brouillon de
+    /// commentaire de ligne n'est pas perdu) et la page dit de rouvrir l'onglet ; rouvert, le nouveau diff.
+    #[gpui::test]
+    fn files_kept_until_reopened(cx: &mut TestAppContext) {
+        let p = page_fake(cx, LEAF, review(false));
+        let page = loaded(cx, &p);
+        let first = files_loaded(cx, &p, &page);
+        p.review.lock().unwrap().head_sha = NEW_HEAD.into();
+        page.update(cx, |pg, cx| pg.reload(cx));
+        until(cx, "relue", |cx| {
+            page.read_with(
+                cx,
+                |pg, _| matches!(&pg.review, Some(Ok(r)) if r.head_sha == NEW_HEAD),
+            )
+        });
+        let shown = |cx: &mut TestAppContext| {
+            page.read_with(cx, |pg, _| pg.files.as_ref().unwrap().1.entity_id())
+        };
+        assert_eq!(shown(cx), first.entity_id(), "diff ouvert gardé");
+        assert!(painted(cx, &p, "review-head-moved"));
+        click(cx, &p, "review-tab-files");
+        assert_ne!(shown(cx), first.entity_id(), "rouvert : le nouveau diff");
+    }
+
     /// Actions de la PR envoyées au faux démon.
     pub(crate) fn sent_actions(p: &P) -> Vec<v1::ReviewAction> {
         p.fake.sent(|m| match m {
@@ -1325,6 +1436,52 @@ pub(crate) mod tests {
                 "à revoir"
             )
         );
+    }
+
+    /// `GitChanged{review}` sans espace : d'un emplacement d'un autre projet, rien de relu ; d'un
+    /// emplacement du projet, relue en lecture de fond (`refresh`), le chargement étant un geste. Lecture
+    /// de fond refusée (plancher du budget) : la PR lue reste à l'écran.
+    #[gpui::test]
+    fn event_reload_scoped_and_background(cx: &mut TestAppContext) {
+        let p = page_fake(cx, LEAF, review(false));
+        let page = loaded(cx, &p);
+        let link = p.win.2.read_with(cx, |s, _| s.link.clone());
+        let emit = |cx: &mut TestAppContext, checkout: &str| {
+            let event = v1::Event {
+                kind: Some(v1::event::Kind::GitChanged(v1::GitChanged {
+                    kinds: vec!["review".into()],
+                    checkout_id: checkout.into(),
+                    ..Default::default()
+                })),
+            };
+            link.update(cx, |_, cx| cx.emit(LinkEvent::Event(event)));
+            painted(cx, &p, "review-page");
+            cx.run_until_parked();
+        };
+        emit(cx, "c-api");
+        assert_eq!(page.read_with(cx, |pg, _| pg.reads), 1, "autre projet");
+        p.fake
+            .replies
+            .lock()
+            .unwrap()
+            .entry("ReviewGet".into())
+            .or_default()
+            .push_back(crate::source_control::tests::refused(
+                "forge_rate_limited",
+                "core budget kept for user actions",
+            ));
+        emit(cx, "c-lab");
+        until(cx, "relue", |cx| {
+            painted(cx, &p, "review-page");
+            page.read_with(cx, |pg, _| pg.reads == 2) && p.fake.asked("ChecksGet") == 2
+        });
+        cx.run_until_parked();
+        let refresh = p.fake.sent(|m| match m {
+            Method::ReviewGet(r) => Some(r.refresh),
+            _ => None,
+        });
+        assert_eq!(refresh, [false, true]);
+        assert!(page.read_with(cx, |pg, _| matches!(pg.review, Some(Ok(_)))));
     }
 
     /// Références pas encore récupérées : « Récupération… », aucun diff ; `GitChanged{review}` sans espace

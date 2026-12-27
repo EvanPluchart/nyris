@@ -338,12 +338,11 @@ fn failures_sent(title: &str, cx: &mut App) {
 
 /// « Envoyer les échecs au terminal » : pour chaque échec `(nom, job)` (5 au plus), la fin de son
 /// journal (`CheckLogGet`), le tout dans le cadre non fiable de `format_failures` (jeton tiré à
-/// chaque envoi), puis `send_text` (plafond, collage encadré). PR venue d'un fork (`fork`) : le texte
-/// exact s'affiche d'abord, rien ne part avant « Envoyer ».
+/// chaque envoi), puis `send_text` (plafond, collage encadré). Journal de CI non fiable, PR d'un fork ou
+/// non : le texte exact s'affiche d'abord, rien ne part avant « Envoyer ».
 pub(crate) fn send_failures(
     workspace: &str,
     pr: &str,
-    fork: bool,
     failed: Vec<(String, String)>,
     window: &mut Window,
     cx: &mut App,
@@ -382,15 +381,11 @@ pub(crate) fn send_failures(
                 let pairs: Vec<(&str, &str)> =
                     logs.iter().map(|(n, l)| (n.as_str(), l.as_str())).collect();
                 let text = format_failures(&pr, &pairs);
-                if fork {
-                    let shown = text.clone();
-                    let send = move |window: &mut Window, cx: &mut App| {
-                        send_text(&workspace, text.clone(), failures_sent, window, cx)
-                    };
-                    crate::review::panel::preview(shown, send, window, cx);
-                } else {
-                    send_text(&workspace, text, failures_sent, window, cx);
-                }
+                let shown = text.clone();
+                let send = move |window: &mut Window, cx: &mut App| {
+                    send_text(&workspace, text.clone(), failures_sent, window, cx)
+                };
+                crate::review::panel::preview(shown, send, window, cx);
             })
             .ok();
         })
@@ -672,9 +667,9 @@ mod tests {
 
     /// PR #412 de `lab`, panneau « Revue » ouvert, son terminal `l1` en collage encadré ; « Envoyer les
     /// échecs au terminal » cliqué une fois les vérifications peintes.
-    fn failures_clicked(cx: &mut TestAppContext, fork: bool) -> (Fake, crate::windows::tests::Win) {
+    fn failures_clicked(cx: &mut TestAppContext) -> (Fake, crate::windows::tests::Win) {
         use crate::review::panel::tests::{click, opened, painted, review_fake};
-        let fake = review_fake(cx, fork);
+        let fake = review_fake(cx, false);
         fake.reply(
             "CheckLogGet",
             response::Result::CheckLog(v1::CheckLog {
@@ -697,7 +692,10 @@ mod tests {
     /// jeton, fin munie du même jeton), le journal dedans ; un seul marqueur de fin de collage.
     #[gpui::test]
     fn failures_wrapped_untrusted(cx: &mut TestAppContext) {
-        let (fake, _win) = failures_clicked(cx, false);
+        use crate::review::panel::tests::{click, painted};
+        let (fake, win) = failures_clicked(cx);
+        until(cx, "aperçu", |cx| painted(cx, &win, "review-preview-send"));
+        click(cx, &win, "review-preview-send");
         until(cx, "envoyé", |_| inputs(&fake).len() == 1);
         let (id, data) = inputs(&fake).remove(0);
         assert_eq!(id, "l1");
@@ -720,12 +718,12 @@ mod tests {
         assert!(toasts().contains(&"Échecs envoyés à « Terminal 1 »".to_owned()));
     }
 
-    /// PR venue d'un fork : l'aperçu « Texte exact envoyé au terminal » d'abord, rien de tapé ;
-    /// « Envoyer » : le collage part.
+    /// Journal de CI non fiable, PR d'un fork ou non : l'aperçu « Texte exact envoyé au terminal »
+    /// d'abord, rien de tapé ; « Envoyer » : le collage part.
     #[gpui::test]
-    fn fork_send_needs_preview(cx: &mut TestAppContext) {
+    fn send_needs_preview(cx: &mut TestAppContext) {
         use crate::review::panel::tests::{click, painted};
-        let (fake, win) = failures_clicked(cx, true);
+        let (fake, win) = failures_clicked(cx);
         until(cx, "aperçu", |cx| painted(cx, &win, "review-preview-send"));
         assert!(inputs(&fake).is_empty(), "rien avant « Envoyer »");
         click(cx, &win, "review-preview-send");

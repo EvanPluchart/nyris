@@ -151,6 +151,8 @@ pub(crate) struct Forge {
 pub(crate) struct Requests {
     /// Projets à relire aussitôt (`ForgeRefresh`, J5e) : passe l'attente, jamais le disjoncteur.
     pub projects: HashSet<String>,
+    /// Projets à relire bientôt, en lecture de fond (aperçu du nettoyage) : sous le plafond et les planchers.
+    pub soon: HashSet<String>,
     /// Poussées réussies : (projet, instant en ms).
     pub pushed: Vec<(String, i64)>,
 }
@@ -218,10 +220,22 @@ impl Forge {
         self.wake.notify_one();
     }
 
+    /// Le dépôt du projet relu dès que le répit et le plafond le permettent, jamais en geste.
+    pub(crate) fn refresh_soon(&self, project_id: &str) {
+        self.requests().soon.insert(project_id.to_owned());
+        self.wake.notify_one();
+    }
+
     /// Poussée réussie dans le projet `project_id` : son dépôt est relu 2,5 s après.
     pub(crate) fn after_push(&self, project_id: &str, now: i64) {
         self.requests().pushed.push((project_id.to_owned(), now));
         self.wake.notify_one();
+    }
+
+    /// Tests : relecture de fond du projet demandée et pas encore prise.
+    #[cfg(test)]
+    pub(crate) fn peek_soon(&self, project_id: &str) -> bool {
+        self.requests().soon.contains(project_id)
     }
 
     /// Tests : relecture du projet demandée et pas encore prise.

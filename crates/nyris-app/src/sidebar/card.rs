@@ -124,10 +124,11 @@ pub struct ReviewBadge {
     pub aria: String,
 }
 
-/// Crochets git d'un espace créé depuis la PR d'un fork (`review_hooks`, J5d T11 tour 1), coupés pour tout
-/// git de Nyris ; autre espace : aucun texte. Jamais en ambre : un état, pas une alerte.
+/// Crochets git d'un espace créé depuis la PR d'un fork (`review_hooks_off`, J5d T11 tour 1), coupés pour
+/// tout git de Nyris ; autre espace : aucun texte. Jamais en ambre : un état, pas une alerte.
 pub fn hooks_text(ws: &v1::Workspace) -> Option<&'static str> {
-    (ws.review_hooks == "off").then_some("Hooks git coupés (PR d'un fork)")
+    ws.review_hooks_off
+        .then_some("Hooks git coupés (PR d'un fork)")
 }
 
 /// Infobulle de `hooks_text`.
@@ -243,16 +244,15 @@ mod tests {
     /// AccessKit ; hors ligne : grisée et dit ; titre de l'hébergeur échappé et coupé.
     #[test]
     fn hooks_text_by_state() {
-        let ws = |state: &str| v1::Workspace {
-            review_hooks: state.into(),
+        let ws = |off: bool| v1::Workspace {
+            review_hooks_off: off,
             ..Default::default()
         };
         assert_eq!(
-            hooks_text(&ws("off")),
+            hooks_text(&ws(true)),
             Some("Hooks git coupés (PR d'un fork)")
         );
-        assert_eq!(hooks_text(&ws("on")), None);
-        assert_eq!(hooks_text(&ws("")), None);
+        assert_eq!(hooks_text(&ws(false)), None);
     }
 
     #[test]

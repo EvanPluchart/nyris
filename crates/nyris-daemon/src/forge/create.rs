@@ -273,7 +273,13 @@ async fn plan(
         _ => return Err(elsewhere(format!("{} has several push urls", t.remote))),
     };
     let head_repo = match repo_at(&push_url, rc.forge) {
-        Some((host, repo)) if host.eq_ignore_ascii_case(&key.host) => repo,
+        // Le dépôt du projet à la casse près : le même (jamais lu comme un fork par `run` et `create`).
+        Some((host, repo)) if host.eq_ignore_ascii_case(&key.host) => {
+            match repo.eq_ignore_ascii_case(&key.repo) {
+                true => key.repo.clone(),
+                false => repo,
+            }
+        }
         _ => {
             return Err(elsewhere(format!(
                 "{} does not push to {}",

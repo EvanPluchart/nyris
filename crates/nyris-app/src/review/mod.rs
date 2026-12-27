@@ -130,6 +130,18 @@ pub(crate) fn checks_glyph(checks: &str) -> Option<&'static str> {
     }
 }
 
+/// Résultat d'une lecture posé dans `slot` ; relecture de fond (`refresh`) refusée (plancher du budget,
+/// hors ligne) : ce qui est déjà lu reste à l'écran.
+pub(crate) fn settle<T>(
+    slot: &mut Option<Result<T, String>>,
+    got: Result<T, String>,
+    refresh: bool,
+) {
+    if !(refresh && got.is_err() && matches!(slot, Some(Ok(_)))) {
+        *slot = Some(got);
+    }
+}
+
 /// Hébergeur du projet de l'espace `space` (instantané de la liaison) : (projet, hébergeur).
 pub(crate) fn forge_of(space: &str, cx: &App) -> Option<(String, v1::ForgeRef)> {
     let link = Link::global(cx)?;

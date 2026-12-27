@@ -385,16 +385,6 @@ pub(crate) struct ReviewMark {
     pub fork: bool,
 }
 
-impl ReviewMark {
-    /// `Workspace.review_hooks` : `off` (fork), ou vide (même dépôt).
-    pub(crate) fn shown(mark: Option<ReviewMark>) -> String {
-        match mark {
-            Some(m) if m.fork => "off".into(),
-            _ => String::new(),
-        }
-    }
-}
-
 /// Marque lue dans `extra_json` ; un champ illisible vaut le plus strict, une colonne illisible qui nomme la
 /// marque aussi (fork).
 pub(crate) fn review_mark(extra_json: &str) -> Option<ReviewMark> {
@@ -451,6 +441,7 @@ async fn item_of(
         writes: ctx.writes.clone(),
         gh: locate(Cli::Gh, &ctx.terminals).await,
         glab: locate(Cli::Glab, &ctx.terminals).await,
+        gesture: true,
     };
     if !review.is_empty() {
         let place = (Path::new(&checkout.path), checkout.id.as_str());

@@ -121,9 +121,9 @@ message Workspace {
   // doublon), octets mesurés par le dernier `SpaceScan` (absent tant que non mesuré).
   repeated uint32 ports = 39;
   optional uint64 disk_bytes = 40;
-  // `forge.v1` (T11 tour 1) : `off` pour un espace créé depuis la PR d'un fork, dont tout git de Nyris qui
-  // écrit coupe les crochets, toujours. Vide : ceux du dépôt.
-  string review_hooks = 41;
+  // `forge.v1` (T11 tour 1) : vrai pour un espace créé depuis la PR d'un fork, dont tout git de Nyris qui
+  // écrit coupe les crochets, toujours. Faux : ceux du dépôt.
+  bool review_hooks_off = 41;
 }
 message StringList { repeated string items = 1; }
 

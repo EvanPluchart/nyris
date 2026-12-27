@@ -1048,6 +1048,25 @@ mod cadence {
         assert_eq!(linked_review(&snapshot(&f.conn).await, &ws), "github:9");
     }
 
+    /// Distant d'envoi qui ne diffère du dépôt du projet que par la casse (`O/R`) : le même dépôt, jamais lu
+    /// comme un fork ; la PR se crée.
+    #[tokio::test]
+    async fn head_repo_case_is_the_target() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (f0, config) = ssh_push(&f, "distant.git", "github.com/O/R", "");
+        let (_, ws) = project_with(&f, &pairs(&config)).await;
+        f.rules(create_rules(json!({ "status": 201, "stdout": created("o/r", &head_sha(&f)).to_string(),
+            "git": ["--git-dir", f0.to_str().unwrap(), "rev-parse", "--verify", "-q", "refs/heads/main"] })));
+        let draft = draft_of(&f, &ws).await;
+        assert_eq!(draft.head_repo, "github.com/o/r");
+        let (done, _) = create_until_done(&f, create_req(&ws, &draft)).await;
+        assert!(
+            matches!(done, Some(v1::operation_done::Outcome::Result(_))),
+            "{done:?}"
+        );
+        assert_eq!(f.forge_calls("repos/O/R"), 0, "jamais lu comme un fork");
+    }
+
     /// Brouillon d'une branche à 52 commits d'avance sur `main` : 50 sujets listés puis « … et 2 autres » ;
     /// titre = nom de branche ; un sujet à caractère caché passe tel quel (l'app l'échappe et le signale).
     #[tokio::test]
@@ -2077,7 +2096,7 @@ mod cadence {
         )));
         let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
         let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
-        assert_eq!(w.review_hooks, if fork { "off" } else { "" });
+        assert_eq!(w.review_hooks_off, fork);
         let done = nyris_commit(&f, &w, "un").await;
         assert!(
             matches!(done, v1::operation_done::Outcome::Result(_)),
@@ -2589,6 +2608,10 @@ mod cadence {
         );
         // Diff de l'app par shas immuables : la base de l'hébergeur, vérifiée sur la base récupérée.
         assert_eq!(again.base_ref_sha, base);
+        assert!(
+            !first.base_unverified && !again.base_unverified,
+            "récupérée, puis vérifiée"
+        );
         // Base de l'hébergeur absente de la branche de base récupérée (PR reciblée, base usurpée) : rien
         // de vérifié, aucune base rendue ; une récupération repart.
         let mut stale = pr.clone();
@@ -2607,6 +2630,10 @@ mod cadence {
                 unverified.base_ref.as_str()
             ),
             ("", "")
+        );
+        assert!(
+            unverified.base_unverified,
+            "l'app le dit au lieu d'attendre"
         );
     }
 
@@ -2985,8 +3012,8 @@ mod cadence {
         let r = ws_result(ws_until_done(&f, from(&p, "gitlab:7", "")).await);
         let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
         assert_eq!(
-            (w.linked_review.as_str(), w.review_hooks.as_str()),
-            ("gitlab:7", "")
+            (w.linked_review.as_str(), w.review_hooks_off),
+            ("gitlab:7", false)
         );
         assert_eq!(
             in_ws(&w, &["rev-parse", "HEAD"]).as_deref(),
@@ -3015,8 +3042,8 @@ mod cadence {
         let r = ws_result(ws_until_done(&f, from(&p, "gitlab:7", "")).await);
         let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
         assert_eq!(
-            (w.linked_review.as_str(), w.review_hooks.as_str()),
-            ("gitlab:7", "off")
+            (w.linked_review.as_str(), w.review_hooks_off),
+            ("gitlab:7", true)
         );
         assert_eq!(
             in_ws(&w, &["rev-parse", "HEAD"]).as_deref(),
@@ -3253,6 +3280,7 @@ mod cadence {
             .checks_get(v1::ChecksGet {
                 project_id: p.clone(),
                 number: 7,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -3581,8 +3609,8 @@ mod cadence {
     }
 
     /// J5d × J5e : un espace dont la PR est ouverte (résumé du cache, ré-amorcé après un redémarrage) est
-    /// gardé par le nettoyage (`open-pr`), ses preuves git le proposant pourtant ; la PR fusionnée, il est
-    /// proposé.
+    /// gardé par le nettoyage (`open-pr`), ses preuves git le proposant pourtant ; la PR fusionnée à sa tête,
+    /// il est proposé comme « fusionné » (la règle « fusionnées » active), plus comme « inchangé ».
     #[tokio::test]
     async fn cleanup_keeps_open_review() {
         let mut f = forged(gh_rules(json!([]))).await;
@@ -3612,6 +3640,7 @@ mod cadence {
             enabled: true,
             after_days: 1,
         });
+        policy.merged = true;
         f.conn.cleanup_policy_set(policy).await.unwrap();
         let deadline = Instant::now() + WAIT;
         let kept = loop {
@@ -3642,7 +3671,7 @@ mod cadence {
         let c = cleanup_item(&f, &ws).await;
         assert_eq!(
             (c.action.as_str(), c.reason.as_str()),
-            ("delete", "unchanged"),
+            ("delete", "merged"),
             "{c:?}"
         );
     }

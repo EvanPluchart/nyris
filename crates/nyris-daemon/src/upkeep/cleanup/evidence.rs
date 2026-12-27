@@ -128,9 +128,14 @@ pub(crate) async fn collect(ctx: &OpCtx, t: &Target, s: &Scope<'_>) -> Candidate
     }
     // PR ou MR ouverte, du cache de l'hébergeur seul (périmée comprise, jamais relue ici) : gardé (J5d).
     let review = ctx.projects.reviewed(&ws.id).review;
-    if review.is_some_and(|r| matches!(r.state.as_str(), "open" | "draft")) {
+    if review.as_ref().is_some_and(|r| open(&r.state)) {
         blockers.push(Blocker::OpenPr);
     }
+    // Fusionnée, de tête connue : preuve que HEAD vit sur l'hébergeur, si c'est cette tête.
+    let merged = review
+        .as_ref()
+        .filter(|r| r.state == "merged" && !r.head_sha.is_empty())
+        .map(|r| (r.number, r.head_sha.as_str()));
     let removable = mode == "worktree";
     if removable {
         blockers.extend(terminal_blockers(ctx, &ws.id).await);
@@ -139,10 +144,15 @@ pub(crate) async fn collect(ctx: &OpCtx, t: &Target, s: &Scope<'_>) -> Candidate
     let bot_associated = false;
     let targeted = s.rules.has_enabled_general() || (s.rules.bot_workspaces && bot_associated);
     let git = match (&t.checkout, removable && !ws.pinned && targeted) {
-        (Some(checkout), true) => git_evidence(ctx, ws, checkout, s.limits).await,
+        (Some(checkout), true) => git_evidence(ctx, ws, checkout, s.limits, merged).await,
         _ => Git::default(),
     };
     blockers.extend(git.blockers.iter().copied());
+    // Aucun résumé retenu (démon relancé, avant le premier tour de la cadence) : une ligne ouverte du cache
+    // pour son lien ou sa branche garde l'espace. Jamais une preuve de fusion.
+    if review.is_none() && cached_open(ctx, t, &git.branch) {
+        blockers.push(Blocker::OpenPr);
+    }
     let mut seen = HashSet::new();
     blockers.retain(|b| seen.insert(b.id()));
     let last_activity_ms = ws.last_activity_at.max(ws.created_at);
@@ -172,6 +182,41 @@ pub(crate) async fn collect(ctx: &OpCtx, t: &Target, s: &Scope<'_>) -> Candidate
         fingerprint,
         at_risk: git.at_risk,
     }
+}
+
+fn open(state: &str) -> bool {
+    matches!(state, "open" | "draft")
+}
+
+/// `review_cache` du dépôt du projet : la PR liée à l'espace, ou une PR (pas d'un fork) de sa branche, est
+/// ouverte. Hébergeur inconnu, cache illisible : non (le résumé de la cadence décide alors).
+fn cached_open(ctx: &OpCtx, t: &Target, branch: &str) -> bool {
+    let Some(f) = t
+        .project
+        .as_ref()
+        .and_then(|p| ctx.projects.forge_of(&p.id))
+    else {
+        return false;
+    };
+    let db = ctx.projects.db();
+    let host = f.host.to_ascii_lowercase();
+    let summary = |row: crate::db::forge::CacheRow| crate::forge::summary_of(&row.summary_json);
+    let linked = db.workspace_links(&t.ws.id).ok().and_then(|l| l.0);
+    if let Some((provider, n)) = linked.as_deref().and_then(|l| l.split_once(':'))
+        && provider == f.provider
+        && let Ok(n) = n.parse::<u32>()
+        && let Ok(Some(row)) = db.cache_get(&f.provider, &host, &f.repo, n)
+        && summary(row).is_some_and(|s| open(&s.state))
+    {
+        return true;
+    }
+    // Une PR d'un fork de même nom de branche n'est pas celle de l'espace.
+    !branch.is_empty()
+        && (db.cache_by_branch(&f.provider, &host, &f.repo, branch))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(summary)
+            .any(|s| open(&s.state) && !s.fork)
 }
 
 /// Les fichiers ignorés relevés, dans l'empreinte (m1) : un fichier créé après l'aperçu la change, et le lot
@@ -212,7 +257,14 @@ async fn terminal_blockers(ctx: &OpCtx, ws: &str) -> Vec<Blocker> {
 }
 
 /// Preuves git de l'espace `ws`, worktree de `checkout`.
-async fn git_evidence(ctx: &OpCtx, ws: &WorkspaceRow, checkout: &CheckoutRow, l: &Limits) -> Git {
+/// `merged` : (numéro, tête) de la PR fusionnée de l'espace, retenue par la cadence.
+async fn git_evidence(
+    ctx: &OpCtx,
+    ws: &WorkspaceRow,
+    checkout: &CheckoutRow,
+    l: &Limits,
+    merged: Option<(u32, &str)>,
+) -> Git {
     if version::require_git(ctx.projects.scm.git_version()).is_err() {
         return Git::error();
     }
@@ -269,6 +321,18 @@ async fn git_evidence(ctx: &OpCtx, ws: &WorkspaceRow, checkout: &CheckoutRow, l:
     };
     if !head.is_empty() {
         g.merge = merge_evidence(&r, ws, checkout, &branch, &head, l).await;
+        // Règle « PR fusionnée » : seulement quand HEAD est la tête fusionnée, base connue ou non (sans base,
+        // `ahead` ne compte pas : la PR suffit).
+        if let Some((n, sha)) = merged
+            && sha.eq_ignore_ascii_case(&head)
+        {
+            let none = MergeEvidence {
+                head_in_base: false,
+                ahead: 0,
+                merged_review: None,
+            };
+            g.merge.get_or_insert(none).merged_review = Some((n, true));
+        }
     }
     // Non poussé, dans l'ordre d'Orca (`readRefGitEvidence`).
     let landed = g.merge.as_ref().is_some_and(MergeEvidence::head_landed);
@@ -618,6 +682,87 @@ mod tests {
             );
             assert_eq!(c.input.reasons, [rules::Reason::Merged], "{state}");
         }
+    }
+
+    /// Règle « PR fusionnée » (J5d) : une PR fusionnée dont la tête est le HEAD de l'espace le rend
+    /// « fusionné » sans preuve locale (base pas à jour) et sans commits « non poussés » ; une autre tête,
+    /// ou une tête inconnue (cache d'avant `head_sha`), ne prouve rien.
+    #[tokio::test]
+    async fn merged_review_needs_the_merged_head() {
+        let b = bench();
+        b.commit(&b.wt, "f", "un");
+        let head = crate::projects::test_git::sh_git_out(&b.wt, &["rev-parse", "HEAD"]);
+        let merged = |sha: &str| crate::projects::Reviewed {
+            review: Some(v1::ReviewSummary {
+                number: 7,
+                state: "merged".into(),
+                head_sha: sha.into(),
+                ..Default::default()
+            }),
+            issue: None,
+        };
+        b.projects
+            .set_reviewed("w", merged(&head.to_ascii_uppercase()));
+        let c = b.collect().await;
+        assert_eq!(c.input.reasons, [rules::Reason::Merged], "{c:?}");
+        assert!(c.input.blockers.is_empty(), "{c:?}");
+        for other in ["b".repeat(40), String::new()] {
+            b.projects.set_reviewed("w", merged(&other));
+            let c = b.collect().await;
+            assert!(c.input.reasons.is_empty(), "{other:?} : {c:?}");
+            assert!(
+                c.input.blockers.contains(&Blocker::UnpushedCommits),
+                "{c:?}"
+            );
+        }
+    }
+
+    /// Sans résumé retenu (démon relancé), une ligne ouverte du cache garde l'espace : celle de sa branche
+    /// (pas d'un fork) ou celle de son lien ; fermée, ou d'un fork de même branche, rien.
+    #[tokio::test]
+    async fn open_review_from_cache_without_summary() {
+        use crate::db::forge::CacheRow;
+        let b = bench();
+        b.commit(&b.wt, "f", "un");
+        let forge = v1::ForgeRef {
+            provider: "github".into(),
+            host: "github.com".into(),
+            repo: "o/r".into(),
+            ..Default::default()
+        };
+        b.projects.set_forge("p", Some(forge));
+        let put = |number: u32, branch: &str, state: &str, fork: bool| {
+            let json = serde_json::json!({
+                "number": number, "state": state, "head_branch": branch, "fork": fork,
+            });
+            let row = CacheRow {
+                provider: "github".into(),
+                host: "github.com".into(),
+                repo: "o/r".into(),
+                number,
+                head_branch: branch.into(),
+                summary_json: json.to_string(),
+                fetched_at: 5,
+                ..Default::default()
+            };
+            b.projects.db().cache_put(&row).unwrap();
+        };
+        async fn open_pr(b: &Bench) -> bool {
+            b.collect().await.input.blockers.contains(&Blocker::OpenPr)
+        }
+        put(3, "lie", "open", true);
+        put(4, "lie", "closed", false);
+        assert!(!open_pr(&b).await, "fork et fermée : rien");
+        put(5, "lie", "draft", false);
+        assert!(open_pr(&b).await, "brouillon de la branche");
+        put(5, "lie", "merged", false);
+        put(9, "autre", "open", false);
+        assert!(!open_pr(&b).await);
+        b.projects
+            .db()
+            .set_links("w", Some("github:9"), None)
+            .unwrap();
+        assert!(open_pr(&b).await, "PR liée ouverte");
     }
 
     #[tokio::test]

@@ -308,7 +308,7 @@ impl Projects {
                     issue: reviews.get(&w.id).and_then(|r| r.issue.clone()),
                     linked_review: linked_review.unwrap_or_default(),
                     linked_issue: linked_issue.unwrap_or_default(),
-                    review_hooks: create::ReviewMark::shown(create::review_mark(&w.extra_json)),
+                    review_hooks_off: create::review_mark(&w.extra_json).is_some_and(|m| m.fork),
                     ports: self.upkeep.ports.ports_of(&w.id),
                     disk_bytes: disk.get(&w.id).copied(),
                 }

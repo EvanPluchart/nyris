@@ -312,6 +312,7 @@ impl Poller {
     ) -> Vec<(String, Arc<Mutex<Host>>, Vec<Job>)> {
         let taken = self.ctx.forge.take_requests();
         self.pending.projects.extend(taken.projects);
+        self.pending.soon.extend(taken.soon);
         self.pending.pushed.extend(taken.pushed);
         let projects = self.ctx.projects.clone();
         let projects = &*projects;
@@ -325,6 +326,7 @@ impl Poller {
             .flat_map(|r| r.projects.iter().map(String::as_str))
             .collect();
         self.pending.projects.retain(|p| known.contains(p.as_str()));
+        self.pending.soon.retain(|p| known.contains(p.as_str()));
         self.pending
             .pushed
             .retain(|(p, _)| known.contains(p.as_str()));
@@ -352,6 +354,10 @@ impl Poller {
                     .filter(|p| self.pending.projects.remove(*p));
                 if asked.count() > 0 && !r.no_net {
                     st.pacer.force(&r.key);
+                }
+                let soon = r.projects.iter().filter(|p| self.pending.soon.remove(*p));
+                if soon.count() > 0 && !r.no_net {
+                    st.pacer.soon(&r.key);
                 }
                 self.pending.pushed.retain(|(p, at)| {
                     let mine = r.projects.contains(p);
@@ -1297,6 +1303,7 @@ fn summary(key: &RepoKey, p: &Pr, m: &Memo, fetched_at: i64) -> v1::ReviewSummar
         stale: false,
         head_branch: p.head_branch.clone(),
         fork: p.fork(&key.repo),
+        head_sha: p.head_sha.clone(),
     }
 }
 
@@ -1305,7 +1312,7 @@ fn summary_json(s: &v1::ReviewSummary) -> String {
     serde_json::json!({
         "provider": s.provider, "number": s.number, "title": s.title, "state": s.state,
         "checks": s.checks, "decision": s.decision, "url": s.url, "fetched_at": s.fetched_at,
-        "stale": s.stale, "head_branch": s.head_branch, "fork": s.fork,
+        "stale": s.stale, "head_branch": s.head_branch, "fork": s.fork, "head_sha": s.head_sha,
     })
     .to_string()
 }

@@ -8,7 +8,7 @@
 //! tête lue (`expected_head`) ; les destructrices se confirment (« Annuler » d'abord) ; tête changée :
 //! la page relit, puis redemande.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{
     App, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement,
@@ -29,7 +29,7 @@ use super::page::{ReviewPage, note, pr_space};
 use super::{error_text, mentions, one_line};
 use crate::diff::notes::BODY_MAX;
 use crate::source_control::{confirm, toast};
-use crate::terminal::hyperlink::display;
+use crate::terminal::hyperlink::{confirm_link, display};
 
 /// Caractères d'un corps rendus en Markdown au plus ; au-delà, coupé (borne le coût du rendu).
 const MD_MAX: usize = 16 * 1024;
@@ -40,8 +40,15 @@ const BODY_CUT: usize = 64 * 1024 - 4;
 const SHOWN_STEP: usize = 30;
 /// Nouvelle tête ou nouvelle base lue, son diff pas encore montré.
 pub(crate) const HEAD_MOVED: &str = "La PR a changé (tête ou base) : ouvrez « Fichiers » pour voir son diff avant d'approuver ou de fusionner";
+/// La même, « Fichiers » montré : le diff affiché est celui d'avant.
+pub(crate) const FILES_MOVED: &str = "La PR a changé (tête ou base) : ce diff est l'ancien, rouvrez l'onglet « Fichiers » pour voir le nouveau";
 /// Diff jamais ouvert : rien ne s'approuve ni ne se fusionne.
-const DIFF_UNSEEN: &str = "Ouvrez « Fichiers » pour voir le diff avant d'approuver ou de fusionner";
+const DIFF_UNSEEN: &str =
+    "Ouvrez « Fichiers » pour voir le diff avant de donner votre avis, de fusionner ou de rebaser";
+/// Base de la PR non vérifiable ici : ni diff, ni avis, ni fusion depuis Nyris.
+pub(crate) const BASE_UNVERIFIED: &str = "Base de la PR non vérifiée sur cette machine (branche de base refusée, \
+     ou récupérée sans la base de la PR) : ni diff, ni avis, ni fusion ici. Rafraîchissez une fois la \
+     branche de base à jour";
 /// Titre envoyé au plus (limite de GitHub), en caractères.
 const TITLE_MAX: usize = 256;
 
@@ -130,28 +137,6 @@ fn markdown_view(id: impl Into<gpui::ElementId>, text: &SharedString) -> TextVie
         .on_link_click(|url, _, window, cx| confirm_link(url, window, cx))
 }
 
-/// Lien d'un texte de l'hébergeur : confirmation bâtie de l'adresse analysée qui sera ouverte
-/// (`hyperlink::shown_parts` : hôte en punycode, en titre, puis le reste), « Ouvrir » passant par
-/// `hyperlink::open`. Refusé sans confirmation : identifiant (`user@`), ou cible que `open` n'ouvrirait
-/// pas.
-fn confirm_link(url: &str, window: &mut Window, cx: &mut App) {
-    use crate::terminal::hyperlink::{MASKED_USER, open, openable, shown_parts};
-    let (head, tail) = shown_parts(url, 180);
-    if head.contains(MASKED_USER) || !openable(url) {
-        let text = format!("Lien refusé : {}", display(url));
-        return toast(Notification::warning(text.clone()), &text, cx);
-    }
-    let url = url.to_owned();
-    confirm(
-        window,
-        cx,
-        format!("Ouvrir un lien vers {head} ?"),
-        tail,
-        "Ouvrir",
-        move |_, cx| open(&url, cx),
-    );
-}
-
 /// Une action à confirmer : la requête (tête posée au moment de demander), le titre, le bouton.
 #[derive(Clone)]
 pub(crate) struct Ask {
@@ -186,6 +171,9 @@ pub(crate) struct Convo {
     mention: Option<Mention>,
     /// Commentaire publié : le champ se vide au prochain rendu.
     clear: bool,
+    /// Actions parties, pas encore répondues : (sorte, fil). La même ne repart pas (publiée deux fois,
+    /// sans retrait possible).
+    sending: HashSet<(i32, String)>,
     _subs: Vec<Subscription>,
 }
 
@@ -210,6 +198,7 @@ impl Convo {
             retry: None,
             mention: None,
             clear: false,
+            sending: HashSet::new(),
             _subs: subs,
         }
     }
@@ -307,7 +296,7 @@ impl ReviewPage {
             let text = "256 caractères au plus pour le titre : rien envoyé";
             return toast(Notification::warning(text), text, cx);
         }
-        if matches!(req.kind(), K::Approve | K::Merge | K::AutoMerge) && !self.approvable(cx) {
+        if gated(req.kind()) && !self.approvable(cx) {
             return toast(Notification::warning(DIFF_UNSEEN), DIFF_UNSEEN, cx);
         }
         let Some(conn) = crate::daemon_link::Link::global(cx).and_then(|l| l.read(cx).connection())
@@ -315,10 +304,15 @@ impl ReviewPage {
             return crate::terminal::view::offline_hint(cx);
         };
         let (kind, thread) = (req.kind(), req.thread_id.clone());
+        let key = (req.kind, thread.clone());
+        if !self.convo.sending.insert(key.clone()) {
+            return;
+        }
         let task = crate::sidebar::call(cx, async move { conn.review_action(req).await });
         cx.spawn(async move |this, cx| {
             let got = task.await;
             this.update(cx, |p, cx| {
+                p.convo.sending.remove(&key);
                 match got {
                     Ok(()) => {
                         p.sent(kind, &thread, cx);
@@ -327,8 +321,9 @@ impl ReviewPage {
                     }
                     Err(e) => {
                         let moved = matches!(&e, nyris_runtime::client::ClientError::Daemon(d)
-                            if d.code == "invalid_argument" && d.message == "head moved");
-                        if moved {
+                            if d.code == "forge_head_moved");
+                        // La nouvelle tête n'est pas vue : une action de la porte ne peut que se refuser.
+                        if moved && !gated(kind) {
                             p.convo.retry = again.map(|a| (a, false));
                         }
                         let text = error_text(&e);
@@ -414,7 +409,9 @@ impl ReviewPage {
             .summary
             .as_ref()
             .is_some_and(|s| matches!(s.state.as_str(), "open" | "draft"));
-        if writable && open && !self.approvable(cx) && !self.moved(cx) {
+        if writable && open && r.base_unverified {
+            col = col.child(note("review-base-unverified", BASE_UNVERIFIED, cx));
+        } else if writable && open && !self.approvable(cx) && !self.moved(cx) {
             col = col.child(note("review-diff-unseen", DIFF_UNSEEN, cx));
         }
         col = col.child(self.description(&r, writable, cx));
@@ -608,6 +605,7 @@ impl ReviewPage {
                 )
                 .child(
                     Self::button("review-request-changes", "Demander des changements")
+                        .disabled(unseen)
                         .on_click(cx.listener(|p, _, window, cx| p.request_changes(window, cx))),
                 )
                 .child(Self::button("review-close", "Fermer").ghost().on_click(
@@ -747,6 +745,7 @@ impl ReviewPage {
                         row.child(
                             Self::button("review-rebase", "Rebaser la branche…")
                                 .ghost()
+                                .disabled(unseen)
                                 .on_click(cx.listener(move |p, _, window, cx| {
                                     p.ask(rebase.clone(), window, cx)
                                 })),
@@ -1099,6 +1098,14 @@ fn send_thread(space: &str, text: &str, window: &mut Window, cx: &mut App) {
     super::panel::preview(shown, send, window, cx);
 }
 
+/// Sortes liées au diff vu (`approvable`) et à la base vue (`expected_base`) : avis, fusion, rebase.
+fn gated(kind: K) -> bool {
+    matches!(
+        kind,
+        K::Approve | K::RequestChanges | K::Merge | K::AutoMerge | K::Rebase
+    )
+}
+
 fn done_text(kind: K) -> &'static str {
     match kind {
         K::Comment => "Commentaire publié",
@@ -1219,6 +1226,110 @@ mod tests {
         assert!(actions(&p).is_empty());
     }
 
+    /// Demander des changements et rebaser suivent la même porte qu'approuver : sans diff ouvert, rien
+    /// n'est envoyé, et « Rebaser la branche… » ne demande rien.
+    #[gpui::test]
+    fn request_changes_and_rebase_need_the_diff(cx: &mut TestAppContext) {
+        let mut r = review(false);
+        r.needs_rebase = true;
+        let p = page_fake(cx, LEAF, r);
+        let page = loaded(cx, &p);
+        click(cx, &p, "review-tab-conversation");
+        let before = crate::source_control::tests::confirms().len();
+        click(cx, &p, "review-rebase");
+        assert_eq!(crate::source_control::tests::confirms().len(), before);
+        page.update(cx, |pg, cx| {
+            for kind in [K::RequestChanges, K::Rebase] {
+                let mut req = pg.req(kind);
+                req.body = "à revoir".into();
+                pg.send(req, None, cx);
+            }
+        });
+        cx.run_until_parked();
+        assert!(actions(&p).is_empty(), "{:?}", actions(&p));
+    }
+
+    /// Base non vérifiable (`base_unverified`) : la page le dit au lieu de renvoyer à « Fichiers », et
+    /// « Fichiers » ne promet pas de récupération.
+    #[gpui::test]
+    fn unverified_base_explained(cx: &mut TestAppContext) {
+        let mut r = review(false);
+        (r.head_ref, r.base_ref, r.base_ref_sha) = Default::default();
+        r.base_unverified = true;
+        let p = page_fake(cx, LEAF, r);
+        let _ = loaded(cx, &p);
+        assert!(painted(cx, &p, "review-base-unverified"));
+        assert!(!painted(cx, &p, "review-diff-unseen"));
+        click(cx, &p, "review-tab-files");
+        assert!(painted(cx, &p, "review-base-unverified"));
+    }
+
+    /// Une réponse (ou un commentaire) en cours d'envoi ne part pas deux fois : le deuxième clic ne fait
+    /// rien tant que le premier n'a pas répondu ; une autre action passe.
+    #[gpui::test]
+    fn no_double_send(cx: &mut TestAppContext) {
+        let p = page_fake(cx, LEAF, review(false));
+        let page = loaded(cx, &p);
+        page.update(cx, |pg, cx| {
+            let mut reply = pg.req(K::Reply);
+            (reply.thread_id, reply.body) = ("t1".into(), "ma réponse".into());
+            let mut comment = pg.req(K::Comment);
+            comment.body = "mon commentaire".into();
+            pg.send(reply.clone(), None, cx);
+            pg.send(reply, None, cx);
+            pg.send(comment, None, cx);
+        });
+        until(cx, "envoyés", |_| actions(&p).len() >= 2);
+        cx.run_until_parked();
+        let kinds: Vec<K> = actions(&p).iter().map(|a| a.kind()).collect();
+        assert_eq!(kinds, [K::Reply, K::Comment]);
+    }
+
+    /// « head moved » : la page relit puis redemande une action hors de la porte « diff vu » (fermer) ;
+    /// jamais une action de la porte (approuver), que la nouvelle tête, pas encore vue, refuserait.
+    #[gpui::test]
+    fn head_moved_reasks_only_ungated(cx: &mut TestAppContext) {
+        let p = page_fake(cx, LEAF, review(false));
+        let page = loaded(cx, &p);
+        let _ = files_loaded(cx, &p, &page);
+        click(cx, &p, "review-tab-conversation");
+        let moved = || crate::source_control::tests::refused("forge_head_moved", "head moved");
+        for (kind, title) in [
+            (K::Approve, "Approuver #412 ?"),
+            (K::Close, "Fermer #412 sans la fusionner ?"),
+        ] {
+            crate::source_control::CONFIRMS.with(|c| c.borrow_mut().clear());
+            let reads = page.read_with(cx, |pg, _| pg.reads);
+            (p.fake.replies.lock().unwrap())
+                .entry("ReviewAction".into())
+                .or_default()
+                .push_back(moved());
+            page.update(cx, |pg, cx| {
+                let ask = Ask {
+                    req: pg.req(kind),
+                    title: title.into(),
+                    ok: "OK",
+                };
+                pg.send(ask.req.clone(), Some(ask), cx);
+            });
+            until(cx, "relue", |cx| {
+                painted(cx, &p, "review-page");
+                page.read_with(cx, |pg, _| pg.reads > reads)
+            });
+            painted(cx, &p, "review-page");
+            cx.run_until_parked();
+            painted(cx, &p, "review-page");
+            let asked: Vec<String> = crate::source_control::tests::confirms()
+                .into_iter()
+                .map(|c| c.0)
+                .collect();
+            match kind {
+                K::Close => assert_eq!(asked, [title], "redemandée"),
+                _ => assert!(asked.is_empty(), "{asked:?}"),
+            }
+        }
+    }
+
     /// Réponse refusée : son texte reste dans le champ, jamais perdu.
     #[gpui::test]
     fn failed_reply_keeps_text(cx: &mut TestAppContext) {
@@ -1332,6 +1443,13 @@ mod tests {
             2,
             "{toasts:?}"
         );
+        // Le toast d'un refus : une ligne bornée, identifiant masqué.
+        let long = format!("https://u:secret@github.com/{}", "a".repeat(4000));
+        vcx.update(|w, cx| confirm_link(&long, w, cx));
+        let toasts = crate::source_control::tests::toasts();
+        let last = toasts.last().unwrap();
+        assert!(last.chars().count() <= 140, "{}", last.chars().count());
+        assert!(!last.contains("secret"), "{last}");
     }
 
     /// Méthodes offertes : celles du dépôt seulement ; sans droit de fusionner, aucune.

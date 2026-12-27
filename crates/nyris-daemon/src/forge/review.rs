@@ -49,12 +49,18 @@ pub(crate) struct Ctx {
     /// `gh` et `glab` (rendus par `locate`).
     pub gh: Option<PathBuf>,
     pub glab: Option<PathBuf>,
+    /// Lectures de geste (planchers du budget passés) ; faux pour une relecture sur événement (`refresh`).
+    pub gesture: bool,
 }
 
 /// `ReviewGet` (bras 71) : la PR (GitHub) ou la MR (GitLab) de l'espace, ou `project_id` + `number`.
-/// Lectures de geste ; emplacement non approuvé : `git_trust_required`. Références récupérées hors de la
-/// réponse.
+/// Lectures de geste, de fond pour `refresh` ; emplacement non approuvé : `git_trust_required`.
+/// Références récupérées hors de la réponse.
 pub(crate) async fn get(ctx: &Ctx, req: v1::ReviewGet) -> Result<v1::Review, v1::Error> {
+    let ctx = &Ctx {
+        gesture: !req.refresh,
+        ..ctx.clone()
+    };
     let (project_id, number, place) = which(&ctx.projects, &req)?;
     let (key, remote) = repo_of(&ctx.projects, &project_id)?;
     if !net_allowed(&ctx.projects, locations(&ctx.projects, &project_id)).await {
@@ -259,16 +265,11 @@ async fn act(
     let spaces = attached(ctx, &req.project_id, key, &full).await?;
     let head = &full.pr.head_sha;
     if !req.expected_head.is_empty() && !req.expected_head.eq_ignore_ascii_case(head) {
-        return Err(err("invalid_argument", "head moved"));
+        return Err(err("forge_head_moved", "head moved"));
     }
-    let bound = matches!(
-        req.kind(),
-        v1::ReviewActionKind::Approve
-            | v1::ReviewActionKind::Merge
-            | v1::ReviewActionKind::AutoMerge
-    );
+    let bound = seen_base(req.kind());
     if bound && req.expected_base != full.base {
-        return Err(err("invalid_argument", "base moved"));
+        return Err(err("forge_base_moved", "base moved"));
     }
     // Jamais une description coupée (la page la borne à `BODY_MAX`) : changée alors qu'elle dépasse, refus.
     if req.kind() == v1::ReviewActionKind::Edit
@@ -317,7 +318,7 @@ async fn act(
                 && let Ok(now) = reread(ctx, bin, key, req.number).await
                 && !req.expected_head.eq_ignore_ascii_case(&now.pr.head_sha)
             {
-                return Err(err("invalid_argument", "head moved"));
+                return Err(err("forge_head_moved", "head moved"));
             }
             return Err(e);
         }
@@ -451,8 +452,9 @@ fn check(a: &v1::ReviewAction, cli: Cli) -> Result<(), v1::Error> {
     if !a.expected_head.is_empty() && !sha_ok(&a.expected_head) {
         return bad("expected_head: 40 or 64 hexadecimal characters");
     }
-    // Avis et fusion liés à la base vue : une PR reciblée depuis n'est ni approuvée ni fusionnée.
-    if matches!(kind, K::Approve | K::Merge | K::AutoMerge) {
+    // Avis, fusion et rebase liés à la base vue : une PR reciblée depuis n'est ni approuvée, ni jugée, ni
+    // fusionnée, ni rebasée.
+    if seen_base(kind) {
         if a.expected_base.is_empty() {
             return bad("expected_base required");
         }
@@ -580,8 +582,17 @@ fn path_ok(path: &str) -> bool {
         && !path.split(['/', '\\']).any(|c| c == "..")
 }
 
+/// Sortes liées à la base vue (`expected_base`), comme la porte « diff vu » de la page.
+fn seen_base(kind: v1::ReviewActionKind) -> bool {
+    use v1::ReviewActionKind as K;
+    matches!(
+        kind,
+        K::Approve | K::RequestChanges | K::Merge | K::AutoMerge | K::Rebase
+    )
+}
+
 fn unsupported() -> v1::Error {
-    err("unsupported", "not implemented yet")
+    err("invalid_argument", "action not supported on this host")
 }
 
 pub(super) fn cli_of(key: &RepoKey) -> Cli {
@@ -716,7 +727,11 @@ pub(super) async fn read(
     args: Vec<String>,
     bucket: Bucket,
 ) -> Result<CliOutput, v1::Error> {
-    ctx.forge.run(forge_call(bin, key, args, bucket)).await
+    let call = ForgeCall {
+        gesture: ctx.gesture,
+        ..forge_call(bin, key, args, bucket)
+    };
+    ctx.forge.run(call).await
 }
 
 /// `pulls/N`, lu pour la page ou une action.
@@ -725,7 +740,7 @@ pub(super) async fn pull(ctx: &Ctx, bin: &Path, key: &RepoKey, n: u32) -> Result
     let out = read(ctx, bin, key, args, Bucket::Core).await?;
     github::parse_full(&out.body, &key.host)
         .filter(|f| f.pr.number == n)
-        .ok_or_else(|| err("forge_failed", "unreadable pull request"))
+        .ok_or_else(|| err("forge_unreadable", "unreadable pull request"))
 }
 
 /// `merge_requests/:iid`, lu pour la page ou une action.
@@ -739,7 +754,7 @@ pub(super) async fn mr(
     let out = read(ctx, bin, key, args, Bucket::Core).await?;
     gitlab::parse_detail(&out.body, &key.host, &key.repo)
         .filter(|d| d.full.pr.number == iid)
-        .ok_or_else(|| err("forge_failed", "unreadable merge request"))
+        .ok_or_else(|| err("forge_unreadable", "unreadable merge request"))
 }
 
 /// PR ou MR relue après une écriture.
@@ -769,6 +784,7 @@ fn summary(ctx: &Ctx, key: &RepoKey, full: &Full) -> v1::ReviewSummary {
         stale: false,
         head_branch: p.head_branch.clone(),
         fork: p.fork(&key.repo),
+        head_sha: p.head_sha.clone(),
     }
 }
 
@@ -937,6 +953,9 @@ async fn refs(
         Some(b) if at(b).is_some() => base_in(&root, &full.base_sha, b).await,
         _ => false,
     };
+    // Branche de base refusée, ou déjà récupérée sans la base de la PR : l'app le dit (la récupération
+    // repart quand même).
+    review.base_unverified = !verified && base.as_ref().is_none_or(|b| at(b).is_some());
     if fresh && verified {
         review.head_ref = head;
         if let Some(b) = base {
@@ -1063,6 +1082,7 @@ pub(crate) mod tests {
             writes,
             gh: bin("gh"),
             glab: bin("glab"),
+            gesture: true,
         }
     }
 
@@ -1144,6 +1164,58 @@ pub(crate) mod tests {
         };
         get(&ctx, req).await.unwrap();
         action(&ctx, reply()).await.unwrap();
+    }
+
+    /// PR relue illisible (réponse qui n'est pas une PR) : son code (`forge_unreadable`), jamais un message
+    /// anglais derrière « gh ou glab a échoué ».
+    #[tokio::test]
+    async fn unreadable_review_has_its_code() {
+        let e = ready(json!({})).await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        let mut r = rules(json!({})).as_array().cloned().unwrap();
+        r.insert(
+            0,
+            json!({ "args": ["repos/o/r/pulls/7"], "status": 200, "stdout": "[]" }),
+        );
+        e.rules(Value::Array(r));
+        let mut req = act_req(K::Comment);
+        req.body = "vu".into();
+        let got = action(&ctx, req).await.unwrap_err();
+        assert_eq!(got.code, "forge_unreadable", "{got:?}");
+    }
+
+    /// `ReviewGet.refresh` (relecture sur événement) : lectures de fond, refusées sous le plancher du
+    /// budget ; la même page ouverte par l'utilisateur (geste) passe.
+    #[tokio::test]
+    async fn refresh_reads_are_background() {
+        let e = ready(json!({})).await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        let page = json!({ "data": { "repository": { "pullRequest": {
+            "participants": { "nodes": [] },
+            "reviewThreads": { "pageInfo": { "hasNextPage": false }, "nodes": [] } } } } });
+        let mut r = rules(json!({})).as_array().cloned().unwrap();
+        r.insert(
+            0,
+            json!({ "args": ["reviewThreads"], "status": 200, "stdout": page.to_string() }),
+        );
+        r.insert(
+            0,
+            json!({ "args": ["issues/7/comments?"], "status": 200, "stdout": "[]" }),
+        );
+        e.rules(Value::Array(r));
+        let now = ctx.forge.now();
+        let w = json!({ "limit": 5000, "remaining": 10, "reset": now / 1000 + 600 });
+        let low = json!({ "resources": { "core": w, "graphql": w } });
+        ctx.forge
+            .budget("github.com", |b| b.update_github(&low, now));
+        let req = |refresh| v1::ReviewGet {
+            workspace_id: "w0".into(),
+            refresh,
+            ..Default::default()
+        };
+        let got = get(&ctx, req(true)).await.unwrap_err();
+        assert_eq!(got.code, "forge_rate_limited", "{got:?}");
+        get(&ctx, req(false)).await.unwrap();
     }
 
     /// Personnes assignables (`repos/o/r/assignees`, une page) ajoutées après les participants de la page,
@@ -1293,14 +1365,28 @@ pub(crate) mod tests {
         }
     }
 
-    /// Approuver et fusionner liés à la base vue : sans base, refus ; PR reciblée (autre base relue),
-    /// « base moved », rien d'écrit.
+    /// Approuver, demander des changements, fusionner et rebaser liés à la base vue : sans base, refus ;
+    /// PR reciblée (autre base relue), « base moved », rien d'écrit.
     #[tokio::test]
     async fn approve_and_merge_bound_to_seen_base() {
-        let e = ready(json!({})).await;
-        let ctx = ctx_of(&e, WriteGate::default());
-        for kind in [K::Approve, K::Merge, K::AutoMerge] {
+        for gitlab in [false, true] {
+            let e = match gitlab {
+                false => ready(json!({})).await,
+                true => ready_gitlab(json!({})).await,
+            };
+            bound_to_seen_base(&e, gitlab).await;
+        }
+    }
+
+    async fn bound_to_seen_base(e: &Env, gitlab: bool) {
+        let ctx = ctx_of(e, WriteGate::default());
+        let kinds: &[K] = match gitlab {
+            false => &[K::Approve, K::Merge, K::AutoMerge, K::RequestChanges],
+            true => &[K::RequestChanges, K::Rebase],
+        };
+        for &kind in kinds {
             let mut req = act_req(kind);
+            req.body = "à revoir".into();
             req.merge_method = "merge".into();
             req.expected_head = A.into();
             req.expected_base.clear();
@@ -1310,7 +1396,7 @@ pub(crate) mod tests {
             let moved = action(&ctx, req).await.unwrap_err();
             assert_eq!(
                 (moved.code.as_str(), moved.message.as_str()),
-                ("invalid_argument", "base moved"),
+                ("forge_base_moved", "base moved"),
                 "{kind:?}"
             );
         }
@@ -1535,7 +1621,7 @@ pub(crate) mod tests {
         let refused = action(&ctx, req).await.unwrap_err();
         assert_eq!(
             (refused.code.as_str(), refused.message.as_str()),
-            ("invalid_argument", "head moved")
+            ("forge_head_moved", "head moved")
         );
         assert_eq!(e.calls().len(), before + 1, "relecture seule");
     }
@@ -1587,7 +1673,7 @@ pub(crate) mod tests {
         let refused = pending.await.unwrap().unwrap_err();
         assert_eq!(
             (refused.code.as_str(), refused.message.as_str()),
-            ("invalid_argument", "head moved")
+            ("forge_head_moved", "head moved")
         );
         let posts = e
             .calls()
@@ -1676,7 +1762,7 @@ pub(crate) mod tests {
         let refused = action(&ctx, req).await.unwrap_err();
         assert_eq!(
             (refused.code.as_str(), refused.message.as_str()),
-            ("invalid_argument", "head moved")
+            ("forge_head_moved", "head moved")
         );
         assert!(
             !e.calls()
@@ -2158,7 +2244,7 @@ pub(crate) mod tests {
         .unwrap_err();
         assert_eq!(
             (moved.code.as_str(), moved.message.as_str()),
-            ("invalid_argument", "head moved")
+            ("forge_head_moved", "head moved")
         );
         for bad in ["-x", "a,b", "a b"] {
             let req = v1::ReviewAction {
@@ -2256,7 +2342,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             check(&merge(K::Rebase, ""), Cli::Gh).unwrap_err().code,
-            "unsupported"
+            "invalid_argument"
         );
         let writes = |from: usize| {
             e.calls()[from..]
@@ -2341,7 +2427,11 @@ pub(crate) mod tests {
         let ctx = ctx_of(&e, WriteGate::default());
         for ids in [&["1"][..], &["2"], &["3"]] {
             let got = action(&ctx, rerun(A, ids)).await.unwrap_err();
-            assert_eq!(got.message, "no failed check to rerun: reload", "{ids:?}");
+            assert_eq!(
+                (got.code.as_str(), got.message.as_str()),
+                ("forge_nothing_to_rerun", "no failed check to rerun: reload"),
+                "{ids:?}"
+            );
         }
         assert!(
             e.calls().iter().all(|c| args(c)[0] != "run"),
@@ -2392,6 +2482,7 @@ pub(crate) mod tests {
         let req = || v1::ChecksGet {
             project_id: "p0".into(),
             number: 7,
+            ..Default::default()
         };
         e.rules(with(&[page(1, 100), page(101, 100), page(201, 100)]));
         let got = checks::get(&ctx, req()).await.unwrap();
@@ -2453,6 +2544,7 @@ pub(crate) mod tests {
         let req = || v1::ChecksGet {
             project_id: "p0".into(),
             number: 7,
+            ..Default::default()
         };
         let rerun = v1::ReviewAction {
             expected_head: A.into(),
@@ -2480,7 +2572,10 @@ pub(crate) mod tests {
         with(B, &[C]);
         assert!(checks::get(&ctx, req()).await.unwrap().checks.is_empty());
         let got = action(&ctx, rerun.clone()).await.unwrap_err();
-        assert_eq!(got.message, "no failed check to rerun: reload");
+        assert_eq!(
+            (got.code.as_str(), got.message.as_str()),
+            ("forge_nothing_to_rerun", "no failed check to rerun: reload")
+        );
         assert!(
             e.calls()
                 .iter()

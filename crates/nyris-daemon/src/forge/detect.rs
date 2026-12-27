@@ -48,10 +48,15 @@ pub(crate) fn parse_remote(url: &str) -> Option<(String, String)> {
             let (authority, path) = rest.split_once('/')?;
             // git et curl coupent l'autorité à `?`, `#` ou `\\` : `evil.com#@github.com` vise evil.com. Git
             // la décode avant de se connecter : `%2F` (ou `%40`) y cacherait un autre hôte que celui lu ici.
-            if authority.contains(['?', '#', '\\', '%', '[', ']']) || (ssh && !user_ok(authority)) {
+            // Seul l'identifiant https peut en porter (`jean%40corp.com@hôte`) : l'hôte suit le dernier `@`.
+            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            let encoded = if ssh { authority } else { host };
+            if authority.contains(['?', '#', '\\', '[', ']'])
+                || encoded.contains('%')
+                || (ssh && !user_ok(authority))
+            {
                 return None;
             }
-            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
             // Port par défaut de HTTPS : retiré (github.com:443 est github.com).
             let host = host.strip_suffix(":443").filter(|_| !ssh).unwrap_or(host);
             (host, path, ssh)
@@ -488,6 +493,14 @@ mod tests {
             pair("gitlab.com", "group/sub/proj")
         );
         assert_eq!(parsed("git@work-gh:o/r"), pair("work-gh", "o/r"));
+        // `%` permis dans l'identifiant https (identifiant courriel) : l'hôte, après le dernier `@`, reste
+        // vérifié.
+        for url in [
+            "https://jean%40corp.com@github.com/o/r",
+            "https://evil.example%2F@github.com/o/r",
+        ] {
+            assert_eq!(parsed(url), pair("github.com", "o/r"), "{url}");
+        }
     }
 
     /// URL écrite par le dépôt : rien qui ressemble à une option, aucun caractère de contrôle ou caché, ni
@@ -518,7 +531,9 @@ mod tests {
             "ssh://git@evil.example%2Fx@github.com/o/r",
             "git@evil.example@github.com:o/r",
             "https://git%68ub.com/o/r",
-            "https://evil.example%2F@github.com/o/r",
+            "https://u%40x@git%68ub.com/o/r",
+            "ssh://git%40x@github.com/o/r",
+            "git%40x@github.com:o/r",
             // ssh lit les crochets autrement que `rsplit_once('@')`.
             "ssh://[evil.example]@github.com/o/r",
             "[evil.example]@github.com:o/r",

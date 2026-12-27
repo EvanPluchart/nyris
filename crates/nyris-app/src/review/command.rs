@@ -126,6 +126,7 @@ fn failures(
     let req = v1::ChecksGet {
         project_id: project.clone(),
         number: pr.number,
+        ..Default::default()
     };
     let task = crate::sidebar::call(cx, async move { conn.checks_get(req).await });
     window
@@ -164,7 +165,7 @@ fn failures_read(
             .iter()
             .map(|c| (c.name.clone(), c.id.clone()))
             .collect();
-        return crate::diff::send::send_failures(space, &label, pr.fork, sent, window, cx);
+        return crate::diff::send::send_failures(space, &label, sent, window, cx);
     }
     let n = failed.iter().filter(|c| !c.id.is_empty()).count();
     if n == 0 {

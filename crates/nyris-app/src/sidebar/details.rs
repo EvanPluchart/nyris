@@ -15,6 +15,7 @@ use nyris_runtime::client::Connection;
 
 use super::form::{self, Form, FormView};
 use super::{call, plan};
+use crate::terminal::hyperlink::confirm_link;
 
 /// Références (URL de PR ou d'issue parmi les liens) lues au plus à l'ouverture.
 const REFERENCES: usize = 5;
@@ -31,10 +32,11 @@ pub(crate) fn parse_links(text: &str) -> Vec<String> {
     links
 }
 
-/// Lien qu'« Ouvrir » passe au navigateur : `http://` ou `https://` seulement.
+/// Lien qu'« Ouvrir » propose : `http://` ou `https://` seulement, et que `hyperlink::open` ouvrirait.
 fn openable(link: &str) -> bool {
-    let link = link.to_ascii_lowercase();
-    link.starts_with("http://") || link.starts_with("https://")
+    let lower = link.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://"))
+        && crate::terminal::hyperlink::openable(link)
 }
 
 /// Ce que « Enregistrer » envoie : les seuls champs changés ; rien de changé, rien. Nom vide : le
@@ -324,7 +326,7 @@ impl Render for Details {
                             .accessibility_label(format!("Ouvrir {url}"))
                             .ghost()
                             .debug_selector(move || format!("details-open-{i}"))
-                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                            .on_click(move |_, window, cx| confirm_link(&url, window, cx)),
                     )
             });
         // Contexte à lui (C7) : les touches de la barre ne visent jamais ces champs.
@@ -483,6 +485,42 @@ mod tests {
         frame(cx);
         let two = height(cx);
         assert!(two > one, "{one:?} → {two:?}");
+    }
+
+    /// « Ouvrir » d'un lien : la confirmation commune (hôte analysé en titre), jamais le navigateur
+    /// d'emblée ; un lien à identifiant (`user@`) est refusé sans confirmation.
+    #[gpui::test]
+    fn open_link_confirms(cx: &mut gpui::TestAppContext) {
+        use crate::sidebar::new_workspace::tests::{WORKTREE, fake_with, window};
+        use crate::test_support::frame;
+        let (conn, _dir, _) = fake_with(cx, &WORKTREE, |_| None);
+        let cx = window(cx);
+        crate::source_control::CONFIRMS.with(|c| c.borrow_mut().clear());
+        crate::source_control::TOASTS.with(|t| t.borrow_mut().clear());
+        let linked = v1::Workspace {
+            links: vec![
+                "https://\u{0430}pple.com/a".into(),
+                "https://github.com@evil.example/x".into(),
+            ],
+            ..ws()
+        };
+        cx.update(|window, cx| open(conn, &linked, window, cx));
+        frame(cx);
+        // Le refusé d'abord : la confirmation de l'autre couvrirait la liste.
+        for i in [1, 0] {
+            let at = cx.debug_bounds(Box::leak(format!("details-open-{i}").into_boxed_str()));
+            cx.simulate_click(at.expect("« Ouvrir »").center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        }
+        assert_eq!(cx.opened_url(), None);
+        let asked = crate::source_control::tests::confirms();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].0, "Ouvrir un lien vers https://xn--pple-43d.com ?");
+        let toasts = crate::source_control::tests::toasts();
+        assert!(
+            toasts.iter().any(|t| t.starts_with("Lien refusé")),
+            "{toasts:?}"
+        );
     }
 
     /// Rien de changé (aux espaces près) : aucune requête.

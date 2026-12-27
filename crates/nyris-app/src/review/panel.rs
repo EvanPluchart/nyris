@@ -134,9 +134,14 @@ pub(crate) struct ReviewPanel {
     shell: WeakEntity<Shell>,
     pub(crate) focus: FocusHandle,
     read: Option<Read>,
-    /// Un événement ou une reconnexion : relire au prochain rendu.
+    /// Un geste (« Rafraîchir », action faite) : relire au prochain rendu.
     stale: bool,
+    /// `GitChanged{review}` ou une reconnexion : relire en lecture de fond au prochain rendu.
+    event: bool,
+    /// `GitChanged{checks}` seul : relire les vérifications seules, en lecture de fond.
+    checks_event: bool,
     _read: Task<()>,
+    _checks: Task<()>,
     _subs: Vec<Subscription>,
 }
 
@@ -160,7 +165,10 @@ impl ReviewPanel {
             focus: cx.focus_handle(),
             read: None,
             stale: false,
+            event: false,
+            checks_event: false,
             _read: Task::ready(()),
+            _checks: Task::ready(()),
             _subs: subs,
         }
     }
@@ -183,20 +191,25 @@ impl ReviewPanel {
     }
 
     fn link_event(&mut self, _: Entity<Link>, e: &LinkEvent, cx: &mut Context<Self>) {
-        let changed = match e {
-            LinkEvent::Connected { .. } => true,
+        let (review, checks) = match e {
+            LinkEvent::Connected { .. } => (true, false),
             LinkEvent::Event(v1::Event {
                 kind: Some(v1::event::Kind::GitChanged(c)),
-            }) => {
-                self.read
-                    .as_ref()
-                    .is_some_and(|r| r.space == c.workspace_id)
-                    && c.kinds.iter().any(|k| k == "review" || k == "checks")
+            }) if self
+                .read
+                .as_ref()
+                .is_some_and(|r| r.space == c.workspace_id) =>
+            {
+                (
+                    c.kinds.iter().any(|k| k == "review"),
+                    c.kinds.iter().any(|k| k == "checks"),
+                )
             }
-            _ => false,
+            _ => (false, false),
         };
-        if changed {
-            self.stale = true;
+        if review || checks {
+            self.event |= review;
+            self.checks_event |= checks;
             cx.notify();
         }
     }
@@ -216,14 +229,50 @@ impl ReviewPanel {
             .read
             .as_ref()
             .is_some_and(|r| r.space == space && r.number == n);
-        if same && !self.stale {
+        if same && !self.stale && !self.event {
+            if std::mem::take(&mut self.checks_event) {
+                self.reload_checks(space, n, cx);
+            }
             return;
         }
-        self.reload(space, n, cx);
+        self.reload(space, n, same && !self.stale, cx);
     }
 
-    fn reload(&mut self, space: String, n: u32, cx: &mut Context<Self>) {
-        self.stale = false;
+    /// `GitChanged{checks}` seul : `ChecksGet` en lecture de fond, la PR lue gardée.
+    fn reload_checks(&mut self, space: String, n: u32, cx: &mut Context<Self>) {
+        let conn = Link::global(cx).and_then(|l| l.read(cx).connection());
+        let (Some(conn), Some((project, _))) = (conn, forge_of(&space, cx)) else {
+            return;
+        };
+        let req = v1::ChecksGet {
+            project_id: project,
+            number: n,
+            refresh: true,
+        };
+        let task = crate::sidebar::call(cx, async move {
+            Ok::<_, ClientError>(conn.checks_get(req).await)
+        });
+        self._checks = cx.spawn(async move |this, cx| {
+            let Ok(checks) = task.await else {
+                return;
+            };
+            this.update(cx, |p, cx| {
+                if let Some(r) = p
+                    .read
+                    .as_mut()
+                    .filter(|r| r.space == space && r.number == n)
+                {
+                    super::settle(&mut r.checks, checks.map_err(|e| error_text(&e)), true);
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    /// Relit la PR de l'espace et ses vérifications ; `refresh` : sur un événement, en lecture de fond.
+    fn reload(&mut self, space: String, n: u32, refresh: bool, cx: &mut Context<Self>) {
+        (self.stale, self.event, self.checks_event) = (false, false, false);
         let keep = self
             .read
             .take()
@@ -242,10 +291,12 @@ impl ReviewPanel {
             workspace_id: space.clone(),
             project_id: project.clone(),
             number: n,
+            refresh,
         };
         let checks = v1::ChecksGet {
             project_id: project,
             number: n,
+            refresh,
         };
         let task = crate::sidebar::call(cx, async move {
             let review = conn.review_get(review).await;
@@ -264,8 +315,8 @@ impl ReviewPanel {
                     .as_mut()
                     .filter(|r| r.space == space && r.number == n)
                 {
-                    r.review = Some(review);
-                    r.checks = Some(checks);
+                    super::settle(&mut r.review, review, refresh);
+                    super::settle(&mut r.checks, checks, refresh);
                 }
                 cx.notify();
             })
@@ -638,7 +689,7 @@ pub(crate) fn checks_list(
     if failures.is_empty() {
         return list;
     }
-    let (label, fork) = (number(s), s.fork);
+    let label = number(s);
     let sent: Vec<(String, String)> = failures
         .iter()
         .take(SENT_MAX)
@@ -662,7 +713,6 @@ pub(crate) fn checks_list(
                             crate::diff::send::send_failures(
                                 &space,
                                 &label,
-                                fork,
                                 sent.clone(),
                                 window,
                                 cx,
@@ -1086,8 +1136,9 @@ pub(crate) mod tests {
     }
 
     /// Panneau ouvert : `ReviewGet` (espace, projet, numéro) et `ChecksGet` lus une fois ; trois
-    /// vérifications, les trois premiers fils non résolus ; relu sur `GitChanged{checks}` de
-    /// l'espace, pas sur celui d'un autre espace ni sur `status`.
+    /// vérifications, les trois premiers fils non résolus ; `ChecksGet` seul relu sur
+    /// `GitChanged{checks}` de l'espace, pas sur celui d'un autre espace ni sur `status` ; `ReviewGet`
+    /// relu en lecture de fond (`refresh`) sur `GitChanged{review}`.
     #[gpui::test]
     fn panel_lists_checks_and_threads(cx: &mut TestAppContext) {
         let fake = review_fake(cx, false);
@@ -1128,6 +1179,14 @@ pub(crate) mod tests {
         assert_eq!(fake.asked("ChecksGet"), 1);
         changed(cx, "lab", "checks");
         until(cx, "relu", |_| fake.asked("ChecksGet") == 2);
+        assert_eq!(fake.asked("ReviewGet"), 1, "vérifications seules relues");
+        changed(cx, "lab", "review");
+        until(cx, "PR relue", |_| fake.asked("ReviewGet") == 2);
+        let refresh = fake.sent(|m| match m {
+            Method::ReviewGet(r) => Some(r.refresh),
+            _ => None,
+        });
+        assert_eq!(refresh, [false, true], "relecture sur événement : de fond");
     }
 
     /// Clic sur une vérification à job : `CheckLogGet` (projet, job, 150 lignes), son journal dans un

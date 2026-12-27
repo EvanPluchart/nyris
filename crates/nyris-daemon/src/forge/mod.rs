@@ -331,7 +331,7 @@ fn open_reviews(
 
 /// `ReviewSummary` d'une ligne de `review_cache` (`summary_json` aux clés du contrat, écrit par la
 /// cadence) ; illisible ou sans numéro : rien.
-pub(super) fn summary_of(json: &str) -> Option<v1::ReviewSummary> {
+pub(crate) fn summary_of(json: &str) -> Option<v1::ReviewSummary> {
     let v: Value = serde_json::from_str(json).ok()?;
     let s = |k: &str| {
         v.get(k)
@@ -352,6 +352,7 @@ pub(super) fn summary_of(json: &str) -> Option<v1::ReviewSummary> {
         stale: b("stale"),
         head_branch: s("head_branch"),
         fork: b("fork"),
+        head_sha: s("head_sha"),
     })
 }
 

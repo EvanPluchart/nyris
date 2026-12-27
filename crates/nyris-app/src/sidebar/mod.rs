@@ -167,17 +167,11 @@ fn refusal_text(e: &ClientError) -> String {
         "invalid_argument" if message == "unknown thread: reload the page" => {
             "Fil inconnu : rechargez la page".into()
         }
-        "invalid_argument" if message == "head moved" => {
-            "La PR a changé depuis son affichage : rechargez-la, puis confirmez à nouveau".into()
-        }
         "invalid_argument" if message == "auto-merge needs a running pipeline" => {
             "Fusion automatique impossible sans pipeline en cours : fusionnez directement ou relancez le pipeline".into()
         }
         "invalid_argument" if message == "draft mark not found in the title" => {
             "Aucune marque de brouillon dans le titre".into()
-        }
-        "invalid_argument" if message == "no failed check to rerun: reload" => {
-            "Plus aucune vérification en échec à relancer : rechargez".into()
         }
         "invalid_argument" if message == "rebase not needed" => {
             "Rebase inutile : la branche est déjà à jour avec sa cible".into()
@@ -306,7 +300,23 @@ fn refusal_text(e: &ClientError) -> String {
         "forge_offline" => "Hébergeur injoignable : réessayez dans un instant".into(),
         "forge_rate_limited" => "Quota de l'hébergeur épuisé : réessayez plus tard".into(),
         "forge_failed" => format!("gh ou glab a échoué : {message}"),
-        "forge_uncertain" => "État incertain : l'action a peut-être abouti, rechargez la page".into(),
+        "forge_uncertain" => match message.rsplit(' ').next().filter(|u| u.starts_with("https://")) {
+            Some(url) => format!(
+                "État incertain : l'action a peut-être abouti, vérifiez sur l'hébergeur : {}",
+                crate::review::one_line(url, 200)
+            ),
+            None => "État incertain : l'action a peut-être abouti, rechargez la page".into(),
+        },
+        "forge_head_moved" => {
+            "La PR a changé depuis son affichage : elle a été relue, vérifiez-la avant de recommencer"
+                .into()
+        }
+        "forge_base_moved" => {
+            "La branche de base de la PR a changé depuis son affichage : vérifiez son diff avant de recommencer"
+                .into()
+        }
+        "forge_nothing_to_rerun" => "Plus aucune vérification en échec à relancer : rechargez".into(),
+        "forge_unreadable" => "Réponse de l'hébergeur illisible : rechargez la page".into(),
         // J5d T10 : créer la PR ou la MR.
         "forge_review_exists" => "Une PR ou une MR est déjà ouverte pour cette branche".into(),
         "forge_moved" => {
@@ -504,12 +514,28 @@ mod tests {
             text("invalid_argument", "description too long to edit here")
                 .contains("sur l'hébergeur")
         );
+        // Tête et base qui bougent, relance sans objet, lecture illisible : un code chacun (J5d m1, m3).
+        let head = text("forge_head_moved", "head moved");
+        assert!(
+            head.contains("a changé") && !head.contains("rechargez"),
+            "{head}"
+        );
+        assert!(text("forge_base_moved", "base moved").contains("branche de base"));
+        assert!(
+            text("forge_nothing_to_rerun", "no failed check to rerun: reload").contains("relancer")
+        );
+        assert!(text("forge_unreadable", "unreadable pull request").contains("illisible"));
+        // État incertain : le lien de la PR que le démon a lue, s'il en donne un.
+        let uncertain =
+            "created, but the answer was not the expected review https://github.com/o/r/pull/9";
+        assert!(text("forge_uncertain", uncertain).ends_with("https://github.com/o/r/pull/9"));
+        assert!(
+            text("forge_uncertain", "an earlier step went through").ends_with("rechargez la page")
+        );
         for (message, want) in [
-            ("head moved", "rechargez-la"),
             ("auto-merge needs a running pipeline", "pipeline en cours"),
             ("rebase not needed", "Rebase inutile"),
             ("draft mark not found in the title", "brouillon"),
-            ("no failed check to rerun: reload", "relancer"),
             ("merge_method: merge | squash", "Rebaser la branche"),
         ] {
             assert!(

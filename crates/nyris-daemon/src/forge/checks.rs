@@ -51,6 +51,10 @@ fn failed(check: &v1::Check) -> bool {
 
 /// `ChecksGet` : vérifications de la tête actuelle de la PR ou MR `number`.
 pub(crate) async fn get(ctx: &Ctx, req: v1::ChecksGet) -> Result<v1::Checks, v1::Error> {
+    let ctx = &Ctx {
+        gesture: !req.refresh,
+        ..ctx.clone()
+    };
     if req.number == 0 {
         return Err(err("invalid_argument", "number required"));
     }
@@ -417,7 +421,10 @@ pub(crate) async fn rerun_writes(
         }
     }
     match writes.is_empty() {
-        true => Err(err("invalid_argument", "no failed check to rerun: reload")),
+        true => Err(err(
+            "forge_nothing_to_rerun",
+            "no failed check to rerun: reload",
+        )),
         false => Ok(writes),
     }
 }

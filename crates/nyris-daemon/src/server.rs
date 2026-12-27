@@ -1178,6 +1178,7 @@ async fn review_ctx(state: &State) -> crate::forge::review::Ctx {
         writes: state.writes.clone(),
         gh: locate(Cli::Gh, &state.terminals).await,
         glab: locate(Cli::Glab, &state.terminals).await,
+        gesture: true,
     }
 }
 

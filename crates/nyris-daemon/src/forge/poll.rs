@@ -79,6 +79,9 @@ struct Slot {
     last: Option<i64>,
     /// Relecture demandée (`ForgeRefresh`) : passe l'intervalle, le répit et le plafond.
     forced: bool,
+    /// Relecture demandée hors geste (aperçu du nettoyage) : passe l'intervalle, pas le répit ni le
+    /// plafond.
+    soon: bool,
     /// Poussée : relecture à partir de.
     pushed: Option<i64>,
 }
@@ -109,6 +112,12 @@ impl Pacer {
         self.repos.entry(repo.clone()).or_default().forced = true;
     }
 
+    /// Relecture demandée hors geste (aperçu du nettoyage) : due le répit passé, sous le plafond et les
+    /// planchers.
+    pub(crate) fn soon(&mut self, repo: &RepoKey) {
+        self.repos.entry(repo.clone()).or_default().soon = true;
+    }
+
     /// Poussée réussie à `now` : relue 2,5 s après (et jamais avant le répit).
     pub(crate) fn after_push(&mut self, repo: &RepoKey, now: i64) {
         self.repos.entry(repo.clone()).or_default().pushed = Some(now + AFTER_PUSH_MS);
@@ -127,7 +136,7 @@ impl Pacer {
         let mut due: Vec<(&RepoKey, &Slot)> = self
             .repos
             .iter()
-            .filter(|(k, s)| self.urgent(k, now) || periodic(s, now))
+            .filter(|(k, s)| self.urgent(k, now) || periodic(s, now) || (s.soon && respite(s, now)))
             .collect();
         due.sort_by(|a, b| (a.1.priority, a.0).cmp(&(b.1.priority, b.0)));
         due.into_iter().map(|(k, _)| k.clone()).collect()
@@ -167,7 +176,7 @@ impl Pacer {
     pub(crate) fn polled(&mut self, repo: &RepoKey, now: i64) {
         let slot = self.repos.entry(repo.clone()).or_default();
         slot.last = Some(now);
-        slot.forced = false;
+        (slot.forced, slot.soon) = (false, false);
         if slot.pushed.is_some_and(|at| at <= now) {
             slot.pushed = None;
         }
@@ -211,7 +220,8 @@ impl Pacer {
                 let pushed = s
                     .pushed
                     .map(|at| at.max(s.last.map_or(at, |l| l + RESPITE_MS)));
-                let t = periodic.into_iter().chain(pushed).min()?;
+                let soon = s.soon.then(|| s.last.map_or(now, |l| l + RESPITE_MS));
+                let t = periodic.into_iter().chain(pushed).chain(soon).min()?;
                 Some(if t <= now { now + BLOCKED_MS } else { t })
             })
             .min()
@@ -338,6 +348,24 @@ mod tests {
             }
         }
         assert_eq!(pacer.window(30 * 120_000), 0);
+    }
+
+    /// Relecture « bientôt » (aperçu du nettoyage) : due le répit passé, jamais un geste (plafond et
+    /// planchers comptent) ; la lecture l'éteint.
+    #[test]
+    fn soon_is_due_not_urgent() {
+        let mut pacer = Pacer::default();
+        let k = key(0);
+        pacer.set(&k, Priority::Live, Some(Duration::from_secs(600)));
+        pacer.polled(&k, 0);
+        pacer.soon(&k);
+        assert!(pacer.due(5_000).is_empty(), "répit de 10 s");
+        assert_eq!(pacer.next(5_000), Some(10_000));
+        assert_eq!(pacer.due(10_000), std::slice::from_ref(&k));
+        assert!(!pacer.urgent(&k, 10_000), "pas un geste");
+        pacer.polled(&k, 10_000);
+        assert!(pacer.due(10_001).is_empty());
+        assert_eq!(pacer.next(10_001), Some(610_000));
     }
 
     /// `ForgeRefresh` passe l'intervalle, le répit et le plafond ; une poussée attend 2,5 s et le répit.
