@@ -195,6 +195,7 @@ fn refusal_text(e: &ClientError) -> String {
             "Une branche locale de ce nom existe et diffère de la PR : renommez-la ou supprimez-la".into()
         }
         "dirty_worktree" => "L'espace a des changements non commités".into(),
+        "submodule_refused" => "git ne supprime pas un espace qui contient des sous-modules".into(),
         "archive_hook_failed" => format!("Le script d'archive a échoué : {message}"),
         "cancelled" => "Annulé".into(),
         "conflict" => "Changé ailleurs entre-temps : réessayez".into(),
@@ -691,6 +692,7 @@ mod tests {
             "setup_decision_required",
             "dubious_ownership",
             "git_failed",
+            "submodule_refused",
         ] {
             assert!(
                 errors.contains(code),

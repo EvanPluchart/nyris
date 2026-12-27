@@ -532,10 +532,16 @@ async fn remove(
             // Verrou du worktree aussi, celui que prennent ses gestes git (annuler…) : jamais pendant eux.
             let _worktree = git::write_lock(path).await;
             let removed = git::git_with(repo, &args, &[path.as_os_str()], Mode::Long, env).await;
-            // Sali depuis la vérification (par l'archive, par exemple).
-            removed.map_err(|e| match e.message.contains("--force") && !req.force {
-                true => err("dirty_worktree", e.message),
-                false => e,
+            // Sali depuis la vérification (par l'archive, par exemple). Un sous-module : refus durable
+            // (`submodule_refused`), distinct d'un `git_failed` passager (verrou, disque…).
+            removed.map_err(|e| {
+                if e.message.contains("containing submodules") {
+                    err("submodule_refused", e.message)
+                } else if e.message.contains("--force") && !req.force {
+                    err("dirty_worktree", e.message)
+                } else {
+                    e
+                }
             })
         }
     };

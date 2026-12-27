@@ -128,7 +128,10 @@ pub(crate) async fn collect(ctx: &OpCtx, t: &Target, s: &Scope<'_>) -> Candidate
     }
     // PR ou MR ouverte, du cache de l'hébergeur seul (périmée comprise, jamais relue ici) : gardé (J5d).
     let review = ctx.projects.reviewed(&ws.id).review;
-    if review.as_ref().is_some_and(|r| open(&r.state)) {
+    if review
+        .as_ref()
+        .is_some_and(|r| crate::forge::is_open(&r.state))
+    {
         blockers.push(Blocker::OpenPr);
     }
     // Fusionnée, de tête connue : preuve que HEAD vit sur l'hébergeur, si c'est cette tête.
@@ -184,10 +187,6 @@ pub(crate) async fn collect(ctx: &OpCtx, t: &Target, s: &Scope<'_>) -> Candidate
     }
 }
 
-fn open(state: &str) -> bool {
-    matches!(state, "open" | "draft")
-}
-
 /// `review_cache` du dépôt du projet : la PR liée à l'espace, ou une PR (pas d'un fork) de sa branche, est
 /// ouverte. Hébergeur inconnu, cache illisible : non (le résumé de la cadence décide alors).
 fn cached_open(ctx: &OpCtx, t: &Target, branch: &str) -> bool {
@@ -206,7 +205,7 @@ fn cached_open(ctx: &OpCtx, t: &Target, branch: &str) -> bool {
         && provider == f.provider
         && let Ok(n) = n.parse::<u32>()
         && let Ok(Some(row)) = db.cache_get(&f.provider, &host, &f.repo, n)
-        && summary(row).is_some_and(|s| open(&s.state))
+        && summary(row).is_some_and(|s| crate::forge::is_open(&s.state))
     {
         return true;
     }
@@ -216,7 +215,7 @@ fn cached_open(ctx: &OpCtx, t: &Target, branch: &str) -> bool {
             .unwrap_or_default()
             .into_iter()
             .filter_map(summary)
-            .any(|s| open(&s.state) && !s.fork)
+            .any(|s| crate::forge::is_open(&s.state) && !s.fork)
 }
 
 /// Les fichiers ignorés relevés, dans l'empreinte (m1) : un fichier créé après l'aperçu la change, et le lot

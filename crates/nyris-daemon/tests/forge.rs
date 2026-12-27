@@ -532,15 +532,7 @@ mod cadence {
 
     impl Forged {
         async fn launch(&mut self) {
-            let ssh = self.root.join("fake-ssh.sh");
-            self.conn = self
-                .home
-                .desktop_git_with(&[
-                    ("PATH", self.path.as_os_str()),
-                    ("FAKE_FORGE_DIR", self.state.as_os_str()),
-                    ("GIT_SSH", ssh.as_os_str()),
-                ])
-                .await;
+            self.launch_with(&[]).await;
         }
 
         /// `launch`, avec les variables `extra` de plus dans l'environnement du démon.
@@ -3650,13 +3642,48 @@ mod cadence {
     /// il est proposé comme « fusionné » (la règle « fusionnées » active), plus comme « inchangé ».
     #[tokio::test]
     async fn cleanup_keeps_open_review() {
+        keeps_open_review(false).await;
+    }
+
+    /// La même, espace sans lien : sa PR retrouvée par branche (`cache_by_branch`), ré-amorcée ou lue dans
+    /// le cache après le redémarrage.
+    #[tokio::test]
+    async fn cleanup_keeps_open_review_unlinked() {
+        keeps_open_review(true).await;
+    }
+
+    async fn keeps_open_review(unlink: bool) {
         let mut f = forged(gh_rules(json!([]))).await;
         let (p, sha) = review_project(&f, None).await;
         f.rules(cycle_rules_of(7, "feat", &sha, "SUCCESS", false));
-        let ws = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await).workspace_id;
+        let ws = match unlink {
+            false => ws_result(ws_until_done(&f, from(&p, "github:7", "")).await).workspace_id,
+            // Espace ordinaire sur `feat`, suivant `origin/feat` : sa PR retrouvée par la branche.
+            true => {
+                let repo = f.root.join("app").join("repo");
+                common::git(&repo, &["update-ref", "refs/remotes/origin/feat", &sha]);
+                common::git(&repo, &["branch", "feat", &sha]);
+                let req = v1::WorkspaceCreate {
+                    project_id: p.clone(),
+                    branch: "feat".into(),
+                    existing_branch: true,
+                    ..Default::default()
+                };
+                let ws = ws_result(ws_until_done(&f, req).await).workspace_id;
+                let w = workspace(&snapshot(&f.conn).await, &ws);
+                in_ws(&w, &["branch", "--set-upstream-to=origin/feat"]).expect("amont posé");
+                assert_eq!(w.linked_review, "");
+                ws
+            }
+        };
         select(&f.conn, &ws).await;
         refresh(&f, &ws).await;
-        until_ws(&f, &ws, "PR ouverte", |r| r.state == "open" && !r.stale).await;
+        // Sans lien, le résumé vient de la liste (dit périmé tant qu'aucune lecture de l'espace lié) :
+        // seule sa présence compte ici.
+        until_ws(&f, &ws, "PR ouverte", |r| {
+            r.state == "open" && (unlink || !r.stale)
+        })
+        .await;
         select(&f.conn, "").await;
         // Base de l'espace avancée jusqu'à sa tête (avance rapide), espace vieux de deux jours : « inchangé ».
         f.stop().await;

@@ -417,10 +417,7 @@ impl ReviewPage {
                 cx,
             ));
         }
-        let open = r
-            .summary
-            .as_ref()
-            .is_some_and(|s| matches!(s.state.as_str(), "open" | "draft"));
+        let open = r.summary.as_ref().is_some_and(super::is_open);
         if writable && open && r.base_unverified {
             col = col.child(note("review-base-unverified", BASE_UNVERIFIED, cx));
         } else if writable && open && !self.approvable(cx) && !self.moved(cx) {
@@ -586,7 +583,7 @@ impl ReviewPage {
             .map_or("", |s| s.state.as_str())
             .to_owned();
         let label = self.leaf.label();
-        let open = matches!(state.as_str(), "open" | "draft");
+        let open = r.summary.as_ref().is_some_and(super::is_open);
         let unseen = !self.approvable(cx);
         h_flex()
             .gap(scaled(6., cx))

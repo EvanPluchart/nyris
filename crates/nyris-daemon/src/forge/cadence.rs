@@ -73,7 +73,7 @@ impl Pr {
     }
 
     fn open(&self) -> bool {
-        matches!(self.state.as_str(), "open" | "draft")
+        super::is_open(&self.state)
     }
 }
 
@@ -1035,7 +1035,7 @@ async fn choose(
     let mine = |p: &Pr| p.head_branch == *branch && !p.fork(repo);
     let prev = r.ctx.projects.reviewed(&s.id).review;
     let left = prev
-        .filter(|p| matches!(p.state.as_str(), "open" | "draft"))
+        .filter(|p| super::is_open(&p.state))
         .map(|p| p.number)
         .filter(|_| m.owner.get(&s.id) == Some(&ident));
     if let Some(n) = left {

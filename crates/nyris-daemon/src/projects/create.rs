@@ -635,6 +635,11 @@ async fn track(
     (remote, head): &(String, String),
     env: &[(String, String)],
 ) -> Result<(), v1::Error> {
+    // Une référence validée ne contient jamais `*` ; vérifié quand même, avant toute écriture : le motif
+    // du refspec en dépend.
+    if head.contains('*') {
+        return Err(err("invalid_argument", "head branch contains '*'"));
+    }
     let set = async |args: &[&str]| git::git_with(repo, args, &[], Mode::Write, env).await;
     set(&[
         "config",
@@ -657,10 +662,6 @@ async fn track(
     let found = git::git_with(repo, &args, &[], Mode::Read, env).await;
     if found.is_ok_and(|f| f.trim() == tracking) {
         return Ok(());
-    }
-    // Une référence validée ne contient jamais `*` ; vérifié quand même, le motif en dépend.
-    if head.contains('*') {
-        return Err(err("invalid_argument", "head branch contains '*'"));
     }
     let spec = format!("+{merge}*:{tracking}*");
     let key = format!("remote.{remote}.fetch");
@@ -1559,6 +1560,19 @@ pub(crate) mod tests {
     use crate::projects::git;
     use crate::projects::test_git::{isolated_env, repo, sh_git};
     use crate::projects::tests::projects_in;
+
+    /// Tête refusée (`*`, qui entrerait dans le motif du refspec) : refus avant toute écriture de
+    /// configuration (une branche réutilisée ne retrouverait pas la sienne).
+    #[tokio::test]
+    async fn track_refuses_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let remote = ("origin".to_owned(), "a*b".to_owned());
+        let e = track(&repo, "b", &remote, &[]).await.unwrap_err();
+        assert_eq!(e.code, "invalid_argument");
+        let config = std::fs::read_to_string(repo.join(".git").join("config")).unwrap();
+        assert!(!config.contains("[branch \"b\"]"), "{config}");
+    }
 
     /// T11 tour 3 (N3) : une marque illisible vaut la plus stricte (fork) ; sans marque, ou colonne vide,
     /// aucune.

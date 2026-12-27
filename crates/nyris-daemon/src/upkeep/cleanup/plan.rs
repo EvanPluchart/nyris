@@ -521,10 +521,10 @@ async fn delete_target(ctx: &OpCtx, t: &v1::CleanupTarget) -> Result<v1::Cleanup
 }
 
 /// Refus de `delete::check`, de `delete::start` ou de l'opération : la cible est sautée avec sa cause
-/// (`conflict` : `busy`), issue `failed` ; `db` (arrêt) arrête le lot. Un refus durable (sous-module, git) est
-/// rangé comme un refus de l'utilisateur : plus proposé tant que les preuves ne changent pas (m7). Un refus
-/// passager (`conflict`, `git_timeout`, `cancelled`) ne l'est pas : la cible revient au passage suivant, ses
-/// preuves relues.
+/// (`conflict` : `busy`), issue `failed` ; `db` (arrêt) arrête le lot. Un refus durable (`submodule_refused`,
+/// `dirty_worktree`…) est rangé comme un refus de l'utilisateur : plus proposé tant que les preuves ne changent
+/// pas (m7). Un refus passager (`conflict`, `git_timeout`, `cancelled`, `git_failed` : verrou, disque…) ne
+/// l'est pas : la cible revient au passage suivant, ses preuves relues.
 async fn refused(
     ctx: &OpCtx,
     t: &v1::CleanupTarget,
@@ -546,7 +546,10 @@ async fn refused(
         _ => KeepCause::GitUnknown,
     };
     let mut done = skip(ctx, t, Some(fresh), cause)?;
-    if !matches!(e.code.as_str(), "conflict" | "git_timeout" | "cancelled") {
+    if !matches!(
+        e.code.as_str(),
+        "conflict" | "git_timeout" | "cancelled" | "git_failed"
+    ) {
         dismiss(ctx, std::slice::from_ref(t)).await?;
     }
     done.outcome = "failed".into();
@@ -1126,8 +1129,8 @@ mod tests {
         assert!(!pending(&ctx).await, "la veille ne demande rien");
     }
 
-    /// Refus passagers (`conflict`, `git_timeout`, `cancelled`) : jamais rangés, la cible revient au passage
-    /// suivant ; un refus durable (`dirty_worktree`) l'est (m7).
+    /// Refus passagers (`conflict`, `git_timeout`, `cancelled`, `git_failed`) : jamais rangés, la cible revient
+    /// au passage suivant ; un refus durable (`dirty_worktree`, `submodule_refused`) l'est (m7).
     #[tokio::test]
     async fn transient_refusals_not_dismissed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1137,17 +1140,20 @@ mod tests {
             fingerprint: "f1".into(),
         };
         let stored = |ctx: &OpCtx| ctx.projects.db().setting_get(DISMISSED_KEY).unwrap();
-        for code in ["conflict", "git_timeout", "cancelled"] {
+        for code in ["conflict", "git_timeout", "cancelled", "git_failed"] {
             let fresh = item("w", "delete", "f1");
             let done = refused(&ctx, &t, fresh, err(code, "x")).await.unwrap();
             assert_eq!(done.outcome, "failed");
             assert_eq!(stored(&ctx), None, "{code} rangé");
         }
-        let fresh = item("w", "delete", "f1");
-        refused(&ctx, &t, fresh, err("dirty_worktree", "x"))
-            .await
-            .unwrap();
-        assert!(stored(&ctx).is_some(), "refus durable rangé");
+        for code in ["dirty_worktree", "submodule_refused"] {
+            let none = serde_json::json!({});
+            ctx.projects.db().setting_put(DISMISSED_KEY, &none).unwrap();
+            let fresh = item("w", "delete", "f1");
+            refused(&ctx, &t, fresh, err(code, "x")).await.unwrap();
+            let kept = stored(&ctx).is_some_and(|v| v.get("w").is_some());
+            assert!(kept, "{code} : refus durable rangé");
+        }
     }
 
     /// T11 tour 3 : la suppression d'une branche gardée part d'un passage de fond : crochets coupés, dépôt

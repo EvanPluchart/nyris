@@ -604,11 +604,7 @@ async fn existing(rc: &Ctx, bin: &Path, plan: &Plan) -> Result<Option<u32>, v1::
     let head_repo = &plan.head_repo;
     Ok(prs
         .iter()
-        .find(|p| {
-            matches!(p.state.as_str(), "open" | "draft")
-                && p.head_branch == plan.branch
-                && !p.fork(head_repo)
-        })
+        .find(|p| super::is_open(&p.state) && p.head_branch == plan.branch && !p.fork(head_repo))
         .map(|p| p.number))
 }
 

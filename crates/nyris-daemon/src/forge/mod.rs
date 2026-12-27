@@ -329,6 +329,11 @@ fn open_reviews(
         .collect())
 }
 
+/// PR ou MR ouverte (brouillon compris), d'après son `state`.
+pub(crate) fn is_open(state: &str) -> bool {
+    matches!(state, "open" | "draft")
+}
+
 /// `ReviewSummary` d'une ligne de `review_cache` (`summary_json` aux clés du contrat, écrit par la
 /// cadence) ; illisible ou sans numéro : rien.
 pub(crate) fn summary_of(json: &str) -> Option<v1::ReviewSummary> {
