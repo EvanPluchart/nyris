@@ -103,7 +103,7 @@ impl Helper {
 /// Démon et espace dossier `w` à `<racine>/space`, rangé avant le lancement.
 async fn setup() -> (common::Home, Connection, PathBuf, PathBuf) {
     let mut home = common::Home::new().await;
-    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let root = dunce::canonicalize(home.dir.path()).unwrap();
     let space = root.join("space");
     std::fs::create_dir_all(&space).unwrap();
     {
@@ -262,7 +262,7 @@ async fn space_scan_reports_and_snapshots() {
 /// (espace `w`, inactif depuis deux jours), `.env` et `notes.txt` ignorés dedans ; démon lancé ensuite.
 async fn worktree_setup() -> (common::Home, Connection) {
     let mut home = common::Home::new().await;
-    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let root = dunce::canonicalize(home.dir.path()).unwrap();
     let repo = common::git_repo(&root);
     std::fs::write(repo.join(".gitignore"), ".env*\nnotes.txt\n").unwrap();
     common::git(&repo, &["add", ".gitignore"]);
@@ -390,7 +390,7 @@ impl Cleanup {
         base_ref: Option<&str>,
     ) -> Cleanup {
         let mut home = common::Home::new().await;
-        let root = std::fs::canonicalize(home.dir.path()).unwrap();
+        let root = dunce::canonicalize(home.dir.path()).unwrap();
         let repo = common::git_repo(&root);
         prepare(&repo);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
