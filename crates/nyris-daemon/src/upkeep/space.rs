@@ -314,6 +314,9 @@ pub(crate) struct SpaceService {
     /// Espaces dont la dernière mesure est incomplète : `0009` n'a pas la colonne, gardé en mémoire
     /// jusqu'à la mesure suivante.
     incomplete: Mutex<HashSet<String>>,
+    /// Parmi eux, ceux dont la dernière mesure a échoué : leur ligne d'avant n'est ni la taille ni un
+    /// minimum de l'actuelle (des fichiers ont pu partir), elle n'est plus montrée.
+    failed: Mutex<HashSet<String>>,
     walker: Mutex<Walker>,
 }
 
@@ -329,6 +332,16 @@ impl Drop for StopOnDrop {
 impl SpaceService {
     pub(crate) fn incomplete(&self) -> MutexGuard<'_, HashSet<String>> {
         self.incomplete.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn failed(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.failed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Mesure de `ws` en échec : incomplète, sa ligne d'avant cachée.
+    fn mark_failed(&self, ws: &str) {
+        self.incomplete().insert(ws.to_owned());
+        self.failed().insert(ws.to_owned());
     }
 
     /// Mesure l'espace `ws`, range sa ligne (sous la barrière d'écriture), pousse `UpkeepChanged{space}`
@@ -370,6 +383,7 @@ impl SpaceService {
                 incomplete.remove(ws);
             }
             drop(incomplete);
+            self.failed().remove(ws);
             ctx.projects
                 .publish(v1::event::Kind::UpkeepChanged(v1::UpkeepChanged {
                     kinds: vec!["space".into()],
@@ -537,7 +551,7 @@ pub(crate) fn scan(ctx: &OpCtx, req: v1::SpaceScan) -> Result<v1::response::Resu
                     break;
                 }
                 tracing::warn!(op = %op.op_id, code = %e.code, "mesure de l'espace disque en échec");
-                space.incomplete().insert(ws.clone());
+                space.mark_failed(ws);
             }
         }
         op.done(Ok(v1::OperationResult::default()));
@@ -552,8 +566,10 @@ pub(crate) fn report(projects: &Projects) -> Result<v1::SpaceReport, v1::Error> 
     let rows = projects.db().space_all().map_err(db_err)?;
     let live = live(projects)?;
     let incomplete = projects.upkeep.space.incomplete();
+    let failed = projects.upkeep.space.failed();
     let mut items: Vec<v1::SpaceEntry> = rows
         .into_iter()
+        .filter(|(ws, ..)| !failed.contains(ws))
         .map(|(ws, bytes, reclaimable, at)| v1::SpaceEntry {
             incomplete: incomplete.contains(&ws),
             workspace_id: ws,
@@ -604,7 +620,7 @@ pub(crate) async fn run(ctx: OpCtx) {
                     break;
                 }
                 tracing::warn!(code = %e.code, "espace disque : mesure quotidienne en échec");
-                ctx.projects.upkeep.space.incomplete().insert(ws);
+                ctx.projects.upkeep.space.mark_failed(&ws);
             }
         }
     }
@@ -1040,17 +1056,25 @@ mod tests {
         let never = root.join("space2");
         fs::create_dir(&never).unwrap();
         add_space(&ctx, "y", &never);
-        ctx.projects
-            .db()
-            .space_put("w", &Measure::default(), 1)
-            .unwrap();
+        let old = Measure {
+            bytes: 4096,
+            reclaimable: 1024,
+            incomplete: false,
+        };
+        ctx.projects.db().space_put("w", &old, 1).unwrap();
         set_walker(&ctx, panics_on_w);
         let mut events = ctx.projects.events();
         let op = op_id(scan(&ctx, v1::SpaceScan::default()).unwrap());
         done(&mut events, &op).await;
         let report = report(&ctx.projects).unwrap();
         let entry = |id: &str| report.items.iter().find(|e| e.workspace_id == id).cloned();
-        assert!(entry("w").unwrap().incomplete, "échec noté");
+        // T7 m3 : l'ancienne taille n'est pas un minimum de l'actuelle ; montrée comme sans mesure (« — »).
+        let w = entry("w").unwrap();
+        assert_eq!(
+            (w.incomplete, w.bytes, w.scanned_at),
+            (true, 0, 0),
+            "échec noté"
+        );
         assert!(entry("x").is_some_and(|e| e.bytes >= 4096 && !e.incomplete));
         let y = entry("y").expect("échec sans mesure d'avant listé");
         assert_eq!((y.incomplete, y.bytes, y.scanned_at), (true, 0, 0));
