@@ -1441,6 +1441,7 @@ impl SidebarView {
             .gap_1p5()
             .child(dot_el(dot, theme))
             .child(title)
+            .children(card::review_badge(ws).map(|b| badge_el(&ws.id, b, theme, cx)))
             .when(ws.kind == "main", |l| {
                 l.child(div().text_xs().text_color(muted).child("★"))
             })
@@ -1829,6 +1830,45 @@ fn chevron(collapsed: bool, theme: &Theme) -> impl IntoElement {
         .child(if collapsed { "▸" } else { "▾" })
 }
 
+/// Pastille de PR (`card::review_badge`) : couleurs d'état et de vérifications, jamais l'ambre de
+/// l'accent ; grisée hors ligne. Infobulle : titre, état et vérifications.
+fn badge_el(id: &str, b: card::ReviewBadge, theme: &Theme, cx: &App) -> impl IntoElement {
+    let muted = theme.muted_foreground;
+    let tone = |c| if b.stale { muted } else { c };
+    let state = match b.state {
+        "○" => tone(theme.success),
+        "✓" => tone(theme.info),
+        "✕" => tone(theme.danger),
+        _ => muted,
+    };
+    let checks = b.checks.map(|g| {
+        let color = match g {
+            "●" => theme.info,
+            "✓" => theme.success,
+            _ => theme.danger,
+        };
+        div().text_color(tone(color)).child(g)
+    });
+    let sel = format!("card-review-ws:{id}");
+    let tip = SharedString::from(b.tip);
+    h_flex()
+        .id(SharedString::from(sel.clone()))
+        .debug_selector(move || sel)
+        .flex_shrink_0()
+        .gap(nyris_ui::zoom::scaled(2., cx))
+        .px(nyris_ui::zoom::scaled(3., cx))
+        .rounded_sm()
+        .border_1()
+        .border_color(theme.border)
+        .text_xs()
+        .text_color(muted)
+        .when(b.stale, |b| b.opacity(0.6))
+        .child(div().text_color(state).child(b.state))
+        .child(b.text)
+        .children(checks)
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+}
+
 fn dot_el(dot: Dot, theme: &Theme) -> impl IntoElement {
     let color = match dot {
         Dot::Live => theme.success,
@@ -2025,6 +2065,7 @@ fn card_label(ws: &v1::Workspace, snap: &v1::ProjectSnapshot) -> String {
         } else {
             String::new()
         },
+        card::review_badge(ws).map(|b| b.aria).unwrap_or_default(),
         ws.gone_at
             .map(|_| "dossier introuvable".into())
             .unwrap_or_default(),

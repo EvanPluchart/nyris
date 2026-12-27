@@ -16,6 +16,7 @@ mod menus;
 mod palette;
 mod parking;
 mod regions;
+mod review;
 mod right_bar;
 mod settings;
 mod settings_window;

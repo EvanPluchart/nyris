@@ -1252,9 +1252,17 @@ impl ScPanel {
             cx.subscribe_in(&message, window, |p, _, e: &InputEvent, window, cx| {
                 p.on_message(e, window, cx)
             }),
-            // F6 et l'ouverture focalisent la région : la liste prend le focus.
-            cx.on_focus(region, window, |p, window, cx| {
-                window.focus(&p.list_focus, cx)
+            // F6 et l'ouverture focalisent la région : la liste prend le focus, si « Modifications »
+            // est le panneau montré.
+            cx.on_focus(region, window, |p: &mut Self, window, cx| {
+                let bar = p.shell.upgrade().and_then(|s| s.read(cx).right_bar.clone());
+                let shown = bar.is_none_or(|b| {
+                    crate::right_bar::effective(b.read(cx).panel, cx)
+                        == crate::right_bar::Panel::Changes
+                });
+                if shown {
+                    window.focus(&p.list_focus, cx)
+                }
             }),
         ];
         let row_focus = cx.focus_handle();

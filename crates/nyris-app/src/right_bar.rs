@@ -5,13 +5,22 @@
 //! D'après Orca (MIT, commit `aa011193`), valeurs et règles seulement :
 //! `right-sidebar/layout/right-sidebar-width.ts` (minimum 220 px, 320 px laissés à la zone entre
 //! les deux barres, bande de 40 px comptée avec la barre de gauche).
+//!
+//! Clic droit sur la bande, Maj-F10 ou la touche menu : les panneaux s'y réordonnent et s'y masquent,
+//! comme les éléments de la barre d'état (J4). Préférence dans `settings.json` (`right_bar`).
 
-use gpui::{App, Context, Entity, FocusHandle, Role, Window, div, prelude::*};
+use gpui::{App, Context, Entity, FocusHandle, KeyDownEvent, Role, Window, div, prelude::*};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem, ShowContextMenu};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, v_flex};
 use nyris_ui::zoom::scaled;
+use serde_json::{Map, Value};
 
 use crate::daemon_link::Link;
+use crate::menus::{AppSettings, save_settings, show_toast};
+use crate::review::panel::ReviewPanel;
+use crate::settings::Settings;
 use crate::source_control::ScPanel;
 use crate::windows::doc::RightState;
 
@@ -29,33 +38,187 @@ pub(crate) fn clamp_width(w: f32, window: f32, left: f32) -> f32 {
     MIN_WIDTH.max(w.min(window - MIN_REST - left))
 }
 
-/// Panneaux de la barre, dans l'ordre de la bande. Revue (J5d) et Ports (J5e) viennent avec leur
-/// plan.
+/// Panneaux de la barre, dans l'ordre par défaut de la bande. Ports (J5e) vient avec son plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Panel {
     Changes,
+    Review,
 }
 
 impl Panel {
-    pub(crate) const ALL: [Panel; 1] = [Panel::Changes];
+    pub(crate) const ALL: [Panel; 2] = [Panel::Changes, Panel::Review];
 
-    /// Clé dans `ui.windows`.
+    /// Clé dans `ui.windows` et dans `right_bar`.
     pub(crate) fn id(self) -> &'static str {
         match self {
             Panel::Changes => "changes",
+            Panel::Review => "review",
         }
     }
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Panel::Changes => "Modifications",
+            Panel::Review => "Revue",
         }
     }
 
     fn icon(self) -> IconName {
         match self {
             Panel::Changes => IconName::GitBranch,
+            Panel::Review => IconName::Check,
         }
+    }
+
+    /// Offert par ce démon : « Revue » demande `forge.v1`.
+    fn available(self, cx: &App) -> bool {
+        self != Panel::Review || crate::review::supported(cx)
+    }
+}
+
+/// Ordre et panneaux masqués de la bande (`right_bar.order`, `right_bar.hidden`) ; identifiants
+/// inconnus gardés tels quels.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct BandPrefs {
+    pub(crate) order: Vec<String>,
+    pub(crate) hidden: Vec<String>,
+}
+
+impl BandPrefs {
+    /// Lu dans les réglages ; une valeur d'un autre type garde le défaut.
+    pub(crate) fn read(settings: &Settings) -> BandPrefs {
+        let Some(Value::Object(table)) = settings.root_value("right_bar") else {
+            return BandPrefs::default();
+        };
+        let list = |key: &str| match table.get(key) {
+            Some(Value::Array(ids)) => ids
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        };
+        BandPrefs {
+            order: list("order"),
+            hidden: list("hidden"),
+        }
+    }
+
+    fn write(&self, settings: &mut Settings) {
+        let mut table = match settings.root_value("right_bar") {
+            Some(Value::Object(table)) => table.clone(),
+            _ => Map::new(),
+        };
+        table.insert("order".into(), self.order.clone().into());
+        table.insert("hidden".into(), self.hidden.clone().into());
+        settings.set_root_value("right_bar", Value::Object(table));
+    }
+
+    /// Tous les panneaux, dans l'ordre choisi (ceux que l'ordre ne cite pas ensuite).
+    pub(crate) fn ordered(&self) -> Vec<Panel> {
+        let mut out: Vec<Panel> = self
+            .order
+            .iter()
+            .filter_map(|id| Panel::ALL.into_iter().find(|p| p.id() == id))
+            .collect();
+        out.dedup();
+        for p in Panel::ALL {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    fn hides(&self, p: Panel) -> bool {
+        self.hidden.iter().any(|h| h == p.id())
+    }
+
+    /// `p` monté (`up`) ou descendu d'un rang parmi `shown`.
+    pub(crate) fn moved(&self, p: Panel, up: bool, shown: &[Panel]) -> BandPrefs {
+        let mut order = self.ordered();
+        let Some(at) = shown.iter().position(|s| *s == p) else {
+            return self.clone();
+        };
+        let other = match up {
+            true if at > 0 => shown[at - 1],
+            false if at + 1 < shown.len() => shown[at + 1],
+            _ => return self.clone(),
+        };
+        let (a, b) = (
+            order.iter().position(|x| *x == p).unwrap_or(0),
+            order.iter().position(|x| *x == other).unwrap_or(0),
+        );
+        order.swap(a, b);
+        BandPrefs {
+            order: order.iter().map(|p| p.id().to_owned()).collect(),
+            hidden: self.hidden.clone(),
+        }
+    }
+
+    /// `p` masqué s'il est montré, montré sinon.
+    pub(crate) fn toggled(&self, p: Panel) -> BandPrefs {
+        let mut prefs = self.clone();
+        if self.hides(p) {
+            prefs.hidden.retain(|h| h != p.id());
+        } else {
+            prefs.hidden.push(p.id().to_owned());
+        }
+        prefs
+    }
+}
+
+fn band_prefs(cx: &App) -> BandPrefs {
+    cx.try_global::<AppSettings>()
+        .map(|s| BandPrefs::read(&s.settings))
+        .unwrap_or_default()
+}
+
+/// Nouvelles préférences de la bande : posées, enregistrées (rien d'écrit si le fichier était
+/// invalide au lancement), fenêtres redessinées ; échec d'écriture : un toast.
+fn set_band_prefs(prefs: BandPrefs, cx: &mut App) {
+    if cx.try_global::<AppSettings>().is_none() {
+        return;
+    }
+    let state = cx.global_mut::<AppSettings>();
+    prefs.write(&mut state.settings);
+    let failed = state
+        .path
+        .clone()
+        .and_then(|path| save_settings(&path, |s| prefs.write(s)).err());
+    cx.refresh_windows();
+    if let Some(message) = failed {
+        tracing::error!("{message}");
+        show_toast(
+            Notification::error(message).title("Barre de droite non enregistrée"),
+            cx,
+        );
+    }
+}
+
+/// Panneaux de la bande : dans l'ordre choisi, sans les masqués ni ceux que le démon n'offre pas ;
+/// jamais aucun (« Modifications » reste alors).
+pub(crate) fn shown_panels(cx: &App) -> Vec<Panel> {
+    let prefs = band_prefs(cx);
+    let out: Vec<Panel> = prefs
+        .ordered()
+        .into_iter()
+        .filter(|p| p.available(cx) && !prefs.hides(*p))
+        .collect();
+    if out.is_empty() {
+        vec![Panel::Changes]
+    } else {
+        out
+    }
+}
+
+/// Le panneau montré pour `panel` : lui s'il est dans la bande, sinon le premier de la bande.
+pub(crate) fn effective(panel: Panel, cx: &App) -> Panel {
+    let shown = shown_panels(cx);
+    if shown.contains(&panel) {
+        panel
+    } else {
+        shown[0]
     }
 }
 
@@ -71,6 +234,8 @@ pub(crate) struct RightBar {
     pub(crate) window_id: String,
     /// Panneau « Modifications » de la fenêtre.
     pub(crate) changes: Entity<ScPanel>,
+    /// Panneau « Revue » de la fenêtre.
+    pub(crate) review: Entity<ReviewPanel>,
 }
 
 impl RightBar {
@@ -79,6 +244,7 @@ impl RightBar {
         focus: FocusHandle,
         state: Option<&RightState>,
         changes: Entity<ScPanel>,
+        review: Entity<ReviewPanel>,
     ) -> Self {
         let mut bar = RightBar {
             open: false,
@@ -87,6 +253,7 @@ impl RightBar {
             focus,
             window_id,
             changes,
+            review,
         };
         bar.restore(state);
         bar
@@ -155,12 +322,14 @@ impl RightBar {
 }
 
 /// La bande : une `TabList` verticale, un `Tab` par panneau (icône, libellé AccessKit). Clic : le
-/// panneau s'ouvre ; sur le panneau ouvert, la barre se ferme.
+/// panneau s'ouvre ; sur le panneau ouvert, la barre se ferme. Clic droit, Maj-F10 ou la touche
+/// menu : le menu de la bande.
 pub(crate) fn band(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
     let (open, shown) = {
         let b = bar.read(cx);
-        (b.open, b.panel)
+        (b.open, effective(b.panel, cx))
     };
+    let panels = shown_panels(cx);
     let theme = cx.theme();
     let (ring, transparent) = (theme.ring, theme.transparent);
     v_flex()
@@ -176,7 +345,49 @@ pub(crate) fn band(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
         .py(scaled(6., cx))
         .border_l_1()
         .border_color(theme.border)
-        .children(Panel::ALL.map(|panel| {
+        .on_key_down(|e: &KeyDownEvent, window, cx| {
+            let k = &e.keystroke;
+            if (k.key == "f10" && k.modifiers.shift) || k.key == "menu" {
+                cx.stop_propagation();
+                window.dispatch_action(Box::new(ShowContextMenu), cx);
+            }
+        })
+        .context_menu(|menu, _, cx| {
+            let prefs = band_prefs(cx);
+            let shown = shown_panels(cx);
+            let mut menu = menu;
+            for p in prefs.ordered().into_iter().filter(|p| p.available(cx)) {
+                let on = shown.contains(&p);
+                // Le dernier panneau montré ne se masque pas : la bande n'est jamais vide.
+                let last = on && shown.len() == 1;
+                menu = menu.item(
+                    PopupMenuItem::new(p.label())
+                        .checked(on)
+                        .disabled(last)
+                        .on_click(move |_, _, cx| set_band_prefs(band_prefs(cx).toggled(p), cx)),
+                );
+            }
+            menu = menu.separator();
+            for (i, p) in shown.iter().copied().enumerate() {
+                let (s1, s2) = (shown.clone(), shown.clone());
+                if i > 0 {
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("Monter « {} »", p.label())).on_click(
+                            move |_, _, cx| set_band_prefs(band_prefs(cx).moved(p, true, &s1), cx),
+                        ),
+                    );
+                }
+                if i + 1 < shown.len() {
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("Descendre « {} »", p.label())).on_click(
+                            move |_, _, cx| set_band_prefs(band_prefs(cx).moved(p, false, &s2), cx),
+                        ),
+                    );
+                }
+            }
+            menu
+        })
+        .children(panels.into_iter().map(|panel| {
             let selected = open && shown == panel;
             let bar = bar.clone();
             div()
@@ -217,9 +428,9 @@ pub(crate) fn band(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
 
 /// La zone du panneau montré : un `TabPanel` nommé, son en-tête puis son contenu.
 pub(crate) fn panel(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
-    let (panel, changes) = {
+    let (panel, changes, review) = {
         let b = bar.read(cx);
-        (b.panel, b.changes.clone())
+        (effective(b.panel, cx), b.changes.clone(), b.review.clone())
     };
     v_flex()
         .id("right-bar-panel")
@@ -238,7 +449,8 @@ pub(crate) fn panel(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
                 .child(panel.label()),
         )
         .child(div().flex_1().min_h_0().child(match panel {
-            Panel::Changes => changes,
+            Panel::Changes => changes.into_any_element(),
+            Panel::Review => review.into_any_element(),
         }))
 }
 
@@ -253,5 +465,30 @@ mod tests {
         assert_eq!(clamp_width(300., 1400., 0.), 300.);
         // Fenêtre trop étroite pour le minimum : le minimum quand même.
         assert_eq!(clamp_width(300., 600., 280.), 220.);
+    }
+
+    /// Ordre lu (inconnus ignorés, manquants ensuite) ; monter et descendre parmi les montrés ;
+    /// masquer puis remontrer ; écrit sous `right_bar`, ses autres sous-clés gardées.
+    #[test]
+    fn band_order_and_hidden() {
+        let mut s = Settings::default();
+        s.set_root_value(
+            "right_bar",
+            serde_json::json!({"order": ["x", "review"], "hidden": [], "autre": 1}),
+        );
+        let prefs = BandPrefs::read(&s);
+        assert_eq!(prefs.ordered(), [Panel::Review, Panel::Changes]);
+        let all = [Panel::Review, Panel::Changes];
+        let down = prefs.moved(Panel::Review, false, &all);
+        assert_eq!(down.ordered(), [Panel::Changes, Panel::Review]);
+        let now = down.ordered();
+        assert_eq!(down.moved(Panel::Changes, true, &now), down, "déjà en tête");
+        let hidden = prefs.toggled(Panel::Review);
+        assert_eq!(hidden.hidden, ["review"]);
+        assert_eq!(hidden.toggled(Panel::Review).hidden, Vec::<String>::new());
+        down.write(&mut s);
+        let table = s.root_value("right_bar").unwrap();
+        assert_eq!(table["order"], serde_json::json!(["changes", "review"]));
+        assert_eq!(table["autre"], 1);
     }
 }

@@ -356,8 +356,11 @@ impl Shell {
             let state = link.read(cx).record(&init.id).and_then(|r| r.right.clone());
             let focus = regions[Region::RightBar as usize].clone();
             let me = cx.weak_entity();
-            let changes = cx.new(|cx| crate::source_control::ScPanel::new(me, &focus, window, cx));
-            cx.new(|_| RightBar::new(init.id.clone(), focus, state.as_ref(), changes))
+            let changes =
+                cx.new(|cx| crate::source_control::ScPanel::new(me.clone(), &focus, window, cx));
+            let review =
+                cx.new(|cx| crate::review::panel::ReviewPanel::new(me, &focus, window, cx));
+            cx.new(|_| RightBar::new(init.id.clone(), focus, state.as_ref(), changes, review))
         });
         let right = right_bar
             .as_ref()

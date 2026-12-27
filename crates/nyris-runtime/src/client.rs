@@ -621,11 +621,18 @@ impl Connection {
         }
     }
 
-    /// Espaces suivis par cette connexion (remplace l'ensemble précédent).
-    pub async fn git_watch(&self, ids: Vec<String>) -> Result<(), ClientError> {
+    /// Espaces suivis par cette connexion (remplace l'ensemble précédent) ; `selected` : espace de la
+    /// fenêtre focalisée, `visible` : espaces montrés par une fenêtre (cadence des hébergeurs).
+    pub async fn git_watch(
+        &self,
+        ids: Vec<String>,
+        selected: String,
+        visible: Vec<String>,
+    ) -> Result<(), ClientError> {
         let watch = v1::GitWatch {
             workspace_ids: ids,
-            ..Default::default()
+            selected,
+            visible,
         };
         self.git_ok(Method::GitWatch(watch)).await
     }
@@ -1246,6 +1253,8 @@ async fn handshake(
             nyris_protocol::CAP_WORKTREE.into(),
             nyris_protocol::CAP_LAYOUT_TABS.into(),
             nyris_protocol::CAP_GIT.into(),
+            // Événements `GitChanged{review|checks}` (J5d).
+            nyris_protocol::CAP_FORGE.into(),
         ],
         auth: Some(Auth::LocalToken(token.to_vec())),
     });
@@ -1652,7 +1661,10 @@ mod tests {
             }
         }
         let codes = [
-            code(std::pin::pin!(conn.git_watch(vec!["w".into()])).poll(&mut cx)),
+            code(
+                std::pin::pin!(conn.git_watch(vec!["w".into()], String::new(), Vec::new()))
+                    .poll(&mut cx),
+            ),
             code(std::pin::pin!(conn.git_status_get("w")).poll(&mut cx)),
             code(std::pin::pin!(conn.git_stage(Default::default())).poll(&mut cx)),
             code(std::pin::pin!(conn.git_discard(Default::default())).poll(&mut cx)),

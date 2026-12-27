@@ -107,6 +107,48 @@ pub fn dot(ws: &v1::Workspace) -> Dot {
     }
 }
 
+/// Pastille de PR d'une carte (spec J5 §5.14) : `#412` ou `!45`, l'icône de l'état et le point des
+/// vérifications ; grisée hors ligne (`stale`). Titre de l'hébergeur échappé et coupé.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewBadge {
+    /// `#412` ou `!45`.
+    pub text: String,
+    /// `◌ ○ ✓ ✕` (brouillon, ouverte, fusionnée, fermée).
+    pub state: &'static str,
+    /// `● ✓ ✕` (en cours, réussies, en échec) ; aucune : `None`.
+    pub checks: Option<&'static str>,
+    pub stale: bool,
+    /// « Ajoute la détection des hôtes — ouverte, vérifications en échec ».
+    pub tip: String,
+    /// « PR 412, ouverte, vérifications en échec ».
+    pub aria: String,
+}
+
+/// Titre d'une PR dans l'infobulle, au plus.
+const BADGE_TITLE_MAX: usize = 80;
+
+/// Pastille de `ws.review` ; sans PR (ou numéro nul) : aucune.
+pub fn review_badge(ws: &v1::Workspace) -> Option<ReviewBadge> {
+    use crate::review::{
+        checks_glyph, checks_word, kind, number, one_line, state_glyph, state_word,
+    };
+    let r = ws.review.as_ref().filter(|r| r.number > 0)?;
+    let mut said = vec![state_word(&r.state)];
+    said.extend(checks_word(&r.checks));
+    if r.stale {
+        said.push("hors ligne");
+    }
+    let said = said.join(", ");
+    Some(ReviewBadge {
+        text: number(r),
+        state: state_glyph(&r.state),
+        checks: checks_glyph(&r.checks),
+        stale: r.stale,
+        tip: format!("{} — {said}", one_line(&r.title, BADGE_TITLE_MAX)),
+        aria: format!("{} {}, {said}", kind(&r.provider), r.number),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use nyris_ui::contrast::{parse_hex, ratio};
@@ -161,6 +203,69 @@ mod tests {
             )),
             None
         );
+    }
+
+    fn reviewed(provider: &str, state: &str, checks: &str, stale: bool) -> v1::Workspace {
+        v1::Workspace {
+            review: Some(v1::ReviewSummary {
+                provider: provider.into(),
+                number: 412,
+                title: "Ajoute la détection des hôtes".into(),
+                state: state.into(),
+                checks: checks.into(),
+                stale,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// `#412` / `!45`, une icône par état, le point des vérifications, l'infobulle et le libellé
+    /// AccessKit ; hors ligne : grisée et dit ; titre de l'hébergeur échappé et coupé.
+    #[test]
+    fn badge_states_and_a11y() {
+        let b = review_badge(&reviewed("github", "open", "failure", false)).unwrap();
+        assert_eq!(b.text, "#412");
+        assert_eq!((b.state, b.checks, b.stale), ("○", Some("✕"), false));
+        assert_eq!(
+            b.tip,
+            "Ajoute la détection des hôtes — ouverte, vérifications en échec"
+        );
+        assert_eq!(b.aria, "PR 412, ouverte, vérifications en échec");
+        for (state, glyph) in [
+            ("draft", "◌"),
+            ("open", "○"),
+            ("merged", "✓"),
+            ("closed", "✕"),
+        ] {
+            let b = review_badge(&reviewed("github", state, "none", false)).unwrap();
+            assert_eq!((b.state, b.checks), (glyph, None), "{state}");
+        }
+        for (checks, dot) in [("pending", "●"), ("success", "✓"), ("failure", "✕")] {
+            let b = review_badge(&reviewed("github", "open", checks, false)).unwrap();
+            assert_eq!(b.checks, Some(dot), "{checks}");
+        }
+        let mut mr = reviewed("gitlab", "merged", "success", true);
+        mr.review.as_mut().unwrap().number = 45;
+        let b = review_badge(&mr).unwrap();
+        assert_eq!(b.text, "!45");
+        assert!(b.stale);
+        assert_eq!(
+            b.aria,
+            "MR 45, fusionnée, vérifications réussies, hors ligne"
+        );
+        // État inconnu : jamais deviné.
+        let b = review_badge(&reviewed("github", "", "none", false)).unwrap();
+        assert!(b.aria.ends_with("état inconnu"), "{}", b.aria);
+        // Titre hostile : bidi échappé, coupé.
+        let mut hostile = reviewed("github", "open", "none", false);
+        hostile.review.as_mut().unwrap().title = format!("a\u{202e}{}", "x".repeat(200));
+        let tip = review_badge(&hostile).unwrap().tip;
+        assert!(
+            tip.starts_with("a\\u{202e}x") && tip.contains("… — "),
+            "{tip}"
+        );
+        assert_eq!(review_badge(&v1::Workspace::default()), None);
     }
 
     #[test]
