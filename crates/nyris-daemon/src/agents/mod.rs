@@ -4,6 +4,7 @@
 pub(crate) mod detect;
 pub(crate) mod foreground;
 pub(crate) mod hooks;
+pub(crate) mod json_file;
 pub(crate) mod settings;
 pub(crate) mod spool;
 pub(crate) mod state;
