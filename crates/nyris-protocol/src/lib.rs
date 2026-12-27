@@ -64,6 +64,9 @@ pub const CAP_SETUP_TRUST_ONLY: &str = "project.setup_trust_only.v1";
 /// Capacité du démon (`HelloAck`) : contrôle de source (`GitWatch`, `GitStatusGet`…, `GitChanged`).
 pub const CAP_GIT: &str = "git.v1";
 
+/// Capacité du démon (`HelloAck`) : hébergeurs GitHub et GitLab (`ForgeStatus`, `ReviewGet`…).
+pub const CAP_FORGE: &str = "forge.v1";
+
 /// Capacité annoncée par le démon (`HelloAck`) et par le client (`Hello`) : entretien des espaces
 /// (`PortsList`, `SpaceScan`, `CleanupRun`…, `UpkeepChanged`). Sans elle côté client, le démon ne lui
 /// envoie pas `UpkeepChanged`.

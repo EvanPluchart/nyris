@@ -161,6 +161,24 @@ fn refusal_text(e: &ClientError) -> String {
             "Lien symbolique en conflit : gardez un côté".into()
         }
         "invalid_argument" if message == "not in conflict" => "Ce fichier n'est plus en conflit".into(),
+        "invalid_argument" if message == "description too long to edit here" => {
+            "Description trop longue pour être modifiée ici : modifiez-la sur l'hébergeur".into()
+        }
+        "invalid_argument" if message == "unknown thread: reload the page" => {
+            "Fil inconnu : rechargez la page".into()
+        }
+        "invalid_argument" if message == "auto-merge needs a running pipeline" => {
+            "Fusion automatique impossible sans pipeline en cours : fusionnez directement ou relancez le pipeline".into()
+        }
+        "invalid_argument" if message == "draft mark not found in the title" => {
+            "Aucune marque de brouillon dans le titre".into()
+        }
+        "invalid_argument" if message == "rebase not needed" => {
+            "Rebase inutile : la branche est déjà à jour avec sa cible".into()
+        }
+        "invalid_argument" if message == "merge_method: merge | squash" => {
+            "GitLab fusionne ou écrase les commits ; pour rebaser, utilisez « Rebaser la branche »".into()
+        }
         "invalid_argument" if message == "too many notes" => {
             "200 notes au plus par espace : résolvez-en ou supprimez-en".into()
         }
@@ -173,7 +191,11 @@ fn refusal_text(e: &ClientError) -> String {
         // J3c (C22).
         "setup_decision_required" => "Script de setup non approuvé".into(),
         "branch_exists" => "Cette branche existe déjà ou est extraite ailleurs".into(),
+        "branch_diverged" => {
+            "Une branche locale de ce nom existe et diffère de la PR : renommez-la ou supprimez-la".into()
+        }
         "dirty_worktree" => "L'espace a des changements non commités".into(),
+        "submodule_refused" => "git ne supprime pas un espace qui contient des sous-modules".into(),
         "archive_hook_failed" => format!("Le script d'archive a échoué : {message}"),
         "cancelled" => "Annulé".into(),
         "conflict" => "Changé ailleurs entre-temps : réessayez".into(),
@@ -266,7 +288,47 @@ fn refusal_text(e: &ClientError) -> String {
         "group_too_deep" => "Six niveaux de groupes au plus".into(),
         // Terminaux.
         "bad_request" => "Requête refusée par le démon".into(),
+        "too_large" if message.starts_with("forge output over") => {
+            "Réponse de l'hébergeur trop grosse".into()
+        }
         "too_large" => "Réponse du démon trop grosse".into(),
+        // J5d : gh et glab.
+        "forge_cli_missing" => "gh ou glab est introuvable : installez-le".into(),
+        "forge_unauthenticated" => {
+            "Non connecté à l'hébergeur : lancez gh auth login ou glab auth login dans un terminal"
+                .into()
+        }
+        "forge_offline" => "Hébergeur injoignable : réessayez dans un instant".into(),
+        "forge_rate_limited" => "Quota de l'hébergeur épuisé : réessayez plus tard".into(),
+        "forge_failed" => format!("gh ou glab a échoué : {message}"),
+        "forge_uncertain" => match message.rsplit(' ').next().filter(|u| u.starts_with("https://")) {
+            Some(url) => format!(
+                "État incertain : l'action a peut-être abouti, vérifiez sur l'hébergeur : {}",
+                crate::review::one_line(url, 200)
+            ),
+            None => "État incertain : l'action a peut-être abouti, rechargez la page".into(),
+        },
+        "forge_head_moved" => {
+            "La PR a changé depuis son affichage : elle a été relue, vérifiez-la avant de recommencer"
+                .into()
+        }
+        "forge_base_moved" => {
+            "La branche de base de la PR a changé depuis son affichage : vérifiez son diff avant de recommencer"
+                .into()
+        }
+        "forge_nothing_to_rerun" => "Plus aucune vérification en échec à relancer : rechargez".into(),
+        "forge_unreadable" => "Réponse de l'hébergeur illisible : rechargez la page".into(),
+        // J5d T10 : créer la PR ou la MR.
+        "forge_review_exists" => "Une PR ou une MR est déjà ouverte pour cette branche".into(),
+        "forge_moved" => {
+            "L'état a changé depuis l'aperçu (branche, commit ou dépôt) : revoyez avant de créer".into()
+        }
+        "forge_pushed_not_created" => {
+            "Branche poussée sur l'hébergeur, mais PR ou MR non créée : relancez la création".into()
+        }
+        "forge_head_elsewhere" => {
+            "La branche part vers un autre dépôt que celui de l'hébergeur du projet : rien créé".into()
+        }
         "busy" => "Terminal occupé : réessayez".into(),
         "starting" => "Terminal en cours de lancement".into(),
         "exited" => "Ce terminal est sorti".into(),
@@ -319,6 +381,12 @@ pub fn warning_text(code: &str) -> String {
         }
         "default_tabs_not_run" => {
             "Commandes des onglets par défaut non lancées : contenu non approuvé".into()
+        }
+        "issue_command_not_run" => {
+            "Commande d'issue non lancée : approuvez-la dans le dialogue de création".into()
+        }
+        "issue_command_refused" => {
+            "Commande d'issue refusée : fichier illisible, ou URL ou numéro impossibles à citer".into()
         }
         "shared_dir_not_ignored" => "Dossier partagé non ignoré par git : pas de lien".into(),
         "shared_dir_link_failed" => "Dossier partagé non lié".into(),
@@ -413,6 +481,10 @@ mod tests {
         assert!(text("conflicts", "git am in progress").contains("git am"));
         assert!(text("too_large", "104857600 bytes of untracked files").contains("100 Mo"));
         assert_eq!(text("too_large", "frame"), "Réponse du démon trop grosse");
+        assert_eq!(
+            text("too_large", "forge output over 8388608 bytes"),
+            "Réponse de l'hébergeur trop grosse"
+        );
         assert!(
             text(
                 "invalid_argument",
@@ -439,6 +511,39 @@ mod tests {
             .contains("sous-module")
         );
         assert!(text("git_failed", "nothing to commit").starts_with("Rien à valider"));
+        assert!(
+            text("invalid_argument", "description too long to edit here")
+                .contains("sur l'hébergeur")
+        );
+        // Tête et base qui bougent, relance sans objet, lecture illisible : un code chacun (J5d m1, m3).
+        let head = text("forge_head_moved", "head moved");
+        assert!(
+            head.contains("a changé") && !head.contains("rechargez"),
+            "{head}"
+        );
+        assert!(text("forge_base_moved", "base moved").contains("branche de base"));
+        assert!(
+            text("forge_nothing_to_rerun", "no failed check to rerun: reload").contains("relancer")
+        );
+        assert!(text("forge_unreadable", "unreadable pull request").contains("illisible"));
+        // État incertain : le lien de la PR que le démon a lue, s'il en donne un.
+        let uncertain =
+            "created, but the answer was not the expected review https://github.com/o/r/pull/9";
+        assert!(text("forge_uncertain", uncertain).ends_with("https://github.com/o/r/pull/9"));
+        assert!(
+            text("forge_uncertain", "an earlier step went through").ends_with("rechargez la page")
+        );
+        for (message, want) in [
+            ("auto-merge needs a running pipeline", "pipeline en cours"),
+            ("rebase not needed", "Rebase inutile"),
+            ("draft mark not found in the title", "brouillon"),
+            ("merge_method: merge | squash", "Rebaser la branche"),
+        ] {
+            assert!(
+                text("invalid_argument", message).contains(want),
+                "{message}"
+            );
+        }
     }
 
     /// Identifiants d'URL jamais montrés, où qu'ils soient dans le texte ; une adresse scp sans mot
@@ -587,6 +692,7 @@ mod tests {
             "setup_decision_required",
             "dubious_ownership",
             "git_failed",
+            "submodule_refused",
         ] {
             assert!(
                 errors.contains(code),

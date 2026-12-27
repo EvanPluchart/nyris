@@ -39,13 +39,21 @@ pub(crate) enum Item {
     Daemon,
     Resources,
     Branch,
+    /// Hébergeur du projet de l'espace de la fenêtre (J5d) : montré seulement s'il y a un souci.
+    Forge,
     Disk,
 }
 
 impl Item {
     /// Ordre du menu ; la place dans la barre vient de `render` (J5d et J5e ajoutent `Forge` puis
     /// `Disk` derrière).
-    pub(crate) const ALL: [Item; 4] = [Item::Daemon, Item::Resources, Item::Branch, Item::Disk];
+    pub(crate) const ALL: [Item; 5] = [
+        Item::Daemon,
+        Item::Resources,
+        Item::Branch,
+        Item::Forge,
+        Item::Disk,
+    ];
 
     /// Identifiant écrit dans `status_bar.hidden`.
     pub(crate) fn id(self) -> &'static str {
@@ -53,6 +61,7 @@ impl Item {
             Item::Daemon => "daemon",
             Item::Resources => "resources",
             Item::Branch => "branch",
+            Item::Forge => "forge",
             Item::Disk => "disk",
         }
     }
@@ -62,6 +71,7 @@ impl Item {
             Item::Daemon => "État du démon",
             Item::Resources => "Ressources",
             Item::Branch => "Branche",
+            Item::Forge => "Hébergeur",
             Item::Disk => "Espace disque",
         }
     }
@@ -361,6 +371,61 @@ pub(crate) fn branch(shell: &Shell, cx: &App) -> Option<(String, String)> {
     branch_text(ws, model.as_ref().and_then(|m| m.read(cx).status.as_ref()))
 }
 
+/// Gravité de l'élément « Hébergeur » : avertissement (jaune `warning`, jamais l'ambre de l'accent)
+/// ou grave (rouge).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Level {
+    Warn,
+    Bad,
+}
+
+/// « GitHub : hors ligne », « GitHub : 8 % du budget »… et sa gravité ; `None` (masqué) quand tout
+/// va bien (état `ok` ou pas encore connu, budget `ok`). `percent` : budget restant lu par le dernier
+/// `ForgeStatus` (le dialogue « Hébergeurs », sur un clic) ; sans lui, le palier de `ForgeRef.budget`.
+/// Seuils d'Orca (`github-rate-limit-display.tsx`) : `low` sous 25 %, `critical` sous 10 %.
+pub(crate) fn forge_text(
+    f: &nyris_protocol::v1::ForgeRef,
+    percent: Option<u32>,
+) -> Option<(String, Level)> {
+    let name = crate::review::provider_name(&f.provider)?;
+    let cli = if f.provider == "gitlab" { "glab" } else { "gh" };
+    let (what, level) = match f.state.as_str() {
+        "offline" => ("hors ligne".to_owned(), Level::Bad),
+        "rate_limited" => ("quota épuisé".to_owned(), Level::Bad),
+        "error" => ("erreur".to_owned(), Level::Bad),
+        "unauthenticated" => ("non connecté".to_owned(), Level::Warn),
+        "cli_missing" => (format!("{cli} introuvable"), Level::Warn),
+        "git_trust_required" => ("dépôt à approuver".to_owned(), Level::Warn),
+        "ok" | "" => {
+            let level = match f.budget.as_str() {
+                "low" => Level::Warn,
+                "critical" => Level::Bad,
+                _ => return None,
+            };
+            let what = match (percent, level) {
+                (Some(p), _) => format!("{p} % du budget"),
+                (None, Level::Warn) => "budget bas".to_owned(),
+                (None, Level::Bad) => "budget presque épuisé".to_owned(),
+            };
+            (what, level)
+        }
+        _ => return None,
+    };
+    Some((format!("{name} : {what}"), level))
+}
+
+/// « Hébergeur » de la fenêtre de `shell` : le projet de son espace, son texte et sa gravité ; `None`
+/// sans hébergeur, démon sans `forge.v1`, ou tout va bien.
+pub(crate) fn forge(shell: &Shell, cx: &App) -> Option<(String, String, Level)> {
+    if !crate::review::supported(cx) {
+        return None;
+    }
+    let (project, f) = crate::review::forge_of(&shell.current_space(cx), cx)?;
+    let percent = crate::review::hosts::budget_percent(&f.host, cx);
+    let (text, level) = forge_text(&f, percent)?;
+    Some((project, text, level))
+}
+
 /// « Espaces : 12,4 Go », somme des tailles mesurées des espaces ; rien de mesuré : `None`.
 pub(crate) fn disk(cx: &App) -> Option<String> {
     let link = crate::daemon_link::Link::global(cx)?;
@@ -408,6 +473,10 @@ fn available(entry: Entry, shell: &Shell, cx: &App) -> bool {
     match entry {
         Entry::Toggle(Item::Resources) => resources(shell, cx).is_some(),
         Entry::Toggle(Item::Branch) => branch(shell, cx).is_some(),
+        Entry::Toggle(Item::Forge) => {
+            crate::review::supported(cx)
+                && crate::review::forge_of(&shell.current_space(cx), cx).is_some()
+        }
         Entry::Toggle(Item::Disk) => disk(cx).is_some(),
         _ => true,
     }
@@ -454,6 +523,43 @@ pub(crate) fn render(
                         });
                     }
                 })),
+        );
+    }
+    if prefs.shows(Item::Forge)
+        && let Some((project, text, level)) = forge(shell, cx)
+    {
+        let space = shell.current_space(cx);
+        let theme = cx.theme();
+        let color = match level {
+            Level::Warn => theme.warning,
+            Level::Bad => theme.danger,
+        };
+        bar = bar.left(
+            Button::new("status-forge")
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(div().text_color(color).child("●"))
+                        .child(text.clone()),
+                )
+                .accessibility_label(format!("{text} : voir les hébergeurs"))
+                .ghost()
+                .xsmall()
+                .flex_shrink_0()
+                .debug_selector(|| "status-forge".into())
+                .on_click(move |_, window, cx| {
+                    crate::review::hosts::open(&project, &space, window, cx)
+                }),
+        );
+    }
+    if prefs.shows(Item::Forge) && crate::review::old_daemon(cx) {
+        bar = bar.left(
+            div()
+                .id("status-forge-old")
+                .debug_selector(|| "status-forge-old".into())
+                .whitespace_nowrap()
+                .text_color(cx.theme().muted_foreground)
+                .child(crate::review::OLD_DAEMON),
         );
     }
     if prefs.shows(Item::Disk)
@@ -996,6 +1102,103 @@ mod tests {
         let mut vcx = frame(cx, win.1);
         assert!(!win.2.read_with(cx, |s, cx| available(entry, s, cx)));
         assert!(vcx.debug_bounds("status-branch").is_none());
+    }
+
+    fn forge_ref(provider: &str, state: &str, budget: &str) -> v1::ForgeRef {
+        v1::ForgeRef {
+            provider: provider.into(),
+            host: "github.com".into(),
+            state: state.into(),
+            budget: budget.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Hors ligne et paliers du budget : texte et gravité ; le pourcentage lu par `ForgeStatus`
+    /// passe avant le palier.
+    #[test]
+    fn forge_item_levels() {
+        let text = |p: &str, s: &str, b: &str, pc| forge_text(&forge_ref(p, s, b), pc);
+        let bad = |t: &str| Some((t.to_owned(), Level::Bad));
+        let warn = |t: &str| Some((t.to_owned(), Level::Warn));
+        assert_eq!(
+            text("github", "offline", "ok", None),
+            bad("GitHub : hors ligne")
+        );
+        assert_eq!(
+            text("gitlab", "offline", "ok", None),
+            bad("GitLab : hors ligne")
+        );
+        assert_eq!(
+            text("github", "ok", "low", None),
+            warn("GitHub : budget bas")
+        );
+        assert_eq!(
+            text("github", "ok", "low", Some(18)),
+            warn("GitHub : 18 % du budget")
+        );
+        assert_eq!(
+            text("github", "ok", "critical", Some(8)),
+            bad("GitHub : 8 % du budget")
+        );
+        assert_eq!(
+            text("github", "ok", "critical", None),
+            bad("GitHub : budget presque épuisé")
+        );
+        assert_eq!(
+            text("github", "rate_limited", "ok", None),
+            bad("GitHub : quota épuisé")
+        );
+        assert_eq!(
+            text("gitlab", "cli_missing", "ok", None),
+            warn("GitLab : glab introuvable")
+        );
+        assert_eq!(
+            text("github", "unauthenticated", "ok", None),
+            warn("GitHub : non connecté")
+        );
+        assert_eq!(
+            text("github", "git_trust_required", "ok", None),
+            warn("GitHub : dépôt à approuver")
+        );
+        assert_eq!(text("bitbucket", "offline", "ok", None), None);
+    }
+
+    /// État `ok` (ou pas encore connu) et budget `ok` : rien de peint.
+    #[gpui::test]
+    fn forge_item_hidden_when_ok(cx: &mut TestAppContext) {
+        assert_eq!(forge_text(&forge_ref("github", "ok", "ok"), Some(90)), None);
+        assert_eq!(forge_text(&forge_ref("github", "", ""), None), None);
+        let fake = crate::review::tests::forge_fake(cx, "ok", "offline");
+        let link = launched(cx, &fake);
+        let win = first(cx, &link);
+        show(cx, &win, "lab");
+        let mut vcx = frame(cx, win.1);
+        assert!(vcx.debug_bounds("status-forge").is_none(), "tout va bien");
+        show(cx, &win, "api");
+        let mut vcx = frame(cx, win.1);
+        assert!(
+            vcx.debug_bounds("status-forge").is_some(),
+            "GitLab hors ligne"
+        );
+    }
+
+    fn forge_label(cx: &mut TestAppContext, win: &Win) -> Option<String> {
+        win.2.read_with(cx, |s, cx| forge(s, cx).map(|(_, t, _)| t))
+    }
+
+    /// Deux fenêtres, deux projets : chacune le libellé de l'hébergeur de son espace.
+    #[gpui::test]
+    fn forge_item_per_window(cx: &mut TestAppContext) {
+        let fake = crate::review::tests::forge_fake(cx, "ok/low", "offline");
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        let b = new_win(cx, &link);
+        show(cx, &b, "api");
+        until(cx, "libellés", |cx| forge_label(cx, &b).is_some());
+        assert_eq!(forge_label(cx, &a).as_deref(), Some("GitHub : budget bas"));
+        assert_eq!(forge_label(cx, &b).as_deref(), Some("GitLab : hors ligne"));
     }
 
     /// Deux fenêtres sur deux espaces : chacune sa branche.

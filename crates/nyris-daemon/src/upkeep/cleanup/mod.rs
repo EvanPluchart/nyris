@@ -9,7 +9,7 @@ pub(crate) mod plan;
 pub(crate) mod policy;
 pub(crate) mod rules;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 use nyris_protocol::upkeep::{BLOCKERS_MAX, CANDIDATES_MAX, IGNORED_SHOWN, TEXT_MAX};
@@ -135,7 +135,32 @@ fn announce(ctx: &OpCtx) {
 /// à un, et les branches gardées listées quelle que soit la politique ; le plan est gardé. Aucune règle
 /// générale et aucun espace de bot : aucun espace n'est évalué. Arrêt du démon pendant l'évaluation : `db`.
 pub(crate) async fn preview(ctx: &OpCtx, refresh: bool) -> Result<v1::CleanupPlan, v1::Error> {
+    if refresh {
+        refresh_forges(ctx);
+    }
     preview_with(ctx, refresh, &Limits::default(), true).await
+}
+
+/// Geste d'un client (J5d) : l'hébergeur de chaque projet des espaces évaluables est relu dans la tâche de la
+/// cadence, en lecture de fond (plafond des lectures et planchers du budget), jamais attendu ; cet aperçu lit
+/// le cache, le suivant voit les PR à jour. Le passage planifié ne relit rien.
+fn refresh_forges(ctx: &OpCtx) {
+    let db = ctx.projects.db();
+    if !Rules::load(&db).has_enabled_general() {
+        return;
+    }
+    let Ok(targets) = targets(&db) else { return };
+    drop(db);
+    let ids: HashSet<&str> = targets
+        .iter()
+        .filter_map(|t| t.project.as_ref())
+        .map(|p| p.id.as_str())
+        .collect();
+    for id in ids {
+        if ctx.projects.forge_of(id).is_some() {
+            crate::forge::exec::forge().refresh_soon(id);
+        }
+    }
 }
 
 /// `preview` ; `branches` : liste aussi les branches gardées (le passage planifié ne le fait que sous une
@@ -364,6 +389,45 @@ mod tests {
         let plan = preview(&ctx, true).await.unwrap();
         assert_eq!(plan.items.len(), 1);
         assert!(calls(&calls_file) > 0, "le faux git compte bien");
+    }
+
+    /// J5d : l'aperçu d'un client fait relire l'hébergeur des projets évalués, sans l'attendre, en lecture
+    /// de fond (sous le plafond des lectures, pas un geste) ; le passage planifié, jamais (il lit le cache
+    /// seul). Projet d'identifiant propre : la relecture demandée est globale.
+    #[tokio::test]
+    async fn user_preview_refreshes_the_forge() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = seeded(dir.path());
+        set_env(isolated_env(dir.path()));
+        enable_merged(&ctx);
+        {
+            let db = ctx.projects.db();
+            let mut row = db.projects().unwrap().remove(0);
+            row.id = "p-cleanup-forge".into();
+            db.project_upsert(&row).unwrap();
+            let mut checkout = db.checkouts().unwrap().remove(0);
+            checkout.project_id = "p-cleanup-forge".into();
+            db.checkout_upsert(&checkout).unwrap();
+        }
+        let forge = v1::ForgeRef {
+            provider: "github".into(),
+            host: "github.com".into(),
+            repo: "o/r".into(),
+            state: "ok".into(),
+            ..Default::default()
+        };
+        ctx.projects.set_forge("p-cleanup-forge", Some(forge));
+        let forge = crate::forge::exec::forge();
+        let asked = || forge.peek_soon("p-cleanup-forge");
+        preview_with(&ctx, true, &Limits::default(), false)
+            .await
+            .unwrap();
+        assert!(!asked(), "passage planifié : rien demandé");
+        preview(&ctx, false).await.unwrap();
+        assert!(!asked(), "plan gardé : rien demandé");
+        preview(&ctx, true).await.unwrap();
+        assert!(asked(), "aperçu du client : hébergeur relu");
+        assert!(!forge.peek_refresh("p-cleanup-forge"), "pas un geste");
     }
 
     #[cfg(unix)]

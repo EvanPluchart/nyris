@@ -220,6 +220,7 @@ fn build_menus(cx: &mut App) {
             MenuItem::action("Afficher la barre d'état", ToggleStatusBar).checked(bar),
             MenuItem::action("Barre de droite", ToggleRightSidebar),
             MenuItem::action("Modifications", ShowSourceControl),
+            MenuItem::action("Revue", crate::commands::ShowReview),
             MenuItem::action("Ports", TogglePortsPanel),
             MenuItem::action("Graphe", OpenGitGraph),
             MenuItem::action("Espace disque", OpenDiskSpace),
@@ -247,6 +248,7 @@ fn build_menus(cx: &mut App) {
                 "Ouvrir les modifications en onglets",
                 crate::diff::OpenChangesInTabs,
             ),
+            MenuItem::action("Créer la PR", crate::commands::CreateReview),
             MenuItem::separator(),
             MenuItem::action(
                 "Annuler la dernière opération git",
@@ -530,7 +532,8 @@ mod tests {
 
     /// Spec J4 §5.10 : Nyris, Fichier, Affichage, Fenêtre ; « Afficher la barre d'état » cochée,
     /// décochée après `ToggleStatusBar` ; « Fenêtre » liste la fenêtre ouverte, cochée (décision 25).
-    /// « Git » (macOS seulement) : les deux entrées de J5b après « Valider ».
+    /// « Git » (macOS seulement) : les deux entrées de J5b après « Valider », puis « Créer la PR » (J5d) ;
+    /// « Affichage » : « Revue » (J5d) après « Modifications ».
     #[gpui::test]
     fn menu_tree_matches_spec(cx: &mut TestAppContext) {
         let (_fake, _link, a) = one_window(cx);
@@ -563,6 +566,7 @@ mod tests {
                         bar,
                         "Barre de droite",
                         "Modifications",
+                        "Revue",
                         "Ports",
                         "Graphe",
                         "Espace disque",
@@ -583,6 +587,7 @@ mod tests {
                         "Valider",
                         "Ouvrir les modifications de l'espace",
                         "Ouvrir les modifications en onglets",
+                        "Créer la PR",
                         "—",
                         "Annuler la dernière opération git",
                     ]),

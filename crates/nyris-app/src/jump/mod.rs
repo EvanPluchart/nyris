@@ -16,7 +16,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex};
 use nyris_runtime::layout;
 
-use crate::commands::{NewTerminal, NewWorkspace};
+use crate::commands::{NewTerminal, NewWorkspace, OpenGitGraph};
 use crate::daemon_link::{Link, PALETTE_LOAD_WAIT};
 use crate::menus::show_toast;
 use crate::shell::Shell;
@@ -277,12 +277,34 @@ impl JumpPalette {
                     })
                 });
             }
+            Target::CreateFrom { project, query } => {
+                window.close_dialog(cx);
+                window.defer(cx, move |window, cx| {
+                    shell.update(cx, |s, cx| {
+                        let Some(conn) = project_conn(s, cx) else {
+                            return;
+                        };
+                        let supported = projects::worktree_supported(&conn);
+                        new_workspace::open_item(s, project, query, supported, window, cx);
+                    })
+                });
+            }
             Target::Action(action) => {
                 window.close_dialog(cx);
                 let focus = self.app_focus.clone();
                 window.defer(cx, move |window, cx| match action {
                     QuickAction::NewTab => focus.dispatch_action(&NewTerminal, window, cx),
                     QuickAction::NewSpace => focus.dispatch_action(&NewWorkspace, window, cx),
+                    QuickAction::OpenGraph => focus.dispatch_action(&OpenGitGraph, window, cx),
+                    QuickAction::OpenChanges => {
+                        focus.dispatch_action(&crate::diff::OpenWorkspaceChanges, window, cx)
+                    }
+                    QuickAction::OpenReview(r) => {
+                        let space = shell.read(cx).current_space(cx);
+                        crate::review::page::open_page(
+                            &space, &r.project, &r.forge, r.number, &r.title, cx,
+                        );
+                    }
                     // Toujours le dialogue de J3c, même avec « Ne plus demander ».
                     QuickAction::DeleteSpace { id, .. } => shell.update(cx, |s, cx| {
                         delete::delete_workspace(s, &id, true, window, cx)

@@ -1,0 +1,10 @@
+[package]
+name = "nyris-fake-forge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Faux gh et glab des tests de Nyris (jamais livré)."
+
+[dependencies]
+serde_json.workspace = true

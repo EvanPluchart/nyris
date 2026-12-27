@@ -282,8 +282,9 @@ pub(crate) fn file_label(path: &str, adds: usize, dels: usize) -> String {
 /// « Copier la commande git diff » : `git diff`, les arguments de la source (ceux du démon,
 /// `scm::diff::source_args`), `-w` si le patch montré a été lu sans les espaces, `--`, l'ancien
 /// chemin d'un renommage puis le chemin. Non suivi : `git diff --no-index -- /dev/null <chemin>`.
-/// Chaque mot variable est cité pour le shell de l'OS (`quote_path`, règles d'Orca). `None` : un mot
-/// qu'aucune citation ne protège, une base de branche pas lue, une source sans commande.
+/// Chaque mot variable est cité pour le shell de l'OS (`quote_word`, règles d'Orca). Un mot à caractère
+/// caché (bidi, format) : `CopyCommand::Hidden`, sans texte. `None` : un mot qu'aucune citation ne
+/// protège, une base de branche pas lue, une source sans commande.
 /// `old_rev` : celui du patch lu (base de la branche, parent d'un commit, résolus par le démon).
 pub(crate) fn git_command(
     spec: &DiffSpec,
@@ -291,7 +292,7 @@ pub(crate) fn git_command(
     untracked: bool,
     ignore_ws: bool,
     windows: bool,
-) -> Option<String> {
+) -> Option<CopyCommand> {
     let s = &spec.source;
     let path = spec.path.as_deref()?;
     // Une révision lue en option par git (`-x`) : jamais copiée.
@@ -325,7 +326,18 @@ pub(crate) fn git_command(
     };
     let mut words: Vec<String> = vec!["git".into(), "diff".into()];
     words.extend(flags.iter().map(|f| f.to_string()));
-    let quote = |w: &str| crate::terminal::clipboard::quote_path(w, windows);
+    // Un mot à caractère caché : la commande entière devient `Hidden`, que « Copier » refuse avec un
+    // toast qui dit pourquoi (au lieu d'un bouton absent) ; le mot brut n'est jamais gardé. Contrôle :
+    // `None`, comme avant.
+    let hidden = std::cell::Cell::new(false);
+    let quote = |w: &str| {
+        let control = w.chars().any(char::is_control);
+        if !control && w.chars().any(nyris_runtime::hidden::format_char) {
+            hidden.set(true);
+            return Some(String::new());
+        }
+        nyris_runtime::quote::quote_word(w, windows)
+    };
     for r in &revs {
         words.push(quote(r)?);
     }
@@ -340,7 +352,18 @@ pub(crate) fn git_command(
         words.push(quote(old)?);
     }
     words.push(quote(path)?);
-    Some(words.join(" "))
+    Some(match hidden.get() {
+        true => CopyCommand::Hidden,
+        false => CopyCommand::Text(words.join(" ")),
+    })
+}
+
+/// Commande de « Copier la commande git diff » : citée, ou refusée pour un caractère caché (sans son
+/// texte : rien ne peut la coller).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CopyCommand {
+    Text(String),
+    Hidden,
 }
 
 /// Plages (octets de `line`) où `query` apparaît, sans casse ; prises dans `line` même, jamais dans
@@ -547,7 +570,10 @@ mod tests {
             let mut spec = DiffSpec::file("lab", kind, path);
             f(&mut spec);
             move |old_rev: &str, untracked: bool, ws: bool, windows: bool| {
-                git_command(&spec, old_rev, untracked, ws, windows)
+                git_command(&spec, old_rev, untracked, ws, windows).map(|c| match c {
+                    CopyCommand::Text(t) => t,
+                    CopyCommand::Hidden => "<caché>".into(),
+                })
             }
         };
         let none = |_: &mut DiffSpec| {};
@@ -648,6 +674,21 @@ mod tests {
             at(":0", false, false, false).as_deref(),
             Some("git diff -- @x.rs")
         );
+    }
+
+    /// Un caractère caché (bidi, format) n'arrive jamais brut dans la commande : elle le dit, sans
+    /// texte à copier ; un contrôle : pas de commande.
+    #[test]
+    fn git_command_never_carries_hidden_chars() {
+        for (a, b) in [("src/a\u{202e}b.rs", ""), ("x.rs", "x\u{200b}y")] {
+            let mut spec = DiffSpec::file("lab", K::DiffSourceRange, a);
+            spec.source.a = "main".into();
+            spec.source.b = if b.is_empty() { "dev".into() } else { b.into() };
+            for windows in [false, true] {
+                let c = git_command(&spec, "", false, false, windows);
+                assert_eq!(c, Some(CopyCommand::Hidden), "{a} {b}");
+            }
+        }
     }
 
     /// Un fichier non chargé : un `DiffFile` vide au bon chemin, espaces et guillemets compris.

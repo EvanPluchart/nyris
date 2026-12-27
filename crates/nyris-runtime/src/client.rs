@@ -76,6 +76,15 @@ pub enum CloneReply {
     Started(String),
 }
 
+/// Réponse à [`Connection::review_create`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReviewCreated {
+    /// `dry_run` : titre, corps et base préremplis.
+    Draft(v1::ReviewDraft),
+    /// Création lancée : identifiant de l'opération.
+    Started(String),
+}
+
 /// Pourquoi une connexion s'est fermée, selon [`Connection::closed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClosedReason {
@@ -513,6 +522,10 @@ impl Connection {
     }
 
     pub async fn workspace_update(&self, update: v1::WorkspaceUpdate) -> Result<(), ClientError> {
+        // Un démon sans `forge.v1` ignorerait les liens sans rien dire.
+        if update.linked_review.is_some() || update.linked_issue.is_some() {
+            self.require(nyris_protocol::CAP_FORGE)?;
+        }
         self.project_ok(Method::WorkspaceUpdate(update)).await
     }
 
@@ -608,11 +621,18 @@ impl Connection {
         }
     }
 
-    /// Espaces suivis par cette connexion (remplace l'ensemble précédent).
-    pub async fn git_watch(&self, ids: Vec<String>) -> Result<(), ClientError> {
+    /// Espaces suivis par cette connexion (remplace l'ensemble précédent) ; `selected` : espace de la
+    /// fenêtre focalisée, `visible` : espaces montrés par une fenêtre (cadence des hébergeurs).
+    pub async fn git_watch(
+        &self,
+        ids: Vec<String>,
+        selected: String,
+        visible: Vec<String>,
+    ) -> Result<(), ClientError> {
         let watch = v1::GitWatch {
             workspace_ids: ids,
-            ..Default::default()
+            selected,
+            visible,
         };
         self.git_ok(Method::GitWatch(watch)).await
     }
@@ -713,6 +733,96 @@ impl Connection {
             Reply::MergePreview(p) => Ok(p),
             other => Err(unexpected("MergePreview", other)),
         }
+    }
+
+    /// Requête d'hébergeur : démon sans `CAP_FORGE` → `unknown_method`, rien d'envoyé.
+    async fn forge_request(&self, method: Method) -> Result<Reply, ClientError> {
+        self.require(nyris_protocol::CAP_FORGE)?;
+        self.request(method).await
+    }
+
+    async fn forge_ok(&self, method: Method) -> Result<(), ClientError> {
+        match self.forge_request(method).await? {
+            Reply::Ok(_) => Ok(()),
+            other => Err(unexpected("Ok", other)),
+        }
+    }
+
+    /// Hôtes du projet et ses PR ouvertes (cache).
+    pub async fn forge_status(&self, project_id: &str) -> Result<v1::ForgeState, ClientError> {
+        let status = v1::ForgeStatus {
+            project_id: project_id.into(),
+            cached: false,
+        };
+        match self.forge_request(Method::ForgeStatus(status)).await? {
+            Reply::ForgeState(state) => Ok(state),
+            other => Err(unexpected("ForgeState", other)),
+        }
+    }
+
+    /// PR ouvertes du projet, du cache du démon seul (`ForgeStatus { cached }`) : ni détection ni réseau,
+    /// lisibles hors d'un geste.
+    pub async fn open_reviews(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<v1::ReviewSummary>, ClientError> {
+        let status = v1::ForgeStatus {
+            project_id: project_id.into(),
+            cached: true,
+        };
+        match self.forge_request(Method::ForgeStatus(status)).await? {
+            Reply::ForgeState(state) => Ok(state.open_reviews),
+            other => Err(unexpected("ForgeState", other)),
+        }
+    }
+
+    pub async fn review_get(&self, req: v1::ReviewGet) -> Result<v1::Review, ClientError> {
+        match self.forge_request(Method::ReviewGet(req)).await? {
+            Reply::Review(review) => Ok(*review),
+            other => Err(unexpected("Review", other)),
+        }
+    }
+
+    pub async fn review_action(&self, req: v1::ReviewAction) -> Result<(), ClientError> {
+        self.forge_ok(Method::ReviewAction(req)).await
+    }
+
+    /// `dry_run` : brouillon prérempli ; sinon création lancée.
+    pub async fn review_create(&self, req: v1::ReviewCreate) -> Result<ReviewCreated, ClientError> {
+        match self.forge_request(Method::ReviewCreate(req)).await? {
+            Reply::ReviewDraft(draft) => Ok(ReviewCreated::Draft(draft)),
+            Reply::OperationStarted(started) => Ok(ReviewCreated::Started(started.op_id)),
+            other => Err(unexpected("ReviewDraft ou OperationStarted", other)),
+        }
+    }
+
+    pub async fn checks_get(&self, req: v1::ChecksGet) -> Result<v1::Checks, ClientError> {
+        match self.forge_request(Method::ChecksGet(req)).await? {
+            Reply::Checks(checks) => Ok(checks),
+            other => Err(unexpected("Checks", other)),
+        }
+    }
+
+    pub async fn check_log_get(&self, req: v1::CheckLogGet) -> Result<v1::CheckLog, ClientError> {
+        match self.forge_request(Method::CheckLogGet(req)).await? {
+            Reply::CheckLog(log) => Ok(log),
+            other => Err(unexpected("CheckLog", other)),
+        }
+    }
+
+    pub async fn work_item_search(
+        &self,
+        req: v1::WorkItemSearch,
+    ) -> Result<v1::WorkItems, ClientError> {
+        match self.forge_request(Method::WorkItemSearch(req)).await? {
+            Reply::WorkItems(items) => Ok(items),
+            other => Err(unexpected("WorkItems", other)),
+        }
+    }
+
+    /// Relecture demandée hors cadence ; rend aussitôt.
+    pub async fn forge_refresh(&self, req: v1::ForgeRefresh) -> Result<(), ClientError> {
+        self.forge_ok(Method::ForgeRefresh(req)).await
     }
 
     /// Liste des fichiers d'un diff (J5b).
@@ -877,6 +987,10 @@ impl Connection {
 
     /// Lance la création d'un espace ; rend l'identifiant de l'opération.
     pub async fn workspace_create(&self, req: v1::WorkspaceCreate) -> Result<String, ClientError> {
+        // Un démon sans `forge.v1` créerait un espace ordinaire au lieu de celui de la PR.
+        if !req.from_review.is_empty() || !req.from_issue.is_empty() {
+            self.require(nyris_protocol::CAP_FORGE)?;
+        }
         self.worktree_started(Method::WorkspaceCreate(req)).await
     }
 
@@ -969,6 +1083,10 @@ impl Connection {
         &self,
         req: v1::ProjectSettingsSet,
     ) -> Result<(), ClientError> {
+        // Un démon sans `forge.v1` ignorerait le distant choisi sans rien dire.
+        if req.forge_remote.is_some() {
+            self.require(nyris_protocol::CAP_FORGE)?;
+        }
         self.worktree_ok(Method::ProjectSettingsSet(req)).await
     }
 
@@ -1232,6 +1350,8 @@ async fn handshake(
             nyris_protocol::CAP_WORKTREE.into(),
             nyris_protocol::CAP_LAYOUT_TABS.into(),
             nyris_protocol::CAP_GIT.into(),
+            // Événements `GitChanged{review|checks}` (J5d).
+            nyris_protocol::CAP_FORGE.into(),
             nyris_protocol::CAP_UPKEEP.into(),
         ],
         auth: Some(Auth::LocalToken(token.to_vec())),
@@ -1488,6 +1608,137 @@ mod tests {
             });
     }
 
+    /// Démon sans `forge.v1` : chaque méthode d'hébergeur échoue en `unknown_method` sans rien envoyer ;
+    /// avec elle, `ReviewCreate` part et rend un brouillon (`dry_run`) ou un identifiant d'opération.
+    #[test]
+    fn forge_methods_need_forge_cap() {
+        use std::task::{Context, Poll, Waker};
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+                let conn = conn_with(
+                    &[
+                        nyris_protocol::CAP_PROJECT,
+                        nyris_protocol::CAP_WORKTREE,
+                        nyris_protocol::CAP_GIT,
+                    ],
+                    ours,
+                );
+                let mut cx = Context::from_waker(Waker::noop());
+                fn code<T: std::fmt::Debug>(r: Poll<Result<T, ClientError>>) -> String {
+                    match r {
+                        Poll::Ready(Err(ClientError::Daemon(e))) => e.code,
+                        other => panic!("unknown_method attendu : {other:?}"),
+                    }
+                }
+                let codes = [
+                    code(std::pin::pin!(conn.forge_status("p")).poll(&mut cx)),
+                    code(std::pin::pin!(conn.review_get(Default::default())).poll(&mut cx)),
+                    code(std::pin::pin!(conn.review_action(Default::default())).poll(&mut cx)),
+                    code(std::pin::pin!(conn.review_create(Default::default())).poll(&mut cx)),
+                    code(std::pin::pin!(conn.checks_get(Default::default())).poll(&mut cx)),
+                    code(std::pin::pin!(conn.check_log_get(Default::default())).poll(&mut cx)),
+                    code(std::pin::pin!(conn.work_item_search(Default::default())).poll(&mut cx)),
+                    code(std::pin::pin!(conn.forge_refresh(Default::default())).poll(&mut cx)),
+                    // Champs de `forge.v1` dans des messages plus anciens : un vieux démon les ignorerait.
+                    code(
+                        std::pin::pin!(conn.workspace_update(v1::WorkspaceUpdate {
+                            linked_review: Some(String::new()),
+                            ..Default::default()
+                        }))
+                        .poll(&mut cx),
+                    ),
+                    code(
+                        std::pin::pin!(conn.workspace_update(v1::WorkspaceUpdate {
+                            linked_issue: Some("github:1".into()),
+                            ..Default::default()
+                        }))
+                        .poll(&mut cx),
+                    ),
+                    code(
+                        std::pin::pin!(conn.workspace_create(v1::WorkspaceCreate {
+                            from_review: "github:1".into(),
+                            ..Default::default()
+                        }))
+                        .poll(&mut cx),
+                    ),
+                    code(
+                        std::pin::pin!(conn.workspace_create(v1::WorkspaceCreate {
+                            from_issue: "github:1".into(),
+                            ..Default::default()
+                        }))
+                        .poll(&mut cx),
+                    ),
+                    code(
+                        std::pin::pin!(conn.project_settings_set(v1::ProjectSettingsSet {
+                            forge_remote: Some("origin".into()),
+                            ..Default::default()
+                        }))
+                        .poll(&mut cx),
+                    ),
+                ];
+                assert!(codes.iter().all(|c| c == "unknown_method"), "{codes:?}");
+                drop(conn);
+                let mut sent = Vec::new();
+                daemon.read_to_end(&mut sent).await.unwrap();
+                assert!(sent.is_empty(), "{} octets envoyés", sent.len());
+
+                let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+                let conn = conn_with(&[nyris_protocol::CAP_FORGE], ours);
+                // Faux démon : un brouillon pour `dry_run`, sinon une opération lancée.
+                let fake = tokio::spawn(async move {
+                    for _ in 0..2 {
+                        let request = match read_frame::<_, Envelope>(&mut daemon).await.unwrap() {
+                            Some(Envelope {
+                                kind: Some(Kind::Request(request)),
+                            }) => request,
+                            other => panic!("requête attendue : {other:?}"),
+                        };
+                        let Some(Method::ReviewCreate(create)) = request.method else {
+                            panic!("ReviewCreate attendu : {request:?}");
+                        };
+                        let result = if create.dry_run {
+                            Reply::ReviewDraft(v1::ReviewDraft {
+                                title: create.title,
+                                ..Default::default()
+                            })
+                        } else {
+                            Reply::OperationStarted(v1::OperationStarted { op_id: "op".into() })
+                        };
+                        let response = Envelope {
+                            kind: Some(Kind::Response(v1::Response {
+                                id: request.id,
+                                result: Some(result),
+                            })),
+                        };
+                        write_frame(&mut daemon, &response).await.unwrap();
+                    }
+                    daemon
+                });
+                let draft = conn
+                    .review_create(v1::ReviewCreate {
+                        title: "T".into(),
+                        dry_run: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    draft,
+                    ReviewCreated::Draft(v1::ReviewDraft {
+                        title: "T".into(),
+                        ..Default::default()
+                    })
+                );
+                let started = conn.review_create(Default::default()).await.unwrap();
+                assert_eq!(started, ReviewCreated::Started("op".into()));
+                drop(fake.await.unwrap());
+            });
+    }
+
     fn conn_with(caps: &[&str], ours: tokio::io::DuplexStream) -> Connection {
         Connection {
             ack: v1::HelloAck {
@@ -1515,7 +1766,10 @@ mod tests {
             }
         }
         let codes = [
-            code(std::pin::pin!(conn.git_watch(vec!["w".into()])).poll(&mut cx)),
+            code(
+                std::pin::pin!(conn.git_watch(vec!["w".into()], String::new(), Vec::new()))
+                    .poll(&mut cx),
+            ),
             code(std::pin::pin!(conn.git_status_get("w")).poll(&mut cx)),
             code(std::pin::pin!(conn.git_stage(Default::default())).poll(&mut cx)),
             code(std::pin::pin!(conn.git_discard(Default::default())).poll(&mut cx)),

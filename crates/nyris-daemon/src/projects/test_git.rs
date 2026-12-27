@@ -61,6 +61,18 @@ pub(crate) fn sh_git(dir: &Path, args: &[&str]) {
     );
 }
 
+/// `git <args>` dans `dir`, comme `sh_git` ; sa sortie, blancs de fin retirés.
+#[allow(dead_code)] // Seuls certains tests de bout en bout la lisent.
+pub(crate) fn sh_git_out(dir: &Path, args: &[&str]) -> String {
+    let out = git_in(dir).args(args).output().expect("lancer git");
+    assert!(
+        out.status.success(),
+        "git {args:?} dans {dir:?} : {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim_end().to_owned()
+}
+
 /// `git fast-import --quiet` dans `dir`, `stream` sur son entrée ; échec = panique. Des milliers de
 /// commits en un seul processus.
 #[allow(dead_code)] // Les tests de l'app incluent ce fichier sans elle.

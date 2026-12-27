@@ -383,6 +383,8 @@ impl Link {
             if id.is_some() && link.windows.doc.focused != id {
                 link.windows.doc.focused = id;
                 link.schedule_save(cx);
+                // `GitWatch.selected` suit la fenêtre focalisée (J5d).
+                link.sync_git_watch(cx);
             }
         });
         let mut rec = rec;
@@ -631,6 +633,40 @@ impl Link {
         spaces
     }
 
+    /// `GitWatch.selected` : espace de la fenêtre focalisée (à défaut, de la première fenêtre complète
+    /// ouverte) ; vide : aucun, ou « Hors projet ».
+    fn selected_space(&self) -> String {
+        let ws = &self.windows;
+        let open = |r: &&WinRecord| ws.open.contains_key(&r.id);
+        let focused = ws.doc.focused.as_ref();
+        let rec = ws
+            .doc
+            .windows
+            .iter()
+            .filter(open)
+            .find(|r| Some(&r.id) == focused);
+        let rec = rec.or_else(|| {
+            ws.doc
+                .windows
+                .iter()
+                .filter(open)
+                .find(|r| r.kind == WinKind::Full)
+        });
+        rec.and_then(|r| r.space.clone()).unwrap_or_default()
+    }
+
+    /// `GitWatch.visible` : espaces montrés par une fenêtre ouverte (`shown_spaces`), triés, sans
+    /// « Hors projet ».
+    fn visible_spaces(&self) -> Vec<String> {
+        let mut spaces: Vec<String> = self
+            .shown_spaces()
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        spaces.sort();
+        spaces
+    }
+
     /// `GitWatch` envoyé si l'union a changé depuis le dernier envoi (toujours après une connexion,
     /// même vide) ; chaque espace qui y entre a son modèle, relu. Les envois partent dans l'ordre.
     pub(crate) fn sync_git_watch(&mut self, cx: &mut Context<Self>) {
@@ -641,9 +677,12 @@ impl Link {
             return;
         };
         let union = self.git_watch_union(cx);
-        if self.git_watched.as_ref() == Some(&union) {
+        let focus = (self.selected_space(), self.visible_spaces());
+        if self.git_watched.as_ref() == Some(&union) && self.watch_focus == focus {
             return;
         }
+        self.watch_focus = focus.clone();
+        let (selected, visible) = focus;
         let before = self.git_watched.replace(union.clone()).unwrap_or_default();
         for space in union.iter().filter(|s| !before.contains(s)) {
             let model = self
@@ -656,7 +695,10 @@ impl Link {
         let previous = std::mem::replace(&mut self.git_watch, Task::ready(()));
         self.git_watch = cx.spawn(async move |this, cx| {
             previous.await;
-            let sent = Tokio::spawn(cx, async move { conn.git_watch(union).await });
+            let sent = Tokio::spawn(
+                cx,
+                async move { conn.git_watch(union, selected, visible).await },
+            );
             match sent.await {
                 Ok(Ok(())) => {}
                 // Git du démon trop ancien : un toast par connexion (la veille repart à chaque
@@ -3554,6 +3596,23 @@ pub(crate) mod tests {
         frame(cx, b.1);
         in_win(cx, &b, |s, w, cx| w.focus(&s.focus_handle.clone(), cx));
         (a, b, sidebar)
+    }
+
+    /// J5d T12 tour 1 : « Ouvrir Revue » (palette, « Affichage › Revue ») depuis la fenêtre d'onglets ouvre
+    /// « Revue » dans la fenêtre complète de l'espace, jamais « Démon déconnecté ».
+    #[gpui::test]
+    fn show_review_from_tab_window_opens_full(cx: &mut TestAppContext) {
+        let mut caps = crate::daemon_link::tests::J5.to_vec();
+        caps.push(nyris_protocol::CAP_FORGE);
+        let fake = tabs_fake_with(cx, &caps, "", None);
+        let (a, b, _) = row_on_api(cx, &fake);
+        in_win(cx, &b, |_, w, cx| {
+            w.dispatch_action(Box::new(crate::commands::ShowReview), cx)
+        });
+        cx.run_until_parked();
+        let bar = a.2.read_with(cx, |s, _| s.right_bar.clone()).unwrap();
+        let shown = bar.read_with(cx, |b, cx| (b.open, b.current(cx)));
+        assert_eq!(shown, (true, crate::right_bar::Panel::Review));
     }
 
     /// M2 : une action transmise depuis la fenêtre d'onglets vise l'espace de B, mais la ligne

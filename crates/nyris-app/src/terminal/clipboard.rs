@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use nyris_protocol::v1;
+use nyris_runtime::quote::quote_word;
 
 /// Texte collé, ou validé avec un saut de ligne : `\e[200~` et `\e[201~` retirés où qu'ils soient
 /// (le collé ne sort pas du mode collage), fins de ligne en `\r`, autres caractères de contrôle
@@ -56,36 +57,13 @@ pub fn context_text(
 /// Chemins déposés ou collés, cités pour le shell et séparés par une espace ; le nombre de
 /// chemins ignorés. Un mot de `A-Za-z0-9_./@:-` (et `\` sous Windows) part nu : Claude Code ou
 /// Codex y reconnaissent une image. Sinon apostrophes (`'` → `'\''`), ou guillemets doubles sous
-/// Windows. Règles d'Orca (`shell-path-quoting.ts`), selon l'OS du client.
+/// Windows. Règles d'Orca (`shell-path-quoting.ts`), selon l'OS du client (`quote_word`).
 pub fn quote_paths(paths: &[PathBuf], windows: bool) -> (String, usize) {
     let words: Vec<String> = paths
         .iter()
-        .filter_map(|p| quote_path(p.to_str()?, windows))
+        .filter_map(|p| quote_word(p.to_str()?, windows))
         .collect();
     (words.join(" "), paths.len() - words.len())
-}
-
-/// `None` pour un chemin qu'aucune citation ne protège dans tous les shells : un caractère de
-/// contrôle (le collage le retirerait) ; sous Unix, `\` (fish le lit entre apostrophes) ; sous
-/// Windows, ce que PowerShell (`$`, `` ` ``, guillemets typographiques lus comme `"`) ou cmd (`%`,
-/// `!`, `^`) développent entre guillemets, et `"`. Sous Windows, un mot qui commence par `@` est
-/// cité (PowerShell y lit une dispersion).
-pub(crate) fn quote_path(path: &str, windows: bool) -> Option<String> {
-    if path.chars().any(char::is_control) {
-        return None;
-    }
-    let plain = |c: char| c.is_ascii_alphanumeric() || "_./@:-".contains(c) || windows && c == '\\';
-    let splat = windows && path.starts_with('@');
-    if !path.is_empty() && !splat && path.chars().all(plain) {
-        Some(path.to_owned())
-    } else if windows {
-        const UNSAFE: [char; 9] = [
-            '$', '`', '%', '!', '^', '"', '\u{201C}', '\u{201D}', '\u{201E}',
-        ];
-        (!path.contains(UNSAFE)).then(|| format!("\"{path}\""))
-    } else {
-        (!path.contains('\\')).then(|| format!("'{}'", path.replace('\'', r"'\''")))
-    }
 }
 
 /// Image du presse-papiers écrite dans un dossier neuf `temp_dir()/nyris-paste-*` (`mkdtemp` :

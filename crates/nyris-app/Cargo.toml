@@ -32,6 +32,9 @@ gpui-kit = { workspace = true, features = [
     "tree-sitter-go",
 ] }
 gpui_platform.workspace = true
+# Arbre Markdown des corps de PR (images remplacées par leur texte avant le rendu) ; MIT, version déjà
+# dans l'arbre par gpui-kit.
+markdown = "1.0.0"
 gpui_util.workspace = true
 notify = "9"
 nyris-protocol.workspace = true
