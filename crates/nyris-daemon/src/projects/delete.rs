@@ -315,7 +315,8 @@ async fn delete(
     req: &v1::WorkspaceDelete,
     guarded: bool,
 ) -> Result<v1::OperationResult, v1::Error> {
-    // Gardée : refusée s'il reste un terminal vivant, sinon il n'y a rien à fermer.
+    // Gardée : refusée s'il reste un terminal vivant ou si une fenêtre montre l'espace (m2), sinon il n'y a
+    // rien à fermer.
     // `step` : la garde (1 à 3), que les tests arrêtent juste avant (`Operations::before_guard`).
     let close = |id: String, step: u8| async move {
         #[cfg(test)]
@@ -333,6 +334,8 @@ async fn delete(
             close_terminals(ctx, &id).await;
         } else if !ctx.terminals.live_in(&id).is_empty() {
             return Err(err("conflict", "a terminal is live in this workspace"));
+        } else if crate::upkeep::shown(&ctx.projects).contains(&id) {
+            return Err(err("conflict", "a window shows this workspace"));
         }
         Ok(())
     };
@@ -1395,6 +1398,17 @@ mod tests {
 
     /// Suppression gardée arrêtée à sa garde `step`, où un terminal s'ouvre dans l'espace ; rend l'issue.
     async fn guarded_with_late_terminal(f: &Fixture, step: u8) -> (OpCtx, v1::Error) {
+        let open =
+            |ctx: &OpCtx| crate::terminals::tests::add_in_phase(&ctx.terminals, "tard", "w", None);
+        guarded_with_late(f, step, open).await
+    }
+
+    /// Suppression gardée arrêtée à sa garde `step`, où `late` change l'espace ; rend l'issue.
+    async fn guarded_with_late(
+        f: &Fixture,
+        step: u8,
+        late: impl FnOnce(&OpCtx),
+    ) -> (OpCtx, v1::Error) {
         use std::sync::Arc;
         use tokio::sync::Notify;
         let (terminals, _host) = crate::terminals::tests::bare();
@@ -1413,7 +1427,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(20), reached.notified())
             .await
             .expect("garde atteinte");
-        crate::terminals::tests::add_in_phase(&ctx.terminals, "tard", "w", None);
+        late(&ctx);
         resume.notify_one();
         let done = async {
             loop {
@@ -1459,6 +1473,19 @@ mod tests {
         assert!(ctx.projects.operations.list().is_empty());
         assert!(f.path.join(".git").exists() && row(&ctx, "w").is_some());
         assert!(rev(&f.repo, "refs/heads/b").await.is_some());
+    }
+
+    /// Espace ouvert dans une fenêtre juste avant `git worktree remove` (garde 3, après une archive qui a pu
+    /// durer) : refusée, le worktree et la ligne restent (m2).
+    #[tokio::test]
+    async fn guarded_delete_stops_when_shown() {
+        let f = fixture("wt", "b");
+        let show = |ctx: &OpCtx| {
+            ctx.projects.active.lock().unwrap().insert(1, "w".into());
+        };
+        let (ctx, e) = guarded_with_late(&f, 3, show).await;
+        assert_eq!(e.code, "conflict", "{e:?}");
+        assert!(f.path.join(".git").exists() && row(&ctx, "w").is_some());
     }
 
     /// Nom généré : retiré, la création suivante ne le reprend pas ; nom saisi : jamais retiré.
