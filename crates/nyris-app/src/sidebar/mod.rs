@@ -279,6 +279,7 @@ fn refusal_text(e: &ClientError) -> String {
         "forge_offline" => "Hébergeur injoignable : réessayez dans un instant".into(),
         "forge_rate_limited" => "Quota de l'hébergeur épuisé : réessayez plus tard".into(),
         "forge_failed" => format!("gh ou glab a échoué : {message}"),
+        "forge_uncertain" => "État incertain : l'action a peut-être abouti, rechargez la page".into(),
         "busy" => "Terminal occupé : réessayez".into(),
         "starting" => "Terminal en cours de lancement".into(),
         "exited" => "Ce terminal est sorti".into(),

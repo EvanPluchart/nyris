@@ -774,7 +774,8 @@ pub(crate) fn write_of(repo: &str, a: &v1::ReviewAction, full: &Full) -> Option<
         K::LineComment => api(
             format!("{pulls}/comments"),
             "POST",
-            &json!({ "body": a.body, "commit_id": full.pr.head_sha, "path": a.path,
+            // La tête que l'utilisateur a vue (exigée), jamais celle relue juste avant.
+            &json!({ "body": a.body, "commit_id": a.expected_head, "path": a.path,
                      "line": a.line, "side": a.side }),
         ),
         K::Unspecified | K::RerunFailed => return None,

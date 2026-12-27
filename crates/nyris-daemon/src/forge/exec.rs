@@ -300,6 +300,10 @@ impl Forge {
                         code = %failed.error.code,
                         "appel d'hébergeur en échec"
                     );
+                    // Écriture peut-être faite : ni succès ni échec à annoncer, l'état est à relire.
+                    if call.intent == Intent::Write && failed.sent {
+                        return Err(err("forge_uncertain", failed.error.message));
+                    }
                     return Err(failed.error);
                 }
             }
@@ -312,6 +316,12 @@ impl Forge {
             error,
             transient: false,
             retry_after: None,
+            sent: false,
+        };
+        // Lancé sans réponse lisible : une écriture a pu aboutir.
+        let sent = |error: v1::Error| Failed {
+            sent: true,
+            ..fail(error)
         };
         let slot = tokio::time::timeout(ADMISSION_WAIT, self.slots.clone().acquire_owned()).await;
         let Ok(Ok(permit)) = slot else {
@@ -349,7 +359,7 @@ impl Forge {
         let out = match ran {
             Ok(out) => out,
             Err(RunError::Abandoned) => {
-                return Err(fail(err(
+                return Err(sent(err(
                     "forge_offline",
                     format!("{cli} gave up after 30 s"),
                 )));
@@ -361,10 +371,10 @@ impl Forge {
                 return Err(fail(err("forge_failed", format!("cannot run {cli}: {e}"))));
             }
             Err(RunError::Io(e)) => {
-                return Err(fail(err("forge_failed", format!("{cli} output: {e}"))));
+                return Err(sent(err("forge_failed", format!("{cli} output: {e}"))));
             }
             Err(RunError::TooLarge) => {
-                return Err(fail(err(
+                return Err(sent(err(
                     "too_large",
                     format!("forge output over {STDOUT_MAX} bytes"),
                 )));
@@ -411,8 +421,32 @@ impl Forge {
         Err(Failed {
             transient: server || error.code == "forge_offline",
             retry_after,
+            sent: !not_landed(status, &stderr),
             error,
         })
+    }
+}
+
+/// L'hôte a refusé (première réponse lue en 4xx) ou rien n'est parti (hôte introuvable, connexion
+/// refusée) : une écriture n'a pas abouti. Sinon (5xx, coupure en vol, délai) elle a pu aboutir.
+fn not_landed(status: u16, stderr: &str) -> bool {
+    static FIRST_HTTP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bHTTP ([1-5][0-9]{2})\b").expect("motif constant"));
+    static NOT_SENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(no such host|could not resolve host|connection refused|network is unreachable|dial tcp)")
+            .expect("motif constant")
+    });
+    let stderr = without_targets(stderr);
+    let first = FIRST_HTTP
+        .captures(&stderr)
+        .and_then(|c| c[1].parse::<u16>().ok());
+    let answered = match status {
+        0 => first,
+        s => Some(s),
+    };
+    match answered {
+        Some(s) => (400..500).contains(&s),
+        None => NOT_SENT.is_match(&stderr),
     }
 }
 
@@ -422,6 +456,8 @@ struct Failed {
     /// Erreur réseau ou 5xx.
     transient: bool,
     retry_after: Option<Duration>,
+    /// Processus lancé sans refus net de l'hôte : une écriture a pu aboutir.
+    sent: bool,
 }
 
 /// `HTTP 5xx` dans le stderr de `gh` (`gh: HTTP 502: Bad Gateway`).

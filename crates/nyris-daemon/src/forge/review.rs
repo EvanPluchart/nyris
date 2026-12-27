@@ -142,7 +142,9 @@ async fn act(
     if let Err(e) = ctx.forge.run(call).await {
         // Un avis ou une fusion liés à la tête vue (`commit_id`, `sha`) refusés par l'hébergeur : la tête a
         // pu bouger entre-temps. Relue (lecture), une autre tête donne « head moved » ; rien n'est réessayé.
-        if !req.expected_head.is_empty()
+        // Écriture peut-être faite (`forge_uncertain`) : rien à conclure de la relecture.
+        if e.code != "forge_uncertain"
+            && !req.expected_head.is_empty()
             && let Ok(now) = pull(ctx, bin, key, req.number).await
             && !req.expected_head.eq_ignore_ascii_case(&now.pr.head_sha)
         {
@@ -201,8 +203,9 @@ fn check(a: &v1::ReviewAction) -> Result<(), v1::Error> {
                 false => Ok(()),
             }
         }
-        // Avis lié au commit vu (`commit_id`) : jamais posé sur des commits poussés depuis.
-        K::Approve | K::RequestChanges if a.expected_head.is_empty() => {
+        // Avis et commentaire de ligne liés au commit vu (`commit_id`) : jamais posés sur des commits
+        // poussés depuis.
+        K::Approve | K::RequestChanges | K::LineComment if a.expected_head.is_empty() => {
             bad("expected_head required")
         }
         K::Merge | K::AutoMerge => {
@@ -754,7 +757,8 @@ pub(crate) mod tests {
                 r.body = body(12);
                 r.path = "src/a.rs".into();
                 r.line = 3;
-                r.side = "RIGHT".into()
+                r.side = "RIGHT".into();
+                r.expected_head = A.into()
             },
             &["repos/o/r/pulls/7/comments", "--method=POST"],
             &["CORPS-12", A, "src/a.rs", "RIGHT"],
@@ -902,6 +906,74 @@ pub(crate) mod tests {
             .filter(|c| args(c).iter().any(|a| a == "--method=POST"))
             .count();
         assert_eq!(posts, 1, "jamais réessayé");
+    }
+
+    /// Une écriture en échec qui a pu aboutir (502 : réponse de serveur, pas un refus) : « état incertain »,
+    /// jamais « head moved » même si la relecture montre une autre tête. Refus avant tout envoi (hôte
+    /// introuvable) : l'erreur telle quelle.
+    #[tokio::test]
+    async fn failed_write_maybe_landed_is_uncertain() {
+        let cases = [
+            ("gh: HTTP 502: Bad Gateway", 502, true, "forge_uncertain"),
+            ("gh: HTTP 502: Bad Gateway", 502, false, "forge_uncertain"),
+            (
+                "dial tcp: lookup api.github.com: no such host",
+                0,
+                false,
+                "forge_offline",
+            ),
+        ];
+        for (stderr, status, moved, code) in cases {
+            let e = ready(json!({ "wait_for": "suite", "exit": 1, "status": status,
+                                  "stderr": stderr }))
+            .await;
+            let ctx = ctx_of(&e, WriteGate::default());
+            let mut req = act_req(K::Approve);
+            req.expected_head = A.into();
+            let pending = tokio::spawn(async move { action(&ctx, req).await });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !e
+                .calls()
+                .iter()
+                .any(|c| args(c).iter().any(|a| a == "--method=POST"))
+            {
+                assert!(std::time::Instant::now() < deadline, "POST jamais lancé");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            if moved {
+                let mut head = full(7, "feat");
+                head["head"]["sha"] = json!(B);
+                let mut r = rules(json!({ "exit": 1, "status": status, "stderr": stderr }));
+                r[3] = json!({ "args": ["repos/o/r/pulls/7"], "status": 200, "stdout": head.to_string() });
+                e.rules(r);
+            }
+            std::fs::write(e.fake.path("suite"), "").unwrap();
+            let refused = pending.await.unwrap().unwrap_err();
+            assert_eq!(refused.code, code, "{stderr} {moved} : {refused:?}");
+        }
+    }
+
+    /// Commentaire de ligne : posé sur la tête vue (`expected_head`, exigée), jamais sur la tête lue.
+    #[tokio::test]
+    async fn line_comment_bound_to_seen_head() {
+        let e = ready(json!({})).await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        let mut req = act_req(K::LineComment);
+        req.body = "ici".into();
+        req.path = "src/a.rs".into();
+        req.line = 3;
+        req.side = "RIGHT".into();
+        let before = e.calls().len();
+        let refused = action(&ctx, req.clone()).await.unwrap_err();
+        assert_eq!(refused.code, "invalid_argument");
+        assert_eq!(e.calls().len(), before, "aucun appel");
+        let mut read =
+            github::parse_full(full(7, "feat").to_string().as_bytes(), "github.com").unwrap();
+        read.pr.head_sha = A.into();
+        req.expected_head = B.into();
+        let w = github::write_of("o/r", &req, &read).unwrap();
+        let sent: Value = serde_json::from_slice(&w.stdin.unwrap()).unwrap();
+        assert_eq!(sent["commit_id"], json!(B));
     }
 
     /// Fusion : la tête a bougé → `invalid_argument` « head moved », aucun `PUT`.
