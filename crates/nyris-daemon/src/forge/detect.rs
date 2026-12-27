@@ -48,9 +48,7 @@ pub(crate) fn parse_remote(url: &str) -> Option<(String, String)> {
             let (authority, path) = rest.split_once('/')?;
             // git et curl coupent l'autorité à `?`, `#` ou `\\` : `evil.com#@github.com` vise evil.com. Git
             // la décode avant de se connecter : `%2F` (ou `%40`) y cacherait un autre hôte que celui lu ici.
-            if authority.contains(['?', '#', '\\', '%'])
-                || (ssh && authority.matches('@').count() > 1)
-            {
+            if authority.contains(['?', '#', '\\', '%', '[', ']']) || (ssh && !user_ok(authority)) {
                 return None;
             }
             let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
@@ -62,10 +60,9 @@ pub(crate) fn parse_remote(url: &str) -> Option<(String, String)> {
             // Forme scp : `hôte:chemin`, sans `/` avant le premier `:`.
             let (authority, path) = url.split_once(':')?;
             // Une lettre seule est un lecteur Windows (`C:/…`), un chemin local pour git.
-            // Un seul `@` : ssh couperait ailleurs que `rsplit_once` (`a@evil@github.com`).
-            if authority.contains(['/', '\\', '%'])
+            if authority.contains(['/', '\\', '%', '[', ']'])
                 || authority.len() == 1
-                || authority.matches('@').count() > 1
+                || !user_ok(authority)
             {
                 return None;
             }
@@ -89,6 +86,21 @@ pub(crate) fn parse_remote(url: &str) -> Option<(String, String)> {
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     repo_ok(Cli::Glab, path).then(|| (host, path.to_owned()))
+}
+
+/// Utilisateur d'une autorité SSH (`ssh://`, scp), s'il y en a un : `[A-Za-z0-9._-]+`, un seul `@`. ssh
+/// coupe l'autorité autrement que `rsplit_once('@')` (`a@evil@github.com`, crochets) : liste blanche.
+fn user_ok(authority: &str) -> bool {
+    match authority.split_once('@') {
+        None => true,
+        Some((user, host)) => {
+            !user.is_empty()
+                && !host.contains('@')
+                && user
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        }
+    }
 }
 
 /// Forme SSH (`ssh://`, scp) : l'hôte peut être un alias de la configuration SSH.
@@ -507,6 +519,10 @@ mod tests {
             "git@evil.example@github.com:o/r",
             "https://git%68ub.com/o/r",
             "https://evil.example%2F@github.com/o/r",
+            // ssh lit les crochets autrement que `rsplit_once('@')`.
+            "ssh://[evil.example]@github.com/o/r",
+            "[evil.example]@github.com:o/r",
+            "ssh://[git@evil.example]github.com/o/r",
             &long,
         ] {
             assert_eq!(parse_remote(url), None, "{url:?}");
