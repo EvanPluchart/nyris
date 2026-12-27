@@ -429,7 +429,8 @@ Test : `#[cfg(test)]` de `orch.rs`, `runs.rs`, `receipts.rs`, `tests/orch.rs`.
     `pub enum DispatchState { Starting, Ready, Running, Settled, Released, OutcomeUnknown }` ; `pub enum Outcome {
     Succeeded, Failed, Exited, Lost, Abandoned, CircuitBroken }` ; `pub fn dispatch_transition(from, to) -> bool`
     (`starting → ready | settled | outcome_unknown` ; `ready → running | settled` ; `running → settled` ; `settled →
-    released` ; `outcome_unknown → settled`) ; `pub enum Life { Live, Exited, Unverifiable }` (calculée à
+    released` ; `outcome_unknown → settled` ; `settled` d'issue `lost` → `settled` d'issue `abandoned`,
+    seul changement d'issue permis, par le coordinateur ou l'humain : `worker-abandon` de J10b, spec §5.6 cas 2) ; `pub enum Life { Live, Exited, Unverifiable }` (calculée à
     l'affichage, J10b) ; `SPEC_MAX = 32_000`, `NOTE_MAX = 500` ; `pub struct Node { id, deps, stored: TaskStatus,
     open_gate: bool }` ; `pub fn has_cycle(nodes: &[Node], new: &Node) -> bool` ; `pub fn effective(nodes: &[Node])
     -> Vec<(String, TaskStatus, Option<&'static str>)>` (une passe topologique : dépendances `completed` sans porte →
