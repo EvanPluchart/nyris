@@ -33,10 +33,11 @@ pub fn quote_word(word: &str, windows: bool) -> Option<String> {
 }
 
 /// URL d'un objet de l'hébergeur `host` gardée pour `{{artifact_url}}` : `https://<host>/…`, 2 048 octets
-/// au plus, rien d'autre que `A-Za-z0-9-._~/:%+=&?#` (une apostrophe, un guillemet, un `$` ou une espace :
-/// refusée, jamais citée).
+/// au plus, rien d'autre que `A-Za-z0-9._/:-` (ruling T11 tour 1). Elle part donc nue, sûre où que le
+/// modèle la mette (nue, entre apostrophes sous sh, entre guillemets sous cmd ou PowerShell) ; `?`, `&`,
+/// `#`, `%`, une apostrophe ou une espace : refusée, jamais citée.
 pub fn artifact_url_ok(url: &str, host: &str) -> bool {
-    let safe = |c: char| c.is_ascii_alphanumeric() || "-._~/:%+=&?#".contains(c);
+    let safe = |c: char| c.is_ascii_alphanumeric() || "-._/:".contains(c);
     url.len() <= 2048
         && url.chars().all(safe)
         && url
@@ -84,16 +85,42 @@ mod tests {
             .as_deref(),
             Some("claude https://github.com/o/r/issues/7 #7")
         );
+        // Rien d'autre que `A-Za-z0-9._/:-` : `?`, `&`, `#`, `=`, `%` refusés, quel que soit l'endroit où le
+        // modèle met l'URL (entre apostrophes sous sh, entre guillemets sous cmd : `&` en sortirait).
+        for bad in [
+            "https://github.com/o/r/issues/7?a=b&c",
+            "https://github.com/o/r/issues/7#x",
+            "https://github.com/o/r/issues/7%27",
+            "https://github.com/o/r/issues/7&calc",
+        ] {
+            for (template, windows) in [
+                ("claude '{{artifact_url}}'", false),
+                ("echo \"Lien : {{artifact_url}}\"", true),
+                ("x {{artifact_url}}", false),
+            ] {
+                assert_eq!(
+                    issue_command(template, bad, "github.com", 7, windows),
+                    None,
+                    "{bad} {template}"
+                );
+            }
+        }
+        // Une URL gardée part nue : sûre nue, entre apostrophes et entre guillemets (`:` n'est lu ni
+        // par sh ni par cmd).
+        assert_eq!(
+            issue_command("claude '{{artifact_url}}'", url, "github.com", 7, false).as_deref(),
+            Some("claude 'https://github.com/o/r/issues/7'")
+        );
         assert_eq!(
             issue_command(
-                "x {{artifact_url}}",
-                "https://github.com/o/r/issues/7?a=b&c",
-                "github.com",
-                7,
-                false
+                "echo \"Lien : {{artifact_url}}\"",
+                "https://gitlab.com/g/p/-/merge_requests/3",
+                "gitlab.com",
+                3,
+                true
             )
             .as_deref(),
-            Some("x 'https://github.com/o/r/issues/7?a=b&c'")
+            Some("echo \"Lien : https://gitlab.com/g/p/-/merge_requests/3\"")
         );
         // L'URL refusée vient du validateur (`'`), pas de la citation, qui saurait la citer.
         let quote = "https://github.com/o/r/issues/7'$(id)'";
