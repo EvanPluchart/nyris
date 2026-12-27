@@ -224,7 +224,7 @@ async fn inherited_nyris_vars_replaced() {
 const FROZEN: &str =
     r#"[ -z "$NYRIS_HOOK" ] || "$NYRIS_HOOK" hook claude >/dev/null 2>&1 || : # nyris-agent-hook"#;
 
-/// Faux agent : une copie de `/bin/sh` nommée `claude` (le pty-host la lit au premier plan sous ce nom)
+/// Faux agent : une copie de `bash` (à défaut `sh`) nommée `claude` (le pty-host la lit au premier plan sous ce nom)
 /// qui joue `script`. `hook EV [SESSION]` y lance la commande figée avec l'événement EV sur stdin, comme
 /// un vrai agent ; `gate N` attend que le test crée `$HOME/gate-N`.
 fn fake_agent(home: &Path, script: &str) -> String {
@@ -232,7 +232,13 @@ fn fake_agent(home: &Path, script: &str) -> String {
     std::fs::create_dir_all(&bin).unwrap();
     let claude = bin.join("claude");
     if !claude.exists() {
-        std::fs::copy("/bin/sh", &claude).unwrap();
+        // `bash` plutôt que `sh` : sous macOS, `/bin/sh` relance `bash` ou `zsh`, et le processus au
+        // premier plan ne s'appellerait plus `claude`.
+        let shell = ["/bin/bash", "/bin/sh"]
+            .into_iter()
+            .find(|s| Path::new(s).is_file())
+            .unwrap();
+        std::fs::copy(shell, &claude).unwrap();
     }
     let frozen = FROZEN.replace('\'', r"'\''");
     let body = format!(
