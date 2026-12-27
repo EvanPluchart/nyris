@@ -44,8 +44,7 @@ pub(crate) fn start_of(pid: u32) -> Option<u64> {
     info(pid).map(|i| i.start)
 }
 
-/// `id` vit toujours sous la même identité (le nettoyage, tâche 5, s'en sert avant de signaler).
-#[cfg_attr(not(test), allow(dead_code))]
+/// `id` vit toujours sous la même identité (le nettoyage, tâche 5 : un processus vivant garde son espace).
 pub(crate) fn alive(id: ProcId) -> bool {
     start_of(id.pid) == Some(id.start)
 }

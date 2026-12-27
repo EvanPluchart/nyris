@@ -1,9 +1,11 @@
-//! Nettoyage automatique, côté lecture : politique (`policy`), règles d'Orca (`rules`), fichiers ignorés à
-//! risque (`at_risk`), preuves d'un espace (`evidence`), et l'aperçu (`CleanupPreview`), gardé en mémoire.
-//! Rien n'est supprimé ici : `CleanupRun` (tâche 5) le fait, sur demande d'un client.
+//! Nettoyage automatique : politique (`policy`), règles d'Orca (`rules`), fichiers ignorés à risque
+//! (`at_risk`), preuves d'un espace (`evidence`), l'aperçu (`CleanupPreview`), gardé en mémoire, et le côté
+//! écriture (`plan` : calendrier, plan en attente, `CleanupRun`, branches gardées). Rien n'est supprimé
+//! sans `CleanupRun`, envoyé par un client.
 
 pub(crate) mod at_risk;
 pub(crate) mod evidence;
+pub(crate) mod plan;
 pub(crate) mod policy;
 pub(crate) mod rules;
 
@@ -33,6 +35,10 @@ pub(crate) struct CleanupService {
     plan: Mutex<v1::CleanupPlan>,
     /// Une évaluation à la fois.
     turn: tokio::sync::Mutex<()>,
+    /// Plan qui attend la réponse d'un client (`CleanupPlan.pending`).
+    pending: Mutex<Option<plan::Pending>>,
+    /// Un lot de `CleanupRun` à la fois.
+    batch: tokio::sync::Mutex<()>,
 }
 
 impl CleanupService {
@@ -40,10 +46,48 @@ impl CleanupService {
         self.plan.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Plan périmé par une nouvelle politique : vidé jusqu'à la prochaine évaluation.
+    fn pending(&self) -> MutexGuard<'_, Option<plan::Pending>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Plan périmé par une nouvelle politique : vidé jusqu'à la prochaine évaluation, plus rien n'attend.
     pub(crate) fn forget(&self) {
         *self.plan() = v1::CleanupPlan::default();
+        *self.pending() = None;
     }
+
+    /// Le plan gardé, `pending` à jour.
+    fn kept(&self) -> v1::CleanupPlan {
+        let mut plan = self.plan().clone();
+        plan.pending = self.pending().is_some();
+        plan
+    }
+}
+
+/// Espaces vivants, avec leurs lignes d'emplacement et de projet.
+fn targets(db: &Db) -> Result<Vec<Target>, v1::Error> {
+    let checkouts = db.checkouts().map_err(db_err)?;
+    let projects = db.projects().map_err(db_err)?;
+    let rows = db.workspaces().map_err(db_err)?;
+    Ok(rows
+        .into_iter()
+        .filter(|w| w.gone_at.is_none())
+        .map(|ws| {
+            let checkout = checkouts
+                .iter()
+                .find(|c| Some(&c.id) == ws.checkout_id.as_ref())
+                .cloned();
+            let project = checkout
+                .as_ref()
+                .and_then(|c| projects.iter().find(|p| p.id == c.project_id))
+                .cloned();
+            Target {
+                ws,
+                checkout,
+                project,
+            }
+        })
+        .collect())
 }
 
 /// Refus rangés ; illisibles : aucun (rien n'est alors masqué, tout reste montré).
@@ -87,21 +131,24 @@ fn announce(ctx: &OpCtx) {
 }
 
 /// `CleanupPreview`. `refresh` faux : le dernier plan, sans lancer git. Vrai : chaque espace évalué, un
-/// à un ; le plan est gardé. Aucune règle générale et aucun espace de bot : rien n'est évalué. Arrêt du
-/// démon pendant l'évaluation : `db`.
+/// à un, et les branches gardées listées quelle que soit la politique ; le plan est gardé. Aucune règle
+/// générale et aucun espace de bot : aucun espace n'est évalué. Arrêt du démon pendant l'évaluation : `db`.
 pub(crate) async fn preview(ctx: &OpCtx, refresh: bool) -> Result<v1::CleanupPlan, v1::Error> {
-    preview_with(ctx, refresh, &Limits::default()).await
+    preview_with(ctx, refresh, &Limits::default(), true).await
 }
 
+/// `preview` ; `branches` : liste aussi les branches gardées (le passage planifié ne le fait que sous une
+/// règle générale).
 async fn preview_with(
     ctx: &OpCtx,
     refresh: bool,
     limits: &Limits,
+    branches: bool,
 ) -> Result<v1::CleanupPlan, v1::Error> {
     let service = &ctx.projects.upkeep.cleanup;
     let rules = Rules::load(&ctx.projects.db());
     if !refresh {
-        let mut plan = service.plan().clone();
+        let mut plan = service.kept();
         plan.policy = Some(rules.to_proto());
         return Ok(plan);
     }
@@ -120,38 +167,7 @@ async fn preview_with(
     if rules.has_enabled_general() {
         let (targets, dismissed, reclaimable) = {
             let db = ctx.projects.db();
-            let checkouts = db.checkouts().map_err(db_err)?;
-            let projects = db.projects().map_err(db_err)?;
-            let targets: Vec<Target> = db
-                .workspaces()
-                .map_err(db_err)?
-                .into_iter()
-                .filter(|w| w.gone_at.is_none())
-                .map(|ws| {
-                    let checkout = checkouts
-                        .iter()
-                        .find(|c| Some(&c.id) == ws.checkout_id.as_ref())
-                        .cloned();
-                    let project = checkout
-                        .as_ref()
-                        .and_then(|c| projects.iter().find(|p| p.id == c.project_id))
-                        .cloned();
-                    Target {
-                        ws,
-                        checkout,
-                        project,
-                    }
-                })
-                .collect();
-            // Une mesure incomplète ou en échec ne donne aucune taille.
-            let incomplete = ctx.projects.upkeep.space.incomplete().clone();
-            let space = db.space_all().map_err(db_err)?;
-            let reclaimable: HashMap<String, u64> = space
-                .into_iter()
-                .filter(|(ws, ..)| !incomplete.contains(ws))
-                .map(|(ws, _, r, _)| (ws, r))
-                .collect();
-            (targets, dismissed(&db), reclaimable)
+            (targets(&db)?, dismissed(&db), reclaimable(ctx, &db)?)
         };
         let shown = crate::upkeep::shown(&ctx.projects);
         let scope = Scope {
@@ -175,10 +191,29 @@ async fn preview_with(
             plan.items.push(candidate(&c, &verdict, bytes));
         }
     }
+    if branches {
+        (plan.branches, plan.branches_truncated) = tokio::select! {
+            biased;
+            () = ctx.writes.closing() => return Err(shutdown()),
+            b = plan::kept_branches(ctx) => b,
+        };
+    }
     if keep(ctx, &rules, plan.clone()) {
         announce(ctx);
     }
+    plan.pending = service.pending().is_some();
     Ok(plan)
+}
+
+/// Octets récupérables de chaque espace mesuré ; une mesure incomplète ou en échec ne donne aucune taille.
+fn reclaimable(ctx: &OpCtx, db: &Db) -> Result<HashMap<String, u64>, v1::Error> {
+    let incomplete = ctx.projects.upkeep.space.incomplete().clone();
+    let space = db.space_all().map_err(db_err)?;
+    Ok(space
+        .into_iter()
+        .filter(|(ws, ..)| !incomplete.contains(ws))
+        .map(|(ws, _, r, _)| (ws, r))
+        .collect())
 }
 
 /// Garde `plan`, dressé sous `rules`, si la politique rangée l'est toujours : un `CleanupPolicySet` arrivé
@@ -313,9 +348,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = seeded(dir.path());
         let calls_file = counting_git(dir.path());
-        let plan = preview(&ctx, true).await.unwrap();
+        // Le passage planifié, sans règle générale : ni espace ni branche, aucun git.
+        let plan = preview_with(&ctx, true, &Limits::default(), false)
+            .await
+            .unwrap();
         assert!(plan.items.is_empty() && plan.evaluated_at > 0, "{plan:?}");
         assert_eq!(calls(&calls_file), 0, "aucun git, politique par défaut");
+        // L'aperçu d'un client liste les branches gardées (git), jamais un espace.
+        let plan = preview(&ctx, true).await.unwrap();
+        assert!(plan.items.is_empty(), "{plan:?}");
         // Une règle générale active : évalué (le compteur voit les git).
         enable_merged(&ctx);
         let plan = preview(&ctx, true).await.unwrap();

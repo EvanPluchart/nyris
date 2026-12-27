@@ -56,6 +56,8 @@ pub(crate) enum Blocker {
     SshDisconnected,
     GitStatusError,
     DirtyFiles,
+    /// Un stash pris sur la branche de l'espace, ou HEAD détachée et un stash quelconque (Nyris).
+    StashedChanges,
     IgnoredFiles,
     UnpushedCommits,
     UnknownBase,
@@ -80,6 +82,7 @@ impl Blocker {
             Blocker::SshDisconnected => "ssh-disconnected",
             Blocker::GitStatusError => "git-status-error",
             Blocker::DirtyFiles => "dirty-files",
+            Blocker::StashedChanges => "stashed-changes",
             Blocker::IgnoredFiles => "ignored-files",
             Blocker::UnpushedCommits => "unpushed-commits",
             Blocker::UnknownBase => "unknown-base",
@@ -88,7 +91,8 @@ impl Blocker {
     }
 }
 
-/// Pourquoi un espace reste. `busy` et `archive-script` viennent avec `CleanupRun` (tâche 5).
+/// Pourquoi un espace reste. `busy`, `archive-script`, `changed` et `dismissed` ne viennent que de
+/// `CleanupRun`, qui saute la cible (tâche 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeepCause {
     NotRemovable,
@@ -107,9 +111,18 @@ pub(crate) enum KeepCause {
     TerminalUnknown,
     UnsavedEditorChanges,
     UncommittedChanges,
+    StashedChanges,
     UnpushedCommits,
     IgnoredFiles,
     GitUnknown,
+    /// Une opération vit sur l'espace (`conflict` de `delete::start`).
+    Busy,
+    /// Script d'archive non approuvé : la suppression passe par la vue de l'espace (Orca).
+    ArchiveScript,
+    /// Empreinte ou verdict changé depuis l'aperçu confirmé.
+    Changed,
+    /// Écarté par « Ignorer » (empreinte inchangée).
+    Dismissed,
 }
 
 impl KeepCause {
@@ -131,15 +144,21 @@ impl KeepCause {
             KeepCause::TerminalUnknown => "terminal-unknown",
             KeepCause::UnsavedEditorChanges => "unsaved-editor-changes",
             KeepCause::UncommittedChanges => "uncommitted-changes",
+            KeepCause::StashedChanges => "stashed-changes",
             KeepCause::UnpushedCommits => "unpushed-commits",
             KeepCause::IgnoredFiles => "ignored-files",
             KeepCause::GitUnknown => "git-unknown",
+            KeepCause::Busy => "busy",
+            KeepCause::ArchiveScript => "archive-script",
+            KeepCause::Changed => "changed",
+            KeepCause::Dismissed => "dismissed",
         }
     }
 }
 
 /// Ordre de priorité d'Orca : le premier bloquant présent nomme la cause.
-pub(crate) const PROTECTIONS: [(Blocker, KeepCause); 15] = [
+/// `stashed-changes` est de Nyris : un stash survit au worktree, mais sa branche partirait avec lui.
+pub(crate) const PROTECTIONS: [(Blocker, KeepCause); 16] = [
     (Blocker::ActiveWorkspace, KeepCause::ActiveWorkspace),
     (Blocker::LiveAgent, KeepCause::AgentRunning),
     (Blocker::BotWorkActive, KeepCause::BotWorkActive),
@@ -153,6 +172,7 @@ pub(crate) const PROTECTIONS: [(Blocker, KeepCause); 15] = [
     (Blocker::TerminalLivenessUnknown, KeepCause::TerminalUnknown),
     (Blocker::DirtyEditorBuffer, KeepCause::UnsavedEditorChanges),
     (Blocker::DirtyFiles, KeepCause::UncommittedChanges),
+    (Blocker::StashedChanges, KeepCause::StashedChanges),
     (Blocker::UnpushedCommits, KeepCause::UnpushedCommits),
     (Blocker::IgnoredFiles, KeepCause::IgnoredFiles),
     (Blocker::UnknownBase, KeepCause::GitUnknown),
@@ -458,7 +478,7 @@ mod tests {
 
     #[test]
     fn protections_follow_orca() {
-        // Recopié de `workspace-cleanup-evaluation.ts` (PROTECTIONS).
+        // Recopié de `workspace-cleanup-evaluation.ts` (PROTECTIONS), plus le stash de Nyris.
         let orca = [
             ("active-workspace", "active-workspace"),
             ("live-agent", "agent-running"),
@@ -470,6 +490,7 @@ mod tests {
             ("terminal-liveness-unknown", "terminal-unknown"),
             ("dirty-editor-buffer", "unsaved-editor-changes"),
             ("dirty-files", "uncommitted-changes"),
+            ("stashed-changes", "stashed-changes"),
             ("unpushed-commits", "unpushed-commits"),
             ("ignored-files", "ignored-files"),
             ("unknown-base", "git-unknown"),
@@ -495,6 +516,8 @@ mod tests {
         assert_eq!(evaluate(&i, &r, NOW), Verdict::Delete(Reason::Bot));
         let i = clean(&[Reason::Bot], &[Blocker::DirtyFiles]);
         assert_eq!(cause(evaluate(&i, &r, NOW)), KeepCause::UncommittedChanges);
+        let i = clean(&[Reason::Bot], &[Blocker::StashedChanges]);
+        assert_eq!(cause(evaluate(&i, &r, NOW)), KeepCause::StashedChanges);
     }
 
     #[test]

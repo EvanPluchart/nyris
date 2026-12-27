@@ -82,6 +82,17 @@ impl PortService {
         self.last().by_space.get(ws).cloned().unwrap_or_default()
     }
 
+    /// Identités des processus à l'écoute de l'espace `ws` au dernier scan.
+    pub(crate) fn procs_of(&self, ws: &str) -> Vec<identity::ProcId> {
+        let last = self.last();
+        let of = last.ports.items.iter().filter(|p| p.workspace_id == ws);
+        of.map(|p| identity::ProcId {
+            pid: p.pid,
+            start: p.start,
+        })
+        .collect()
+    }
+
     /// Dernier résultat, limité à l'espace `ws` s'il n'est pas vide.
     fn ports(&self, ws: &str) -> v1::Ports {
         let mut ports = self.last().ports.clone();

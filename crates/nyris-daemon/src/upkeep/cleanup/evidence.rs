@@ -270,6 +270,11 @@ async fn git_evidence(ctx: &OpCtx, ws: &WorkspaceRow, checkout: &CheckoutRow, l:
     if !clean {
         g.blockers.push(Blocker::DirtyFiles);
     }
+    // `refs/stash` est commun à tous les worktrees : seul un stash de cette branche (ou de HEAD détachée)
+    // la garde.
+    if st.stashes > 0 && stashed(&r, &branch, l.read).await {
+        g.blockers.push(Blocker::StashedChanges);
+    }
     g.blockers.extend(unpushed);
     // Dernier git : la liste des fichiers ignorés ; le verrou est rendu avant les comparaisons.
     let a = at_risk::read(&path, Some(main), &r.neutral, held, &l.at_risk).await;
@@ -280,8 +285,20 @@ async fn git_evidence(ctx: &OpCtx, ws: &WorkspaceRow, checkout: &CheckoutRow, l:
     g
 }
 
+/// Un stash pris sur `branch` (`WIP on <branch>:` ou `On <branch>:`) ; HEAD détachée (`branch` vide) : un
+/// stash quelconque. Liste illisible ou plafonnée : oui.
+async fn stashed(r: &Reader, branch: &str, limit: Duration) -> bool {
+    let Some(list) = read_capped(r, limit, &["stash", "list", "--format=%gs"], 256 * 1024).await
+    else {
+        return true;
+    };
+    let (wip, on) = (format!("WIP on {branch}: "), format!("On {branch}: "));
+    list.lines()
+        .any(|s| branch.is_empty() || s.starts_with(&wip) || s.starts_with(&on))
+}
+
 /// Git de lecture dans l'espace de `r` : arrière-plan, neutralisé, aucun transport, sans `refs/replace`.
-fn cmd(r: &Reader, limit: Duration, args: &[&str]) -> GitCmd {
+pub(super) fn cmd(r: &Reader, limit: Duration, args: &[&str]) -> GitCmd {
     let mut cmd = GitCmd::new(&r.path, Queue::Background, Kind::Read(limit), args);
     r.neutral.apply(&mut cmd);
     cmd.no_net = true;
@@ -290,9 +307,18 @@ fn cmd(r: &Reader, limit: Duration, args: &[&str]) -> GitCmd {
 }
 
 /// Sortie de `git <args>` sans sa fin de ligne ; échec, échéance ou sortie hors plafond : `None`.
-async fn read(r: &Reader, limit: Duration, args: &[&str]) -> Option<String> {
-    const MAX: usize = 4096;
-    let (out, tally) = cmd(r, limit, args).run_capped(MAX).await.ok()?;
+pub(super) async fn read(r: &Reader, limit: Duration, args: &[&str]) -> Option<String> {
+    read_capped(r, limit, args, 4096).await
+}
+
+/// `read`, sortie de `max` octets au plus.
+pub(super) async fn read_capped(
+    r: &Reader,
+    limit: Duration,
+    args: &[&str],
+    max: usize,
+) -> Option<String> {
+    let (out, tally) = cmd(r, limit, args).run_capped(max).await.ok()?;
     if tally.bytes > out.stdout.len() as u64 {
         return None;
     }
@@ -301,7 +327,7 @@ async fn read(r: &Reader, limit: Duration, args: &[&str]) -> Option<String> {
 }
 
 /// SHA du commit `rev` (`refs/…` ou SHA).
-async fn commit(r: &Reader, limit: Duration, rev: &str) -> Option<String> {
+pub(super) async fn commit(r: &Reader, limit: Duration, rev: &str) -> Option<String> {
     let rev = format!("{rev}^{{commit}}");
     let args = ["rev-parse", "--verify", "-q", "--end-of-options", &rev];
     read(r, limit, &args).await.filter(|s| is_sha(s))
@@ -686,6 +712,24 @@ mod tests {
             0,
         );
         assert!(f.len() <= TEXT_MAX, "{}", f.len());
+    }
+
+    /// Un stash de la branche de l'espace la garde ; celui d'une autre branche, commun au dépôt, non.
+    #[tokio::test]
+    async fn stash_of_the_branch_blocks() {
+        let b = bench();
+        std::fs::write(b.clone.join("s"), "x").unwrap();
+        sh_git(&b.clone, &["stash", "push", "-q", "-u"]);
+        let c = b.collect().await;
+        assert!(
+            !c.input.blockers.contains(&Blocker::StashedChanges),
+            "{c:?}"
+        );
+        std::fs::write(b.wt.join("t"), "x").unwrap();
+        sh_git(&b.wt, &["stash", "push", "-q", "-u"]);
+        let c = b.collect().await;
+        assert!(c.input.blockers.contains(&Blocker::StashedChanges), "{c:?}");
+        assert_eq!(c.input.git_clean, Some(true), "{c:?}");
     }
 
     #[tokio::test]

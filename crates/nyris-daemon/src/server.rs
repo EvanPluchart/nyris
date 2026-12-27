@@ -212,6 +212,8 @@ pub(crate) async fn run_with(
     let setups = runner::watch_setups(ctx.clone());
     // Espace disque (J5e) : passage quotidien, au démarrage puis toutes les 24 h.
     let space = tokio::spawn(crate::upkeep::space::run(ctx.clone()));
+    // Nettoyage (J5e) : 2 min après le démarrage, puis toutes les heures ; ne supprime jamais rien.
+    let cleanup = tokio::spawn(crate::upkeep::cleanup::plan::scheduled(ctx.clone()));
     let (phase, phase_rx) = watch::channel(Phase::Running);
     tracing::info!(pid = std::process::id(), ?endpoint, "démon prêt");
 
@@ -258,7 +260,7 @@ pub(crate) async fn run_with(
     operations::abandon_launches(&ctx).await;
     state.terminals.wait_restored().await;
     for task in [
-        supervisor, watch, git_status, history, activity, setups, ports, space,
+        supervisor, watch, git_status, history, activity, setups, ports, space, cleanup,
     ] {
         task.abort();
         let _ = task.await;
@@ -1067,11 +1069,11 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
                 .await
                 .map_or_else(Error, response::Result::CleanupPlan)
         }
-        // Tâche 5.
-        Some(Method::CleanupRun(_)) => response::Result::Error(v1::Error {
-            code: "unknown_method".into(),
-            message: "méthode inconnue".into(),
-        }),
+        // Hors de la barrière : réponse dès la prise en compte, le lot (réévaluations, suppressions) court
+        // dans sa propre tâche, chaque écriture sous `enter()`.
+        Some(Method::CleanupRun(r)) => {
+            ok(crate::upkeep::cleanup::plan::run(&state.op_ctx(), r).await)
+        }
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1740,6 +1742,82 @@ mod tests {
             response::Result::Error(e) => assert_eq!(e.code, "db"),
             other => panic!("refus attendu : {other:?}"),
         }
+    }
+
+    /// `CleanupRun` hors de `mutates()` : `Ok` aussitôt ; lot en cours sur une réévaluation qui attend le
+    /// verrou de l'espace, la barrière d'écriture se prend quand même (l'arrêt n'est jamais retenu).
+    #[tokio::test]
+    async fn cleanup_run_does_not_hold_the_gate() {
+        use crate::projects::test_git::{isolated_env, repo, sh_git};
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(dir.path()).unwrap();
+        crate::projects::git::set_env(isolated_env(&dir));
+        let repo = repo(&dir);
+        let root = dir.join("espaces");
+        let wt = root.join("w");
+        sh_git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "w", wt.to_str().unwrap()],
+        );
+        let state = bare_state(&dir);
+        {
+            let db = state.projects.db();
+            db.project_upsert(&crate::db::ProjectRow {
+                id: "p".into(),
+                name: "P".into(),
+                kind: "git".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            db.checkout_upsert(&crate::db::CheckoutRow {
+                id: "c".into(),
+                project_id: "p".into(),
+                host_id: "local".into(),
+                path: repo.display().to_string(),
+                worktree_root: Some(root.display().to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+            db.workspace_upsert(&crate::db::WorkspaceRow {
+                id: "w".into(),
+                checkout_id: Some("c".into()),
+                path: wt.display().to_string(),
+                kind: "worktree".into(),
+                instance_id: "w".into(),
+                origin: "nyris".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            crate::upkeep::cleanup::policy::Rules {
+                merged: true,
+                ..Default::default()
+            }
+            .store(&db)
+            .unwrap();
+        }
+        let run = Method::CleanupRun(v1::CleanupRun {
+            delete: vec![v1::CleanupTarget {
+                workspace_id: "w".into(),
+                fingerprint: "f".into(),
+            }],
+            ..Default::default()
+        });
+        assert!(!mutates(Some(&run)));
+        let held = crate::projects::git::write_lock(&wt).await;
+        let (request, mut rx) = request_of(&state, run).await;
+        tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .expect("réponse avant le lot");
+        assert!(matches!(
+            reply(rx.recv().await.unwrap()),
+            response::Result::Ok(_)
+        ));
+        // Le lot attend le verrou de l'espace, dans sa réévaluation.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(state.projects.db().workspace("w").unwrap().is_some());
+        let gate = tokio::time::timeout(Duration::from_secs(1), state.writes.hold()).await;
+        assert!(gate.is_ok(), "barrière retenue par le lot");
+        drop((gate, held));
     }
 
     /// `RankUpdate` dans `mutates()` (C11) : arrêt commencé, refusé en `db`, aucun rang posé.

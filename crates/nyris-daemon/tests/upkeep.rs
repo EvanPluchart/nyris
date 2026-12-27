@@ -5,12 +5,14 @@
 
 mod common;
 
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use nyris_daemon::db::{self, CheckoutRow, GroupRow, ProjectRow, WorkspaceRow};
+use nyris_protocol::v1;
 use nyris_runtime::client::{ClientError, Connection};
 
 /// Fichier où l'écouteur écrit son port ; absent : `listen_helper` ne fait rien. Jamais dans la ligne
@@ -331,4 +333,523 @@ async fn policy_set_round_trip() {
         conn.cleanup_preview(false).await.unwrap().policy,
         Some(policy)
     );
+}
+
+// Nettoyage, côté écriture (tâche 5).
+
+/// Dépôt `repo` et ses worktrees `names` sous la racine des espaces (`<HOME>/nyris/workspaces/<nom>`,
+/// branche `<nom>`) ; espace principal `m`, espaces worktree `<nom>`, tous inactifs depuis deux jours.
+/// `prepare` touche le dépôt avant les worktrees ; démon lancé ensuite avec `env`.
+struct Cleanup {
+    /// Démon et HOME synthétique : arrêtés à la destruction ; lu seulement par le test d'arrêt (unix).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    home: common::Home,
+    conn: Connection,
+    root: PathBuf,
+    repo: PathBuf,
+}
+
+impl Cleanup {
+    async fn new(names: &[&str], prepare: impl FnOnce(&Path), env: &[(&str, &OsStr)]) -> Cleanup {
+        let mut home = common::Home::new().await;
+        let root = std::fs::canonicalize(home.dir.path()).unwrap();
+        let repo = common::git_repo(&root);
+        prepare(&repo);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let two_days_ago = now.unwrap().as_millis() as i64 - 2 * 24 * 3600 * 1000;
+        let spaces = root.join("nyris").join("workspaces");
+        {
+            let db = db::open(&home.paths.db_path).unwrap();
+            db.project_upsert(&ProjectRow {
+                id: "p".into(),
+                name: "P".into(),
+                kind: "git".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            db.checkout_upsert(&CheckoutRow {
+                id: "c".into(),
+                project_id: "p".into(),
+                host_id: "local".into(),
+                path: repo.display().to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let row = |id: &str, path: &Path, kind: &str| WorkspaceRow {
+                id: id.into(),
+                checkout_id: Some("c".into()),
+                path: path.display().to_string(),
+                kind: kind.into(),
+                instance_id: format!("{id}-i"),
+                origin: "nyris".into(),
+                last_activity_at: two_days_ago,
+                created_at: two_days_ago,
+                ..Default::default()
+            };
+            db.workspace_upsert(&row("m", &repo, "main")).unwrap();
+            for name in names {
+                let wt = spaces.join(name);
+                let arg = wt.to_str().unwrap();
+                common::git(&repo, &["worktree", "add", "-q", "-b", name, arg]);
+                db.workspace_upsert(&row(name, &wt, "worktree")).unwrap();
+            }
+        }
+        let conn = home.desktop_git_with(env).await;
+        Cleanup {
+            home,
+            conn,
+            root,
+            repo,
+        }
+    }
+
+    fn space(&self, name: &str) -> PathBuf {
+        self.root.join("nyris").join("workspaces").join(name)
+    }
+
+    /// Règle « Inchangé » à 1 jour.
+    async fn unchanged_rule(&self) {
+        let mut policy = self
+            .conn
+            .cleanup_preview(false)
+            .await
+            .unwrap()
+            .policy
+            .unwrap();
+        let unchanged = policy.unchanged.as_mut().unwrap();
+        unchanged.enabled = true;
+        unchanged.after_days = 1;
+        self.conn.cleanup_policy_set(policy).await.unwrap();
+    }
+
+    /// Aperçu frais ; l'espace `ws` y est à supprimer : sa cible.
+    async fn target(&self, ws: &str) -> v1::CleanupTarget {
+        let plan = self.conn.cleanup_preview(true).await.unwrap();
+        let c = plan
+            .items
+            .iter()
+            .find(|c| c.workspace_id == ws)
+            .unwrap_or_else(|| panic!("{ws} évalué : {plan:?}"));
+        assert_eq!(c.action, "delete", "{c:?}");
+        v1::CleanupTarget {
+            workspace_id: ws.into(),
+            fingerprint: c.fingerprint.clone(),
+        }
+    }
+
+    /// `CleanupRun` : répond avant le lot ; rend une fois le lot fini (`UpkeepChanged{cleanup}`).
+    async fn run(&self, req: v1::CleanupRun) {
+        let mut events = self.conn.events();
+        self.conn.cleanup_run(req).await.unwrap();
+        tokio::time::timeout(common::GUARD, async {
+            loop {
+                if let Some(v1::event::Kind::UpkeepChanged(u)) = events.recv().await.unwrap().kind
+                    && u.kinds == ["cleanup"]
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("fin du lot annoncée");
+    }
+
+    /// Ligne gardée de l'espace `ws` (aperçu en mémoire, sans réévaluer).
+    async fn kept(&self, ws: &str) -> v1::CleanupCandidate {
+        let plan = self.conn.cleanup_preview(false).await.unwrap();
+        let c = plan.items.into_iter().find(|c| c.workspace_id == ws);
+        c.unwrap_or_else(|| panic!("{ws} absent de l'aperçu"))
+    }
+
+    async fn alive(&self, ws: &str) -> bool {
+        let snapshot = self.conn.project_list().await.unwrap();
+        snapshot.workspaces.iter().any(|w| w.id == ws)
+    }
+
+    fn branch(&self, name: &str) -> Option<String> {
+        branch_sha(&self.root, &self.repo, name)
+    }
+}
+
+/// SHA de la branche `name` de `repo`, si elle existe.
+fn branch_sha(root: &Path, repo: &Path, name: &str) -> Option<String> {
+    let out = Command::new("git")
+        .envs(common::test_git::isolated_env(root))
+        .args(["rev-parse", "--verify", "-q", &format!("refs/heads/{name}")])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    out.status
+        .success()
+        .then(|| String::from_utf8(out.stdout).unwrap().trim().to_owned())
+}
+
+fn delete_of(targets: Vec<v1::CleanupTarget>) -> v1::CleanupRun {
+    v1::CleanupRun {
+        delete: targets,
+        ..Default::default()
+    }
+}
+
+/// Espace « inchangé » depuis 2 jours, règle active : aperçu, puis `CleanupRun{delete}` ; l'opération
+/// J3c finit, l'espace et son dossier sont partis.
+#[tokio::test]
+async fn run_deletes_confirmed() {
+    let b = Cleanup::new(&["w"], |_| {}, &[]).await;
+    b.unchanged_rule().await;
+    let target = b.target("w").await;
+    b.run(delete_of(vec![target])).await;
+    assert!(!b.alive("w").await, "espace oublié");
+    assert!(!b.space("w").exists(), "dossier effacé");
+    assert!(b.alive("m").await);
+}
+
+/// Un commit entre l'aperçu et `CleanupRun` : rien n'est supprimé.
+#[tokio::test]
+async fn run_skips_changed_fingerprint() {
+    let b = Cleanup::new(&["w"], |_| {}, &[]).await;
+    b.unchanged_rule().await;
+    let target = b.target("w").await;
+    let wt = b.space("w");
+    std::fs::write(wt.join("f"), "x").unwrap();
+    common::git(&wt, &["add", "f"]);
+    common::git(&wt, &["commit", "-q", "--no-verify", "-m", "f"]);
+    b.run(delete_of(vec![target])).await;
+    assert!(b.alive("w").await && wt.join("f").exists());
+    assert_eq!(b.kept("w").await.action, "keep");
+}
+
+/// Script d'archive non approuvé : cible sautée, cause `archive-script`, rien de lancé.
+#[tokio::test]
+async fn untrusted_archive_skipped() {
+    let witness = "lance";
+    let b = Cleanup::new(
+        &["w"],
+        |repo| {
+            let yaml = format!("scripts:\n  archive: |\n    touch \"$ORCA_ROOT_PATH/{witness}\"\n");
+            std::fs::write(repo.join("orca.yaml"), yaml).unwrap();
+            common::git(repo, &["add", "orca.yaml"]);
+            common::git(repo, &["commit", "-q", "--no-verify", "-m", "archive"]);
+        },
+        &[],
+    )
+    .await;
+    b.unchanged_rule().await;
+    let target = b.target("w").await;
+    b.run(delete_of(vec![target])).await;
+    assert!(b.alive("w").await && b.space("w").is_dir());
+    assert_eq!(b.kept("w").await.keep_cause, "archive-script");
+    assert!(!b.repo.join(witness).exists() && !b.space("w").join(witness).exists());
+}
+
+/// Branche fusionnée sans espace : listée (preuve `base`), supprimée, puis `GitUndo` de l'espace
+/// principal la rend au même sha.
+#[tokio::test]
+async fn kept_branch_deleted_and_undone() {
+    let b = Cleanup::new(
+        &[],
+        |repo| {
+            common::git(repo, &["branch", "fini"]);
+            common::git(
+                repo,
+                &[
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "--no-verify",
+                    "-m",
+                    "après",
+                ],
+            );
+        },
+        &[],
+    )
+    .await;
+    let sha = b.branch("fini").unwrap();
+    let plan = b.conn.cleanup_preview(true).await.unwrap();
+    let kept = v1::KeptBranch {
+        project_id: "p".into(),
+        branch: "fini".into(),
+        sha: sha.clone(),
+        proof: "base".into(),
+    };
+    assert_eq!(plan.branches, std::slice::from_ref(&kept));
+    b.run(v1::CleanupRun {
+        branches: vec![kept],
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(b.branch("fini"), None, "branche supprimée");
+    assert!(
+        b.conn
+            .cleanup_preview(false)
+            .await
+            .unwrap()
+            .branches
+            .is_empty()
+    );
+    b.conn
+        .git_undo(v1::GitUndo {
+            workspace_id: "m".into(),
+            dry_run: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(b.branch("fini"), Some(sha), "rendue au même sha");
+}
+
+/// Ni une branche non fusionnée, ni la branche par défaut, ni une branche extraite ne sont listées.
+#[tokio::test]
+async fn unmerged_branch_never_listed() {
+    let b = Cleanup::new(
+        &["w"],
+        |repo| {
+            common::git(repo, &["checkout", "-q", "-b", "encours"]);
+            common::git(
+                repo,
+                &["commit", "-q", "--allow-empty", "--no-verify", "-m", "x"],
+            );
+            common::git(repo, &["checkout", "-q", "main"]);
+        },
+        &[],
+    )
+    .await;
+    assert!(b.branch("encours").is_some());
+    let plan = b.conn.cleanup_preview(true).await.unwrap();
+    assert!(plan.branches.is_empty(), "{:?}", plan.branches);
+}
+
+/// Faux `ssh` qui dort jusqu'à `release` ou la disparition de son dossier (copie réduite de `tests/git.rs`) ;
+/// relâché à la destruction.
+#[cfg(unix)]
+struct FakeSsh {
+    dir: PathBuf,
+}
+
+#[cfg(unix)]
+impl FakeSsh {
+    fn new(root: &Path) -> FakeSsh {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = root.join("faux-ssh");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let at = |n: &str| dir.join(n).display().to_string();
+        let body = format!(
+            "#!/bin/sh\ntouch '{started}'\nwhile [ -d '{dir}' ] && [ ! -f '{release}' ]; do sleep 0.1; done\nexit 1\n",
+            started = at("started"),
+            release = at("release"),
+            dir = dir.display(),
+        );
+        let ssh = dir.join("bin/ssh");
+        std::fs::write(&ssh, body).unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        FakeSsh { dir }
+    }
+
+    fn env(&self) -> (String, String) {
+        let path = format!(
+            "{}:{}",
+            self.dir.join("bin").display(),
+            std::env::var("PATH").unwrap()
+        );
+        (path, self.dir.join("bin/ssh").display().to_string())
+    }
+
+    async fn started(&self) {
+        let deadline = Instant::now() + common::GUARD;
+        while !self.dir.join("started").exists() {
+            assert!(Instant::now() < deadline, "faux ssh jamais lancé");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FakeSsh {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.dir.join("release"), "");
+    }
+}
+
+#[cfg(unix)]
+fn push(ws: &str) -> v1::GitRemoteOp {
+    v1::GitRemoteOp {
+        workspace_id: ws.into(),
+        kind: v1::GitRemoteKind::Push.into(),
+        ..Default::default()
+    }
+}
+
+/// Une poussée abandonnée vit sur `w` : `CleanupRun{delete}` garde `w` (cause `busy`) et supprime `x`.
+#[cfg(unix)]
+#[tokio::test]
+async fn busy_workspace_skipped() {
+    let probe = tempfile::tempdir().unwrap();
+    let ssh = FakeSsh::new(probe.path());
+    let (path, command) = ssh.env();
+    let env = [
+        ("PATH", OsStr::new(&path)),
+        ("GIT_SSH_COMMAND", OsStr::new(&command)),
+    ];
+    let remote = |repo: &Path| common::git(repo, &["remote", "add", "origin", "ssh://faux/x"]);
+    let b = Cleanup::new(&["w", "x"], remote, &env).await;
+    b.unchanged_rule().await;
+    let (tw, tx) = (b.target("w").await, b.target("x").await);
+    let op = b.conn.git_remote_op(push("w")).await.unwrap();
+    ssh.started().await;
+    b.conn.operation_cancel(&op).await.unwrap();
+    b.run(delete_of(vec![tw, tx])).await;
+    assert!(
+        b.alive("w").await && b.space("w").is_dir(),
+        "espace occupé gardé"
+    );
+    assert_eq!(b.kept("w").await.keep_cause, "busy");
+    assert!(
+        !b.alive("x").await && !b.space("x").exists(),
+        "l'autre supprimé"
+    );
+}
+
+/// Lot de deux branches qui attend le `write_lock` de l'emplacement, tenu par une poussée vers un faux
+/// `ssh` qui dort : `Shutdown` → le démon sort sous 4 s, aucune branche supprimée.
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_during_cleanup_run_returns_within_budget() {
+    let probe = tempfile::tempdir().unwrap();
+    let ssh = FakeSsh::new(probe.path());
+    let (path, command) = ssh.env();
+    let env = [
+        ("PATH", OsStr::new(&path)),
+        ("GIT_SSH_COMMAND", OsStr::new(&command)),
+    ];
+    let prepare = |repo: &Path| {
+        common::git(repo, &["remote", "add", "origin", "ssh://faux/x"]);
+        common::git(repo, &["branch", "b1"]);
+        common::git(repo, &["branch", "b2"]);
+        common::git(
+            repo,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "--no-verify",
+                "-m",
+                "après",
+            ],
+        );
+    };
+    let b = Cleanup::new(&[], prepare, &env).await;
+    let branches = b.conn.cleanup_preview(true).await.unwrap().branches;
+    assert_eq!(branches.len(), 2, "{branches:?}");
+    b.conn.git_remote_op(push("m")).await.unwrap();
+    ssh.started().await;
+    b.conn
+        .cleanup_run(v1::CleanupRun {
+            branches,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let at = Instant::now();
+    let Cleanup {
+        mut home,
+        conn,
+        root,
+        repo,
+    } = b;
+    conn.shutdown().await.unwrap();
+    let daemon = home.daemon.as_mut().unwrap();
+    while daemon.0.try_wait().unwrap().is_none() {
+        assert!(
+            at.elapsed() < Duration::from_secs(4),
+            "démon retenu par le lot"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let left = ["b1", "b2"].map(|n| branch_sha(&root, &repo, n).is_some());
+    assert_eq!(left, [true, true], "aucune branche supprimée");
+}
+
+/// Worktree avec un sous-module qui porte un commit local (branche poussée, règle « Inactif ») :
+/// `git worktree remove` sans `--force` refuse ; la cible est sautée, jamais forcée, et le commit du
+/// sous-module reste.
+#[tokio::test]
+async fn submodule_never_forced() {
+    let prepare = |repo: &Path| {
+        let root = repo.parent().unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        common::git(&sub, &["init", "-q", "-b", "main"]);
+        common::git(
+            &sub,
+            &["commit", "-q", "--allow-empty", "--no-verify", "-m", "s"],
+        );
+        let file = ["-c", "protocol.file.allow=always"];
+        let add = [
+            &file[..],
+            &["submodule", "add", "-q", sub.to_str().unwrap(), "sub"],
+        ]
+        .concat();
+        common::git(repo, &add);
+        common::git(repo, &["commit", "-q", "--no-verify", "-m", "sous-module"]);
+        let origin = root.join("origin.git");
+        common::git(root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        common::git(repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        common::git(repo, &["push", "-q", "origin", "main"]);
+    };
+    let b = Cleanup::new(&["w"], prepare, &[]).await;
+    let wt = b.space("w");
+    let init = [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "update",
+        "-q",
+        "--init",
+    ];
+    common::git(&wt, &init);
+    common::git(
+        &wt.join("sub"),
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--no-verify",
+            "-m",
+            "local",
+        ],
+    );
+    common::git(&wt, &["add", "sub"]);
+    common::git(&wt, &["commit", "-q", "--no-verify", "-m", "pointeur"]);
+    common::git(&wt, &["push", "-q", "-u", "origin", "w"]);
+    let local = Command::new("git")
+        .envs(common::test_git::isolated_env(&b.root))
+        .args(["rev-parse", "HEAD"])
+        .current_dir(wt.join("sub"))
+        .output()
+        .unwrap()
+        .stdout;
+    let mut policy = b.conn.cleanup_preview(false).await.unwrap().policy.unwrap();
+    let inactive = policy.inactive.as_mut().unwrap();
+    inactive.enabled = true;
+    inactive.after_days = 1;
+    policy.inactive_action = "delete".into();
+    b.conn.cleanup_policy_set(policy).await.unwrap();
+    let target = b.target("w").await;
+    b.run(delete_of(vec![target])).await;
+    assert!(b.alive("w").await, "espace gardé");
+    let kept = b.kept("w").await;
+    assert_eq!(
+        (kept.action.as_str(), kept.keep_cause.as_str()),
+        ("keep", "git-unknown"),
+        "{kept:?}"
+    );
+    let still = Command::new("git")
+        .envs(common::test_git::isolated_env(&b.root))
+        .args(["rev-parse", "HEAD"])
+        .current_dir(wt.join("sub"))
+        .output()
+        .unwrap()
+        .stdout;
+    assert_eq!(still, local, "commit local du sous-module perdu");
 }
