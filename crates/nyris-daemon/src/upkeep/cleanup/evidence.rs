@@ -31,6 +31,7 @@ use crate::db::{CheckoutRow, ProjectRow, WorkspaceRow};
 use crate::projects::bases;
 use crate::projects::delete::{self, mode_of};
 use crate::projects::operations::OpCtx;
+use crate::projects::orca_import::sha256_hex;
 use crate::scm::admission::Queue;
 use crate::scm::catfile::is_sha;
 use crate::scm::exec::{GitCmd, Kind};
@@ -144,6 +145,7 @@ pub(crate) async fn collect(ctx: &OpCtx, t: &Target, s: &Scope<'_>) -> Candidate
         &cut(&git.branch, FINGERPRINT_BRANCH),
         &git.head,
         git.clean,
+        &at_risk_digest(git.at_risk.as_ref()),
         last_activity_ms,
     );
     if s.dismissed
@@ -165,6 +167,19 @@ pub(crate) async fn collect(ctx: &OpCtx, t: &Target, s: &Scope<'_>) -> Candidate
         fingerprint,
         at_risk: git.at_risk,
     }
+}
+
+/// Les fichiers ignorés relevés, dans l'empreinte (m1) : un fichier créé après l'aperçu la change, et le lot
+/// saute l'espace (`changed`) plutôt que d'emporter un fichier que le dialogue n'a pas montré. Sans relevé :
+/// `-`.
+fn at_risk_digest(a: Option<&AtRisk>) -> String {
+    a.map_or_else(
+        || "-".into(),
+        |a| {
+            let paths = sha256_hex(&a.paths.join("\0"));
+            format!("{}:{}:{}", a.count, u8::from(a.complete), &paths[..16])
+        },
+    )
 }
 
 /// `running-terminal` si un terminal vivant de l'espace est occupé, `terminal-liveness-unknown` si l'un
@@ -350,6 +365,11 @@ async fn base(
         if let Some(sha) = branch_base(r, name, branch, limit).await {
             return Some(sha);
         }
+    }
+    // Le git de J3 (`detect`) n'est pas neutralisé : jamais sur un dépôt non approuvé qui ferait tourner une
+    // commande (même garde que `plan::repo`) ; sans base, l'espace est gardé.
+    if !r.classified.is_empty() && !r.approved {
+        return None;
     }
     let detected = bases::detect(Path::new(&checkout.path)).await;
     branch_base(r, &detected, branch, limit).await
@@ -595,6 +615,42 @@ mod tests {
         assert!(!witness.exists(), "pilote lancé");
     }
 
+    /// Dépôt non approuvé qui ferait tourner une commande : aucune base détectée par le git de J3 (sans
+    /// neutralisation), donc aucune raison de fusion (m3).
+    #[tokio::test]
+    async fn unapproved_repo_detects_no_base() {
+        let b = bench();
+        let c = b.collect().await;
+        assert_eq!(
+            c.input.reasons,
+            [rules::Reason::Unchanged],
+            "témoin : {c:?}"
+        );
+        let witness = b.dir.path().join("temoin");
+        let driver = format!("touch {} ; false", witness.display());
+        sh_git(&b.clone, &["config", "merge.x.driver", &driver]);
+        let c = b.collect().await;
+        assert!(
+            c.input.reasons.is_empty(),
+            "base détectée sans approbation : {c:?}"
+        );
+    }
+
+    /// Un fichier ignoré créé après l'aperçu change l'empreinte : le dialogue ne l'a pas montré (m1).
+    #[tokio::test]
+    async fn new_ignored_file_changes_fingerprint() {
+        let b = bench();
+        b.commit(&b.wt, ".gitignore", ".env\n");
+        let before = b.collect().await;
+        std::fs::write(b.wt.join(".env"), "SECRET=1").unwrap();
+        let after = b.collect().await;
+        assert!(
+            after.at_risk.as_ref().is_some_and(|a| a.count == 1),
+            "{after:?}"
+        );
+        assert_ne!(before.fingerprint, after.fingerprint);
+    }
+
     #[tokio::test]
     async fn unpushed_and_unknown_base() {
         let b = bench();
@@ -710,6 +766,10 @@ mod tests {
             &cut(&branch, FINGERPRINT_BRANCH),
             &"a".repeat(40),
             Some(true),
+            &at_risk_digest(Some(&AtRisk {
+                count: u32::MAX,
+                ..AtRisk::default()
+            })),
             0,
         );
         assert!(f.len() <= TEXT_MAX, "{}", f.len());

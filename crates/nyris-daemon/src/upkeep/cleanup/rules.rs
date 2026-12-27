@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::policy::{InactiveAction, KeepWhen, Rules};
 
-pub(crate) const CLASSIFIER_VERSION: u32 = 2;
+pub(crate) const CLASSIFIER_VERSION: u32 = 3;
 pub(crate) const GRACE: Duration = Duration::from_secs(3600);
 const DAY_MS: i64 = 24 * 3600 * 1000;
 
@@ -222,11 +222,13 @@ pub(crate) fn merge_reasons(m: Option<&MergeEvidence>) -> Vec<Reason> {
     }
 }
 
-/// Empreinte des preuves : version du classement, branche, HEAD, propreté, jour de la dernière activité.
+/// Empreinte des preuves : version du classement, branche, HEAD, propreté, relevé des fichiers ignorés
+/// (`ignored`), jour de la dernière activité.
 pub(crate) fn fingerprint(
     branch: &str,
     head: &str,
     clean: Option<bool>,
+    ignored: &str,
     last_activity_ms: i64,
 ) -> String {
     let clean = match clean {
@@ -235,7 +237,7 @@ pub(crate) fn fingerprint(
         Some(false) => "dirty",
     };
     let day = last_activity_ms.max(0) / DAY_MS;
-    format!("{CLASSIFIER_VERSION}|{branch}|{head}|{clean}|{day}")
+    format!("{CLASSIFIER_VERSION}|{branch}|{head}|{clean}|{ignored}|{day}")
 }
 
 /// Refus rangé d'un espace (`CleanupRun.dismiss`).
@@ -649,21 +651,22 @@ mod tests {
 
     #[test]
     fn dismissed_masks_same_fingerprint_only() {
-        let fp = fingerprint("feat", "abc", Some(true), NOW);
+        let fp = fingerprint("feat", "abc", Some(true), "-", NOW);
         let d = Dismissal {
             fingerprint: fp.clone(),
             classifier_version: CLASSIFIER_VERSION,
         };
         assert!(d.masks(&fp));
-        assert!(!d.masks(&fingerprint("feat", "abd", Some(true), NOW)));
-        assert!(!d.masks(&fingerprint("feat", "abc", None, NOW)));
-        assert!(!d.masks(&fingerprint("feat", "abc", Some(true), NOW + DAY_MS)));
+        assert!(!d.masks(&fingerprint("feat", "abd", Some(true), "-", NOW)));
+        assert!(!d.masks(&fingerprint("feat", "abc", None, "-", NOW)));
+        assert!(!d.masks(&fingerprint("feat", "abc", Some(true), "1:1:x", NOW)));
+        assert!(!d.masks(&fingerprint("feat", "abc", Some(true), "-", NOW + DAY_MS)));
         let old = Dismissal {
             classifier_version: CLASSIFIER_VERSION - 1,
             ..d
         };
         assert!(!old.masks(&fp));
-        assert_eq!(fp, format!("2|feat|abc|clean|{}", NOW / DAY_MS));
+        assert_eq!(fp, format!("3|feat|abc|clean|-|{}", NOW / DAY_MS));
         // Un masque n'est pas une protection : `Dismissed` ne garde rien à lui seul.
         let i = clean(&[Reason::Merged], &[Blocker::Dismissed]);
         assert_eq!(
