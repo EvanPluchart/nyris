@@ -404,11 +404,28 @@ impl Render for ReviewPanel {
             );
         }
         let Some(summary) = workspace_of(&space, cx).and_then(|w| w.review) else {
-            return root.child(note(
-                "review-no-pr",
-                "Aucune PR ouverte pour la branche de cet espace",
-                cx,
-            ));
+            let noun = match forge.provider.as_str() {
+                "gitlab" => "MR",
+                _ => "PR",
+            };
+            let (space, project, forge) = (space.clone(), project.clone(), forge.clone());
+            return root
+                .child(note(
+                    "review-no-pr",
+                    format!("Aucune {noun} ouverte pour la branche de cet espace"),
+                    cx,
+                ))
+                .child(
+                    div().px(scaled(12., cx)).child(
+                        Button::new("review-create-open")
+                            .debug_selector(|| "review-create-open".into())
+                            .label(format!("Créer la {noun}"))
+                            .xsmall()
+                            .on_click(move |_, window, cx| {
+                                super::create::open(&space, &project, &forge, window, cx)
+                            }),
+                    ),
+                );
         };
         let offline = summary.stale || forge.state == "offline";
         let mut body = v_flex()

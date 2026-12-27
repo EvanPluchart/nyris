@@ -9,6 +9,7 @@
 pub(crate) mod budget;
 pub(crate) mod cadence;
 pub(crate) mod checks;
+pub(crate) mod create;
 pub(crate) mod detect;
 pub(crate) mod exec;
 mod github;
@@ -99,7 +100,7 @@ pub(crate) async fn detect_project(
 }
 
 /// Distant choisi par le réglage `forge.remote` du projet (réglages locaux de son emplacement).
-fn chosen_remote(settings_json: &str) -> Option<String> {
+pub(crate) fn chosen_remote(settings_json: &str) -> Option<String> {
     let v: Value = serde_json::from_str(settings_json).ok()?;
     Some(v.get("forge")?.get("remote")?.as_str()?.to_owned())
 }

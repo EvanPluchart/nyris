@@ -177,13 +177,13 @@ pub(crate) async fn ran(
     done
 }
 
-/// Distant et branche d'un geste.
-struct Target {
-    remote: String,
+/// Distant et branche d'un geste (aussi pour créer la PR, `forge::create`).
+pub(crate) struct Target {
+    pub remote: String,
     /// Branche extraite (`None` : HEAD détaché).
-    branch: Option<String>,
+    pub branch: Option<String>,
     /// Amont de la branche (`branch.<b>.remote`, `branch.<b>.merge`), sur n'importe quel distant.
-    upstream: Option<(String, String)>,
+    pub upstream: Option<(String, String)>,
 }
 
 impl Target {
@@ -200,7 +200,7 @@ impl Target {
 /// passe son distant au `fetch` qu'il lance sans `--`, où `--upload-pack=…` deviendrait une option. Ni un
 /// groupe (`remotes.<nom>`, toute portée) : `git fetch` le lit avant le distant du même nom et lance un
 /// `git fetch` par membre, sans `--`.
-async fn target(ws: &Path, n: &Neutral, wanted: &str) -> Result<Target, v1::Error> {
+pub(crate) async fn target(ws: &Path, n: &Neutral, wanted: &str) -> Result<Target, v1::Error> {
     let branch = read(ws, &["symbolic-ref", "--short", "-q", "HEAD"], n)
         .await
         .ok()
@@ -251,7 +251,7 @@ async fn target(ws: &Path, n: &Neutral, wanted: &str) -> Result<Target, v1::Erro
 }
 
 /// Branche extraite de `t`, sûre à passer à git ; HEAD détaché : refus.
-fn branch_of(t: &Target) -> Result<&str, v1::Error> {
+pub(crate) fn branch_of(t: &Target) -> Result<&str, v1::Error> {
     match t.branch.as_deref() {
         Some(b) if journal::ref_ok(&format!("refs/heads/{b}")) => Ok(b),
         Some(b) => Err(err("invalid_argument", format!("invalid branch {b:?}"))),
@@ -262,7 +262,7 @@ fn branch_of(t: &Target) -> Result<&str, v1::Error> {
 /// Branche `branch` de `t` suivie sous un autre nom sur ce distant (`branch.<b>.merge` ≠ `refs/heads/<b>`) :
 /// refus. `--force-if-includes` lirait le reflog de la branche locale du nom de la destination, pas de
 /// `branch` ; et pousser écrirait une branche d'un autre nom.
-fn same_name(t: &Target, branch: &str) -> Result<(), v1::Error> {
+pub(crate) fn same_name(t: &Target, branch: &str) -> Result<(), v1::Error> {
     match t.merge_here() {
         Some(merge) if merge != format!("refs/heads/{branch}") => Err(err(
             "upstream_name_differs",
@@ -625,6 +625,74 @@ async fn push(
         .map_err(mapped)
 }
 
+/// Envoi d'un commit confirmé (`forge::create`) : `sha` sur `refs/heads/<branch>` de `remote`.
+pub(crate) struct Pinned<'a> {
+    pub workspace_id: &'a str,
+    pub remote: &'a str,
+    pub branch: &'a str,
+    pub sha: &'a str,
+    /// Sans amont : `branch.<b>.remote` et `branch.<b>.merge` posés après l'envoi.
+    pub set_upstream: bool,
+}
+
+/// Pousse exactement `pin.sha` vers `refs/heads/<pin.branch>` dans l'opération `op` (ouverte par
+/// l'appelant). Sous le verrou d'écriture, juste avant l'envoi : branche extraite et HEAD revérifiés, un
+/// écart est `forge_moved` (rien envoyé). Même configuration neutralisée que `push`, jamais forcé.
+pub(crate) async fn push_pinned(
+    ctx: &OpCtx,
+    op: &OpHandle,
+    pin: &Pinned<'_>,
+    first: Gesture,
+) -> Result<(), v1::Error> {
+    let done = async {
+        let (g, lock) = super::lock_gesture(ctx, pin.workspace_id, &first, Some(op)).await?;
+        let n = g.writes();
+        let t = target(&g.path, &n, pin.remote).await?;
+        let head = read(&g.path, &["rev-parse", "--verify", "HEAD^{commit}"], &n).await?;
+        if branch_of(&t)? != pin.branch || !head.eq_ignore_ascii_case(pin.sha) {
+            return Err(err(
+                "forge_moved",
+                "branch or commit changed before the push",
+            ));
+        }
+        same_name(&t, pin.branch)?;
+        let refspec = format!("{}:refs/heads/{}", pin.sha, pin.branch);
+        let args = ["push", "--no-recurse-submodules", "--no-follow-tags"];
+        let mut cmd = GitCmd::new(&g.path, Queue::Interactive, Kind::Net, &args);
+        cmd.operands = vec![t.remote.clone().into(), refspec.into()];
+        n.apply(&mut cmd);
+        cmd.config.extend([
+            (format!("remote.{}.mirror", t.remote), "false".to_owned()),
+            ("push.default".to_owned(), "nothing".to_owned()),
+            ("push.followTags".to_owned(), "false".to_owned()),
+        ]);
+        net(op, cmd, Some(lock), "Envoi").await.map_err(mapped)?;
+        if pin.set_upstream {
+            // Un sha source ne pose pas d'amont (`--set-upstream`) : posé ici, sous le verrou repris.
+            let lock = super::wait_write_lock(ctx, &g.path, Some(op)).await?;
+            let merge = format!("refs/heads/{}", pin.branch);
+            for (key, value) in [("remote", t.remote.as_str()), ("merge", merge.as_str())] {
+                let key = format!("branch.{}.{key}", pin.branch);
+                let mut cmd = GitCmd::new(&g.path, Queue::Interactive, Kind::Write, &["config"]);
+                cmd.operands = vec![key.into(), value.into()];
+                n.apply(&mut cmd);
+                cmd.run(None, |_| {}).await?;
+            }
+            drop(lock);
+        }
+        Ok(())
+    }
+    .await;
+    ctx.projects.scm.gesture_done(pin.workspace_id);
+    if done.is_ok()
+        && let Ok((_, project)) = super::undo::checkout_of(ctx, &first.checkout_id)
+    {
+        let forge = crate::forge::exec::forge();
+        forge.after_push(&project, forge.now());
+    }
+    done
+}
+
 /// `cmd` (réseau) mené à sa fin, ses lignes en progression `phase`. Annulé : l'opération s'abandonne
 /// (`OpHandle::abandon`), puis la tâche attend quand même la vraie fin de git, qui garde `lock` et son
 /// créneau jusque-là, jette son issue et rend `cancelled`. Annulé avant le lancement : rien ne part.
@@ -650,7 +718,7 @@ async fn net(
 }
 
 /// Sortie d'une lecture, coupée.
-pub(super) async fn read(ws: &Path, args: &[&str], n: &Neutral) -> Result<String, v1::Error> {
+pub(crate) async fn read(ws: &Path, args: &[&str], n: &Neutral) -> Result<String, v1::Error> {
     let mut cmd = GitCmd::new(ws, Queue::Interactive, Kind::Read(GIT_TIMEOUT), args);
     n.apply(&mut cmd);
     let out = cmd.run(None, |_| {}).await?;

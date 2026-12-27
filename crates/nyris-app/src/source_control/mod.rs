@@ -499,7 +499,7 @@ fn commit_done(space: &str, op_id: &str, ok: bool, cx: &mut App) -> bool {
 }
 
 /// L'issue de l'opération `op_id`, réclamée une fois (`ProjectsModel::claim`).
-fn claim(
+pub(crate) fn claim(
     op_id: &str,
     cx: &mut App,
     then: impl FnOnce(Result<(), ClientError>, &mut App) + 'static,

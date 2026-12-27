@@ -1066,8 +1066,16 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             Err(e) => Err(e),
         }
         .map_or_else(Error, response::Result::CheckLog),
+        // Créer la PR : lectures locales sous la barrière, l'hébergeur dans l'opération `git-forge-create`.
+        Some(Method::ReviewCreate(r)) => op(match git_ready(&state) {
+            Ok(()) => {
+                let rc = review_ctx(&state).await;
+                crate::forge::create::create(&state.op_ctx(), &rc, r).await
+            }
+            Err(e) => Err(e),
+        }),
         // `forge.v1` : contrat posé, servi tâche par tâche.
-        Some(Method::ReviewCreate(_) | Method::WorkItemSearch(_)) => forge_unsupported(),
+        Some(Method::WorkItemSearch(_)) => forge_unsupported(),
         // Hors de la barrière : demande la lecture et rend aussitôt (la cadence lit en fond).
         Some(Method::ForgeRefresh(r)) => ok(crate::forge::cadence::refresh(
             &state.projects,
@@ -1968,16 +1976,15 @@ mod tests {
         }
     }
 
-    /// Méthodes de `forge.v1` pas encore servies (`ReviewCreate`, `WorkItemSearch`) : routées, chacune
-    /// `unsupported` tant que sa tâche ne la sert pas (`ChecksGet` et `CheckLogGet` le sont depuis T7) ;
-    /// seule `ReviewCreate` passe par la barrière d'écriture (`ReviewAction` attend `gh` hors d'elle).
-    /// Un `WorkspaceCreate` depuis une PR ou un ticket aussi, jusqu'à la tâche 11.
+    /// Méthodes de `forge.v1` pas encore servies (`WorkItemSearch`) : routées, `unsupported` tant que sa
+    /// tâche ne la sert pas (`ChecksGet` et `CheckLogGet` le sont depuis T7, `ReviewCreate` depuis T10, qui
+    /// passe par la barrière d'écriture). Un `WorkspaceCreate` depuis une PR ou un ticket aussi, jusqu'à la
+    /// tâche 11.
     #[tokio::test]
     async fn forge_requests_routed_but_unsupported() {
         let dir = tempfile::tempdir().unwrap();
         let state = bare_state(dir.path());
         let methods = [
-            (Method::ReviewCreate(Default::default()), true),
             (Method::WorkItemSearch(Default::default()), false),
             (
                 Method::WorkspaceCreate(v1::WorkspaceCreate {

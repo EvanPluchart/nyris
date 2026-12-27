@@ -222,7 +222,7 @@ impl Render for Hosts {
 }
 
 /// `argv` dans un onglet neuf de l'espace `space` de cette fenêtre ; sans espace montré : un avis.
-fn login(space: &str, argv: Vec<String>, window: &mut Window, cx: &mut App) {
+pub(crate) fn login(space: &str, argv: Vec<String>, window: &mut Window, cx: &mut App) {
     let handle = window.window_handle();
     let area = Link::global(cx).and_then(|l| {
         let shells = l.read(cx).shells();

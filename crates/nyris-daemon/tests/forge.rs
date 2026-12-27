@@ -805,6 +805,443 @@ mod cadence {
         assert!(read - at >= Duration::from_secs(2), "{:?} après", read - at);
     }
 
+    // Tâche 10 : créer la PR ou la MR.
+
+    /// PR créée par le faux `gh` (`POST …/pulls`) : n° 9 de `o/r`, tête `head_repo`.
+    fn created(head_repo: &str) -> Value {
+        json!({ "number": 9, "title": "Ma PR", "state": "open", "draft": true,
+                "html_url": "https://github.com/o/r/pull/9",
+                "head": { "ref": "main", "sha": "a".repeat(40), "repo": { "full_name": head_repo } },
+                "base": { "ref": "dev", "repo": { "full_name": "o/r" } } })
+    }
+
+    /// `gh_rules` et la création (`--method=POST` sur `repos/o/r/pulls`) répondue par `post`.
+    fn create_rules(post: Value) -> Value {
+        let mut rules = gh_rules(json!([]));
+        let mut post = post;
+        post["cli"] = json!("gh");
+        post["args"] = json!(["repos/o/r/pulls", "--method=POST"]);
+        rules.as_array_mut().unwrap().insert(0, post);
+        rules
+    }
+
+    /// Brouillon de `ws` (`dry_run`).
+    async fn draft_of(f: &Forged, ws: &str) -> v1::ReviewDraft {
+        let req = v1::ReviewCreate {
+            workspace_id: ws.into(),
+            dry_run: true,
+            ..Default::default()
+        };
+        match f.conn.review_create(req).await.unwrap() {
+            nyris_runtime::client::ReviewCreated::Draft(d) => d,
+            other => panic!("brouillon attendu : {other:?}"),
+        }
+    }
+
+    /// La création confirmée sur `draft` : ce que la confirmation a montré revient en `expected_*`.
+    fn create_req(ws: &str, draft: &v1::ReviewDraft) -> v1::ReviewCreate {
+        v1::ReviewCreate {
+            workspace_id: ws.into(),
+            title: "Ma PR".into(),
+            body: "Corps\nligne 2".into(),
+            base: "dev".into(),
+            draft: true,
+            dry_run: false,
+            expected_head: draft.head.clone(),
+            expected_head_sha: draft.head_sha.clone(),
+            expected_repo: draft.repo.clone(),
+            expected_base: "dev".into(),
+        }
+    }
+
+    /// Création lancée, attendue : son issue et les opérations vues entre-temps (identifiants).
+    async fn create_until_done(
+        f: &Forged,
+        req: v1::ReviewCreate,
+    ) -> (Option<v1::operation_done::Outcome>, Vec<String>) {
+        let mut events = f.conn.events();
+        let op = match f.conn.review_create(req).await.unwrap() {
+            nyris_runtime::client::ReviewCreated::Started(op) => op,
+            other => panic!("opération attendue : {other:?}"),
+        };
+        let mut seen = vec![op.clone()];
+        let done = tokio::time::timeout(WAIT, async {
+            loop {
+                let kind = events.recv().await.unwrap().kind;
+                let id = match &kind {
+                    Some(v1::event::Kind::OperationProgress(p)) => p.op_id.clone(),
+                    Some(v1::event::Kind::OperationDone(d)) => d.op_id.clone(),
+                    _ => continue,
+                };
+                if !seen.contains(&id) {
+                    seen.push(id.clone());
+                }
+                if let Some(v1::event::Kind::OperationDone(d)) = kind
+                    && d.op_id == op
+                {
+                    return d.outcome;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("création jamais finie : {}", log(&f.home)));
+        (done, seen)
+    }
+
+    fn linked_review(s: &v1::ProjectSnapshot, ws: &str) -> String {
+        s.workspaces
+            .iter()
+            .find(|w| w.id == ws)
+            .unwrap()
+            .linked_review
+            .clone()
+    }
+
+    /// Branche sans amont : brouillon `needs_push` ; création : PR ouverte cherchée d'abord (lecture), branche
+    /// publiée dans le dépôt nu (`file://`), puis `POST repos/o/r/pulls` une fois, JSON sur stdin (titre,
+    /// tête, base, corps, brouillon), jamais sur l'argv ; l'espace est lié à la PR créée.
+    #[tokio::test]
+    async fn create_pushes_then_creates() {
+        let f = forged(gh_rules(json!([]))).await;
+        let f0 = f.root.join("distant.git");
+        common::git(
+            &f.root,
+            &["init", "-q", "--bare", "-b", "main", "distant.git"],
+        );
+        let bare = format!("file://{}", f0.display());
+        f.rules(create_rules(json!({ "status": 201, "stdout": created("o/r").to_string(),
+            "git": ["--git-dir", f0.to_str().unwrap(), "rev-parse", "--verify", "-q", "refs/heads/main"] })));
+        let (_, ws) = project(&f, Some(&bare)).await;
+        let draft = draft_of(&f, &ws).await;
+        assert!(draft.needs_push, "{draft:?}");
+        assert_eq!(draft.title, "main");
+        let repo = f.root.join("app").join("repo");
+        assert_eq!(
+            (draft.head.as_str(), draft.repo.as_str()),
+            ("main", "github.com/o/r")
+        );
+        assert_eq!(
+            draft.head_sha,
+            common::git_out(&repo, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(
+            f.forge_calls("--method=POST"),
+            0,
+            "un brouillon n'écrit rien"
+        );
+        let (done, _) = create_until_done(&f, create_req(&ws, &draft)).await;
+        assert!(
+            matches!(done, Some(v1::operation_done::Outcome::Result(_))),
+            "{done:?}"
+        );
+        // Le sha confirmé, sur la branche confirmée ; l'amont posé (publication).
+        assert_eq!(
+            common::git_out(&f0, &["rev-parse", "refs/heads/main"]),
+            draft.head_sha
+        );
+        assert_eq!(
+            (
+                common::git_out(&repo, &["config", "branch.main.remote"]),
+                common::git_out(&repo, &["config", "branch.main.merge"])
+            ),
+            ("origin".to_owned(), "refs/heads/main".to_owned())
+        );
+        let all = calls(&f.state);
+        let lookup = all
+            .iter()
+            .position(|c| c["args"].to_string().contains("state=open&head=o%3Amain"));
+        let posts: Vec<usize> = (0..all.len())
+            .filter(|&i| all[i]["args"].to_string().contains("--method=POST"))
+            .collect();
+        assert_eq!(posts.len(), 1, "jamais réessayée : {all:?}");
+        assert!(lookup.is_some_and(|l| l < posts[0]), "{all:?}");
+        let post = &all[posts[0]];
+        assert_eq!(post["git_status"], 0, "branche poussée avant la création");
+        let body: Value = serde_json::from_str(post["stdin"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            json!({ "title": "Ma PR", "head": "main", "base": "dev", "body": "Corps\nligne 2", "draft": true })
+        );
+        assert!(
+            !post["args"].to_string().contains("Ma PR"),
+            "rien sur l'argv"
+        );
+        assert_eq!(linked_review(&snapshot(&f.conn).await, &ws), "github:9");
+    }
+
+    /// Brouillon d'une branche à 52 commits d'avance sur `main` : 50 sujets listés puis « … et 2 autres » ;
+    /// titre = nom de branche ; un sujet à caractère caché passe tel quel (l'app l'échappe et le signale).
+    #[tokio::test]
+    async fn draft_bounded_and_warns_hidden() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (_, ws) = project(&f, None).await;
+        let repo = f.root.join("app").join("repo");
+        common::git(&repo, &["checkout", "-q", "-b", "feat"]);
+        for i in 0..52 {
+            let subject = format!("c{i}\u{202e}");
+            common::git(&repo, &["commit", "-q", "--allow-empty", "-m", &subject]);
+        }
+        let req = v1::ReviewCreate {
+            workspace_id: ws,
+            base: "main".into(),
+            dry_run: true,
+            ..Default::default()
+        };
+        let draft = match f.conn.review_create(req).await.unwrap() {
+            nyris_runtime::client::ReviewCreated::Draft(d) => d,
+            other => panic!("brouillon attendu : {other:?}"),
+        };
+        assert_eq!(
+            (draft.title.as_str(), draft.base.as_str()),
+            ("feat", "main")
+        );
+        let lines: Vec<&str> = draft.body.lines().collect();
+        assert_eq!(lines.len(), 51, "{}", draft.body);
+        assert_eq!(lines[0], "- c51\u{202e}");
+        assert_eq!(lines[50], "… et 2 autres");
+    }
+
+    /// La confirmation lie la création : sans `expected_*`, refus ; nouveau commit, autre branche ou autre
+    /// dépôt entre l'aperçu et la confirmation : `forge_moved`, rien poussé ni créé.
+    #[tokio::test]
+    async fn create_bound_to_confirmed_state() {
+        let f = forged(gh_rules(json!([]))).await;
+        let f0 = f.root.join("distant.git");
+        common::git(
+            &f.root,
+            &["init", "-q", "--bare", "-b", "main", "distant.git"],
+        );
+        let bare = format!("file://{}", f0.display());
+        f.rules(create_rules(
+            json!({ "status": 201, "stdout": created("o/r").to_string() }),
+        ));
+        let (_, ws) = project(&f, Some(&bare)).await;
+        let repo = f.root.join("app").join("repo");
+        let draft = draft_of(&f, &ws).await;
+        let refused = |r: Result<nyris_runtime::client::ReviewCreated, _>| match r {
+            Err(nyris_runtime::client::ClientError::Daemon(e)) => e.code,
+            other => panic!("refus attendu : {other:?}"),
+        };
+        for clear in 0..4 {
+            let mut req = create_req(&ws, &draft);
+            match clear {
+                0 => req.expected_head.clear(),
+                1 => req.expected_head_sha.clear(),
+                2 => req.expected_repo.clear(),
+                _ => req.expected_base.clear(),
+            }
+            let code = refused(f.conn.review_create(req).await);
+            assert_eq!(code, "invalid_argument", "champ {clear}");
+        }
+        // Nouveau commit après l'aperçu.
+        common::git(&repo, &["commit", "-q", "--allow-empty", "-m", "après"]);
+        let code = refused(f.conn.review_create(create_req(&ws, &draft)).await);
+        assert_eq!(code, "forge_moved");
+        // Autre branche.
+        let fresh = draft_of(&f, &ws).await;
+        common::git(&repo, &["checkout", "-q", "-b", "autre"]);
+        let code = refused(f.conn.review_create(create_req(&ws, &fresh)).await);
+        assert_eq!(code, "forge_moved");
+        common::git(&repo, &["checkout", "-q", "main"]);
+        // Autre dépôt (`remote set-url`).
+        common::git(
+            &repo,
+            &["remote", "set-url", "origin", "https://github.com/x/y"],
+        );
+        let code = refused(f.conn.review_create(create_req(&ws, &fresh)).await);
+        assert_eq!(code, "forge_moved");
+        assert_eq!(f.forge_calls("--method=POST"), 0, "rien créé");
+        let pushed = Command::new("git")
+            .args([
+                "--git-dir",
+                f0.to_str().unwrap(),
+                "rev-parse",
+                "--verify",
+                "-q",
+                "refs/heads/main",
+            ])
+            .output()
+            .unwrap();
+        assert!(!pushed.status.success(), "rien poussé");
+    }
+
+    /// Branche déjà poussée (suivie, à jour) d'un dépôt approuvé à `core.fsmonitor` et `credential.helper`
+    /// témoins (qui notent leur dossier) : aucun envoi, l'appel au faux part de `<données>/forge/cwd`, aucun
+    /// témoin lancé hors de l'arbre du dépôt (le relevé de l'emplacement approuvé lance son fsmonitor, comme
+    /// git le ferait ; la création, jamais).
+    #[tokio::test]
+    async fn create_review_neutral() {
+        let f = forged(create_rules(
+            json!({ "status": 201, "stdout": created("o/r").to_string() }),
+        ))
+        .await;
+        let witness = f.root.join("temoin");
+        let script = f.root.join("temoin.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\npwd >> {}\n", witness.display()),
+        )
+        .unwrap();
+        Command::new("chmod")
+            .args(["+x", script.to_str().unwrap()])
+            .status()
+            .unwrap();
+        let helper = format!("!{}", script.display());
+        let (_, ws) = project_with(
+            &f,
+            &[
+                ("core.fsmonitor", script.to_str().unwrap()),
+                ("credential.helper", &helper),
+            ],
+        )
+        .await;
+        tracked(&f);
+        let (done, _) = create_until_done(&f, create_req(&ws, &draft_of(&f, &ws).await)).await;
+        assert!(
+            matches!(done, Some(v1::operation_done::Outcome::Result(_))),
+            "{done:?}"
+        );
+        let all = calls(&f.state);
+        let post = all
+            .iter()
+            .find(|c| c["args"].to_string().contains("--method=POST"))
+            .expect("création appelée");
+        assert!(
+            post["cwd"].as_str().unwrap().ends_with("forge/cwd"),
+            "{}",
+            post["cwd"]
+        );
+        let repo = std::fs::canonicalize(f.root.join("app").join("repo")).unwrap();
+        let ran = std::fs::read_to_string(&witness).unwrap_or_default();
+        for dir in ran.lines() {
+            let dir = std::fs::canonicalize(dir).unwrap();
+            assert!(
+                dir.starts_with(&repo),
+                "témoin lancé depuis {}",
+                dir.display()
+            );
+        }
+    }
+
+    /// Branche sans amont, création refusée par le faux : une seule opération (`git-forge-create`, sa
+    /// poussée dedans), aucun `conflict` ; échec après l'envoi : `forge_pushed_not_created`, et l'opération
+    /// n'est pas gardée.
+    #[tokio::test]
+    async fn create_does_not_conflict_with_its_own_push() {
+        let rules = create_rules(json!({ "exit": 1, "stderr": "HTTP 422: Validation Failed" }));
+        let f = forged(rules).await;
+        let f0 = f.root.join("distant.git");
+        common::git(
+            &f.root,
+            &["init", "-q", "--bare", "-b", "main", "distant.git"],
+        );
+        let bare = format!("file://{}", f0.display());
+        let (_, ws) = project(&f, Some(&bare)).await;
+        let (done, seen) = create_until_done(&f, create_req(&ws, &draft_of(&f, &ws).await)).await;
+        match done {
+            Some(v1::operation_done::Outcome::Error(e)) => {
+                assert_eq!(e.code, "forge_pushed_not_created", "{e:?}")
+            }
+            other => panic!("échec attendu : {other:?}"),
+        }
+        assert_eq!(seen.len(), 1, "une seule opération : {seen:?}");
+        assert!(common::git_out(&f0, &["rev-parse", "refs/heads/main"]).len() == 40);
+        let ops = snapshot(&f.conn).await.operations;
+        assert!(ops.iter().all(|o| o.kind != "git-forge-create"), "{ops:?}");
+        assert_eq!(linked_review(&snapshot(&f.conn).await, &ws), "");
+    }
+
+    /// Fork : l'hébergeur du projet est `upstream` (réglage `forge.remote`), la branche part vers `origin`
+    /// (`me/r`) : tête `me:main`, PR créée dans `o/r`.
+    #[tokio::test]
+    async fn create_from_fork_sends_owner_head() {
+        let rules = create_rules(json!({ "status": 201, "stdout": created("me/r").to_string() }));
+        let f = forged(rules).await;
+        let f0 = f.root.join("distant.git");
+        common::git(
+            &f.root,
+            &["init", "-q", "--bare", "-b", "main", "distant.git"],
+        );
+        let bare = format!("file://{}", f0.display());
+        let config = [
+            ("remote.upstream.url", "https://github.com/o/r"),
+            ("remote.origin.pushurl", bare.as_str()),
+        ];
+        let (p, ws) = project_at(&f, "https://github.com/me/r", &config).await;
+        let set = v1::ProjectSettingsSet {
+            project_id: p.clone(),
+            forge_remote: Some("upstream".into()),
+            ..Default::default()
+        };
+        f.conn
+            .request(Method::ProjectSettingsSet(set))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            f.conn.forge_status(&p).await.unwrap();
+            let s = snapshot(&f.conn).await;
+            let forge = s.projects.iter().find(|x| x.id == p).unwrap().forge.clone();
+            if forge.is_some_and(|g| g.repo == "o/r") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "forge.remote jamais suivi");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (done, _) = create_until_done(&f, create_req(&ws, &draft_of(&f, &ws).await)).await;
+        assert!(
+            matches!(done, Some(v1::operation_done::Outcome::Result(_))),
+            "{done:?}"
+        );
+        let all = calls(&f.state);
+        assert!(
+            all.iter()
+                .any(|c| c["args"].to_string().contains("head=me%3Amain")),
+            "{all:?}"
+        );
+        let post = all
+            .iter()
+            .find(|c| c["args"].to_string().contains("--method=POST"))
+            .unwrap();
+        let body: Value = serde_json::from_str(post["stdin"].as_str().unwrap()).unwrap();
+        assert_eq!(body["head"], "me:main");
+    }
+
+    /// `Shutdown` pendant la création (`gh` bloqué sur le `POST`, après la poussée) : le démon sort dans le
+    /// budget ; le faux `gh` finit seul (jamais signalé).
+    #[tokio::test]
+    async fn shutdown_during_forge_create_returns_within_budget() {
+        let rules = create_rules(json!({ "wait_for": "suite", "status": 201,
+            "stdout": created("o/r").to_string() }));
+        let mut f = forged(rules).await;
+        let f0 = f.root.join("distant.git");
+        common::git(
+            &f.root,
+            &["init", "-q", "--bare", "-b", "main", "distant.git"],
+        );
+        let bare = format!("file://{}", f0.display());
+        let (_, ws) = project(&f, Some(&bare)).await;
+        match f
+            .conn
+            .review_create(create_req(&ws, &draft_of(&f, &ws).await))
+            .await
+            .unwrap()
+        {
+            nyris_runtime::client::ReviewCreated::Started(_) => {}
+            other => panic!("opération attendue : {other:?}"),
+        }
+        f.until_call("--method=POST").await;
+        f.stop().await;
+        let ended = || std::fs::read_to_string(f.state.join("ended.jsonl")).unwrap_or_default();
+        let before = ended().lines().count();
+        std::fs::write(f.state.join("suite"), "").unwrap();
+        let deadline = Instant::now() + WAIT;
+        while ended().lines().count() == before {
+            assert!(Instant::now() < deadline, "faux gh tué : jamais fini");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// La PR de la branche passe par `review_cache` : après un redémarrage, elle est là (`stale`, datée)
     /// avant toute lecture.
     #[tokio::test]

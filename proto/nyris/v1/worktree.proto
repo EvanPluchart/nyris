@@ -152,6 +152,8 @@ message ProjectSettings {
   bool always_trusted = 18;
   // Contenu approuvé des commandes du fichier (celui que hache `commands_hash`).
   string commands_content = 19;
+  // `forge.v1` (J5d T10) : distant choisi pour l'hébergeur (`forge.remote` local) ; vide : détection.
+  string forge_remote = 20;
 }
 // `always_trusted` : vrai pose « toujours confiance », faux l'efface.
 message ProjectSettingsSet {
@@ -163,6 +165,8 @@ message ProjectSettingsSet {
   optional string command_source = 6;
   optional bool setup_invite_dismissed = 7;
   optional bool always_trusted = 8;
+  // `forge.v1` (J5d T10) : vide efface le choix ; un nom de distant, sans `-` en tête ni contrôle.
+  optional string forge_remote = 9;
 }
 // `kind` : `setup`, `archive` ou `commands`.
 message HookTrust { string project_id = 1; string file = 2; string kind = 3; string hash = 4; bool always = 5; }

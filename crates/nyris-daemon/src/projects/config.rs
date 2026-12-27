@@ -543,6 +543,7 @@ fn get(projects: &Projects, project_id: &str) -> Result<v1::ProjectSettings, v1:
         setup_agent_startup_policy: hooks.setup_agent_startup_policy,
         setup_invite_dismissed: hooks.setup_invite_dismissed,
         always_trusted: c.always_trusted_at.is_some(),
+        forge_remote: forge_remote_of(&c.hook_settings_json),
         ..Default::default()
     };
     match read(root) {
@@ -593,6 +594,11 @@ fn set(projects: &Projects, req: v1::ProjectSettingsSet) -> Result<(), v1::Error
     {
         return Err(invalid("command source", p));
     }
+    if let Some(r) = req.forge_remote.as_deref()
+        && !forge_remote_ok(r)
+    {
+        return Err(invalid("forge remote", r));
+    }
     for v in [&req.base_ref, &req.local_setup, &req.local_archive]
         .into_iter()
         .flatten()
@@ -621,6 +627,9 @@ fn set(projects: &Projects, req: v1::ProjectSettingsSet) -> Result<(), v1::Error
             hooks.setup_invite_dismissed = v;
         }
         c.hook_settings_json = hooks.to_json(&c.hook_settings_json);
+        if let Some(r) = &req.forge_remote {
+            c.hook_settings_json = with_forge_remote(&c.hook_settings_json, r);
+        }
         if let Some(b) = req.base_ref {
             c.base_ref = Some(b.trim().to_owned()).filter(|b| !b.is_empty());
         }
@@ -650,13 +659,51 @@ pub(crate) async fn settings_get(
     Ok(v1::response::Result::ProjectSettings(settings))
 }
 
-/// Tenu par la barrière d'écriture (`mutates`) : ne la reprend pas.
+/// Tenu par la barrière d'écriture (`mutates`) : ne la reprend pas. Distant de l'hébergeur changé :
+/// hébergeur redétecté hors de la requête (sans réseau ni `ssh`).
 pub(crate) async fn settings_set(
     ctx: &OpCtx,
     req: v1::ProjectSettingsSet,
 ) -> Result<v1::response::Result, v1::Error> {
+    let redetect = req.forge_remote.is_some().then(|| req.project_id.clone());
     set(&ctx.projects, req)?;
+    if let Some(id) = redetect {
+        let (projects, terminals) = (ctx.projects.clone(), ctx.terminals.clone());
+        tokio::spawn(async move {
+            let _ = crate::forge::detect_project(&projects, &terminals, &id, false).await;
+        });
+    }
     Ok(v1::response::Result::Ok(v1::Empty {}))
+}
+
+/// Nom de distant choisi pour l'hébergeur : vide (efface), ou 255 octets ASCII graphiques au plus, sans
+/// `-` en tête (il finirait en option de git).
+fn forge_remote_ok(r: &str) -> bool {
+    r.is_empty()
+        || (r.len() <= 255 && !r.starts_with('-') && r.bytes().all(|b| b.is_ascii_graphic()))
+}
+
+/// `forge.remote` de `json` (vide s'il n'y est pas).
+fn forge_remote_of(json: &str) -> String {
+    let v: Value = serde_json::from_str(json).unwrap_or_default();
+    v["forge"]["remote"].as_str().unwrap_or_default().to_owned()
+}
+
+/// `json` avec `forge.remote` = `remote` (vide : retiré) ; les autres clés restent.
+fn with_forge_remote(json: &str, remote: &str) -> String {
+    let mut v: Map<String, Value> = serde_json::from_str(json).unwrap_or_default();
+    let mut forge = match v.remove("forge") {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    match remote {
+        "" => drop(forge.remove("remote")),
+        r => drop(forge.insert("remote".into(), r.into())),
+    }
+    if !forge.is_empty() {
+        v.insert("forge".into(), Value::Object(forge));
+    }
+    Value::Object(v).to_string()
 }
 
 #[cfg(test)]
@@ -1239,6 +1286,7 @@ commands:
                 command_source: Some("run-both".into()),
                 setup_invite_dismissed: Some(true),
                 always_trusted: Some(true),
+                forge_remote: None,
             },
         )
         .unwrap();
@@ -1255,6 +1303,7 @@ commands:
             ("origin/main", "pnpm i", "rm x", "ask", "run-both")
         );
         assert!(s.setup_invite_dismissed && s.always_trusted);
+        assert_eq!(s.forge_remote, "", "aucun choix");
         let row = projects.db().checkouts().unwrap().remove(0);
         assert!(
             row.hook_settings_json.contains(r#""x":1"#),
@@ -1306,6 +1355,43 @@ commands:
             "invalid_argument"
         );
         assert_eq!(get(&projects, "p").unwrap().setup_run_policy, "ask");
+        for r in ["-c", "a b", "x\u{7}"] {
+            assert_eq!(
+                bad(v1::ProjectSettingsSet {
+                    forge_remote: Some(r.into()),
+                    ..p()
+                }),
+                "invalid_argument",
+                "{r}"
+            );
+        }
+        // Distant de l'hébergeur : écrit sous `forge.remote` (lu par la détection), effacé par le vide.
+        let set_remote = |r: &str| {
+            set(
+                &projects,
+                v1::ProjectSettingsSet {
+                    forge_remote: Some(r.into()),
+                    ..p()
+                },
+            )
+            .unwrap();
+            projects
+                .db()
+                .checkouts()
+                .unwrap()
+                .remove(0)
+                .hook_settings_json
+        };
+        let json = set_remote("upstream");
+        assert_eq!(
+            crate::forge::chosen_remote(&json).as_deref(),
+            Some("upstream")
+        );
+        assert!(json.contains(r#""x":1"#), "{json}");
+        assert_eq!(get(&projects, "p").unwrap().forge_remote, "upstream");
+        let json = set_remote("");
+        assert_eq!(crate::forge::chosen_remote(&json), None);
+        assert_eq!(get(&projects, "p").unwrap().forge_remote, "");
         assert_eq!(get(&projects, "nope").unwrap_err().code, "unknown_project");
 
         write(&root, "nyris.yaml", "a: &x 1\n");

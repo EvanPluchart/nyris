@@ -304,6 +304,15 @@ fn refusal_text(e: &ClientError) -> String {
         "forge_rate_limited" => "Quota de l'hébergeur épuisé : réessayez plus tard".into(),
         "forge_failed" => format!("gh ou glab a échoué : {message}"),
         "forge_uncertain" => "État incertain : l'action a peut-être abouti, rechargez la page".into(),
+        // J5d T10 : créer la PR ou la MR.
+        "forge_review_exists" => "Une PR ou une MR est déjà ouverte pour cette branche".into(),
+        "forge_moved" => {
+            "L'état a changé depuis l'aperçu (branche, commit ou dépôt) : revoyez avant de créer".into()
+        }
+        "forge_pushed_not_created" => "Branche poussée, PR ou MR non créée : réessayez".into(),
+        "forge_head_elsewhere" => {
+            "La branche part vers un autre dépôt que celui de l'hébergeur du projet : rien créé".into()
+        }
         "busy" => "Terminal occupé : réessayez".into(),
         "starting" => "Terminal en cours de lancement".into(),
         "exited" => "Ce terminal est sorti".into(),

@@ -7,6 +7,7 @@
 //! lignes, par `trust::escape_hidden`. Les deux lisent la table unique `nyris_runtime::hidden`.
 
 pub(crate) mod conversation;
+pub(crate) mod create;
 pub(crate) mod hosts;
 pub(crate) mod mentions;
 pub(crate) mod page;

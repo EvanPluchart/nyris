@@ -110,6 +110,12 @@ message ReviewCreate {
   string base = 4;
   bool draft = 5;
   bool dry_run = 6;
+  // T10 : ce que la confirmation a montré (`ReviewDraft.head`, `head_sha`, `repo`, et la base envoyée).
+  // Exigés hors `dry_run` ; un écart avec l'état relu : `forge_moved`, rien poussé ni créé.
+  string expected_head = 7;
+  string expected_head_sha = 8;
+  string expected_repo = 9;
+  string expected_base = 10;
 }
 message ChecksGet { string project_id = 1; uint32 number = 2; }
 message CheckLogGet { string project_id = 1; string check_id = 2; uint32 tail_lines = 3; }
@@ -189,6 +195,11 @@ message ReviewDraft {
   string template = 4;
   bool needs_push = 5;
   string closes = 6;
+  // T10 : tête telle que l'hébergeur la recevra (`branche`, ou `propriétaire:branche` d'un fork).
+  string head = 7;
+  // T10 : commit de tête (sha complet) et dépôt cible (`<hôte>/<chemin>`), à renvoyer en `expected_*`.
+  string head_sha = 8;
+  string repo = 9;
 }
 // `state` : `queued`, `running`, `success`, `failure`, `cancelled`, `timed_out` ou `skipped`. `id` : job
 // GitHub Actions ou GitLab (journal, relance) ; vide pour un statut de commit GitHub (sans journal). Dates

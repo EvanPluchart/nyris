@@ -540,7 +540,6 @@ pub(crate) fn render(
             div()
                 .id("status-forge-old")
                 .debug_selector(|| "status-forge-old".into())
-                .role(Role::Status)
                 .whitespace_nowrap()
                 .text_color(cx.theme().muted_foreground)
                 .child(crate::review::OLD_DAEMON),
