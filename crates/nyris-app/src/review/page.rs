@@ -22,7 +22,7 @@ use nyris_protocol::v1;
 use nyris_ui::zoom::scaled;
 use serde_json::{Map, Value, json};
 
-use super::conversation::{Convo, Prepared};
+use super::conversation::{Convo, HEAD_MOVED, Prepared};
 use super::{error_text, one_line, open_url, state_glyph, state_word};
 use crate::daemon_link::{Link, LinkEvent};
 use crate::diff::DiffTab;
@@ -194,8 +194,14 @@ pub(crate) struct ReviewPage {
     pub(crate) checks: Option<Result<v1::Checks, String>>,
     /// Textes Markdown préparés à la lecture, jamais à chaque image.
     pub(crate) prepared: Prepared,
-    /// Onglet « Fichiers » : le diff, et ce qu'il montre (espace, base, tête).
+    /// Onglet « Fichiers » : le diff, et ce qu'il montre (espace, sha de base, sha de tête).
     pub(crate) files: Option<((String, String, String), Entity<DiffTab>)>,
+    _files_sub: Option<Subscription>,
+    /// La tête a changé depuis une lecture précédente : « Approuver » et « Fusionner » attendent que le
+    /// diff de la tête lue soit montré (`head_unseen`).
+    moved: bool,
+    /// Tête dont l'utilisateur a ouvert « Fichiers » (geste) depuis le changement.
+    seen_head: String,
     pub(crate) convo: Convo,
     pub(crate) focus: FocusHandle,
     stale: bool,
@@ -234,6 +240,9 @@ impl ReviewPage {
             checks: None,
             prepared: Prepared::default(),
             files: None,
+            _files_sub: None,
+            moved: false,
+            seen_head: String::new(),
             convo: Convo::new(window, cx),
             focus: cx.focus_handle(),
             stale: false,
@@ -324,6 +333,11 @@ impl ReviewPage {
         cx: &mut Context<Self>,
     ) {
         if let Ok(r) = &review {
+            if let Some(Ok(old)) = &self.review
+                && old.head_sha != r.head_sha
+            {
+                self.moved = true;
+            }
             let title = r.summary.as_ref().map_or("", |s| s.title.as_str());
             self.set_title(title, cx);
             self.prepared = Prepared::of(r);
@@ -363,37 +377,50 @@ impl ReviewPage {
     pub(crate) fn select(&mut self, tab: PageTab, cx: &mut Context<Self>) {
         self.tab = tab;
         self.ensure_files(cx);
+        if let (PageTab::Files, Some(Ok(r))) = (tab, &self.review) {
+            self.seen_head = r.head_sha.clone();
+        }
         cx.notify();
     }
 
-    /// Onglet « Fichiers » montré, PR lue avec ses références : le diff `base_ref...head_ref` dans
-    /// l'espace principal du projet (refait si l'un d'eux change), fils et tête vue à jour.
+    /// Onglet « Fichiers » montré, PR lue avec ses références : le diff `base_ref_sha...head_sha`, par
+    /// shas immuables, dans l'espace principal du projet (refait si l'un d'eux change). Le lien du diff
+    /// garde la tête de son diff (`PrLink.head`), jamais une tête relue depuis ; fils à jour.
     fn ensure_files(&mut self, cx: &mut Context<Self>) {
         if self.tab != PageTab::Files {
             return;
         }
         let Some(Ok(r)) = &self.review else { return };
-        if r.head_ref.is_empty() || r.base_ref.is_empty() {
+        // `head_ref` posé : la référence locale est à `head_sha` (le démon l'a vérifié).
+        if r.head_ref.is_empty() || r.base_ref_sha.is_empty() || r.head_sha.is_empty() {
             return;
         }
         let Some(space) = main_space(&self.leaf.project, cx) else {
             return;
         };
-        let key = (space.clone(), r.base_ref.clone(), r.head_ref.clone());
+        let key = (space.clone(), r.base_ref_sha.clone(), r.head_sha.clone());
         if self.files.as_ref().is_none_or(|(k, _)| *k != key) {
             let mut spec = DiffSpec::file(&space, v1::DiffSourceKind::DiffSourceRange, "");
             spec.path = None;
-            spec.source.a = r.base_ref.clone();
-            spec.source.b = r.head_ref.clone();
+            spec.source.a = r.base_ref_sha.clone();
+            spec.source.b = r.head_sha.clone();
             spec.source.symmetric = true;
             let extra = crate::diff::model::spec_to_extra(&spec);
             // Feuille propre au diff intégré : ses réglages ne s'écrivent pas dans celle de la page.
             let leaf = format!("{}-files", self.leaf_id);
             let doc = self.doc.clone();
             let diff = cx.new(|cx| DiffTab::new(leaf, &extra, doc, cx));
+            // Diff chargé : « Approuver » et « Fusionner » se réévaluent (`head_unseen`).
+            self._files_sub = Some(cx.observe(&diff, |_, _, cx| cx.notify()));
             self.files = Some((key, diff));
         }
-        let link = self.pr_link(r, cx);
+        let Some(Ok(r)) = &self.review else { return };
+        let head = self
+            .files
+            .as_ref()
+            .map(|(k, _)| k.2.clone())
+            .unwrap_or_default();
+        let link = self.pr_link(r, head, cx);
         if let Some((_, diff)) = &self.files {
             diff.update(cx, |t, cx| {
                 t.pr = Some(link);
@@ -402,12 +429,13 @@ impl ReviewPage {
         }
     }
 
-    fn pr_link(&self, r: &v1::Review, cx: &mut Context<Self>) -> PrLink {
+    /// Lien du diff montré : `head`, la tête de ce diff.
+    fn pr_link(&self, r: &v1::Review, head: String, cx: &mut Context<Self>) -> PrLink {
         let this = cx.entity().downgrade();
         PrLink {
             project: self.leaf.project.clone(),
             number: self.leaf.number,
-            head: r.head_sha.clone(),
+            head,
             threads: r.threads.clone(),
             writable: pr_space(&self.leaf.project, self.leaf.number, cx).is_some(),
             posted: Rc::new(move |cx| {
@@ -426,6 +454,21 @@ impl ReviewPage {
             crate::sidebar::call(cx, async move { conn.forge_refresh(req).await }).detach();
         }
         self.reload(cx);
+    }
+
+    /// La tête lue a changé depuis une lecture précédente, et l'utilisateur n'a pas encore ouvert
+    /// « Fichiers » sur cette tête avec son diff chargé : « Approuver » et « Fusionner » n'envoient rien
+    /// (ils seraient liés à une tête jamais vue). Un diff remplacé sous ses yeux ne compte pas : il faut le
+    /// geste.
+    pub(crate) fn head_unseen(&self, cx: &App) -> bool {
+        let Some(Ok(r)) = &self.review else {
+            return false;
+        };
+        let shown = self.seen_head == r.head_sha
+            && self.files.as_ref().is_some_and(|((_, _, head), diff)| {
+                *head == r.head_sha && diff.read(cx).combined.is_some()
+            });
+        self.moved && !shown
     }
 
     /// Résumé montré : celui de la PR lue, sinon celui de la cadence (espace sur cette PR).
@@ -522,12 +565,21 @@ impl Render for ReviewPage {
             );
         }
         let tabs = self.tabs(cx);
+        let moved = self.head_unseen(cx).then(|| {
+            div()
+                .id("review-head-moved")
+                .debug_selector(|| "review-head-moved".into())
+                .py(scaled(4., cx))
+                .text_sm()
+                .text_color(cx.theme().warning)
+                .child(HEAD_MOVED)
+        });
         let body = match self.tab {
             PageTab::Conversation => self.conversation(window, cx),
             PageTab::Checks => self.checks_tab(cx),
             PageTab::Files => self.files_tab(cx),
         };
-        root.child(tabs).child(
+        root.child(tabs).children(moved).child(
             div()
                 .id("review-page-body")
                 .flex_1()
@@ -661,7 +713,7 @@ impl ReviewPage {
         let text = match &self.review {
             None => "Lecture…",
             Some(Err(_)) => "PR illisible : voir « Conversation »",
-            Some(Ok(r)) if r.head_ref.is_empty() || r.base_ref.is_empty() => {
+            Some(Ok(r)) if r.head_ref.is_empty() || r.base_ref_sha.is_empty() => {
                 "Récupération des références de la PR…"
             }
             Some(Ok(_)) if main_space(&self.leaf.project, cx).is_none() => {
@@ -701,9 +753,15 @@ pub(crate) mod tests {
     pub(crate) const BASE_REF: &str = "refs/nyris/pull/origin/412/base";
     pub(crate) const HEAD_REF: &str = "refs/nyris/pull/origin/412/head";
 
+    /// Base résolue de `BASE_REF`, et une tête poussée après la première lecture.
+    pub(crate) const BASE_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    pub(crate) const NEW_HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
     pub(crate) struct P {
         pub(crate) fake: Fake,
         pub(crate) win: Win,
+        /// Ce que rend `ReviewGet` (modifiable entre deux lectures).
+        pub(crate) review: std::sync::Arc<std::sync::Mutex<v1::Review>>,
     }
 
     /// La PR #412 lue : corps, un commentaire, deux fils (l'un périmé), méthodes `merge` et `squash`,
@@ -722,6 +780,7 @@ pub(crate) mod tests {
             head: "feat".into(),
             head_sha: HEAD.into(),
             base_ref: BASE_REF.into(),
+            base_ref_sha: BASE_SHA.into(),
             head_ref: HEAD_REF.into(),
             comments: vec![comment("bob", "Bien vu")],
             threads: vec![
@@ -798,8 +857,12 @@ pub(crate) mod tests {
             total: 1,
             ..Default::default()
         };
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(review));
+        let answer = shared.clone();
         *fake.answer.lock().unwrap() = Some(Box::new(move |m| match m {
-            Method::ReviewGet(_) => Some(response::Result::Review(Box::new(review.clone()))),
+            Method::ReviewGet(_) => Some(response::Result::Review(Box::new(
+                answer.lock().unwrap().clone(),
+            ))),
             Method::ChecksGet(_) => Some(response::Result::Checks(checks.clone())),
             Method::GitDiffList(_) => Some(response::Result::DiffSummary(summary.clone())),
             Method::GitDiffFile(_) => {
@@ -810,7 +873,11 @@ pub(crate) mod tests {
         let link = launched(cx, &fake);
         let win = first(cx, &link);
         show(cx, &win, "lab");
-        P { fake, win }
+        P {
+            fake,
+            win,
+            review: shared,
+        }
     }
 
     pub(crate) fn page(cx: &mut TestAppContext, p: &P) -> Entity<ReviewPage> {
@@ -917,8 +984,8 @@ pub(crate) mod tests {
         assert_eq!(inset(cx), px(24.));
     }
 
-    /// « Fichiers » : diff combiné `RANGE` symétrique `base_ref...head_ref` de la PR (références
-    /// `refs/nyris/…`), dans l'espace principal du projet.
+    /// « Fichiers » : diff combiné `RANGE` symétrique de la PR par shas immuables (base résolue
+    /// `base_ref_sha`, tête `head_sha`), jamais par noms de référence, dans l'espace principal du projet.
     #[gpui::test]
     fn files_tab_uses_nyris_refs(cx: &mut TestAppContext) {
         let p = page_fake(cx, LEAF, review(false));
@@ -933,10 +1000,65 @@ pub(crate) mod tests {
         assert_eq!(s.kind(), v1::DiffSourceKind::DiffSourceRange);
         assert_eq!(
             (s.a.as_str(), s.b.as_str(), s.symmetric),
-            (BASE_REF, HEAD_REF, true)
+            (BASE_SHA, HEAD, true)
         );
         let main = cx.update(|cx| main_space("p-lab", cx)).unwrap();
         assert_eq!(s.workspace_id, main);
+    }
+
+    /// Nouvelle tête après la lecture du diff : l'ancien diff garde sa tête (`PrLink.head`), la page le
+    /// dit, « Approuver » et « Fusionner » n'envoient rien ; le diff de la nouvelle tête chargé, ils
+    /// repartent, liés à elle.
+    #[gpui::test]
+    fn head_change_holds_approve_until_diff(cx: &mut TestAppContext) {
+        let p = page_fake(cx, LEAF, review(false));
+        let page = loaded(cx, &p);
+        let first = files_loaded(cx, &p, &page);
+        let head_of = |cx: &mut TestAppContext, d: &Entity<DiffTab>| {
+            d.read_with(cx, |t, _| t.pr.as_ref().map(|l| l.head.clone()))
+        };
+        assert_eq!(head_of(cx, &first).as_deref(), Some(HEAD));
+        p.review.lock().unwrap().head_sha = NEW_HEAD.into();
+        page.update(cx, |pg, cx| pg.reload(cx));
+        until(cx, "relue", |cx| {
+            page.read_with(
+                cx,
+                |pg, _| matches!(&pg.review, Some(Ok(r)) if r.head_sha == NEW_HEAD),
+            )
+        });
+        assert_eq!(head_of(cx, &first).as_deref(), Some(HEAD), "ancien diff");
+        click(cx, &p, "review-tab-conversation");
+        assert!(painted(cx, &p, "review-head-moved"));
+        click(cx, &p, "review-approve");
+        click(cx, &p, "review-merge");
+        cx.run_until_parked();
+        let sent = |p: &P| {
+            p.fake.sent(|m| match m {
+                Method::ReviewAction(a) => Some(a.clone()),
+                _ => None,
+            })
+        };
+        assert!(
+            sent(&p).is_empty(),
+            "rien avant le diff de la nouvelle tête"
+        );
+        assert!(crate::source_control::tests::confirms().is_empty());
+        click(cx, &p, "review-tab-files");
+        let second = page.read_with(cx, |pg, _| pg.files.clone().unwrap().1);
+        until(cx, "diff neuf chargé", |cx| {
+            second.read_with(cx, |t, _| t.state.is_some())
+        });
+        assert_eq!(head_of(cx, &second).as_deref(), Some(NEW_HEAD));
+        let lists = p.fake.sent(|m| match m {
+            Method::GitDiffList(l) => l.source.clone().map(|s| s.b),
+            _ => None,
+        });
+        assert_eq!(lists.last().map(String::as_str), Some(NEW_HEAD));
+        click(cx, &p, "review-tab-conversation");
+        assert!(!painted(cx, &p, "review-head-moved"));
+        click(cx, &p, "review-approve");
+        until(cx, "approbation envoyée", |_| !sent(&p).is_empty());
+        assert_eq!(sent(&p)[0].expected_head, NEW_HEAD);
     }
 
     /// L'onglet « Fichiers » ouvert, son diff chargé.

@@ -18,7 +18,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::text::{MarkdownExtensions, TextView};
-use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex,
+};
 use nyris_protocol::v1;
 use nyris_protocol::v1::ReviewActionKind as K;
 use nyris_ui::zoom::scaled;
@@ -36,6 +38,8 @@ const MD_MAX: usize = 16 * 1024;
 const BODY_CUT: usize = 64 * 1024 - 4;
 /// Commentaires montrés d'abord, puis par « Afficher plus ».
 const SHOWN_STEP: usize = 30;
+/// Nouvelle tête lue, son diff pas encore montré.
+pub(crate) const HEAD_MOVED: &str = "La PR a une nouvelle tête : ouvrez « Fichiers » pour voir son diff avant d'approuver ou de fusionner";
 
 /// Source Markdown sûre : caractères cachés échappés ; chaque image (`![alt](url)`, `![alt][ref]`)
 /// remplacée par « [image : alt] » ; au-delà de `MD_MAX` caractères, coupée (vrai).
@@ -122,17 +126,25 @@ fn markdown_view(id: impl Into<gpui::ElementId>, text: &SharedString) -> TextVie
         .on_link_click(|url, _, window, cx| confirm_link(url, window, cx))
 }
 
-/// Lien d'un texte de l'hébergeur : son adresse entière (caractères cachés échappés) montrée avant
-/// « Ouvrir », qui passe par `hyperlink::open`.
+/// Lien d'un texte de l'hébergeur : confirmation bâtie de l'adresse analysée qui sera ouverte
+/// (`hyperlink::shown_parts` : hôte en punycode, en titre, puis le reste), « Ouvrir » passant par
+/// `hyperlink::open`. Refusé sans confirmation : identifiant (`user@`), ou cible que `open` n'ouvrirait
+/// pas.
 fn confirm_link(url: &str, window: &mut Window, cx: &mut App) {
+    use crate::terminal::hyperlink::{MASKED_USER, open, openable, shown_parts};
+    let (head, tail) = shown_parts(url, 180);
+    if head.contains(MASKED_USER) || !openable(url) {
+        let text = format!("Lien refusé : {}", display(url));
+        return toast(Notification::warning(text.clone()), &text, cx);
+    }
     let url = url.to_owned();
     confirm(
         window,
         cx,
-        "Ouvrir ce lien ?".into(),
-        display(&url),
+        format!("Ouvrir un lien vers {head} ?"),
+        tail,
         "Ouvrir",
-        move |_, cx| crate::terminal::hyperlink::open(&url, cx),
+        move |_, cx| open(&url, cx),
     );
 }
 
@@ -278,6 +290,9 @@ impl ReviewPage {
         if req.body.chars().count() > BODY_MAX {
             let text = "65 536 caractères au plus : rien envoyé";
             return toast(Notification::warning(text), text, cx);
+        }
+        if matches!(req.kind(), K::Approve | K::Merge | K::AutoMerge) && self.head_unseen(cx) {
+            return toast(Notification::warning(HEAD_MOVED), HEAD_MOVED, cx);
         }
         let Some(conn) = crate::daemon_link::Link::global(cx).and_then(|l| l.read(cx).connection())
         else {
@@ -533,6 +548,7 @@ impl ReviewPage {
             .to_owned();
         let label = self.leaf.label();
         let open = matches!(state.as_str(), "open" | "draft");
+        let unseen = self.head_unseen(cx);
         h_flex()
             .gap(scaled(6., cx))
             .flex_wrap()
@@ -553,12 +569,12 @@ impl ReviewPage {
                     ok: "Fermer",
                 };
                 row.child(
-                    Self::button("review-approve", "Approuver").on_click(cx.listener(
-                        |p, _, _, cx| {
+                    Self::button("review-approve", "Approuver")
+                        .disabled(unseen)
+                        .on_click(cx.listener(|p, _, _, cx| {
                             let req = p.req(K::Approve);
                             p.send(req, None, cx)
-                        },
-                    )),
+                        })),
                 )
                 .child(
                     Self::button("review-request-changes", "Demander des changements")
@@ -610,6 +626,7 @@ impl ReviewPage {
         }
         let base = one_line(&r.base, 60);
         let label = self.leaf.label();
+        let unseen = self.head_unseen(cx);
         let mut methods = h_flex().gap(scaled(4., cx));
         for m in &r.merge_methods {
             let name = match m.as_str() {
@@ -664,13 +681,18 @@ impl ReviewPage {
             .child(
                 h_flex()
                     .gap(scaled(6., cx))
-                    .child(Self::button("review-merge", "Fusionner…").on_click(
-                        cx.listener(move |p, _, window, cx| p.ask(merge.clone(), window, cx)),
-                    ))
+                    .child(
+                        Self::button("review-merge", "Fusionner…")
+                            .disabled(unseen)
+                            .on_click(cx.listener(move |p, _, window, cx| {
+                                p.ask(merge.clone(), window, cx)
+                            })),
+                    )
                     .when(!r.auto_merge, |row| {
                         row.child(
                             Self::button("review-auto-merge", "Fusion automatique…")
                                 .ghost()
+                                .disabled(unseen)
                                 .on_click(cx.listener(move |p, _, window, cx| {
                                     p.ask(auto.clone(), window, cx)
                                 })),
@@ -824,7 +846,6 @@ impl ReviewPage {
         let mut col = v_flex()
             .gap(scaled(8., cx))
             .child(Self::section(format!("Fils ({})", r.threads.len()), cx));
-        let fork = r.summary.as_ref().is_some_and(|s| s.fork);
         for (i, t) in r.threads.iter().enumerate().take(self.convo.shown) {
             let place = match (t.path.is_empty(), t.line) {
                 (true, _) => "Conversation".to_owned(),
@@ -932,7 +953,7 @@ impl ReviewPage {
                             Self::button(format!("review-thread-send-{i}"), "Envoyer au terminal")
                                 .ghost()
                                 .on_click(move |_, window, cx| {
-                                    send_thread(&sid, &text, fork, window, cx)
+                                    send_thread(&sid, &text, window, cx)
                                 }),
                         )
                     }),
@@ -1021,23 +1042,19 @@ fn thread_text(t: &v1::ReviewThread) -> String {
     text
 }
 
-/// « Envoyer au terminal » d'un fil : dans le cadre non fiable (`wrap_untrusted`), puis `send_text` ; PR
-/// venue d'un fork : l'aperçu du texte exact d'abord.
-fn send_thread(space: &str, text: &str, fork: bool, window: &mut Window, cx: &mut App) {
+/// « Envoyer au terminal » d'un fil : dans le cadre non fiable (`wrap_untrusted`), puis `send_text`,
+/// toujours après l'aperçu du texte exact : les auteurs des commentaires ne dépendent pas du fork.
+fn send_thread(space: &str, text: &str, window: &mut Window, cx: &mut App) {
     let text = nyris_runtime::review::wrap_untrusted(text);
     let sent = |title: &str, cx: &mut App| {
         let done = format!("Fil envoyé à « {title} »");
         toast(Notification::success(done.clone()), &done, cx);
     };
-    if fork {
-        let (space, shown) = (space.to_owned(), text.clone());
-        let send = move |window: &mut Window, cx: &mut App| {
-            crate::diff::send::send_text(&space, text.clone(), sent, window, cx)
-        };
-        super::panel::preview(shown, send, window, cx);
-    } else {
-        crate::diff::send::send_text(space, text, sent, window, cx);
-    }
+    let (space, shown) = (space.to_owned(), text.clone());
+    let send = move |window: &mut Window, cx: &mut App| {
+        crate::diff::send::send_text(&space, text.clone(), sent, window, cx)
+    };
+    super::panel::preview(shown, send, window, cx);
 }
 
 fn done_text(kind: K) -> &'static str {
@@ -1136,6 +1153,47 @@ mod tests {
                 a.expected_head.as_str()
             ),
             ("p-lab", 412, "squash", HEAD)
+        );
+    }
+
+    /// Fil d'une PR qui n'est pas d'un fork : ses commentaires restent écrits par d'autres, donc l'aperçu
+    /// du texte exact d'abord, rien tapé avant « Envoyer ».
+    #[gpui::test]
+    fn thread_send_always_previews(cx: &mut TestAppContext) {
+        let p = page_fake(cx, LEAF, review(false));
+        let _ = loaded(cx, &p);
+        click(cx, &p, "review-thread-send-0");
+        until(cx, "aperçu", |cx| painted(cx, &p, "review-preview-send"));
+        let typed = p.fake.sent(|m| match m {
+            Method::TerminalInput(i) => Some(i.data.clone()),
+            _ => None,
+        });
+        assert!(typed.is_empty(), "rien avant « Envoyer »");
+        assert!(!crate::review::panel::PREVIEW_NOTE.contains("fork"));
+    }
+
+    /// Lien d'un texte de l'hébergeur : la confirmation montre l'hôte analysé (punycode), en titre, puis
+    /// le reste ; un lien à identifiant est refusé, sans « Ouvrir ».
+    #[gpui::test]
+    fn link_confirm_shows_parsed_host(cx: &mut TestAppContext) {
+        let p = page_fake(cx, LEAF, review(false));
+        let mut vcx = crate::windows::tests::frame(cx, p.win.1);
+        vcx.update(|w, cx| confirm_link("https://\u{0430}pple.com/a?b=1", w, cx));
+        vcx.update(|w, cx| confirm_link("https://github.com@evil.example/x", w, cx));
+        vcx.update(|w, cx| confirm_link("https://u:p@github.com/x", w, cx));
+        vcx.run_until_parked();
+        let asked = crate::source_control::tests::confirms();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].0, "Ouvrir un lien vers https://xn--pple-43d.com ?");
+        assert_eq!(asked[0].1, "/a?b=1");
+        let toasts = crate::source_control::tests::toasts();
+        assert_eq!(
+            toasts
+                .iter()
+                .filter(|t| t.starts_with("Lien refusé"))
+                .count(),
+            2,
+            "{toasts:?}"
         );
     }
 

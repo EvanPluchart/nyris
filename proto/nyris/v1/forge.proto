@@ -175,6 +175,9 @@ message Review {
   bool truncated = 18;
   // GitLab : la MR doit être rebasée avant de fusionner (`detailed_merge_status` `need_rebase`).
   bool needs_rebase = 19;
+  // Sha de `base_ref` au moment de la lecture (vide sans `base_ref`) : l'app diffe
+  // `base_ref_sha...head_sha`, des shas immuables, jamais des noms de référence qui bougent.
+  string base_ref_sha = 20;
 }
 message ReviewDraft {
   string title = 1;

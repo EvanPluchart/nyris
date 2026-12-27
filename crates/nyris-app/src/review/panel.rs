@@ -841,7 +841,11 @@ pub(crate) fn preview_body(text: &str) -> (String, Option<String>) {
     (shown, hidden_text(hidden))
 }
 
-/// Aperçu d'un envoi d'échecs d'une PR venue d'un fork : le texte exact, caractères cachés
+/// Avis de l'aperçu.
+pub(crate) const PREVIEW_NOTE: &str =
+    "Texte écrit par d'autres sur l'hébergeur : relisez-le avant de l'envoyer.";
+
+/// Aperçu d'un envoi de texte de l'hébergeur (échecs d'une PR venue d'un fork, fils et commentaires) : le texte exact, caractères cachés
 /// montrés, et « Envoyer » ou « Annuler ».
 pub(crate) fn preview(
     text: String,
@@ -865,7 +869,7 @@ pub(crate) fn preview(
                         div()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child("PR venue d'un fork : son contenu n'est pas le vôtre."),
+                            .child(PREVIEW_NOTE),
                     )
                     .children(notice.clone().map(|n| {
                         div()

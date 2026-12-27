@@ -961,6 +961,8 @@ mod cadence {
                 "refs/nyris/pull/origin/7/base"
             )
         );
+        // Diff de l'app par shas immuables : la base résolue est rendue avec sa référence.
+        assert_eq!(again.base_ref_sha, base);
     }
 
     /// MR GitLab `7` (branche `branch`, sous-groupes `g/sub/p` sur gitlab.com), tête `head`, base `main` à

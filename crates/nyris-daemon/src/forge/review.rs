@@ -909,8 +909,9 @@ async fn refs(
     let fresh = at(&head).is_some_and(|sha| sha.eq_ignore_ascii_case(&full.pr.head_sha));
     if fresh {
         review.head_ref = head;
-        if let Some(b) = base.filter(|b| at(b).is_some()) {
+        if let Some((b, sha)) = base.and_then(|b| at(&b).map(|sha| (b, sha))) {
             review.base_ref = b;
+            review.base_ref_sha = sha;
         }
         return;
     }
