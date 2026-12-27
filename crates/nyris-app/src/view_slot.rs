@@ -413,6 +413,12 @@ pub(crate) mod daemon_tests {
                                 log.lock().unwrap().push("create".into());
                                 response::Result::Ok(v1::Empty {})
                             }
+                            Some(Method::AgentSeen(s)) => {
+                                log.lock()
+                                    .unwrap()
+                                    .push(format!("seen {}", s.terminal_ids.join(",")));
+                                response::Result::Ok(v1::Empty {})
+                            }
                             Some(Method::AgentStatesGet(_)) => {
                                 reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                 let items = states.lock().unwrap().clone();

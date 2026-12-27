@@ -7,7 +7,7 @@
 //! `src/shared/agent-status/presentation/agent-list-status.ts` (besoin de vous, en échec,
 //! travaille, fini, au repos). Valeurs seulement, code écrit pour Nyris.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::{App, AppContext as _, Context, Entity, Global, Hsla, SharedString, Task};
@@ -77,19 +77,6 @@ pub(crate) fn badge(state: &v1::AgentState, tokens: &NyrisTokens) -> Option<Badg
     })
 }
 
-/// Rang d'urgence (plus petit : plus urgent), `AGENT_LIST_STATUS_RANK` d'Orca ; un `done` vu compte
-/// comme un repos.
-fn rank(state: &v1::AgentState) -> u8 {
-    match state.status() {
-        v1::AgentStatus::Blocked => 0,
-        v1::AgentStatus::Error => 1,
-        v1::AgentStatus::Working => 2,
-        v1::AgentStatus::Done if !state.seen => 3,
-        v1::AgentStatus::Done | v1::AgentStatus::Idle => 4,
-        v1::AgentStatus::Unspecified => 5,
-    }
-}
-
 /// Réglages d'attention du démon (J6c) : machine éveillée, notifications importées d'Orca. Lus par
 /// `AttentionGet` à chaque connexion `agent.v1`, `held` suivi par `AwakeChanged` ; tout faux sinon.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -133,8 +120,13 @@ pub(crate) fn toggle_keep_awake(cx: &mut App) {
     cx.spawn(async move |cx| {
         let result = set.await;
         cx.update(|cx| match result {
+            // « Tenu » ne vient que d'`AwakeChanged` : la réponse précède la réaction de l'éveil.
             Ok(Ok(a)) => model.update(cx, |m, cx| {
-                m.set_attention(AttentionInfo::from_reply(a), cx)
+                let a = AttentionInfo {
+                    held: m.attention().held,
+                    ..AttentionInfo::from_reply(a)
+                };
+                m.set_attention(a, cx)
             }),
             Ok(Err(e)) => crate::menus::show_toast(
                 gpui_kit::component::notification::Notification::error(e.to_string())
@@ -159,6 +151,13 @@ pub(crate) struct AgentStates {
     /// Réglages d'attention (J6c).
     attention: AttentionInfo,
     attention_read: Option<Task<()>>,
+    /// Couples (terminal, `since_ms`) déjà annoncés « vus » (J6c, `attention::sync_seen`).
+    seen_sent: HashSet<(String, i64)>,
+    /// Espace de chaque terminal (J6c), relu par `TerminalList` quand un terminal inconnu paraît.
+    spaces: HashMap<String, String>,
+    /// Première relecture faite depuis la connexion (J6c : seules les transitions vues ensuite
+    /// notifient).
+    synced: bool,
 }
 
 struct AgentStatesHandle(Entity<AgentStates>);
@@ -178,6 +177,9 @@ impl AgentStates {
             again: false,
             attention: AttentionInfo::default(),
             attention_read: None,
+            seen_sent: HashSet::new(),
+            spaces: HashMap::new(),
+            synced: false,
         });
         cx.set_global(AgentStatesHandle(states.clone()));
         states
@@ -202,7 +204,7 @@ impl AgentStates {
         ids.into_iter()
             .filter_map(|id| self.states.get(id))
             .filter(|s| !s.agent.is_empty())
-            .min_by_key(|s| rank(s))
+            .min_by_key(|s| crate::attention::model::rank(s))
     }
 
     /// Nouvelle connexion : relue si elle annonce `agent.v1` (états et réglages d'attention), sinon
@@ -221,8 +223,30 @@ impl AgentStates {
         &self.attention
     }
 
+    /// Espace du terminal `id` (`""` : hors projet) ; `None` : inconnu.
+    pub(crate) fn space_of(&self, terminal: &str) -> Option<&str> {
+        self.spaces.get(terminal).map(String::as_str)
+    }
+
+    /// Tous les états, par terminal.
+    pub(crate) fn states(&self) -> &HashMap<String, v1::AgentState> {
+        &self.states
+    }
+
+    /// État de l'agent du terminal `id`.
+    pub(crate) fn state(&self, id: &str) -> Option<&v1::AgentState> {
+        self.states.get(id)
+    }
+
+    /// Marque l'état actuel de `id` annoncé « vu » ; faux s'il l'était déjà.
+    pub(crate) fn mark_seen_sent(&mut self, id: &str) -> bool {
+        let Some(since) = self.states.get(id).map(|s| s.since_ms) else {
+            return false;
+        };
+        self.seen_sent.insert((id.to_owned(), since))
+    }
+
     /// Connexion `agent.v1` en cours (écritures de J6c).
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn conn(&self) -> Option<Arc<Connection>> {
         self.conn.clone()
     }
@@ -266,6 +290,9 @@ impl AgentStates {
         self.reading = None;
         self.again = false;
         self.attention_read = None;
+        self.seen_sent.clear();
+        self.spaces.clear();
+        self.synced = false;
         if self.attention != AttentionInfo::default() {
             self.attention = AttentionInfo::default();
             cx.notify();
@@ -300,9 +327,19 @@ impl AgentStates {
             self.again = true;
             return;
         }
+        // Un terminal dont l'espace est inconnu : `TerminalList` (qui porte `workspace_id`) relu aussi.
+        let known: HashSet<String> = self.spaces.keys().cloned().collect();
         let read = {
             let conn = conn.clone();
-            Tokio::spawn(cx, async move { conn.agent_states().await })
+            Tokio::spawn(cx, async move {
+                let items = conn.agent_states().await?;
+                let list = if items.iter().any(|t| !known.contains(&t.terminal_id)) {
+                    Some(conn.terminal_list().await?)
+                } else {
+                    None
+                };
+                Ok::<_, nyris_runtime::client::ClientError>((items, list))
+            })
         };
         self.reading = Some(cx.spawn(async move |this, cx| {
             let read = read.await;
@@ -313,12 +350,26 @@ impl AgentStates {
                 }
                 me.reading = None;
                 match read {
-                    Ok(Ok(items)) => {
+                    Ok(Ok((items, list))) => {
+                        if let Some(list) = list {
+                            me.spaces = list
+                                .into_iter()
+                                .map(|t| (t.terminal_id, t.workspace_id))
+                                .collect();
+                        }
+                        let first = !std::mem::replace(&mut me.synced, true);
+                        if first {
+                            cx.notify();
+                        }
                         let states: HashMap<_, _> = items
                             .into_iter()
                             .filter_map(|t| Some((t.terminal_id, t.state?)))
                             .collect();
                         if states != me.states {
+                            // Un état changé peut être annoncé « vu » de nouveau.
+                            me.seen_sent.retain(|(id, since)| {
+                                states.get(id).is_some_and(|s| s.since_ms == *since)
+                            });
                             me.states = states;
                             cx.notify();
                         }
@@ -332,6 +383,12 @@ impl AgentStates {
             })
             .ok();
         }));
+    }
+
+    /// Espace d'un terminal posé sans démon (tests).
+    #[cfg(test)]
+    pub(crate) fn set_space(&mut self, terminal: &str, space: &str) {
+        self.spaces.insert(terminal.to_owned(), space.to_owned());
     }
 
     /// États posés sans démon (tests).

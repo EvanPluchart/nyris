@@ -123,6 +123,8 @@ pub struct SidebarView {
     /// Identifiant de sa fenêtre dans `ui.windows` (les espaces des autres fenêtres sont marqués).
     pub(crate) window_id: String,
     _observe: Subscription,
+    /// États des agents (J6c) : points des cartes.
+    _agents: Subscription,
 }
 
 impl EventEmitter<SidebarEvent> for SidebarView {}
@@ -197,6 +199,10 @@ impl SidebarView {
             active: Some(String::new()),
             window_id: String::new(),
             _observe: observe,
+            _agents: {
+                let agents = crate::agent_badge::AgentStates::install(cx);
+                cx.observe(&agents, |_, _, cx| cx.notify())
+            },
         };
         view.last = view.plan(cx);
         view.refresh_marks(cx);
@@ -1450,11 +1456,28 @@ impl SidebarView {
         } else {
             (None, ports)
         };
+        // Agents de l'espace (J6c) : un point par rang présent ; rien sans `agent.v1`.
+        let agent_counts = crate::agent_badge::AgentStates::global(cx)
+            .map(|m| crate::attention::space_counts(m.read(cx), &ws.id))
+            .unwrap_or_default();
+        let tokens = nyris_ui::tokens(cx);
+        let agent_dots = card::agent_dots(&agent_counts)
+            .into_iter()
+            .map(|(rank, n)| {
+                let key = format!("card-agent-{rank}-ws:{}", ws.id);
+                div()
+                    .debug_selector(move || key)
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(card::agent_dot_color(rank, tokens))
+                    .child(card::agent_dot_text(rank, n))
+            });
         let line1 = h_flex()
             .w_full()
             .min_w_0()
             .gap_1p5()
             .child(dot_el(dot, theme))
+            .children(agent_dots)
             .child(title)
             .when(ws.kind == "main", |l| {
                 l.child(div().text_xs().text_color(muted).child("★"))
@@ -1528,7 +1551,7 @@ impl SidebarView {
             } else {
                 0.
             };
-        let mut read = card_label(ws, p.snap);
+        let mut read = with_agents(card_label(ws, p.snap), &agent_counts);
         if elsewhere {
             read.push_str(", dans une autre fenêtre");
         }
@@ -2056,6 +2079,15 @@ fn card_label(ws: &v1::Workspace, snap: &v1::ProjectSnapshot) -> String {
     .filter(|s| !s.is_empty())
     .collect::<Vec<_>>()
     .join(", ")
+}
+
+/// Libellé lu d'une carte complété par ses agents (J6c) : « api, …, 1 agent travaille ».
+fn with_agents(mut read: String, c: &crate::attention::model::Counts) -> String {
+    if let Some(agents) = crate::attention::model::counts_label(c) {
+        read.push_str(", ");
+        read.push_str(&agents);
+    }
+    read
 }
 
 /// Ligne 2 d'une carte v2 : lieu, note, statut (chacun masquable) ; les enfants : `chip`.
@@ -3413,6 +3445,50 @@ mod tests {
         assert_eq!(line(&mut s), "En revue");
         choose(&mut s, "show-branch");
         assert_eq!(line(&mut s), "w2 · En revue");
+    }
+
+    /// Libellé lu : « api, …, 1 agent travaille ».
+    #[test]
+    fn card_label_lists_agents() {
+        use crate::attention::model::{counts, tests::st};
+        let snap = v1::ProjectSnapshot::default();
+        let ws = v1::Workspace {
+            display_name: "api".into(),
+            branch: "b".into(),
+            live_terminals: 1,
+            ..Default::default()
+        };
+        let working = [st(v1::AgentStatus::Working, false)];
+        assert_eq!(
+            with_agents(card_label(&ws, &snap), &counts(working.iter())),
+            "api, branche b, 1 terminal actif, 1 agent travaille"
+        );
+        assert_eq!(
+            with_agents(card_label(&ws, &snap), &counts(std::iter::empty())),
+            "api, branche b, 1 terminal actif"
+        );
+    }
+
+    /// Un agent qui travaille dans un terminal de `w2` : point ambre sur sa carte ; sans état
+    /// (démon sans `agent.v1`), aucun point.
+    #[gpui::test]
+    fn agent_dots_on_card(cx: &mut TestAppContext) {
+        use crate::attention::model::tests::st;
+        let mut s = setup(cx);
+        s.frame();
+        assert!(
+            s.cx.debug_bounds("card-agent-2-ws:w2").is_none(),
+            "aucun état"
+        );
+        let agents =
+            s.cx.update(|_, cx| crate::agent_badge::AgentStates::install(cx));
+        agents.update(s.cx, |m, cx| {
+            m.set_space("t", "w2");
+            m.set("t", st(v1::AgentStatus::Working, false), cx);
+        });
+        s.frame();
+        assert!(s.cx.debug_bounds("card-agent-2-ws:w2").is_some());
+        assert!(s.cx.debug_bounds("card-agent-0-ws:w2").is_none());
     }
 
     /// Au clavier (C7) : Entrée sur ⋯ ouvre, focus sur la première entrée sans la choisir ;

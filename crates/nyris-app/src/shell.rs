@@ -199,7 +199,7 @@ pub struct Shell {
     _right: Option<Subscription>,
     /// Flottant vidé ; instantané relu ; espace choisi dans la barre ; focus perdu ; état et
     /// événements de la liaison ; focus entré dans la barre d'onglets.
-    _observe: [Subscription; 7],
+    _observe: [Subscription; 8],
 }
 
 /// Attente avant de rattraper un focus perdu : un dialogue qui se ferme le rend lui-même à la fin de
@@ -269,6 +269,9 @@ impl Shell {
         let floating = cx.new(|cx| Floating::new(floating, window, cx));
         // État du démon : la barre d'état le montre.
         let state = cx.observe(&link, |_, _, cx| cx.notify());
+        // États des agents (J6c) : titre de la fenêtre et « vu » suivent.
+        let agents = crate::agent_badge::AgentStates::install(cx);
+        let agents = cx.observe(&agents, |_, _, cx| cx.notify());
         let events = cx.subscribe_in(&link, window, Self::link_event);
         // Dernier panneau du flottant fermé : il se cache.
         let emptied = cx.subscribe_in(
@@ -395,7 +398,7 @@ impl Shell {
             _watch: watch,
             _emptied: None,
             _right: right,
-            _observe: [emptied, gone, activate, lost, state, events, bar],
+            _observe: [emptied, gone, activate, lost, state, events, bar, agents],
         };
         if let (WinKind::Tabs, StartSpace::Space(space)) = (init.kind, &init.space) {
             shell.mount_tabs(space, window, cx);
@@ -643,6 +646,28 @@ impl Shell {
             tab.as_deref(),
             tab_unread || space_unread,
         )
+    }
+
+    /// Terminaux que la fenêtre montre à l'écran : panneaux de l'onglet affiché de sa zone (le
+    /// panneau agrandi seul), et ceux de l'onglet du flottant s'il est montré.
+    pub(crate) fn shown_terminals(&self, cx: &App) -> Vec<String> {
+        let panes = |area: &Entity<TabArea>| -> Vec<String> {
+            let area = area.read(cx);
+            let doc = area.doc.read(cx);
+            let Some(tab) = doc.shown(&area.scope) else {
+                return Vec::new();
+            };
+            match crate::tab_area::zoomed_leaf(tab) {
+                Some(zoomed) => vec![zoomed.to_owned()],
+                None => tab.tree.leaf_ids().into_iter().map(str::to_owned).collect(),
+            }
+        };
+        let mut out = self.workspace.as_ref().map(panes).unwrap_or_default();
+        let floating = self.floating.read(cx);
+        if floating.visible {
+            out.extend(panes(&floating.workspace));
+        }
+        out
     }
 
     /// `shown_space`, l'état vide lu comme « Hors projet » (projet ou dossier par défaut).
@@ -1657,6 +1682,11 @@ impl Render for Shell {
         self.probe_while_a11y(window, cx);
         let hints = self.hints(window, cx);
         // Une seule chaîne : titre système (VoiceOver, menu « Fenêtre ») et barre intérieure.
+        // Terminaux montrés par une fenêtre au premier plan : « vus » (J6c).
+        if window.is_window_active() {
+            let shown = self.shown_terminals(cx);
+            crate::attention::sync_seen(&shown, cx);
+        }
         let title = self.title(cx);
         if title != self.window_title {
             window.set_window_title(&title);
