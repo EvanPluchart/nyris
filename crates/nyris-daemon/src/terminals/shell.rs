@@ -323,7 +323,7 @@ fn find_executable(name: &str, path: Option<&str>, pathext: Option<&str>) -> Opt
 /// (`sanitize_pathext_entries`).
 // ponytail: copie de la résolution du pty-host (binaire à part) ; la déplacer dans `nyris-runtime`
 // si une troisième copie apparaît.
-fn pathext_list(pathext: Option<&str>) -> Vec<&str> {
+pub(crate) fn pathext_list(pathext: Option<&str>) -> Vec<&str> {
     let exts: Vec<&str> = pathext
         .unwrap_or_default()
         .split(';')

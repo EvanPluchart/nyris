@@ -93,6 +93,8 @@ struct State {
     pty_host_alive: watch::Receiver<bool>,
     terminals: Arc<Terminals>,
     projects: Arc<Projects>,
+    /// Agents (J6a) : catalogue, détection.
+    agents: Arc<crate::agents::Agents>,
     /// Base : disposition ici, terminaux connus par `Terminals`, projets par `Projects`.
     db: Arc<Mutex<db::Db>>,
     shutdown: mpsc::Sender<ShutdownRequest>,
@@ -196,6 +198,7 @@ pub(crate) async fn run_with(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
     let (shutdown, mut shutdown_requests) = mpsc::channel(1);
+    let agents = crate::agents::Agents::new(terminals.clone(), db.clone());
     let state = Arc::new(State {
         token,
         host_id,
@@ -203,6 +206,7 @@ pub(crate) async fn run_with(
         pty_host_alive,
         terminals,
         projects,
+        agents,
         db: db.clone(),
         shutdown,
         writes: WriteGate::default(),
@@ -452,6 +456,10 @@ async fn serve(
         conn.clone(),
         state.pty_host_alive.clone(),
     ));
+    // Une app (pas un hook, qui se connecte en CLI) : agents redétectés si la détection a plus de 5 min.
+    if kind == ClientKind::Desktop {
+        state.agents.on_app_connected();
+    }
     tokio::spawn(push_events(
         conn.clone(),
         state.terminals.events(),
@@ -1081,13 +1089,12 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             .map_or_else(Error, |batch_id| {
                 response::Result::CleanupStarted(v1::CleanupStarted { batch_id })
             }),
-        // Agents (J6a) : routés, servis tâche par tâche.
-        Some(
-            Method::AgentCatalogGet(_)
-            | Method::AgentDetect(_)
-            | Method::AgentStatesGet(_)
-            | Method::AgentHookEvent(_),
-        ) => Error(projects::err("unsupported", "not implemented yet")),
+        // Agents (J6a). Le catalogue lit le disque (détection, réglages) : hors du runtime.
+        Some(Method::AgentCatalogGet(_)) => agent_catalog(&state, false).await,
+        Some(Method::AgentDetect(r)) => agent_catalog(&state, r.force).await,
+        Some(Method::AgentStatesGet(_) | Method::AgentHookEvent(_)) => {
+            Error(projects::err("unsupported", "not implemented yet"))
+        }
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1095,6 +1102,17 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
                 message: "méthode inconnue".into(),
             })
         }
+    }
+}
+
+/// Catalogue des agents (`AgentReply::Catalog`), détection refaite si `force` ou trop vieille.
+async fn agent_catalog(state: &Arc<State>, force: bool) -> response::Result {
+    let agents = state.agents.clone();
+    match tokio::task::spawn_blocking(move || agents.catalog(force)).await {
+        Ok(catalog) => response::Result::AgentReply(v1::AgentReply {
+            kind: Some(v1::agent_reply::Kind::Catalog(catalog)),
+        }),
+        Err(e) => response::Result::Error(projects::err("internal", e.to_string())),
     }
 }
 
@@ -1606,6 +1624,7 @@ mod tests {
         let db = Arc::new(Mutex::new(db::open(&dir.join("nyris.db")).unwrap()));
         let terminals = Arc::new(crate::terminals::tests::bare().0);
         let projects = Projects::new(db.clone(), terminals.event_sender());
+        let agents = crate::agents::Agents::new(terminals.clone(), db.clone());
         Arc::new(State {
             token: [0; 32],
             host_id: "h".into(),
@@ -1613,6 +1632,7 @@ mod tests {
             pty_host_alive: watch::channel(false).1,
             terminals,
             projects,
+            agents,
             db,
             shutdown: mpsc::channel(1).0,
             writes: WriteGate::default(),
@@ -2069,14 +2089,27 @@ mod tests {
         assert!(!others.forwards(&changed));
     }
 
-    /// Requêtes 85 à 88 routées, encore `unsupported` ; `AgentHookEvent` seul passe par la barrière.
+    /// Requêtes 85 et 86 servies (catalogue), 87 et 88 encore `unsupported` ; `AgentHookEvent` seul passe
+    /// par la barrière.
     #[tokio::test]
     async fn agent_requests_routed_but_unsupported() {
         let dir = tempfile::tempdir().unwrap();
         let state = bare_state(dir.path());
+        for method in [
+            Method::AgentCatalogGet(Default::default()),
+            Method::AgentDetect(v1::AgentDetect { force: true }),
+        ] {
+            assert!(!mutates(Some(&method)));
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            match reply(rx.recv().await.unwrap()) {
+                response::Result::AgentReply(v1::AgentReply {
+                    kind: Some(v1::agent_reply::Kind::Catalog(c)),
+                }) => assert_eq!(c.agents.len(), 47),
+                other => panic!("catalogue attendu : {other:?}"),
+            }
+        }
         let methods = [
-            (Method::AgentCatalogGet(Default::default()), false),
-            (Method::AgentDetect(Default::default()), false),
             (Method::AgentStatesGet(Default::default()), false),
             (Method::AgentHookEvent(Default::default()), true),
         ];

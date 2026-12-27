@@ -474,6 +474,15 @@ impl Terminals {
         &self.settings
     }
 
+    /// `PATH` de l'environnement de connexion s'il est résolu, sinon celui du démon ; sans attendre.
+    pub(crate) fn login_path(&self) -> Option<std::ffi::OsString> {
+        if let LoginEnv::Resolved(env) = &*self.login_env.borrow() {
+            let path = env.iter().rev().find(|(k, _)| k == "PATH");
+            return path.map(|(_, v)| v.into());
+        }
+        std::env::var_os("PATH")
+    }
+
     /// Diffuse `kind` à toutes les connexions.
     pub(crate) fn publish(&self, kind: event::Kind) {
         let _ = self.out.events.send(v1::Event { kind: Some(kind) });
@@ -1797,6 +1806,13 @@ pub(crate) mod tests {
             reborns: Notify::new(),
         };
         (terminals, host_tx)
+    }
+
+    /// `bare`, avec `settings` pour `settings.json`.
+    pub(crate) fn bare_with_settings(settings: PathBuf) -> Terminals {
+        let (mut terminals, _) = bare();
+        terminals.settings = settings;
+        terminals
     }
 
     /// Terminal inscrit et vivant pour le démon, sans PTY (tests des autres modules).

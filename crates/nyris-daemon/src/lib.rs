@@ -1,5 +1,6 @@
 //! Démon Nyris.
 
+mod agents;
 pub mod db;
 pub use nyris_runtime::endpoint;
 pub mod logging;
