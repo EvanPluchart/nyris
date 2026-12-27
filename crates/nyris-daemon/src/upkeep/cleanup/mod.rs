@@ -143,9 +143,14 @@ async fn preview_with(
                     }
                 })
                 .collect();
+            // Une mesure incomplète ou en échec ne donne aucune taille.
+            let incomplete = ctx.projects.upkeep.space.incomplete().clone();
             let space = db.space_all().map_err(db_err)?;
-            let reclaimable: HashMap<String, u64> =
-                space.into_iter().map(|(ws, _, r, _)| (ws, r)).collect();
+            let reclaimable: HashMap<String, u64> = space
+                .into_iter()
+                .filter(|(ws, ..)| !incomplete.contains(ws))
+                .map(|(ws, _, r, _)| (ws, r))
+                .collect();
             (targets, dismissed(&db), reclaimable)
         };
         let shown = crate::upkeep::shown(&ctx.projects);
@@ -349,6 +354,26 @@ mod tests {
             ("keep", "no-rule-matched")
         );
         assert_eq!(c.blockers, ["git-status-error"]);
+    }
+
+    /// Mesure incomplète ou en échec : aucune taille récupérable montrée comme vraie.
+    #[tokio::test]
+    async fn incomplete_measure_not_reclaimable() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = seeded(dir.path());
+        set_env(isolated_env(dir.path()));
+        enable_merged(&ctx);
+        let m = crate::upkeep::space::Measure {
+            bytes: 9,
+            reclaimable: 7,
+            incomplete: false,
+        };
+        ctx.projects.db().space_put("w", &m, 1).unwrap();
+        let plan = preview(&ctx, true).await.unwrap();
+        assert_eq!(plan.items[0].reclaimable_bytes, 7);
+        ctx.projects.upkeep.space.incomplete().insert("w".into());
+        let plan = preview(&ctx, true).await.unwrap();
+        assert_eq!(plan.items[0].reclaimable_bytes, 0);
     }
 
     #[test]

@@ -7,7 +7,8 @@
 //! Repris d'Orca (commit aa011193), Copyright (c) 2026 Lovecast Inc., licence MIT (voir
 //! `THIRD_PARTY_NOTICES.md` et `LICENSES/Orca-MIT.txt`) : `src/main/git/worktrees/removal/
 //! worktree-at-risk-local-files.ts`, `regenerable-local-paths.ts` et `src/shared/worktree/removal/
-//! at-risk-local-files.ts` (liste, plafonds, verdict par entrée, tri `.env*` d'abord).
+//! at-risk-local-files.ts` (liste, plafonds, verdict par entrée, tri `.env*` d'abord). La règle MSBuild
+//! d'Orca (`bin/` et `obj/` à côté d'un `.csproj`) n'est pas portée : ces dossiers restent à risque.
 
 use std::ffi::OsString;
 use std::fs;
@@ -195,6 +196,8 @@ pub(crate) async fn compare(
     let (ws, main, caps) = (ws.to_path_buf(), main.to_path_buf(), *caps);
     let deadline = Instant::now() + caps.deadline;
     // Sur un fil : les lectures de fichiers bloquent. Un montage figé : l'échéance répond sans lui.
+    // ponytail: réservoir bloquant de tokio ; un montage figé y garde un fil, et l'arrêt du runtime l'attend
+    // (un fil à soi comme `space::walk_thread` sinon).
     let work = tokio::task::spawn_blocking(move || {
         let mut budget = Budget {
             entries: caps.entries,

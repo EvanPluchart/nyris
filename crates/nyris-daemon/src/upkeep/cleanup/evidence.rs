@@ -21,7 +21,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use nyris_protocol::upkeep::TEXT_MAX;
 use nyris_protocol::v1;
 
 use super::at_risk::{self, AtRisk, Caps};
@@ -29,7 +28,7 @@ use super::policy::Rules;
 use super::rules::{self, Blocker, Dismissal, Input, MergeEvidence};
 use crate::db::{CheckoutRow, ProjectRow, WorkspaceRow};
 use crate::projects::bases;
-use crate::projects::delete::mode_of;
+use crate::projects::delete::{self, mode_of};
 use crate::projects::operations::OpCtx;
 use crate::scm::admission::Queue;
 use crate::scm::catfile::is_sha;
@@ -38,6 +37,10 @@ use crate::scm::graph::preview::{blocking_keys, in_quarantine};
 use crate::scm::journal::ref_ok;
 use crate::scm::{Reader, read_location, status, version};
 use crate::upkeep::ports::scan::cut;
+
+/// Octets de la branche gardés dans l'empreinte : l'empreinte entière tient sous `TEXT_MAX`, jamais coupée à
+/// l'envoi.
+const FINGERPRINT_BRANCH: usize = 256;
 
 /// Délais et plafonds d'une évaluation ; abaissés par les tests.
 #[derive(Debug, Clone, Copy)]
@@ -137,7 +140,7 @@ pub(crate) async fn collect(ctx: &OpCtx, t: &Target, s: &Scope<'_>) -> Candidate
     blockers.retain(|b| seen.insert(b.id()));
     let last_activity_ms = ws.last_activity_at.max(ws.created_at);
     let fingerprint = rules::fingerprint(
-        &cut(&git.branch, TEXT_MAX),
+        &cut(&git.branch, FINGERPRINT_BRANCH),
         &git.head,
         git.clean,
         last_activity_ms,
@@ -215,8 +218,14 @@ async fn git_evidence(ctx: &OpCtx, ws: &WorkspaceRow, checkout: &CheckoutRow, l:
     let Ok(st) = status::read_status(&path, true, &r.neutral, None, &held).await else {
         return Git::error();
     };
-    // Une opération en cours (fusion, rebase) n'est jamais un état propre.
-    let clean = st.total == 0 && st.entries.is_empty() && st.operation.is_none();
+    // Une opération en cours (fusion, rebase) n'est jamais un état propre ; nos liens de dossiers partagés,
+    // vus non suivis, ne sont pas des changements (Orca `sharedLinkPaths`) ; un statut tronqué reste sale.
+    let main = Path::new(&checkout.path);
+    let shared = delete::shared(main, ws);
+    let ours =
+        |e: &v1::GitEntry| e.x == "?" && delete::our_shared_link(main, &path, &shared, &e.path);
+    let changed = st.entries.iter().filter(|e| !ours(e)).count();
+    let clean = changed == 0 && st.total as usize == st.entries.len() && st.operation.is_none();
     let head = if st.unborn || !is_sha(&st.head) {
         String::new()
     } else {
@@ -263,7 +272,6 @@ async fn git_evidence(ctx: &OpCtx, ws: &WorkspaceRow, checkout: &CheckoutRow, l:
     }
     g.blockers.extend(unpushed);
     // Dernier git : la liste des fichiers ignorés ; le verrou est rendu avant les comparaisons.
-    let main = Path::new(&checkout.path);
     let a = at_risk::read(&path, Some(main), &r.neutral, held, &l.at_risk).await;
     if at_risk::has_risk(&a) {
         g.blockers.push(Blocker::IgnoredFiles);
@@ -338,8 +346,9 @@ async fn branch_base(r: &Reader, name: &str, branch: &str, limit: Duration) -> O
             (_, Some(rest)) => rest.split_once('/').map_or("", |(_, b)| b),
             _ => return None,
         };
-        // Un distant sans branche n'est pas une base ; la branche même de l'espace jamais.
-        if family.is_empty() {
+        // Un distant sans branche, ni son `HEAD` (Orca), n'est pas une base ; la branche même de l'espace
+        // jamais.
+        if family.is_empty() || (q.starts_with("refs/remotes/") && family == "HEAD") {
             continue;
         }
         if family == branch {
@@ -408,6 +417,8 @@ async fn squash_proof(r: &Reader, branch: &str, head: &str, base: &str, l: &Limi
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    use nyris_protocol::upkeep::TEXT_MAX;
 
     use super::*;
     use crate::projects::Projects;
@@ -609,6 +620,72 @@ mod tests {
         let c = b.collect().await;
         assert!(c.input.blockers.contains(&Blocker::DirtyFiles), "{c:?}");
         assert_eq!(c.input.git_clean, Some(false));
+    }
+
+    /// Lien de dossier partagé posé et retenu par Nyris (`node_modules` vers le principal) : pas « sale ».
+    /// Le même lien jamais retenu, ou retenu mais menant ailleurs : sale.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_link_not_dirty() {
+        use crate::projects::shared_files::links_json;
+        let b = bench();
+        std::fs::create_dir(b.clone.join("node_modules")).unwrap();
+        let link = b.wt.join("node_modules");
+        std::os::unix::fs::symlink(b.clone.join("node_modules"), &link).unwrap();
+        let c = b.collect().await;
+        assert!(
+            c.input.blockers.contains(&Blocker::DirtyFiles),
+            "jamais retenu : {c:?}"
+        );
+        let mut row = b.target().ws;
+        row.extra_json = links_json(&["node_modules".into()]);
+        b.projects.db().workspace_upsert(&row).unwrap();
+        let c = b.collect().await;
+        assert!(!c.input.blockers.contains(&Blocker::DirtyFiles), "{c:?}");
+        assert_eq!(c.input.git_clean, Some(true), "{c:?}");
+        std::fs::remove_file(&link).unwrap();
+        std::fs::create_dir(b.dir.path().join("autre")).unwrap();
+        std::os::unix::fs::symlink(b.dir.path().join("autre"), &link).unwrap();
+        let c = b.collect().await;
+        assert!(
+            c.input.blockers.contains(&Blocker::DirtyFiles),
+            "ailleurs : {c:?}"
+        );
+    }
+
+    /// `refs/remotes/<r>/HEAD` n'est jamais une base (Orca `base-ref.ts`).
+    #[tokio::test]
+    async fn remote_head_never_a_base() {
+        let b = bench();
+        let mut row = b.target().ws;
+        row.base_ref = Some("refs/remotes/origin/HEAD".into());
+        b.projects.db().workspace_upsert(&row).unwrap();
+        let ctx = ctx(&b.projects, b.dir.path());
+        let r = read_location(&b.projects, b.wt.clone(), "c".into(), Queue::Background)
+            .await
+            .unwrap();
+        let base = branch_base(
+            &r,
+            "refs/remotes/origin/HEAD",
+            "lie",
+            Limits::default().read,
+        )
+        .await;
+        assert_eq!(base, None);
+        drop(ctx);
+    }
+
+    /// Branche très longue : l'empreinte tient sous `TEXT_MAX`, jamais coupée à l'envoi.
+    #[test]
+    fn fingerprint_fits_text_max() {
+        let branch = "b".repeat(TEXT_MAX);
+        let f = rules::fingerprint(
+            &cut(&branch, FINGERPRINT_BRANCH),
+            &"a".repeat(40),
+            Some(true),
+            0,
+        );
+        assert!(f.len() <= TEXT_MAX, "{}", f.len());
     }
 
     #[tokio::test]

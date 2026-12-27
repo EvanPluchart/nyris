@@ -102,7 +102,7 @@ async fn listed(t: &Target) -> Result<(WorktreeEntry, Vec<WorktreeEntry>), v1::E
 
 /// Dossiers partagés de `ws` : ceux que sa création a retenus, et ceux que déclare aujourd'hui le fichier
 /// du checkout principal `repo` (qui a pu changer, ou devenir invalide, depuis).
-fn shared(repo: &Path, ws: &WorkspaceRow) -> Vec<String> {
+pub(crate) fn shared(repo: &Path, ws: &WorkspaceRow) -> Vec<String> {
     let mut dirs = shared_files::remembered(&ws.extra_json);
     for d in shared_files::declared(repo) {
         if !dirs.contains(&d) {
@@ -150,12 +150,18 @@ async fn dirty_files(
 ) -> Result<Vec<String>, v1::Error> {
     let args = git::status_args(&["status", "--porcelain", "-z"], env);
     let out = git::git_with(worktree, &args, &[], Mode::Read, env).await?;
-    let ours = |path: &str| {
-        let rel = path.trim_end_matches('/');
-        shared.iter().any(|d| d == rel) && shared_files::our_link(repo, worktree, rel) == Some(true)
-    };
     let paths = status_paths(&out).into_iter();
-    Ok(paths.filter(|p| !ours(p)).collect())
+    Ok(paths
+        .filter(|p| !our_shared_link(repo, worktree, shared, p))
+        .collect())
+}
+
+/// `path` (de `git status`) est un des dossiers partagés `shared` de `worktree`, lié par nous au checkout
+/// principal `repo` (`our_link`) : git le voit comme un fichier non suivi (`node_modules/` ne désigne
+/// qu'un dossier), ce n'est pas un changement.
+pub(crate) fn our_shared_link(repo: &Path, worktree: &Path, shared: &[String], path: &str) -> bool {
+    let rel = path.trim_end_matches('/');
+    shared.iter().any(|d| d == rel) && shared_files::our_link(repo, worktree, rel) == Some(true)
 }
 
 fn short(entry: &WorktreeEntry) -> Option<&str> {
