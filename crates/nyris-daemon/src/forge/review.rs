@@ -226,8 +226,8 @@ async fn act(
     }
     // Jamais une description coupée (la page la borne à `BODY_MAX`) : changée alors qu'elle dépasse, refus.
     if req.kind() == v1::ReviewActionKind::Edit
+        && edited(req, "body")
         && full.body.len() > github::BODY_MAX
-        && req.body != github::capped(&full.body)
     {
         return Err(err("invalid_argument", "description too long to edit here"));
     }
@@ -368,8 +368,19 @@ fn check(a: &v1::ReviewAction, cli: Cli) -> Result<(), v1::Error> {
     }
     match kind {
         K::Unspecified | K::RerunFailed => Err(unsupported()),
-        K::Edit if a.title.trim().is_empty() || a.title.chars().count() > 256 => {
-            bad("title: 1 to 256 characters")
+        K::Edit => {
+            let known = a
+                .edit_fields
+                .iter()
+                .all(|f| matches!(f.as_str(), "title" | "body"));
+            if a.edit_fields.is_empty() || !known {
+                return bad("edit_fields: title, body");
+            }
+            match edited(a, "title") && (a.title.trim().is_empty() || a.title.chars().count() > 256)
+            {
+                true => bad("title: 1 to 256 characters"),
+                false => Ok(()),
+            }
         }
         K::Reviewers => {
             let all = a.add_reviewers.iter().chain(&a.remove_reviewers);
@@ -410,6 +421,11 @@ fn check(a: &v1::ReviewAction, cli: Cli) -> Result<(), v1::Error> {
         }
         _ => Ok(()),
     }
+}
+
+/// `Edit` : `field` (`title`, `body`) changé par l'utilisateur, donc envoyé.
+pub(crate) fn edited(a: &v1::ReviewAction, field: &str) -> bool {
+    a.edit_fields.iter().any(|f| f == field)
 }
 
 /// Login GitHub (passé en argument de `gh pr edit`).
@@ -980,12 +996,9 @@ pub(crate) mod tests {
         e.rules(r);
         let page_copy = github::capped(&long);
         assert!(page_copy.len() < long.len());
-        let edit = |body: &str| v1::ReviewAction {
-            title: "Nouveau titre".into(),
-            body: body.into(),
-            ..act_req(K::Edit)
-        };
-        action(&ctx, edit(&page_copy)).await.unwrap();
+        action(&ctx, edit(&["title"], "Nouveau titre", &page_copy))
+            .await
+            .unwrap();
         let patches = || -> Vec<Value> {
             e.calls()
                 .into_iter()
@@ -994,12 +1007,74 @@ pub(crate) mod tests {
         };
         let sent: Value = serde_json::from_str(patches()[0]["stdin"].as_str().unwrap()).unwrap();
         assert_eq!(sent, json!({ "title": "Nouveau titre" }), "titre seul");
-        let refused = action(&ctx, edit("court")).await.unwrap_err();
+        let refused = action(&ctx, edit(&["body"], "", "court"))
+            .await
+            .unwrap_err();
         assert_eq!(
             (refused.code.as_str(), refused.message.as_str()),
             ("invalid_argument", "description too long to edit here")
         );
         assert_eq!(patches().len(), 1, "rien d'écrit");
+    }
+
+    fn edit(fields: &[&str], title: &str, body: &str) -> v1::ReviewAction {
+        v1::ReviewAction {
+            title: title.into(),
+            body: body.into(),
+            edit_fields: fields.iter().map(|f| (*f).to_owned()).collect(),
+            ..act_req(K::Edit)
+        }
+    }
+
+    /// Corps JSON des écritures `--method=<method>` envoyées depuis l'appel `from`.
+    fn sent(e: &Env, from: usize, method: &str) -> Vec<Value> {
+        let flag = format!("--method={method}");
+        e.calls()[from..]
+            .iter()
+            .filter(|c| args(c).contains(&flag))
+            .map(|c| serde_json::from_str(c["stdin"].as_str().unwrap()).unwrap())
+            .collect()
+    }
+
+    /// `Edit` n'envoie que les champs changés par l'utilisateur (`edit_fields`) : un titre seul ne renvoie
+    /// jamais la description (changée sur l'hébergeur depuis la page : la page avait lu « Ancienne »), une
+    /// description seule jamais le titre ; aucun champ, champ inconnu ou titre vide : refus, rien d'appelé.
+    #[tokio::test]
+    async fn edit_sends_only_changed_fields() {
+        for gitlab in [false, true] {
+            let e = match gitlab {
+                false => ready(json!({})).await,
+                true => ready_gitlab(json!({})).await,
+            };
+            let ctx = ctx_of(&e, WriteGate::default());
+            let (method, body) = match gitlab {
+                false => ("PATCH", "body"),
+                true => ("PUT", "description"),
+            };
+            let from = e.calls().len();
+            action(&ctx, edit(&["title"], "Nouveau titre", "Ancienne"))
+                .await
+                .unwrap();
+            action(&ctx, edit(&["body"], "", "Nouvelle")).await.unwrap();
+            assert_eq!(
+                sent(&e, from, method),
+                [
+                    json!({ "title": "Nouveau titre" }),
+                    json!({ body: "Nouvelle" })
+                ],
+                "gitlab : {gitlab}"
+            );
+            let before = e.calls().len();
+            for bad in [
+                edit(&[], "T", "x"),
+                edit(&["state"], "T", "x"),
+                edit(&["title"], " ", "x"),
+            ] {
+                let got = action(&ctx, bad.clone()).await.unwrap_err();
+                assert_eq!(got.code, "invalid_argument", "{bad:?}");
+            }
+            assert_eq!(e.calls().len(), before, "rien d'appelé");
+        }
     }
 
     pub(crate) fn act_req(kind: K) -> v1::ReviewAction {
@@ -1069,7 +1144,8 @@ pub(crate) mod tests {
             K::Edit,
             &|r| {
                 r.title = "Titre".into();
-                r.body = body(4)
+                r.body = body(4);
+                r.edit_fields = vec!["title".into(), "body".into()]
             },
             &["repos/o/r/pulls/7", "--method=PATCH"],
             &["CORPS-4", "Titre"],
@@ -1642,11 +1718,7 @@ pub(crate) mod tests {
                 )],
             ),
             (
-                v1::ReviewAction {
-                    title: "Titre".into(),
-                    body: "CORPS-4".into(),
-                    ..act_req(K::Edit)
-                },
+                edit(&["title", "body"], "Titre", "CORPS-4"),
                 vec![(&["--method=PUT"], &["Titre", "\"description\":\"CORPS-4"])],
             ),
             (

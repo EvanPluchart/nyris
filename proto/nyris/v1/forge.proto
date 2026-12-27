@@ -84,6 +84,9 @@ message ReviewAction {
   string path = 11;
   uint32 line = 12;
   string side = 13;
+  // EDIT : champs modifiés par l'utilisateur, `title` et/ou `body` ; seuls ceux-là sont envoyés (un titre
+  // seul ne renvoie jamais la description, que d'autres ont pu changer). Vide : refusé.
+  repeated string edit_fields = 14;
 }
 // `dry_run` : réponse `ReviewDraft` ; sinon `OperationStarted`.
 message ReviewCreate {

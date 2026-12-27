@@ -11,7 +11,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::cadence::{ITEMS_MAX, Pr, encode, issue, pr};
-use super::github::{Full, PATH_MAX, Page, Write, api, bytes_max, capped, short};
+use super::github::{Full, PATH_MAX, Page, Write, api, bytes_max, short};
+use super::review::edited;
 
 fn project(repo: &str) -> String {
     format!("projects/{}", encode(repo))
@@ -464,8 +465,11 @@ pub(crate) fn writes_of(
         K::ResolveThread => vec![api(thread, "PUT", &json!({ "resolved": true }))],
         K::UnresolveThread => vec![api(thread, "PUT", &json!({ "resolved": false }))],
         K::Edit => {
-            let mut put = json!({ "title": a.title });
-            if a.body != capped(&d.full.body) {
+            let mut put = json!({});
+            if edited(a, "title") {
+                put["title"] = json!(a.title);
+            }
+            if edited(a, "body") {
                 put["description"] = json!(a.body);
             }
             vec![api(mr, "PUT", &put)]

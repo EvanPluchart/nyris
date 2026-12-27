@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::cadence::{ITEMS_MAX, Pr, encode, issue, pr};
+use super::review::edited;
 
 /// PR ouvertes : 100 au plus (une page).
 pub(crate) fn list_path(repo: &str) -> String {
@@ -733,11 +734,14 @@ pub(crate) fn write_of(repo: &str, a: &v1::ReviewAction, full: &Full) -> Option<
         K::Reply => graphql(REPLY, json!({ "id": a.thread_id, "body": a.body })),
         K::ResolveThread => graphql(RESOLVE, json!({ "id": a.thread_id })),
         K::UnresolveThread => graphql(UNRESOLVE, json!({ "id": a.thread_id })),
-        // Description envoyée seulement si changée par rapport à la copie de la page (jamais une copie
-        // coupée : `review::act` refuse d'abord une description trop longue changée).
+        // Seuls les champs changés par l'utilisateur (jamais une description coupée : `review::act` refuse
+        // d'abord une description trop longue changée).
         K::Edit => {
-            let mut patch = json!({ "title": a.title });
-            if a.body != capped(&full.body) {
+            let mut patch = json!({});
+            if edited(a, "title") {
+                patch["title"] = json!(a.title);
+            }
+            if edited(a, "body") {
                 patch["body"] = json!(a.body);
             }
             api(pulls, "PATCH", &patch)
