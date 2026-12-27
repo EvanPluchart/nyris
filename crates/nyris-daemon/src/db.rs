@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 pub mod projects;
 pub mod scm;
+mod upkeep;
 pub use projects::{CheckoutRow, GroupRow, ProjectRow, WorkspaceRow};
 pub use scm::{PathSnap, RefMove, UndoRow};
 

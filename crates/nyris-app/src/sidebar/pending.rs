@@ -59,10 +59,11 @@ pub enum PendingAction {
 }
 
 /// Lignes des opérations montrées, dans l'ordre du démon (profondeur 0). Ni suppression (sa carte
-/// la montre), ni opération git (`git-*` : le panneau « Modifications » la montre).
+/// la montre), ni opération git (`git-*` : le panneau « Modifications » la montre), ni mesure de
+/// l'espace disque (`space_scan` : la vue « Espace disque » la montre).
 pub fn pending_rows(ops: &[v1::Operation]) -> Vec<Row> {
     ops.iter()
-        .filter(|op| op.kind != "delete" && !op.kind.starts_with("git-"))
+        .filter(|op| op.kind != "delete" && op.kind != "space_scan" && !op.kind.starts_with("git-"))
         .map(|op| Row::Pending {
             op_id: op.op_id.clone(),
             kind: op.kind.clone(),
@@ -241,14 +242,14 @@ pub(crate) fn paint(
     let buttons = op.map(|op| buttons_el(op, cx)).unwrap_or_default();
     let (dot, dot_color) = match error {
         Some(_) => (Dot::SetupFailed, theme.danger),
-        None => (Dot::SetupRunning, theme.primary),
+        None => (Dot::SetupRunning, theme.ring),
     };
     let bar = percent.map(|n| {
         div().h(px(2.)).w_full().bg(theme.muted).child(
             div()
                 .h_full()
                 .w(gpui::relative(n.min(100) as f32 / 100.))
-                .bg(theme.primary),
+                .bg(theme.ring),
         )
     });
     base.child(
@@ -406,6 +407,20 @@ mod tests {
             code: e.into(),
             message: "fatal: bad object".into(),
         }
+    }
+
+    /// Une mesure de l'espace disque n'a pas de carte (la vue « Espace disque » la montre), pas plus
+    /// qu'une suppression : seule la création donne une ligne.
+    #[test]
+    fn space_scan_has_no_pending_card() {
+        let ops = [
+            op("op-s", "space_scan", "", "Mesure de l'espace disque"),
+            op("op-d", "delete", "p-orca", "w2"),
+            op("op-c", "create", "p-orca", "crabe"),
+        ];
+        let rows = pending_rows(&ops);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(matches!(&rows[0], Row::Pending { op_id, .. } if op_id == "op-c"));
     }
 
     /// Une création à 40 % dans `api` (projet racine), une en échec dans `orca` (sous le groupe

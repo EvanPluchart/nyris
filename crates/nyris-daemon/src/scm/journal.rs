@@ -257,7 +257,12 @@ impl Pending {
 
     /// `close` puis `push`, verrou et barrière tenus (annuler).
     pub(crate) async fn finish(self, ctx: &OpCtx) -> Result<(), v1::Error> {
-        push(ctx, self.close().await?).await.map(drop)
+        self.written(ctx).await.map(drop)
+    }
+
+    /// `finish` ; vrai si une ligne a été écrite (rien n'a bougé : aucune).
+    pub(crate) async fn written(self, ctx: &OpCtx) -> Result<bool, v1::Error> {
+        push(ctx, self.close().await?).await
     }
 }
 

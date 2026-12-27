@@ -7,6 +7,7 @@ fn main() {
             "nyris/v1/project.proto",
             "nyris/v1/pty_host.proto",
             "nyris/v1/terminal.proto",
+            "nyris/v1/upkeep.proto",
             "nyris/v1/worktree.proto",
         ],
         ["../../proto"],

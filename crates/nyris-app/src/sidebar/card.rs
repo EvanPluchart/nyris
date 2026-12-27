@@ -107,6 +107,15 @@ pub fn dot(ws: &v1::Workspace) -> Dot {
     }
 }
 
+/// Compteur de ports de la carte (`Workspace.ports`) : rien sans port, « 1 port », « 3 ports ».
+pub(crate) fn ports_label(n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some("1 port".into()),
+        n => Some(format!("{n} ports")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use nyris_ui::contrast::{parse_hex, ratio};
@@ -175,5 +184,12 @@ mod tests {
         assert_eq!(dot(&ws("succeeded", 2)), Dot::Live);
         assert_eq!(dot(&ws("", 1)), Dot::Live);
         assert_eq!(dot(&ws("", 0)), Dot::Asleep);
+    }
+
+    #[test]
+    fn ports_label_forms() {
+        assert_eq!(ports_label(0), None);
+        assert_eq!(ports_label(1).as_deref(), Some("1 port"));
+        assert_eq!(ports_label(3).as_deref(), Some("3 ports"));
     }
 }

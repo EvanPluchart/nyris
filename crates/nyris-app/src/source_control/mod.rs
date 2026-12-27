@@ -1252,9 +1252,12 @@ impl ScPanel {
             cx.subscribe_in(&message, window, |p, _, e: &InputEvent, window, cx| {
                 p.on_message(e, window, cx)
             }),
-            // F6 et l'ouverture focalisent la région : la liste prend le focus.
+            // F6 et l'ouverture focalisent la région : la liste prend le focus, si la barre montre
+            // ce panneau (sinon, c'est Ports qui le prend).
             cx.on_focus(region, window, |p, window, cx| {
-                window.focus(&p.list_focus, cx)
+                if p.in_bar(cx) {
+                    window.focus(&p.list_focus, cx)
+                }
             }),
         ];
         let row_focus = cx.focus_handle();
@@ -1276,6 +1279,15 @@ impl ScPanel {
             commits_seen: 0,
             _subs: subs,
         }
+    }
+
+    /// La barre de droite de la fenêtre montre ce panneau.
+    fn in_bar(&self, cx: &App) -> bool {
+        let bar = self
+            .shell
+            .upgrade()
+            .and_then(|s| s.read(cx).right_bar.clone());
+        bar.is_none_or(|b| b.read(cx).current(cx) == crate::right_bar::Panel::Changes)
     }
 
     /// Espace montré par la coquille ; `None` : état vide ou « Hors projet ».

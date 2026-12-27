@@ -107,6 +107,10 @@ message Workspace {
   string setup_terminal_id = 33;
   // Résumé git de l'espace (`git.v1`) ; absent hors dépôt ou avant la première lecture.
   GitSummary git = 34;
+  // 35 à 38 : J5d. Entretien (`workspace.upkeep.v1`) : ports à l'écoute attribués à l'espace (triés, sans
+  // doublon), octets mesurés par le dernier `SpaceScan` (absent tant que non mesuré).
+  repeated uint32 ports = 39;
+  optional uint64 disk_bytes = 40;
 }
 message StringList { repeated string items = 1; }
 

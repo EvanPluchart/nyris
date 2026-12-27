@@ -13,8 +13,8 @@ use crate::commands::{
     PrevWorkspace, Quit, RecentTab, RenameTab, RenameWorkspace, ShowSourceControl, SplitDown,
     SplitRight, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
     TerminalSelectAll, TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal,
-    ToggleFullScreen, ToggleRightSidebar, ToggleSidebar, ToggleZoomPane, ZoomIn, ZoomOut,
-    ZoomReset,
+    ToggleFullScreen, TogglePortsPanel, ToggleRightSidebar, ToggleSidebar, ToggleZoomPane, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 use crate::conflict::ConflictSave;
 use crate::diff::notes::DiffAddNote;
@@ -421,6 +421,12 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
     bindings.push((
         pick("cmd-shift-g", "ctrl-shift-g"),
         Box::new(ShowSourceControl),
+        None,
+    ));
+    // Panneau Ports (J5e, spec J5 §5.19) : ⌘⇧I, Ctrl+Maj+I hors macOS.
+    bindings.push((
+        pick("cmd-shift-i", "ctrl-shift-i"),
+        Box::new(TogglePortsPanel),
         None,
     ));
     // Annuler la dernière opération git : dans le panneau seulement (exception Ctrl+lettre, aucun
@@ -1433,6 +1439,14 @@ mod tests {
             "ctrl-shift-g",
             "ctrl-shift-g",
             "nyris::ShowSourceControl",
+            None,
+        ),
+        // J5e : panneau Ports.
+        (
+            "cmd-shift-i",
+            "ctrl-shift-i",
+            "ctrl-shift-i",
+            "nyris::TogglePortsPanel",
             None,
         ),
         (

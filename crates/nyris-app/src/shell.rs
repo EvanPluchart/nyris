@@ -21,7 +21,8 @@ use nyris_ui::zoom::scaled;
 use crate::commands::{
     AccelerateGitGraph, GitAbort, GitAmend, GitCommit, GitCommitAndPush, GitContinue, GitFetch,
     GitForcePush, GitPublish, GitPull, GitPush, GitSkip, GitStash, GitStashPop, GitSync, GitUndo,
-    OpenGitGraph, ShowSourceControl, ToggleRightSidebar,
+    OpenCleanupPreview, OpenDiskSpace, OpenGitGraph, ShowSourceControl, TogglePortsPanel,
+    ToggleRightSidebar,
 };
 use crate::commands::{
     AddProject, ChooseTabColor, ClearPaneTitle, ClearTabTitle, CloneRepository, CloseOtherTabs,
@@ -356,8 +357,10 @@ impl Shell {
             let state = link.read(cx).record(&init.id).and_then(|r| r.right.clone());
             let focus = regions[Region::RightBar as usize].clone();
             let me = cx.weak_entity();
-            let changes = cx.new(|cx| crate::source_control::ScPanel::new(me, &focus, window, cx));
-            cx.new(|_| RightBar::new(init.id.clone(), focus, state.as_ref(), changes))
+            let changes =
+                cx.new(|cx| crate::source_control::ScPanel::new(me.clone(), &focus, window, cx));
+            let ports = cx.new(|cx| crate::ports_panel::PortsPanel::new(me, &focus, window, cx));
+            cx.new(|_| RightBar::new(init.id.clone(), focus, state.as_ref(), changes, ports))
         });
         let right = right_bar
             .as_ref()
@@ -1299,8 +1302,30 @@ impl Shell {
                 self.focus_main(window, cx);
             }
         } else {
-            let panel = bar.read(cx).panel;
+            let panel = bar.read(cx).current(cx);
             bar.update(cx, |b, cx| b.show(panel, window, cx));
+        }
+    }
+
+    /// ⌘⇧I : la barre s'ouvre sur Ports, qui prend le focus ; déjà sur Ports, elle se ferme (le focus
+    /// qu'elle avait revient à la zone principale). Démon sans `workspace.upkeep.v1` : un toast le dit.
+    fn toggle_ports(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bar) = self.right_shown(cx).cloned() else {
+            return;
+        };
+        if !right_bar::Panel::Ports.available(cx) {
+            let text = crate::daemon_link::NO_UPKEEP;
+            crate::source_control::toast(Notification::warning(text), text, cx);
+            return;
+        }
+        let shown = {
+            let b = bar.read(cx);
+            b.open && b.current(cx) == right_bar::Panel::Ports
+        };
+        if shown {
+            self.toggle_right_bar(window, cx);
+        } else {
+            bar.update(cx, |b, cx| b.show(right_bar::Panel::Ports, window, cx));
         }
     }
 
@@ -1738,7 +1763,14 @@ impl Render for Shell {
                     bar.update(cx, |b, cx| b.show(right_bar::Panel::Changes, w, cx));
                 }
             }))
+            .on_action(cx.listener(|s, _: &TogglePortsPanel, w, cx| s.toggle_ports(w, cx)))
             .on_action(cx.listener(|s, _: &OpenGitGraph, w, cx| crate::graph::open_graph(s, w, cx)))
+            .on_action(
+                cx.listener(|s, _: &OpenDiskSpace, w, cx| crate::space::open_space(s, w, cx)),
+            )
+            .on_action(cx.listener(|_, _: &OpenCleanupPreview, w, cx| {
+                crate::space::cleanup_dialog::preview_now(w, cx)
+            }))
             .on_action(cx.listener(|s, _: &AccelerateGitGraph, _, cx| {
                 crate::graph::toolbar::accelerate(&s.current_space(cx), cx)
             }))
@@ -6690,7 +6722,7 @@ mod right_bar_tests {
 
     use super::*;
     use crate::daemon_link::LinkHandle;
-    use crate::daemon_link::tests::{Fake, J4, barrier, in_space, until, wait};
+    use crate::daemon_link::tests::{Fake, J4, J5, barrier, in_space, until, wait};
     use crate::right_bar::Panel;
     use crate::windows::WINDOWS_SAVE_DELAY;
     use crate::windows::doc::{RightState, parse_windows};
@@ -7084,6 +7116,91 @@ mod right_bar_tests {
         cx.run_until_parked();
         settled(cx, &link);
         assert_eq!(stored_right(&fake, &win.0).map(|r| r.width), Some(360.));
+    }
+
+    /// ⌘⇧I (Ctrl+Maj+I hors macOS) : la barre s'ouvre sur Ports, dont la liste prend le focus ; F6
+    /// depuis la zone principale y revient ; encore ⌘⇧I, la barre se ferme et le focus revient.
+    #[gpui::test]
+    fn cmd_shift_i_opens_ports(cx: &mut TestAppContext) {
+        let toggle = if cfg!(target_os = "macos") {
+            "cmd-shift-i"
+        } else {
+            "ctrl-shift-i"
+        };
+        let caps = [
+            J5[0],
+            J5[1],
+            J5[2],
+            J5[3],
+            J5[4],
+            nyris_protocol::CAP_UPKEEP,
+        ];
+        let fake = Fake::with(cx, &caps, &[], Vec::new());
+        let (_link, win) = launched_win(cx, &fake);
+        let shell = win.2.clone();
+        let mut vcx = frame(cx, win.1);
+        vcx.update(|window, cx| {
+            window.activate_window();
+            let main = shell.read(cx).region(Region::Main).clone();
+            window.focus(&main, cx);
+        });
+        vcx.simulate_keystrokes(toggle);
+        vcx.run_until_parked();
+        let state = bar(cx, &win).read_with(cx, |b, cx| (b.open, b.current(cx)));
+        assert_eq!(state, (true, Panel::Ports));
+        let list = bar(cx, &win).read_with(cx, |b, cx| b.ports.read(cx).list_focus.clone());
+        let mut vcx = frame(cx, win.1);
+        assert!(vcx.debug_bounds("ports-panel").is_some());
+        assert!(
+            vcx.update(|window, _| list.is_focused(window)),
+            "liste de Ports"
+        );
+        // F6 depuis la zone principale : la liste de Ports, pas celle de Modifications.
+        vcx.update(|window, cx| {
+            let main = shell.read(cx).region(Region::Main).clone();
+            window.focus(&main, cx);
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("f6");
+        let mut vcx = frame(cx, win.1);
+        assert!(
+            vcx.update(|window, _| list.is_focused(window)),
+            "F6 : Ports"
+        );
+        vcx.simulate_keystrokes(toggle);
+        vcx.run_until_parked();
+        assert!(!bar(cx, &win).read_with(cx, |b, _| b.open), "fermée");
+        let mut vcx = frame(cx, win.1);
+        assert_eq!(focused(&shell, &mut vcx), Some(Region::Main));
+    }
+
+    /// Démon J5 sans `workspace.upkeep.v1` : pas d'icône Ports ; un panneau Ports enregistré montre
+    /// Modifications (l'état gardé tel quel) ; ⌘⇧I le dit par un toast.
+    #[gpui::test]
+    fn old_daemon_has_no_ports_icon(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[], Vec::new());
+        let (_link, win) = launched_win(cx, &fake);
+        let mut vcx = frame(cx, win.1);
+        assert!(vcx.debug_bounds("right-bar-tab-changes").is_some());
+        assert!(vcx.debug_bounds("right-bar-tab-ports").is_none());
+        bar(cx, &win).update(cx, |b, cx| b.reveal(Panel::Ports, cx));
+        let mut vcx = frame(cx, win.1);
+        assert!(vcx.debug_bounds("scm-panel").is_some());
+        assert!(vcx.debug_bounds("ports-panel").is_none());
+        assert_eq!(bar(cx, &win).read_with(cx, |b, _| b.panel), Panel::Ports);
+        crate::source_control::tests::clear_toasts();
+        vcx.dispatch_action(TogglePortsPanel);
+        vcx.run_until_parked();
+        assert_eq!(
+            crate::source_control::tests::toasts(),
+            [crate::daemon_link::NO_UPKEEP]
+        );
+        assert!(
+            fake.sent(
+                |m| matches!(m, nyris_protocol::v1::request::Method::PortsList(_)).then_some(())
+            )
+            .is_empty()
+        );
     }
 
     /// Démon J4 (`layout.tabs.v1` sans `git.v1`) : barre absente, même ouverte ; un toast « Démon

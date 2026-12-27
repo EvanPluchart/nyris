@@ -280,7 +280,7 @@ impl TerminalView {
                 .absolute()
                 .inset_0()
                 .border_2()
-                .border_color(cx.theme().primary),
+                .border_color(cx.theme().ring),
         )
     }
 }

@@ -172,7 +172,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 }
 
 /// « il y a 3 h » de l'instant `t` (secondes Unix) vu à `now`.
-fn relative(now: i64, t: i64) -> String {
+pub(crate) fn relative(now: i64, t: i64) -> String {
     match now.saturating_sub(t).max(0) {
         s if s < 60 => "à l'instant".into(),
         s if s < 3_600 => format!("il y a {} min", s / 60),
@@ -186,10 +186,11 @@ fn relative(now: i64, t: i64) -> String {
     }
 }
 
-/// « 2026-12-26 14:45 UTC » de l'instant `t` (secondes Unix).
-// ponytail: en UTC, aucune base de fuseaux embarquée ; l'heure locale quand un crate de dates entre.
-fn absolute(t: i64) -> String {
-    let (days, secs) = (t.div_euclid(86_400), t.rem_euclid(86_400));
+/// « 2026-12-26 15:45 » de l'instant `t` (secondes Unix), en heure locale décalée de `offset` secondes
+/// (`nyris_runtime::clock::utc_offset`, comme le recul des Ports) ; décalage inconnu : « … UTC ».
+fn absolute(t: i64, offset: Option<i64>) -> String {
+    let local = t + offset.unwrap_or(0);
+    let (days, secs) = (local.div_euclid(86_400), local.rem_euclid(86_400));
     // Jours civils depuis 1970-01-01 (algorithme de H. Hinnant).
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -200,11 +201,17 @@ fn absolute(t: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
+    let utc = if offset.is_some() { "" } else { " UTC" };
     format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}{utc}",
         secs / 3_600,
         secs % 3_600 / 60
     )
+}
+
+/// `absolute` en heure locale du système.
+fn local(t: i64) -> String {
+    absolute(t, nyris_runtime::clock::utc_offset(t))
 }
 
 /// Ce que la vue montre faute de lignes.
@@ -831,7 +838,7 @@ impl GraphView {
             });
         let now = crate::source_control::banners::now_ms() / 1000;
         let spoken = labels::row_label(r, table, now);
-        let tip: SharedString = absolute(r.time).into();
+        let tip: SharedString = local(r.time).into();
         let sha = hex(&r.sha);
         // Trait de dépôt ambre sous la ligne visée, jamais sous la sienne.
         let (ring, line) = (theme.ring, scaled(2., cx));

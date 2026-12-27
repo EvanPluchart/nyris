@@ -1109,7 +1109,7 @@ fn tab(
             .flex_shrink_0()
             .size(px(6.))
             .rounded_full()
-            .bg(cx.theme().primary)
+            .bg(cx.theme().ring)
     });
     let close = {
         let id = t.id.clone();

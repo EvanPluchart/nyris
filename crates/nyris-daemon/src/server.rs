@@ -51,6 +51,7 @@ const CAPABILITIES: &[&str] = &[
     nyris_protocol::CAP_LAYOUT_TABS,
     nyris_protocol::CAP_SETUP_TRUST_ONLY,
     nyris_protocol::CAP_GIT,
+    nyris_protocol::CAP_UPKEEP,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -176,6 +177,12 @@ pub(crate) async fn run_with(
             }
         })
     };
+    // Ports à l'écoute par espace (J5e).
+    let ports = tokio::spawn(crate::upkeep::ports::run(
+        projects.clone(),
+        terminals.local_url(),
+        crate::upkeep::ports::scan::scan,
+    ));
     let activity = {
         let terminals = terminals.clone();
         tokio::spawn(activity::run(
@@ -203,6 +210,10 @@ pub(crate) async fn run_with(
     });
     let ctx = state.op_ctx();
     let setups = runner::watch_setups(ctx.clone());
+    // Espace disque (J5e) : passage quotidien, au démarrage puis toutes les 24 h.
+    let space = tokio::spawn(crate::upkeep::space::run(ctx.clone()));
+    // Nettoyage (J5e) : 2 min après le démarrage, puis toutes les heures ; ne supprime jamais rien.
+    let cleanup = tokio::spawn(crate::upkeep::cleanup::plan::scheduled(ctx.clone()));
     let (phase, phase_rx) = watch::channel(Phase::Running);
     tracing::info!(pid = std::process::id(), ?endpoint, "démon prêt");
 
@@ -248,7 +259,9 @@ pub(crate) async fn run_with(
     state.writes.close().await;
     operations::abandon_launches(&ctx).await;
     state.terminals.wait_restored().await;
-    for task in [supervisor, watch, git_status, history, activity, setups] {
+    for task in [
+        supervisor, watch, git_status, history, activity, setups, ports, space, cleanup,
+    ] {
         task.abort();
         let _ = task.await;
     }
@@ -306,6 +319,7 @@ pub(crate) struct ClientCaps {
     pub(crate) worktree: bool,
     pub(crate) layout_tabs: bool,
     pub(crate) git: bool,
+    pub(crate) upkeep: bool,
 }
 
 impl ClientCaps {
@@ -318,6 +332,7 @@ impl ClientCaps {
             worktree: has(nyris_protocol::CAP_WORKTREE),
             layout_tabs: has(nyris_protocol::CAP_LAYOUT_TABS),
             git: has(nyris_protocol::CAP_GIT),
+            upkeep: has(nyris_protocol::CAP_UPKEEP),
         }
     }
 
@@ -336,6 +351,7 @@ impl ClientCaps {
                 self.worktree
             }
             Some(v1::event::Kind::GitChanged(_)) => self.git,
+            Some(v1::event::Kind::UpkeepChanged(_)) => self.upkeep,
             Some(v1::event::Kind::LayoutChanged(l)) => {
                 // ponytail: une lecture JSON par événement et par connexion, à mettre en cache par
                 // version si les dispositions grossissent.
@@ -738,6 +754,9 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::GitUndo(_)
                 | Method::ReviewNoteSet(_)
                 | Method::GitConflictResolve(_)
+                | Method::PortKill(_)
+                | Method::SpaceScan(_)
+                | Method::CleanupPolicySet(_)
         )
     )
 }
@@ -1030,6 +1049,33 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         Some(Method::ReviewNoteSet(r)) => {
             note_set(&state.projects, r).map_or_else(Error, response::Result::ReviewNotes)
         }
+        // Entretien (J5e) : ports (tâche 2) ; un arrêt est un signal et une lecture d'identité, sans
+        // attente longue sous la barrière.
+        Some(Method::PortsList(r)) => {
+            response::Result::Ports(crate::upkeep::ports::list(&state.projects, r).await)
+        }
+        Some(Method::PortKill(r)) => ok(state.projects.upkeep.ports.kill(&r)),
+        // Espace disque : la mesure tourne dans sa propre tâche, hors de la barrière.
+        Some(Method::SpaceScan(r)) => op(crate::upkeep::space::scan(&state.op_ctx(), r)),
+        Some(Method::SpaceReportGet(_)) => crate::upkeep::space::report(&state.projects)
+            .map_or_else(Error, response::Result::SpaceReport),
+        // Nettoyage (tâche 4) : la politique s'écrit sous la barrière ; l'aperçu lit, hors d'elle (son
+        // évaluation cède à l'arrêt).
+        Some(Method::CleanupPolicySet(r)) => {
+            ok(crate::upkeep::cleanup::policy_set(&state.op_ctx(), r))
+        }
+        Some(Method::CleanupPreview(r)) => {
+            crate::upkeep::cleanup::preview(&state.op_ctx(), r.refresh)
+                .await
+                .map_or_else(Error, response::Result::CleanupPlan)
+        }
+        // Hors de la barrière : réponse dès la prise en compte, le lot (réévaluations, suppressions) court
+        // dans sa propre tâche, chaque écriture sous `enter()`.
+        Some(Method::CleanupRun(r)) => crate::upkeep::cleanup::plan::run(&state.op_ctx(), r)
+            .await
+            .map_or_else(Error, |batch_id| {
+                response::Result::CleanupStarted(v1::CleanupStarted { batch_id })
+            }),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1423,6 +1469,7 @@ mod tests {
             worktree: true,
             layout_tabs: true,
             git: true,
+            upkeep: true,
         };
         let none = ClientCaps::default();
         for event in [
@@ -1699,6 +1746,211 @@ mod tests {
         }
     }
 
+    /// `CleanupRun` hors de `mutates()` : `Ok` aussitôt ; lot en cours sur une réévaluation qui attend le
+    /// verrou de l'espace, la barrière d'écriture se prend quand même (l'arrêt n'est jamais retenu).
+    #[tokio::test]
+    async fn cleanup_run_does_not_hold_the_gate() {
+        use crate::projects::test_git::{isolated_env, repo, sh_git};
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(dir.path()).unwrap();
+        crate::projects::git::set_env(isolated_env(&dir));
+        let repo = repo(&dir);
+        let root = dir.join("espaces");
+        let wt = root.join("w");
+        sh_git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "w", wt.to_str().unwrap()],
+        );
+        let state = bare_state(&dir);
+        {
+            let db = state.projects.db();
+            db.project_upsert(&crate::db::ProjectRow {
+                id: "p".into(),
+                name: "P".into(),
+                kind: "git".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            db.checkout_upsert(&crate::db::CheckoutRow {
+                id: "c".into(),
+                project_id: "p".into(),
+                host_id: "local".into(),
+                path: repo.display().to_string(),
+                worktree_root: Some(root.display().to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+            db.workspace_upsert(&crate::db::WorkspaceRow {
+                id: "w".into(),
+                checkout_id: Some("c".into()),
+                path: wt.display().to_string(),
+                kind: "worktree".into(),
+                instance_id: "w".into(),
+                origin: "nyris".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            crate::upkeep::cleanup::policy::Rules {
+                merged: true,
+                ..Default::default()
+            }
+            .store(&db)
+            .unwrap();
+        }
+        let run = Method::CleanupRun(v1::CleanupRun {
+            delete: vec![v1::CleanupTarget {
+                workspace_id: "w".into(),
+                fingerprint: "f".into(),
+            }],
+            ..Default::default()
+        });
+        assert!(!mutates(Some(&run)));
+        let held = crate::projects::git::write_lock(&wt).await;
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        *state.projects.operations.before_lock.lock().unwrap() = Some(waiting.clone());
+        let mut events = state.projects.events();
+        let (request, mut rx) = request_of(&state, run).await;
+        tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .expect("réponse avant le lot");
+        assert!(matches!(
+            reply(rx.recv().await.unwrap()),
+            response::Result::CleanupStarted(s) if !s.batch_id.is_empty()
+        ));
+        // Le lot attend le verrou de l'espace, dans sa réévaluation.
+        tokio::time::timeout(Duration::from_secs(20), waiting.notified())
+            .await
+            .expect("verrou de l'espace attendu");
+        assert!(state.projects.db().workspace("w").unwrap().is_some());
+        let gate = tokio::time::timeout(Duration::from_secs(1), state.writes.hold()).await;
+        assert!(gate.is_ok(), "barrière retenue par le lot");
+        drop(gate);
+        // Arrêt pendant l'attente : le lot finit aussitôt (`select!` contre `closing()`), rien de supprimé.
+        state.writes.close().await;
+        let ended = async {
+            loop {
+                if let Some(v1::event::Kind::UpkeepChanged(u)) = events.recv().await.unwrap().kind
+                    && !u.batch_id.is_empty()
+                {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(4), ended)
+            .await
+            .expect("lot fini dans le budget");
+        assert!(state.projects.db().workspace("w").unwrap().is_some());
+        drop(held);
+    }
+
+    /// Lot de branches arrêté sur le `write_lock` de l'emplacement (signal `before_lock`) : la barrière se
+    /// ferme, le lot finit dans le budget, aucune branche supprimée. Pendant, avec signal, de
+    /// `shutdown_during_cleanup_run_returns_within_budget` (démon à part).
+    #[tokio::test]
+    async fn cleanup_branches_end_on_shutdown_while_waiting() {
+        use crate::projects::test_git::{isolated_env, repo, sh_git};
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(dir.path()).unwrap();
+        crate::projects::git::set_env(isolated_env(&dir));
+        let repo = repo(&dir);
+        sh_git(&repo, &["branch", "b1"]);
+        sh_git(&repo, &["branch", "b2"]);
+        let after = [
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--no-verify",
+            "-m",
+            "après",
+        ];
+        sh_git(&repo, &after);
+        let sha = |b: &str| {
+            let out = std::process::Command::new("git")
+                .envs(isolated_env(&dir))
+                .args(["rev-parse", "--verify", "-q", &format!("refs/heads/{b}")])
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let state = bare_state(&dir);
+        {
+            let db = state.projects.db();
+            db.project_upsert(&crate::db::ProjectRow {
+                id: "p".into(),
+                name: "P".into(),
+                kind: "git".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            db.checkout_upsert(&crate::db::CheckoutRow {
+                id: "c".into(),
+                project_id: "p".into(),
+                host_id: "local".into(),
+                path: repo.display().to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            db.workspace_upsert(&crate::db::WorkspaceRow {
+                id: "m".into(),
+                checkout_id: Some("c".into()),
+                path: repo.display().to_string(),
+                kind: "main".into(),
+                instance_id: "m".into(),
+                origin: "nyris".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let branches = ["b1", "b2"]
+            .map(|b| v1::KeptBranch {
+                project_id: "p".into(),
+                branch: b.into(),
+                sha: sha(b),
+                proof: "base".into(),
+            })
+            .to_vec();
+        let held = crate::projects::git::write_lock(&repo).await;
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        *state.projects.operations.before_lock.lock().unwrap() = Some(waiting.clone());
+        let mut events = state.projects.events();
+        let run = Method::CleanupRun(v1::CleanupRun {
+            branches,
+            ..Default::default()
+        });
+        let (request, mut rx) = request_of(&state, run).await;
+        timeout(Duration::from_secs(5), request)
+            .await
+            .expect("réponse avant le lot");
+        let batch = match reply(rx.recv().await.unwrap()) {
+            response::Result::CleanupStarted(s) => s.batch_id,
+            other => panic!("CleanupStarted attendu : {other:?}"),
+        };
+        timeout(Duration::from_secs(20), waiting.notified())
+            .await
+            .expect("verrou de l'emplacement attendu");
+        timeout(Duration::from_secs(4), state.writes.close())
+            .await
+            .expect("barrière fermée dans le budget");
+        let ended = async {
+            loop {
+                if let Some(v1::event::Kind::UpkeepChanged(u)) = events.recv().await.unwrap().kind
+                    && u.batch_id == batch
+                {
+                    return;
+                }
+            }
+        };
+        timeout(Duration::from_secs(4), ended)
+            .await
+            .expect("lot fini dans le budget");
+        assert!(
+            !sha("b1").is_empty() && !sha("b2").is_empty(),
+            "aucune branche supprimée"
+        );
+        drop(held);
+    }
+
     /// `RankUpdate` dans `mutates()` (C11) : arrêt commencé, refusé en `db`, aucun rang posé.
     #[tokio::test]
     async fn rank_update_refused_during_shutdown() {
@@ -1753,9 +2005,39 @@ mod tests {
             worktree: true,
             layout_tabs: true,
             git: false,
+            upkeep: true,
         };
         assert!(!others.forwards(&changed));
         assert!(ClientCaps::from_hello(&[nyris_protocol::CAP_GIT.into()]).git);
+    }
+
+    /// `UpkeepChanged` ne part qu'aux clients `workspace.upkeep.v1`.
+    #[test]
+    fn upkeep_changed_only_to_upkeep_clients() {
+        let changed = v1::Event {
+            kind: Some(v1::event::Kind::UpkeepChanged(v1::UpkeepChanged::default())),
+        };
+        let upkeep = ClientCaps::from_hello(&[nyris_protocol::CAP_UPKEEP.into()]);
+        assert!(upkeep.upkeep && upkeep.forwards(&changed));
+        let others = ClientCaps {
+            layout_named: true,
+            layout_workspace: true,
+            project: true,
+            worktree: true,
+            layout_tabs: true,
+            git: true,
+            upkeep: false,
+        };
+        assert!(!others.forwards(&changed));
+    }
+
+    /// `PortKill` et `SpaceScan` passent par la barrière d'écriture ; `PortsList` et `SpaceReportGet` non.
+    #[test]
+    fn port_kill_mutates() {
+        assert!(mutates(Some(&Method::PortKill(Default::default()))));
+        assert!(!mutates(Some(&Method::PortsList(Default::default()))));
+        assert!(mutates(Some(&Method::SpaceScan(Default::default()))));
+        assert!(!mutates(Some(&Method::SpaceReportGet(Default::default()))));
     }
 
     /// `GitWatch` et `GitStatusGet` sont servis, hors de la barrière d'écriture : un ensemble suivi
@@ -2688,6 +2970,21 @@ mod tests {
             ack.capabilities
                 .iter()
                 .any(|c| c == nyris_protocol::CAP_GIT),
+            "{:?}",
+            ack.capabilities
+        );
+    }
+
+    /// `workspace.upkeep.v1` est annoncé, les ports étant servis (J5e, tâche 2).
+    #[tokio::test]
+    async fn hello_announces_upkeep_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (_client, ack, _phase) = accepted(&state, &[]).await;
+        assert!(
+            ack.capabilities
+                .iter()
+                .any(|c| c == nyris_protocol::CAP_UPKEEP),
             "{:?}",
             ack.capabilities
         );

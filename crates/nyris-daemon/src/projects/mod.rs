@@ -77,6 +77,8 @@ pub(crate) struct Projects {
     pub(crate) operations: operations::Operations,
     /// Git de J5 : relevés des emplacements, version.
     pub(crate) scm: crate::scm::Scm,
+    /// Entretien des espaces (J5e) : ports à l'écoute.
+    pub(crate) upkeep: crate::upkeep::Upkeep,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -94,6 +96,7 @@ impl Projects {
             active: Mutex::default(),
             operations: operations::Operations::default(),
             scm: crate::scm::Scm::default(),
+            upkeep: crate::upkeep::Upkeep::default(),
         })
     }
 
@@ -135,7 +138,7 @@ impl Projects {
         // Révision lue avant les lignes : une écriture concurrente laisse au client une révision plus
         // ancienne (il relira), jamais une plus récente sur des lignes périmées.
         let revision = self.revision();
-        let (groups, projects, checkouts, workspaces, active) = {
+        let (groups, projects, checkouts, workspaces, active, space) = {
             let db = self.db();
             (
                 db.groups()?,
@@ -143,7 +146,17 @@ impl Projects {
                 db.checkouts()?,
                 db.workspaces()?,
                 db.meta_get("active_workspace")?,
+                db.space_all()?,
             )
+        };
+        // Mesure incomplète ou en échec : jamais une taille montrée comme vraie (`SpaceReport` la marque).
+        let disk: HashMap<String, u64> = {
+            let incomplete = self.upkeep.space.incomplete();
+            space
+                .into_iter()
+                .filter(|(ws, ..)| !incomplete.contains(ws))
+                .map(|(ws, b, _, _)| (ws, b))
+                .collect()
         };
         // Hors du verrou de la base : `path_key` et `is_dir` touchent le disque.
         let git = lock(&self.git).clone();
@@ -200,6 +213,8 @@ impl Projects {
                     setup_state: w.setup_state.clone(),
                     setup_terminal_id: w.setup_terminal_id.clone().unwrap_or_default(),
                     git: self.scm.summary(&w.id),
+                    ports: self.upkeep.ports.ports_of(&w.id),
+                    disk_bytes: disk.get(&w.id).copied(),
                 }
             })
             .collect();
@@ -629,6 +644,9 @@ mod tests {
             ("main", "abc", true)
         );
         assert_eq!(w.links, ["https://exemple.test"]);
+        // Entretien (J5e) : aucun port sans scan, aucune taille sans mesure.
+        assert!(w.ports.is_empty());
+        assert_eq!(w.disk_bytes, None);
         assert_eq!(w.visibility(), Visible);
         assert_eq!(s.active_workspace_id, "w");
     }

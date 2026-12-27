@@ -374,6 +374,14 @@ pub(crate) struct Reader {
     pub neutral: Neutral,
 }
 
+impl Reader {
+    /// Dépôt non approuvé dont la configuration lancerait une commande : seul le git neutralisé
+    /// (`GitCmd` avec `neutral`) y tourne, jamais le git de J3 (`bases::detect`, `pin`, `merge-base`).
+    pub(crate) fn unapproved_commands(&self) -> bool {
+        !self.classified.is_empty() && !self.approved
+    }
+}
+
 /// Lecteur de l'espace `workspace_id` (J5b), sur le modèle de `Scm::status` : `status_lock` pris avant le
 /// relevé et rendu avec lui, à tenir jusqu'à la fin du dernier git (aucune lecture ne tourne avec une
 /// configuration plus neuve que son relevé), à lâcher avant le décodage. File `Interactive`.
