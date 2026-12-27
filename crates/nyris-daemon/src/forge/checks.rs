@@ -61,7 +61,7 @@ pub(crate) async fn get(ctx: &Ctx, req: v1::ChecksGet) -> Result<v1::Checks, v1:
             (d.full.pr.head_sha, d.pipeline)
         }
     };
-    let found = of_head(ctx, &bin, &key, &head, pipeline).await?;
+    let found = of_head(ctx, &bin, &key, &head, (req.number, pipeline)).await?;
     Ok(v1::Checks {
         checks: found.into_iter().map(|f| f.check).collect(),
         head_sha: head,
@@ -69,13 +69,13 @@ pub(crate) async fn get(ctx: &Ctx, req: v1::ChecksGet) -> Result<v1::Checks, v1:
 }
 
 /// Vérifications de la tête `head` : GitHub, check-runs et statuts ; GitLab, jobs du pipeline de tête
-/// `pipeline` (id, sha) s'il est bien celui de `head` (`linked`) ; sinon rien.
+/// `pipeline` de la MR `iid` s'il est bien celui de `head` (`linked`) ; sinon rien.
 async fn of_head(
     ctx: &Ctx,
     bin: &Path,
     key: &RepoKey,
     head: &str,
-    pipeline: Option<(u64, String)>,
+    (iid, pipeline): (u32, Option<(u64, String, String)>),
 ) -> Result<Vec<Found>, v1::Error> {
     if !review::sha_ok(head) {
         return Err(err("forge_failed", "pull request without a readable head"));
@@ -88,7 +88,7 @@ async fn of_head(
             let statuses = read(format!("{base}/status?per_page=100")).await?;
             Ok(merge(&runs.body, &statuses.body, key))
         }
-        Cli::Glab => match linked(ctx, bin, key, head, pipeline).await? {
+        Cli::Glab => match linked(ctx, bin, key, head, iid, pipeline).await? {
             None => Ok(Vec::new()),
             Some(id) => {
                 let path = format!(
@@ -101,37 +101,45 @@ async fn of_head(
     }
 }
 
-/// Le pipeline de tête GitLab `pipeline`, s'il est celui de `head` : même sha, ou pipeline de résultat
-/// fusionné (son commit a `head` pour parent, relu par `repository/commits/<sha>`). Sinon (pipeline
-/// périmé, sha illisible) : aucun.
+/// Le pipeline de tête GitLab `pipeline` (id, sha, ref) de la MR `iid`, s'il est celui de `head` : même
+/// sha, ou pipeline de résultat fusionné de cette MR (ref `refs/merge-requests/<iid>/merge` ou `/train`)
+/// dont le commit, relu par `repository/commits/<sha>`, a exactement deux parents, `head` en second (un
+/// simple descendant de `head` ne compte pas). Sinon (pipeline périmé, sha illisible) : aucun.
 async fn linked(
     ctx: &Ctx,
     bin: &Path,
     key: &RepoKey,
     head: &str,
-    pipeline: Option<(u64, String)>,
+    iid: u32,
+    pipeline: Option<(u64, String, String)>,
 ) -> Result<Option<u64>, v1::Error> {
     #[derive(Deserialize, Default)]
     #[serde(default)]
     struct Commit {
         parent_ids: Vec<Value>,
     }
-    let Some((id, sha)) = pipeline else {
+    let Some((id, sha, git_ref)) = pipeline else {
         return Ok(None);
     };
     if sha.eq_ignore_ascii_case(head) {
         return Ok(Some(id));
     }
-    if !review::sha_ok(&sha) {
+    let merged_ref = [
+        format!("refs/merge-requests/{iid}/merge"),
+        format!("refs/merge-requests/{iid}/train"),
+    ];
+    if !review::sha_ok(&sha) || !merged_ref.contains(&git_ref) {
         return Ok(None);
     }
     let path = format!("projects/{}/repository/commits/{sha}", encode(&key.repo));
     let out = review::read(ctx, bin, key, vec!["api".into(), path], Bucket::Core).await?;
     let parents = object::<Commit>(&out.body).parent_ids;
-    let merged = parents
-        .iter()
-        .filter_map(Value::as_str)
-        .any(|p| p.eq_ignore_ascii_case(head));
+    let merged = match parents.as_slice() {
+        [_, second] => second
+            .as_str()
+            .is_some_and(|p| p.eq_ignore_ascii_case(head)),
+        _ => false,
+    };
     Ok(merged.then_some(id))
 }
 
@@ -328,9 +336,9 @@ pub(crate) async fn rerun_writes(
     bin: &Path,
     key: &RepoKey,
     req: &v1::ReviewAction,
-    pipeline: Option<(u64, String)>,
+    pipeline: Option<(u64, String, String)>,
 ) -> Result<Vec<Write>, v1::Error> {
-    let found = of_head(ctx, bin, key, &req.expected_head, pipeline).await?;
+    let found = of_head(ctx, bin, key, &req.expected_head, (req.number, pipeline)).await?;
     let wanted = found
         .iter()
         .filter(|f| failed(&f.check) && req.check_ids.contains(&f.check.id));

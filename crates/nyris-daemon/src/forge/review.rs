@@ -2156,16 +2156,17 @@ pub(crate) mod tests {
     }
 
     /// GitLab : un pipeline de tête dont le sha n'est pas la tête de la MR ne compte que si c'est un
-    /// pipeline de résultat fusionné de cette tête (commit dont un parent est la tête) ; sinon aucune
-    /// vérification, et rien n'est relancé.
+    /// pipeline de résultat fusionné de cette tête (ref `refs/merge-requests/7/{merge,train}`, commit à deux
+    /// parents dont le second est la tête) ; sinon aucune vérification, et rien n'est relancé.
     #[tokio::test]
     async fn gitlab_stale_pipeline_ignored() {
         let e = ready_gitlab(json!({})).await;
         let ctx = ctx_of(&e, WriteGate::default());
         let jobs = json!([{ "id": 11, "name": "test", "stage": "test", "status": "failed" }]);
-        let with = |sha: &str, parents: &[&str]| {
+        let with_ref = |sha: &str, git_ref: &str, parents: &[&str]| {
             let mut mr = mr_json(7, "feat");
-            mr["head_pipeline"] = json!({ "id": 55, "sha": sha, "status": "failed" });
+            mr["head_pipeline"] =
+                json!({ "id": 55, "sha": sha, "ref": git_ref, "status": "failed" });
             let mut rules = gitlab_rules(json!({}));
             rules[7] =
                 json!({ "args": ["merge_requests/7"], "status": 200, "stdout": mr.to_string() });
@@ -2187,8 +2188,24 @@ pub(crate) mod tests {
             check_ids: vec!["11".into()],
             ..act_req(K::RerunFailed)
         };
+        let with =
+            |sha: &str, parents: &[&str]| with_ref(sha, "refs/merge-requests/7/merge", parents);
         with(A, &[]);
         assert_eq!(checks::get(&ctx, req()).await.unwrap().checks.len(), 1);
+        // Pas un résultat fusionné de cette tête : simple descendant (tête en premier parent), trois
+        // parents, autre ref, ref d'une autre MR, branche.
+        for (git_ref, parents) in [
+            ("refs/merge-requests/7/merge", &[A, C][..]),
+            ("refs/merge-requests/7/merge", &[C, D, A]),
+            ("refs/merge-requests/7/merge", &[A]),
+            ("refs/merge-requests/8/merge", &[C, A]),
+            ("refs/merge-requests/7/head", &[C, A]),
+            ("feat", &[C, A]),
+        ] {
+            with_ref(B, git_ref, parents);
+            let got = checks::get(&ctx, req()).await.unwrap();
+            assert!(got.checks.is_empty(), "{git_ref} {parents:?}");
+        }
         with(B, &[C]);
         assert!(checks::get(&ctx, req()).await.unwrap().checks.is_empty());
         let got = action(&ctx, rerun.clone()).await.unwrap_err();
@@ -2199,6 +2216,8 @@ pub(crate) mod tests {
                 .all(|c| !args(c).iter().any(|a| a.ends_with("/retry")))
         );
         // Résultat fusionné : `B` a pour parents la cible et la tête `A`.
+        with_ref(B, "refs/merge-requests/7/train", &[C, A]);
+        assert_eq!(checks::get(&ctx, req()).await.unwrap().checks.len(), 1);
         with(B, &[C, A]);
         assert_eq!(checks::get(&ctx, req()).await.unwrap().checks.len(), 1);
         action(&ctx, rerun).await.unwrap();
