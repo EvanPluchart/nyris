@@ -13,6 +13,7 @@ use std::time::Duration;
 use nyris_protocol::v1;
 
 use super::config::{self, LocalHooks};
+use super::create::review_mark;
 use super::creatures::CREATURES;
 use super::discovery::{db_err, refresh_lock};
 use super::git::{self, Mode, WorktreeEntry};
@@ -194,7 +195,12 @@ pub(crate) async fn check(
     // Script du checkout principal, comme Orca : celui du worktree vient d'une branche jamais relue.
     let hooks = LocalHooks::from_json(&checkout.hook_settings_json);
     let archive = Setup::load_archive(repo, hooks).await?;
-    let info = archive.info(&ctx.projects.db(), &checkout.id, String::new());
+    let mut info = archive.info(&ctx.projects.db(), &checkout.id, String::new());
+    // Espace d'une PR : le script tourne sur son contenu ; ni « toujours » ni une approbation passée ne
+    // valent, seule celle de cette suppression (T11 tour 2, comme le setup).
+    if review_mark(&t.ws.extra_json).is_some() && !info.hash.is_empty() {
+        info.trusted = false;
+    }
     c.archive_script = info.script;
     c.archive_hash = info.hash;
     c.archive_trusted = info.trusted;
@@ -427,7 +433,10 @@ async fn delete(
 
 /// Script d'archive du checkout principal : local, approuvé, ou approuvé par `approved_archive_hash`
 /// (retenu). Part du fichier non approuvée : sautée, `archive_untrusted` ; la part locale, écrite dans
-/// Nyris, tourne quand même. Un échec bloque, sauf `ignore_archive_failure` ; annulée, elle est tuée.
+/// Nyris, tourne quand même. Espace d'une PR (T11 tour 2) : seule l'empreinte exacte approuvée par cette
+/// suppression vaut, jamais « toujours » ni une approbation passée, et un script local seul est sauté (il
+/// tournerait sur le contenu de la PR), comme le setup. Un échec bloque, sauf `ignore_archive_failure` ;
+/// annulée, elle est tuée.
 async fn archive(
     ctx: &OpCtx,
     op: &OpHandle,
@@ -442,12 +451,20 @@ async fn archive(
         return Ok(());
     }
     let info = archive.info(&ctx.projects.db(), &checkout.id, String::new());
-    let local = archive.local();
+    let strict = review_mark(&ws.extra_json).is_some();
+    let local = archive.local().filter(|_| !strict);
+    let exact = archive.needs_trust() && archive.content_hash() == req.approved_archive_hash;
     let approved = {
         let _gate = ctx.writes.enter().await?;
         op.check()?;
         let db = ctx.projects.db();
-        archive.approve(&db, &checkout.id, &req.approved_archive_hash, false)
+        match strict && !exact {
+            true => Err(err(
+                "setup_trust_mismatch",
+                "review workspace: exact approval only",
+            )),
+            false => archive.approve(&db, &checkout.id, &req.approved_archive_hash, false),
+        }
     };
     let script = match approved {
         Ok(script) => {
@@ -1468,6 +1485,73 @@ mod tests {
             Some(v1::operation_done::Outcome::Error(e)) => (ctx, e),
             other => panic!("refus attendu : {other:?}"),
         }
+    }
+
+    /// Espace d'une PR dont le dépôt a un script d'archive (fichier du checkout principal, ou local si
+    /// `local`) ; « toujours pour ce projet » et une approbation passée de ce contenu retenues. Les
+    /// terminaux de test n'ont pas d'hôte de PTY : une archive lancée finit en `archive_hook_failed`
+    /// (« unknown workspace »), une archive sautée laisse supprimer.
+    async fn review_archive(local: bool) -> Fixture {
+        let f = fixture("wt", "b");
+        if local {
+            let db = f.ctx.projects.db();
+            let mut c = db.checkouts().unwrap().remove(0);
+            c.hook_settings_json =
+                serde_json::json!({ "scripts": { "archive": "true" } }).to_string();
+            db.checkout_upsert(&c).unwrap();
+        } else {
+            std::fs::write(f.repo.join("orca.yaml"), "scripts:\n  archive: echo fin\n").unwrap();
+            let hash = checked(&f.ctx).await.archive_hash;
+            assert!(!hash.is_empty());
+            let hooks = LocalHooks::from_json("");
+            let archive = Setup::load_archive(&f.repo, hooks).await.unwrap();
+            archive
+                .approve(&f.ctx.projects.db(), "c", &hash, true)
+                .unwrap();
+            assert!(
+                checked(&f.ctx).await.archive_trusted,
+                "approuvé hors d'une PR"
+            );
+        }
+        let db = f.ctx.projects.db();
+        let mut ws = db.workspace("w").unwrap().unwrap();
+        let mark = crate::projects::create::ReviewMark { fork: false };
+        ws.extra_json = crate::projects::create::with_review_mark("", &mark);
+        db.workspace_upsert(&ws).unwrap();
+        drop(db);
+        f
+    }
+
+    /// T11 tour 2 : espace d'une PR (le script tourne sur son contenu) : ni « toujours » ni une approbation
+    /// passée ne valent ; l'archive est sautée, dite, l'espace supprimé.
+    #[tokio::test]
+    async fn review_archive_ignores_always_and_past_approval() {
+        let f = review_archive(false).await;
+        assert!(!checked(&f.ctx).await.archive_trusted);
+        let result = deleted(&f.ctx, req(false)).await.unwrap();
+        assert_eq!(result.warnings, ["archive_untrusted"]);
+        assert!(!f.path.exists());
+    }
+
+    /// L'empreinte exacte approuvée par cette suppression : l'archive est lancée.
+    #[tokio::test]
+    async fn review_archive_runs_on_exact_approval() {
+        let f = review_archive(false).await;
+        let approve = v1::WorkspaceDelete {
+            approved_archive_hash: checked(&f.ctx).await.archive_hash,
+            ..req(false)
+        };
+        let e = deleted(&f.ctx, approve).await.unwrap_err();
+        assert_eq!(e.code, "archive_hook_failed", "lancée : {e:?}");
+    }
+
+    /// Script local seul : sauté aussi (rien à approuver à l'empreinte exacte, comme le setup).
+    #[tokio::test]
+    async fn review_archive_skips_a_local_script() {
+        let f = review_archive(true).await;
+        let result = deleted(&f.ctx, req(false)).await.unwrap();
+        assert_eq!(result.warnings, ["archive_untrusted"]);
+        assert!(!f.path.exists());
     }
 
     /// Terminal ouvert pendant l'archive (garde 2, avant de relire HEAD) : refusée avant toute sauvegarde
