@@ -39,19 +39,8 @@ impl ForegroundCache {
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Option<(u32, String)>>,
     {
-        let cached = {
-            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            entries
-                .get(id)
-                .filter(|e| !max_age.is_zero() && e.at.elapsed() <= max_age)
-                .map(|e| e.found.clone())
-        };
-        let found = match cached {
-            Some(found) => found,
-            None => self.refresh(read, id).await,
-        };
-        let (pid, name) = found?;
-        Some((pid, by_process(&name)?))
+        let (pid, def) = self.lookup(read, id, max_age).await?;
+        Some((pid, def?))
     }
 
     /// Groupe au premier plan de `id` et l'agent du catalogue qu'il est (`None` : pas un agent), relu si

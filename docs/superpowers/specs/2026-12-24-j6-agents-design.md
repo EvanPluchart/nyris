@@ -144,7 +144,8 @@ propriétaire n'apparaît ici.
   - `agent.usage.v1` : limites, comptes, statistiques (J6d) ;
   - `agent.assist.v1` : génération, envoi à un agent, sessions, attribution (J6e).
 
-  Un client sans ces capacités ne voit rien de nouveau. Une app J6 face à un démon plus ancien masque pastilles,
+  Un client sans ces capacités ne voit rien de nouveau. Face à un démon qui n'annonce pas `agent.v1`, le client
+  refuse localement ses requêtes d'agent par `unknown_method`, sans rien envoyer. Une app J6 face à un démon plus ancien masque pastilles,
   section Agents et éléments d'usage, avec le toast « Démon trop ancien » de J4 §5.3.
 - **Taille de trame : 16 Mio.** Un hook de Claude peut porter un fichier entier (`Write`) : `nyris hook` réduit
   l'événement avant l'envoi (§5.3), plafonné à 64 Kio.
@@ -795,7 +796,7 @@ Noms indicatifs ; numéros arrêtés par plan.
 
 | Plan | `Request` | `Response` | `Event` | Champs |
 |---|---|---|---|---|
-| J6a (`agent.v1`) | 85 `AgentCatalogGet`, 86 `AgentDetect { force }`, 87 `AgentStatesGet`, 88 `AgentHookEvent { terminal_id, token, agent, event, fields, stamp_ms }` | 44 `AgentCatalog`, 45 `AgentStates` | 14 `AgentChanged` | `TerminalInfo.agent` 12 (`AgentState`), `Probe.command` 2, `InspectOk.name` 3 |
+| J6a (`agent.v1`) | 85 `AgentCatalogGet`, 86 `AgentDetect { force }`, 87 `AgentStatesGet`, 88 `AgentHookEvent { terminal_id, token, agent, event, fields, stamp_ms }` | 45 `AgentReply { oneof catalog, states }`, réponse unique (44 est pris par J5e, `cleanup_started`) | 14 `AgentChanged` | `TerminalInfo.agent` 12 (`AgentState`), `Probe.command` 2, `InspectOk.name` 3 |
 | J6b (`agent.v1`) | 89 `AgentIntegrationGet`, 90 `AgentIntegrationSet { agent, account_id, enabled }` | 46 `AgentIntegrations` | — | `TerminalCreate.agent` 10, `WorkspaceCreate.agent` 13 (`AgentLaunch`) |
 | J6c (`agent.v1`) | 91 `AgentSeen { terminal_ids }` | — | — | `Workspace.muted` 41, `WorkspaceUpdate.muted` 14 |
 | J6d (`agent.usage.v1`) | 92 `UsageGet`, 93 `UsageRefresh`, 94 `AccountList`, 95 `AccountAction { kind, … }` (ajouter, retirer, défaut, pause, renommer, ordre, utiliser une remise à zéro), 96 `StatsGet { from, to }` | 47 `Usage`, 48 `Accounts`, 49 `Stats` | 15 `UsageChanged` | — |

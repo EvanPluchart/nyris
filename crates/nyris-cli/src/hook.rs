@@ -644,7 +644,10 @@ mod tests {
             .iter()
             .map(|t| json!({"new_string": block(3000, t)}))
             .collect();
-        let multi = line_hashes("MultiEdit", &json!({"file_path": "/p/a.rs", "edits": edits}));
+        let multi = line_hashes(
+            "MultiEdit",
+            &json!({"file_path": "/p/a.rs", "edits": edits}),
+        );
         assert_eq!(multi[0].1.len(), HASHES_MAX);
         let plus = |t: &str| {
             block(4000, t)

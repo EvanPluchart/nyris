@@ -2161,7 +2161,7 @@ mod tests {
         );
     }
 
-    /// `agent.v1` est annoncé, les états se lisant (J6a, tâche 10).
+    /// `agent.v1` est annoncé, les états se lisant (J6a).
     #[tokio::test]
     async fn capabilities_announce_agent() {
         let dir = tempfile::tempdir().unwrap();

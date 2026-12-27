@@ -26,7 +26,7 @@ use detect::Detection;
 
 /// Âge au-delà duquel une détection est refaite (spec §5.2).
 const DETECT_MAX_AGE: Duration = Duration::from_secs(5 * 60);
-/// Clé de `daemon_settings` des réglages d'agent importés d'Orca (tâche 11).
+/// Clé de `daemon_settings` des réglages d'agent importés d'Orca.
 pub(crate) const ORCA_SETTINGS_KEY: &str = "agents.orca";
 
 /// Vidage périodique du dossier d'attente, tant qu'il n'est pas vide.

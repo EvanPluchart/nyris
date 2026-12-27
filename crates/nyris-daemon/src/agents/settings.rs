@@ -1,6 +1,6 @@
 //! Réglages des agents (J6a, spec §5.2) : `agents.default`, `agents.disabled`, `agents.<id>.command`,
 //! `agents.<id>.args` dans `settings.json`, clé par clé au-dessus de l'import d'Orca (`daemon_settings`
-//! clé `agents.orca`, tâche 11), lui-même au-dessus des défauts. Pas de variables d'environnement par
+//! clé `agents.orca`), lui-même au-dessus des défauts. Pas de variables d'environnement par
 //! agent (spec, décision 18) : `agents.<id>.env` est ignoré.
 
 use std::collections::HashMap;
@@ -45,7 +45,7 @@ fn apply(out: &mut AgentSettings, src: &Map<String, Value>, from: &str) {
                 Some(list) => out.disabled = Some(list),
                 None => tracing::warn!(from, "agents.disabled ignoré : tableau de chaînes attendu"),
             },
-            // Forme de l'import (tâche 11) : `commands` et `args`, par agent.
+            // Forme de l'import d'Orca : `commands` et `args`, par agent.
             "commands" | "args" => {
                 let Some(map) = value.as_object() else {
                     tracing::warn!(from, key, "réglage d'agents ignoré : objet attendu");

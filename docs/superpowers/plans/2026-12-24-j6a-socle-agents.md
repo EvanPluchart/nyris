@@ -89,6 +89,8 @@ Repris de la spec (mot pour mot pour ce qui touche J6a) :
 - **Numéros** : la table ci-dessus ; « Protocole additif, nouveau fichier `proto/nyris/v1/agent.proto` (feuille sans
   import) importé par `daemon.proto`, `terminal.proto` et `worktree.proto` ». J6a n'importe que dans `daemon.proto` et
   `terminal.proto` (`worktree.proto` en J6e).
+- Face à un démon sans `agent.v1`, `Connection` refuse localement les quatre requêtes d'agent par `unknown_method`,
+  sans rien envoyer ; une seule réponse, 45 `AgentReply`, sert le catalogue et les états.
 - « Un client sans ces capacités ne voit rien de nouveau. Une app J6 face à un démon plus ancien masque pastilles,
   section Agents et éléments d'usage, avec le toast « Démon trop ancien » de J4 §5.3. »
 - « **Taille de trame : 16 Mio.** Un hook de Claude peut porter un fichier entier (`Write`) : `nyris hook` réduit
