@@ -12,6 +12,8 @@ use crate::projects;
 
 /// Événement plus vieux : ignoré (dossier d'attente d'un démon resté arrêté).
 const MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+/// Avance tolérée d'un `stamp_ms` sur l'horloge du démon (même machine : seulement l'écart des lectures).
+const MAX_AHEAD_MS: i64 = 60 * 1000;
 /// Âge du premier plan lu pour décider d'un changement de session.
 const SESSION_FOREGROUND_AGE: Duration = Duration::from_secs(1);
 
@@ -138,7 +140,8 @@ impl Agents {
                 ));
             }
         }
-        if ev.stamp_ms < now_ms - MAX_AGE_MS {
+        // Trop vieux, ou daté de l'avenir (il ferait jeter toute la suite de sa session comme `Stale`).
+        if ev.stamp_ms < now_ms - MAX_AGE_MS || ev.stamp_ms > now_ms + MAX_AHEAD_MS {
             return Ok(Accepted::Ignored);
         }
         // Agents imbriqués : un changement de session vient du premier plan du terminal, sinon ce pid est
@@ -173,8 +176,15 @@ impl Agents {
         if !lines.is_empty() {
             self.store_lines(&id, &ev.agent, lines, now_ms);
         }
-        {
-            let mut reception = self.reception.lock().unwrap_or_else(|e| e.into_inner());
+        let home = PathBuf::from(crate::terminals::home_dir());
+        if !transcript_allowed(&ev.transcript_path, &home, &ev.config_dir) {
+            ev.transcript_path.clear();
+        }
+        // Vérifié et appliqué sous le même verrou : deux hooks concurrents de la session ne s'appliquent
+        // jamais dans le désordre.
+        let mut reception = self.reception.lock().unwrap_or_else(|e| e.into_inner());
+        // `StatusLine` (J6b) se lance à côté des hooks, hors de leur ordre : il n'y entre pas.
+        if ev.event != "StatusLine" {
             let r = reception.entry(id.clone()).or_default();
             // Doublon (envoi expiré mais reçu, puis rejoué du dossier d'attente) : même empreinte.
             let print = fingerprint(&ev);
@@ -201,11 +211,8 @@ impl Agents {
                 }
             }
         }
-        let home = PathBuf::from(crate::terminals::home_dir());
-        if !transcript_allowed(&ev.transcript_path, &home, &ev.config_dir) {
-            ev.transcript_path.clear();
-        }
         self.apply(ev, now_ms);
+        drop(reception);
         Ok(Accepted::Applied)
     }
 
@@ -394,6 +401,28 @@ mod tests {
         agents.accept(e, NOW).await.unwrap();
         let kept = agents.last_event.lock().unwrap()[T].transcript_path.clone();
         assert_eq!(kept, "");
+    }
+
+    /// Daté de plus d'une minute dans l'avenir : ignoré, la suite de la session reste acceptée.
+    #[tokio::test]
+    async fn future_events_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = agents(dir.path());
+        let ahead = ev("Stop", NOW + 2 * 60 * 1000);
+        assert_eq!(agents.accept(ahead, NOW).await.unwrap(), Accepted::Ignored);
+        let next = ev("UserPromptSubmit", NOW);
+        assert_eq!(agents.accept(next, NOW).await.unwrap(), Accepted::Applied);
+    }
+
+    /// `StatusLine` arrivé avant un hook plus ancien de la session ne le fait pas jeter.
+    #[tokio::test]
+    async fn status_line_outside_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = agents(dir.path());
+        let line = ev("StatusLine", NOW + 10);
+        assert_eq!(agents.accept(line, NOW).await.unwrap(), Accepted::Applied);
+        let prompt = ev("UserPromptSubmit", NOW + 9);
+        assert_eq!(agents.accept(prompt, NOW).await.unwrap(), Accepted::Applied);
     }
 
     #[tokio::test]

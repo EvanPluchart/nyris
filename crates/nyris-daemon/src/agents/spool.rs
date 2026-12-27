@@ -23,7 +23,38 @@ const TAKEN: &str = ".jsonl.lu";
 #[derive(Debug)]
 pub(crate) struct Batch {
     taken: PathBuf,
+    /// Octets lus : un hook qui avait ouvert le fichier avant son renommage peut y ajouter après.
+    read: u64,
     pub events: Vec<v1::AgentHookEvent>,
+}
+
+/// Événements ajoutés au fichier de `batch` depuis sa lecture (un hook qui l'avait ouvert juste avant
+/// le renommage), à appliquer avant `done`.
+pub(crate) fn rest(batch: &mut Batch) -> Vec<v1::AgentHookEvent> {
+    let Ok(text) = read_bounded(&batch.taken) else {
+        return Vec::new();
+    };
+    let start = usize::try_from(batch.read)
+        .unwrap_or(usize::MAX)
+        .min(text.len());
+    batch.read = text.len() as u64;
+    let stem = batch
+        .taken
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(TAKEN))
+        .unwrap_or_default()
+        .to_owned();
+    parse(&text[start..], &stem)
+}
+
+/// Lignes de `text` du terminal `stem`, les illisibles sautées.
+fn parse(text: &[u8], stem: &str) -> Vec<v1::AgentHookEvent> {
+    String::from_utf8_lossy(text)
+        .lines()
+        .filter_map(nyris_runtime::agents::parse_spool_line)
+        .filter(|ev| ev.terminal_id == stem)
+        .collect()
 }
 
 /// Efface le fichier de `batch` : ses événements sont appliqués.
@@ -95,14 +126,10 @@ pub(crate) fn drain(dir: &Path, only: Option<&str>) -> Vec<Batch> {
             discard(&path);
             continue;
         };
-        let text = String::from_utf8_lossy(&text);
-        let events = text
-            .lines()
-            .filter_map(nyris_runtime::agents::parse_spool_line)
-            .filter(|ev| ev.terminal_id == stem)
-            .collect();
+        let events = parse(&text, stem);
         out.push(Batch {
             taken: path,
+            read: text.len() as u64,
             events,
         });
     }
@@ -128,9 +155,14 @@ fn read_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// `dir` contient au moins un fichier.
+/// `dir` contient au moins un fichier (ou un lien, effacé au vidage).
 pub(crate) fn pending(dir: &Path) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some())
+    // Fichiers ordinaires seulement : un sous-dossier, qu'on n'efface pas, ne relance pas un vidage
+    // toutes les 5 s.
+    std::fs::read_dir(dir).is_ok_and(|d| {
+        d.flatten()
+            .any(|e| e.file_type().is_ok_and(|t| t.is_file() || t.is_symlink()))
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -198,6 +230,18 @@ mod tests {
         let again = drain(dir.path(), None);
         assert_eq!(again.len(), 1, "le .jsonl attend son tour");
         assert_eq!(again[0].events[0].event, "SessionStart");
+        // Ajout après la lecture (hook ouvert avant le renommage) : rendu par `rest`.
+        let mut again = again;
+        let taken = dir.path().join(format!("{T}{TAKEN}"));
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&taken)
+            .unwrap();
+        std::io::Write::write_all(&mut f, line("Notification", T).as_bytes()).unwrap();
+        let late = rest(&mut again[0]);
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].event, "Notification");
+        assert!(rest(&mut again[0]).is_empty());
         again.iter().for_each(done);
         let last = drain(dir.path(), None);
         assert_eq!(last[0].events[0].event, "Stop");

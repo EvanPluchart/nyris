@@ -257,12 +257,19 @@ impl Agents {
             return;
         };
         for mut batch in batches {
-            for ev in std::mem::take(&mut batch.events) {
-                let id = ev.terminal_id.clone();
-                match self.accept(ev, crate::db::now_ms()).await {
-                    Ok(how) => tracing::debug!(terminal = id, ?how, "hook rejoué"),
-                    Err(e) => tracing::debug!(terminal = id, code = e.code, "hook rejoué refusé"),
+            let mut events = std::mem::take(&mut batch.events);
+            while !events.is_empty() {
+                for ev in events {
+                    let id = ev.terminal_id.clone();
+                    match self.accept(ev, crate::db::now_ms()).await {
+                        Ok(how) => tracing::debug!(terminal = id, ?how, "hook rejoué"),
+                        Err(e) => {
+                            tracing::debug!(terminal = id, code = e.code, "hook rejoué refusé")
+                        }
+                    }
                 }
+                // Lignes ajoutées depuis la lecture : appliquées avant l'effacement.
+                events = spool::rest(&mut batch);
             }
             // Effacé une fois appliqué : un arrêt pendant la relecture la refait au démarrage (les
             // doublons sont jetés par l'ordre de la session).
@@ -416,14 +423,24 @@ impl Agents {
                 v1::CommandPhase::Finished => self.foreground.forget(&c.terminal_id),
                 // Une invite ne clôt l'état que si la sonde dit le shell revenu au premier plan : un
                 // OSC 133 A forgé pendant que l'agent travaille ne compte pas (spec §5.4 b).
+                // Le premier plan doit être connu et hors catalogue : sans lui (Windows, pty-host
+                // ancien, inspection en échec), la sonde se fierait à la phase que le repère forgé
+                // vient d'écrire. Dans sa propre tâche : l'aller-retour au pty-host ne retarde pas les
+                // verdicts des sondes 7501.
                 v1::CommandPhase::Prompt => {
                     self.foreground.forget(&c.terminal_id);
-                    if matches!(
-                        self.terminals.probe(&c.terminal_id).await,
-                        Ok(v1::ProbeState::Idle)
-                    ) {
-                        self.step(&c.terminal_id, state::Input::Prompt, now);
-                    }
+                    let (agents, id) = (self.clone(), c.terminal_id);
+                    tokio::spawn(async move {
+                        let shell = matches!(
+                            agents.foreground_lookup(&id, Duration::ZERO).await,
+                            Some((_, None))
+                        );
+                        if shell
+                            && matches!(agents.terminals.probe(&id).await, Ok(v1::ProbeState::Idle))
+                        {
+                            agents.step(&id, state::Input::Prompt, now);
+                        }
+                    });
                 }
                 _ => {}
             },

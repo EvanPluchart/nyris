@@ -130,7 +130,7 @@ Repris de la spec (mot pour mot pour ce qui touche J6a) :
   connexion d'une app, au plus toutes les 5 min, et sur `AgentDetect { force: true }`.
 - **Réglages** : `agents.default`, `agents.disabled`, `agents.<id>.command`, `agents.<id>.args` dans `settings.json` ;
   **pas de variables d'environnement par agent** ; `agentDefaultEnv` d'Orca jamais importé (noms seuls, au rapport).
-- **Budgets** : `nyris hook` hors Nyris = aucun lancement ; dans Nyris ≤ 20 ms p50, ≤ 300 ms au pire ; événement →
+- **Budgets** : `nyris hook` hors Nyris = aucun lancement ; dans Nyris ≤ 20 ms p50, ≤ 500 ms au pire (200 ms d'attente de stdin, puis 300 ms d'envoi) ; événement →
   pastille ≤ 150 ms (regroupement de 100 ms compris) ; détection des 47 agents ≤ 50 ms.
 - **Codes d'erreur stables** de J6a : `bad_agent_token`, `not_an_agent_terminal`, `invalid_argument`, `unsupported`.
   Messages anglais (convention du démon), passés par `redact` (J5a).

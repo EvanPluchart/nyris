@@ -846,7 +846,7 @@ couleur nouvelle. Thèmes clair et sombre recalculés par `NyrisTokens` (J1).
 | Mesure | Budget |
 |---|---|
 | `nyris hook` hors de Nyris (variable vide) | aucun lancement du binaire ; seul le test du shell |
-| `nyris hook` dans Nyris, de bout en bout | ≤ 20 ms p50, ≤ 300 ms au pire (puis dossier d'attente) |
+| `nyris hook` dans Nyris, de bout en bout | ≤ 20 ms p50, ≤ 500 ms au pire : 200 ms de stdin, 300 ms d'envoi (puis dossier d'attente) |
 | Événement de hook → pastille à l'écran | ≤ 150 ms (regroupement de 100 ms compris) |
 | Script `statusLine` enchaîné | ≤ 5 ms de plus que la commande d'origine |
 | Détection des 47 agents | ≤ 50 ms (recherche dans le `PATH`, sans lancement) |

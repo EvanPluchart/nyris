@@ -8,7 +8,7 @@
 //! (glyphe tournant braille = travaille, `✳` = au repos).
 
 use nyris_protocol::v1;
-use nyris_runtime::agents::{AgentDef, by_osc_app, find};
+use nyris_runtime::agents::{AgentDef, find};
 
 use super::status_osc::{StatusReport, clean_notice, report_to_state};
 
@@ -106,7 +106,6 @@ impl Tracker {
             Input::Hook(ev) => self.hook(&ev, now_ms),
             Input::Status(r, def) => {
                 // L'agent est celui du premier plan : `app=` ne le renomme pas en un autre.
-                let _ = r.app.as_deref().and_then(by_osc_app);
                 self.agent = Some(def.id);
                 self.process = true;
                 let next = report_to_state(&r);

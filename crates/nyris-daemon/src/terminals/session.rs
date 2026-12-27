@@ -1127,7 +1127,24 @@ impl Session {
             if self.held.is_empty() {
                 self.send_replies(replies);
             } else {
-                self.held.push_back(Held::Bytes(replies));
+                // Retenues sous le même plafond que les réponses en route : au-delà, jetées.
+                let held: usize = self
+                    .held
+                    .iter()
+                    .map(|h| match h {
+                        Held::Bytes(b) => b.len(),
+                        Held::Probe(..) => 0,
+                    })
+                    .sum();
+                if held + replies.len() <= MAX_REPLIES {
+                    self.held.push_back(Held::Bytes(replies));
+                } else if !self.replies_dropped {
+                    self.replies_dropped = true;
+                    tracing::warn!(
+                        pty_id = self.id,
+                        "réponses retenues jetées : plafond atteint"
+                    );
+                }
             }
         }
         self.after_step();
