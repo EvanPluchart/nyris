@@ -1280,7 +1280,7 @@ Ordre : **J10a → (J10b ∥ J10d) → (J10c ∥ J10e)**.
 |---|---|---|---|---|
 | J10a — Socle : exécutions, tâches, courrier, expéditeurs | `2026-12-28-j10a-socle-orchestration.md` | 11 | J6–J9 fusionnés | un agent crée une exécution et des tâches, écrit à un autre agent, qui est réveillé avec l'expéditeur ; `workspace ps` |
 | J10b — Travailleurs supervisés | `2026-12-28-j10b-travailleurs.md` | 11 | J10a | un coordinateur lance des travailleurs Claude ou Codex, reçoit leurs comptes rendus, survit à un redémarrage ; équipes Claude |
-| J10c — Activité, vue Exécution, miroir | `2026-12-28-j10c-activite-execution.md` | 9 | J10b | fil, vue Exécution, bande d'équipe, miroir, cartes humaines, plusieurs modèles, chat latéral |
+| J10c — Activité, vue Exécution, miroir | `2026-12-28-j10c-activite-execution.md` | 10 | J10b | fil, vue Exécution, bande d'équipe, miroir, cartes humaines, plusieurs modèles, chat latéral, `agent wait --follow` (report de J8b) |
 | J10d — Page Tâches : forges | `2026-12-28-j10d-taches-forges.md` | 9 | J10a | page Tâches GitHub et GitLab, détail, démarrer un espace, puces, Projects v2, Intégrations |
 | J10e — Linear et Jira, trousseau | `2026-12-28-j10e-linear-jira.md` | 11 | J10d | sources au trousseau, `curl` gardé, Linear et Jira dans la page et la CLI, skills |
 
