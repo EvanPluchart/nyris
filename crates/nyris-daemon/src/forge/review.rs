@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use nyris_protocol::v1;
 
 use super::budget::Bucket;
-use super::cadence::{ITEMS_MAX, Upstream, cache_row, link_number, net_allowed, upstream_of};
+use super::cadence::{ITEMS_MAX, Upstream, cache_row, link_number, net_check, upstream_of};
 use super::checks;
 use super::exec::{Cli, CliOutput, Forge, ForgeCall, Intent, host_ok, repo_ok};
 use super::github::{self, Full, PAGES_MAX};
@@ -63,9 +63,7 @@ pub(crate) async fn get(ctx: &Ctx, req: v1::ReviewGet) -> Result<v1::Review, v1:
     };
     let (project_id, number, place) = which(&ctx.projects, &req)?;
     let (key, remote) = repo_of(&ctx.projects, &project_id)?;
-    if !net_allowed(&ctx.projects, locations(&ctx.projects, &project_id)).await {
-        return Err(trust_required());
-    }
+    net_check(&ctx.projects, locations(&ctx.projects, &project_id)).await?;
     let bin = bin_of(ctx, &key)?;
     let (full, review) = match cli_of(&key) {
         Cli::Gh => github_page(ctx, &bin, &key, number).await?,
@@ -133,7 +131,16 @@ async fn github_page(
             "-f".into(),
             format!("query={q}"),
         ];
-        let out = read(ctx, bin, key, args, Bucket::Graphql).await?;
+        // Refusée par `gh` (réponse à `errors`, jeton sans accès) : la page sans fils, `truncated` ;
+        // hors ligne, budget ou authentification : l'erreur.
+        let out = match read(ctx, bin, key, args, Bucket::Graphql).await {
+            Ok(out) => out,
+            Err(e) if e.code == "forge_failed" => {
+                page.review.truncated = true;
+                break;
+            }
+            Err(e) => return Err(e),
+        };
         after = page.graphql(&out.body, i == 0);
         if after.is_none() {
             break;
@@ -225,9 +232,7 @@ pub(crate) async fn action(ctx: &Ctx, mut req: v1::ReviewAction) -> Result<(), v
     {
         return Err(err("invalid_argument", "unknown thread: reload the page"));
     }
-    if !net_allowed(&ctx.projects, locations(&ctx.projects, &req.project_id)).await {
-        return Err(trust_required());
-    }
+    net_check(&ctx.projects, locations(&ctx.projects, &req.project_id)).await?;
     let bin = bin_of(ctx, &key)?;
     let closing = ctx.writes.closing();
     let launched = Arc::new(AtomicBool::new(false));
@@ -254,6 +259,21 @@ async fn act(
     req: &v1::ReviewAction,
     launched: &AtomicBool,
 ) -> Result<(), v1::Error> {
+    // Relecteurs GitLab résolus d'abord : la liste de la MR lue juste avant le `PUT` qui la remplace.
+    let added = match (cli_of(key), req.kind()) {
+        (Cli::Glab, v1::ReviewActionKind::Reviewers) => {
+            let mut ids = Vec::new();
+            for login in &req.add_reviewers {
+                let args = vec!["api".into(), gitlab::users_path(login)];
+                let out = read(ctx, bin, key, args, Bucket::Core).await?;
+                let id = gitlab::user_id(&out.body, login)
+                    .ok_or_else(|| err("invalid_argument", "unknown GitLab user"))?;
+                ids.push(id);
+            }
+            ids
+        }
+        _ => Vec::new(),
+    };
     let detail = match cli_of(key) {
         Cli::Glab => Some(mr(ctx, bin, key, req.number).await?),
         Cli::Gh => None,
@@ -283,7 +303,7 @@ async fn act(
         _ if req.kind() == v1::ReviewActionKind::RerunFailed => {
             checks::rerun_writes(ctx, bin, key, req, pipeline).await?
         }
-        Some(d) => gitlab_writes(ctx, bin, key, req, d).await?,
+        Some(d) => gitlab_writes(ctx, bin, key, req, d, &added).await?,
         None => {
             if req.kind() == v1::ReviewActionKind::AutoMerge && full.node_id.is_empty() {
                 return Err(err("forge_failed", "pull request without a node id"));
@@ -343,6 +363,7 @@ async fn gitlab_writes(
     key: &RepoKey,
     req: &v1::ReviewAction,
     d: &gitlab::Detail,
+    added: &[u64],
 ) -> Result<Vec<github::Write>, v1::Error> {
     let mut ids = Vec::new();
     let mut approved = false;
@@ -380,7 +401,10 @@ async fn gitlab_writes(
         {
             return Err(err("forge_failed", "merge request without diff refs"));
         }
-        // `reviewer_ids` remplace la liste : actuels − retirés + ajoutés.
+        v1::ReviewActionKind::Reviewers if d.reviewers_truncated => {
+            return Err(err("invalid_argument", "too many reviewers to edit here"));
+        }
+        // `reviewer_ids` remplace la liste : actuels − retirés + ajoutés (résolus avant la lecture).
         v1::ReviewActionKind::Reviewers => {
             let removed = |l: &str| {
                 req.remove_reviewers
@@ -393,22 +417,9 @@ async fn gitlab_writes(
                     .filter(|(_, l)| !removed(l))
                     .map(|(id, _)| *id),
             );
-            for login in &req.add_reviewers {
-                let known = d
-                    .reviewers
-                    .iter()
-                    .find(|(_, l)| l.eq_ignore_ascii_case(login));
-                let id = match known {
-                    Some((id, _)) => *id,
-                    None => {
-                        let args = vec!["api".into(), gitlab::users_path(login)];
-                        let out = read(ctx, bin, key, args, Bucket::Core).await?;
-                        gitlab::user_id(&out.body, login)
-                            .ok_or_else(|| err("invalid_argument", "unknown GitLab user"))?
-                    }
-                };
-                if !ids.contains(&id) {
-                    ids.push(id);
+            for id in added {
+                if !ids.contains(id) {
+                    ids.push(*id);
                 }
             }
         }
@@ -616,9 +627,7 @@ pub(super) fn bin_of(ctx: &Ctx, key: &RepoKey) -> Result<PathBuf, v1::Error> {
 /// Dépôt du projet, emplacement approuvé, CLI présent : ce qu'il faut avant toute lecture de geste.
 pub(super) async fn admitted(ctx: &Ctx, project_id: &str) -> Result<(RepoKey, PathBuf), v1::Error> {
     let (key, _) = repo_of(&ctx.projects, project_id)?;
-    if !net_allowed(&ctx.projects, locations(&ctx.projects, project_id)).await {
-        return Err(trust_required());
-    }
+    net_check(&ctx.projects, locations(&ctx.projects, project_id)).await?;
     let bin = bin_of(ctx, &key)?;
     Ok((key, bin))
 }
@@ -969,7 +978,11 @@ async fn refs(
     operands.extend(specs);
     let want = full.pr.head_sha.clone();
     let base_sha = full.base_sha.clone();
+    let Some(flight) = InFlight::claim((root.clone(), prefix)) else {
+        return;
+    };
     tokio::spawn(async move {
+        let _flight = flight;
         match fetch(&projects, root.clone(), checkout.clone(), operands).await {
             // Seulement si la tête récupérée est celle de la PR : sinon la page rechargée relancerait un
             // `fetch` à chaque ouverture.
@@ -994,6 +1007,31 @@ async fn refs(
             Err(e) => tracing::debug!(code = %e.code, "références de PR non récupérées"),
         }
     });
+}
+
+/// Récupérations de références en vol, par (emplacement, PR) : deux `ReviewGet` rapprochés n'en lancent
+/// qu'une.
+static FETCHING: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// La place de `key` tant que la valeur vit ; `None` : une récupération est déjà en vol.
+struct InFlight((PathBuf, String));
+
+impl InFlight {
+    fn claim(key: (PathBuf, String)) -> Option<InFlight> {
+        let mut held = FETCHING.lock().unwrap_or_else(|p| p.into_inner());
+        if held.contains(&key) {
+            return None;
+        }
+        held.push(key.clone());
+        Some(InFlight(key))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut held = FETCHING.lock().unwrap_or_else(|p| p.into_inner());
+        held.retain(|k| *k != self.0);
+    }
 }
 
 /// `sha` (de l'hébergeur) est un commit ancêtre de (ou égal à) la référence `base` de `root`.
@@ -1164,6 +1202,44 @@ pub(crate) mod tests {
         };
         get(&ctx, req).await.unwrap();
         action(&ctx, reply()).await.unwrap();
+    }
+
+    /// Une récupération de références en vol par (emplacement, PR) ; libérée à sa fin.
+    #[test]
+    fn one_fetch_in_flight() {
+        let key = |n: &str| (PathBuf::from("/r-in-flight"), n.to_owned());
+        let first = InFlight::claim(key("refs/nyris/pull/origin/7/"));
+        assert!(first.is_some());
+        assert!(InFlight::claim(key("refs/nyris/pull/origin/7/")).is_none());
+        assert!(InFlight::claim(key("refs/nyris/pull/origin/8/")).is_some());
+        drop(first);
+        assert!(InFlight::claim(key("refs/nyris/pull/origin/7/")).is_some());
+    }
+
+    /// GraphQL de la page en erreur (`gh` sort en 1, jeton sans accès) : la page vient quand même, PR
+    /// comprise, sans fils, `truncated`.
+    #[tokio::test]
+    async fn graphql_error_degrades() {
+        let e = ready(json!({})).await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        let mut r = rules(json!({})).as_array().cloned().unwrap();
+        r.insert(
+            0,
+            json!({ "args": ["reviewThreads"], "exit": 1, "status": 200,
+                    "stdout": "{\"errors\":[{\"message\":\"no\"}]}", "stderr": "gh: no" }),
+        );
+        r.insert(
+            0,
+            json!({ "args": ["issues/7/comments?"], "status": 200, "stdout": "[]" }),
+        );
+        e.rules(Value::Array(r));
+        let req = v1::ReviewGet {
+            workspace_id: "w0".into(),
+            ..Default::default()
+        };
+        let got = get(&ctx, req).await.unwrap();
+        assert!(got.truncated && got.threads.is_empty());
+        assert_eq!(got.summary.map(|s| s.number), Some(7));
     }
 
     /// PR relue illisible (réponse qui n'est pas une PR) : son code (`forge_unreadable`), jamais un message
@@ -1882,6 +1958,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// Emplacement illisible (dépôt disparu) : la page garde le code de la lecture, pas
+    /// `git_trust_required` (rien à approuver n'y changerait rien) ; rien n'est appelé.
+    #[tokio::test]
+    async fn unreadable_location_keeps_its_code() {
+        let mut e = ready(json!({})).await;
+        let calls = e.calls().len();
+        let root = e.dir.path().join("p0").join("repo");
+        std::fs::remove_dir_all(root.join(".git")).unwrap();
+        e.fake.forge.advance(1);
+        let ctx = ctx_of(&e, WriteGate::default());
+        let req = v1::ReviewGet {
+            workspace_id: "w0".into(),
+            ..Default::default()
+        };
+        let refused = get(&ctx, req).await.unwrap_err();
+        assert_ne!(refused.code, "git_trust_required", "{refused:?}");
+        e.step().await;
+        assert_eq!(e.calls().len(), calls, "aucun appel");
+    }
+
     const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
     const D: &str = "dddddddddddddddddddddddddddddddddddddddd";
 
@@ -2170,8 +2266,15 @@ pub(crate) mod tests {
                 .await
                 .unwrap_or_else(|x| panic!("{kind:?} : {x:?}"));
             let calls = e.calls()[before..].to_vec();
+            // MR relue d'abord ; seuls les relecteurs ajoutés sont résolus avant elle.
+            let read_at = calls
+                .iter()
+                .position(|c| args(c).iter().any(|a| a.ends_with(mr)));
+            let read_at = read_at.unwrap_or_else(|| panic!("{kind:?} : MR relue"));
             assert!(
-                args(&calls[0]).iter().any(|a| a.ends_with(mr)),
+                calls[..read_at]
+                    .iter()
+                    .all(|c| args(c).iter().any(|a| a.contains("users?username="))),
                 "{kind:?} : MR relue d'abord"
             );
             let sent: Vec<&Value> = calls
@@ -2283,6 +2386,47 @@ pub(crate) mod tests {
             action(&ctx, ok).await.unwrap_err().message,
             "reviewers: GitLab logins"
         );
+    }
+
+    /// GitLab : relecteurs résolus avant la lecture de la MR (sa liste, la plus fraîche possible au `PUT`) ;
+    /// liste lue bornée (plus de 100) : refus, rien d'écrit (le `PUT` remplacerait la liste entière).
+    #[tokio::test]
+    async fn gitlab_reviewers_need_the_whole_list() {
+        let e = ready_gitlab(json!({})).await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        let add = || v1::ReviewAction {
+            add_reviewers: vec!["alice".into()],
+            ..act_req(K::Reviewers)
+        };
+        let before = e.calls().len();
+        action(&ctx, add()).await.unwrap();
+        let calls: Vec<Vec<String>> = e.calls()[before..].iter().map(args).collect();
+        let at = |needle: &str| {
+            calls
+                .iter()
+                .position(|a| a.iter().any(|x| x.contains(needle)))
+        };
+        assert!(
+            at("users?username=alice") < at("merge_requests/7"),
+            "{calls:?}"
+        );
+        let mut many = mr_json(7, "feat");
+        many["reviewers"] = (1..=101)
+            .map(|i| json!({ "id": i, "username": format!("u{i}") }))
+            .collect();
+        let mut r = gitlab_rules(json!({})).as_array().cloned().unwrap();
+        r.insert(
+            0,
+            json!({ "args": ["merge_requests/7"], "status": 200, "stdout": many.to_string() }),
+        );
+        e.rules(Value::Array(r));
+        let before = e.calls().len();
+        let refused = action(&ctx, add()).await.unwrap_err();
+        assert_eq!(refused.code, "invalid_argument", "{refused:?}");
+        let wrote = e.calls()[before..]
+            .iter()
+            .any(|c| args(c).iter().any(|a| a == "--method=PUT"));
+        assert!(!wrote, "rien d'écrit");
     }
 
     /// GitLab : fusionner par `PUT …/merge` (une requête, `sha` = tête vue ; jamais `glab mr merge`, qui

@@ -455,7 +455,7 @@ impl Render for ReviewPanel {
             );
         }
         let Some(summary) = workspace_of(&space, cx).and_then(|w| w.review) else {
-            let noun = super::create::noun(&forge.provider);
+            let noun = super::kind(&forge.provider);
             let (space, project, forge) = (space.clone(), project.clone(), forge.clone());
             return root
                 .child(note(

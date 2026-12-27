@@ -22,12 +22,10 @@ use nyris_protocol::v1;
 use serde_json::{Value, json};
 
 use super::budget::Bucket;
-use super::cadence::{encode, link_number, net_allowed, repo_at};
+use super::cadence::{encode, link_number, net_check, repo_at};
 use super::exec::{Cli, ForgeCall, Intent};
 use super::poll::RepoKey;
-use super::review::{
-    self, Ctx, bin_of, cli_of, forge_call, locations, ref_ok, repo_of, trust_required,
-};
+use super::review::{self, Ctx, bin_of, cli_of, forge_call, locations, ref_ok, repo_of};
 use super::{github, gitlab};
 use crate::projects::discovery::db_err;
 use crate::projects::err;
@@ -190,9 +188,7 @@ pub(crate) async fn create(
             "title: 255 characters at most on GitLab, « Draft: » included",
         ));
     }
-    if !net_allowed(&ctx.projects, locations(&ctx.projects, &plan.project_id)).await {
-        return Err(trust_required());
-    }
+    net_check(&ctx.projects, locations(&ctx.projects, &plan.project_id)).await?;
     let bin = bin_of(rc, &plan.key)?;
     let noun = match cli_of(&plan.key) {
         Cli::Gh => "Créer la PR",

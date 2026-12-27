@@ -283,7 +283,7 @@ pub(crate) fn file_label(path: &str, adds: usize, dels: usize) -> String {
 /// `scm::diff::source_args`), `-w` si le patch montré a été lu sans les espaces, `--`, l'ancien
 /// chemin d'un renommage puis le chemin. Non suivi : `git diff --no-index -- /dev/null <chemin>`.
 /// Chaque mot variable est cité pour le shell de l'OS (`quote_word`, règles d'Orca). Un mot à caractère
-/// caché (bidi, format) : `DiffCommand::Hidden`, sans texte. `None` : un mot qu'aucune citation ne
+/// caché (bidi, format) : `CopyCommand::Hidden`, sans texte. `None` : un mot qu'aucune citation ne
 /// protège, une base de branche pas lue, une source sans commande.
 /// `old_rev` : celui du patch lu (base de la branche, parent d'un commit, résolus par le démon).
 pub(crate) fn git_command(
@@ -292,7 +292,7 @@ pub(crate) fn git_command(
     untracked: bool,
     ignore_ws: bool,
     windows: bool,
-) -> Option<DiffCommand> {
+) -> Option<CopyCommand> {
     let s = &spec.source;
     let path = spec.path.as_deref()?;
     // Une révision lue en option par git (`-x`) : jamais copiée.
@@ -353,15 +353,15 @@ pub(crate) fn git_command(
     }
     words.push(quote(path)?);
     Some(match hidden.get() {
-        true => DiffCommand::Hidden,
-        false => DiffCommand::Text(words.join(" ")),
+        true => CopyCommand::Hidden,
+        false => CopyCommand::Text(words.join(" ")),
     })
 }
 
 /// Commande de « Copier la commande git diff » : citée, ou refusée pour un caractère caché (sans son
 /// texte : rien ne peut la coller).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum DiffCommand {
+pub(crate) enum CopyCommand {
     Text(String),
     Hidden,
 }
@@ -571,8 +571,8 @@ mod tests {
             f(&mut spec);
             move |old_rev: &str, untracked: bool, ws: bool, windows: bool| {
                 git_command(&spec, old_rev, untracked, ws, windows).map(|c| match c {
-                    DiffCommand::Text(t) => t,
-                    DiffCommand::Hidden => "<caché>".into(),
+                    CopyCommand::Text(t) => t,
+                    CopyCommand::Hidden => "<caché>".into(),
                 })
             }
         };
@@ -686,7 +686,7 @@ mod tests {
             spec.source.b = if b.is_empty() { "dev".into() } else { b.into() };
             for windows in [false, true] {
                 let c = git_command(&spec, "", false, false, windows);
-                assert_eq!(c, Some(DiffCommand::Hidden), "{a} {b}");
+                assert_eq!(c, Some(CopyCommand::Hidden), "{a} {b}");
             }
         }
     }

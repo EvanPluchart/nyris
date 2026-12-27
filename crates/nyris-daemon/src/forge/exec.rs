@@ -23,7 +23,7 @@ use super::poll::RepoKey;
 use crate::db::now_ms;
 use crate::detached::{Capture, RunError, run_detached};
 use crate::projects::err;
-use crate::projects::git::{LOCATION_VARS, clear_net_logs};
+use crate::projects::git::clear_net_logs;
 use crate::projects::redact::redact;
 use crate::scm::admission::ADMISSION_WAIT;
 use crate::terminals::Terminals;
@@ -141,7 +141,8 @@ pub(crate) struct Forge {
     pub(crate) wake: Notify,
     /// Avance de l'horloge (tests : l'horloge du test, budgets et cadence compris).
     skew: AtomicI64,
-    /// Environnement hérité ajouté (tests : `FAKE_FORGE_DIR`, variables à retirer).
+    /// Environnement hérité ajouté (tests : variables à retirer ; `FAKE_FORGE_DIR` ne passe pas, le faux
+    /// trouve son état à côté de son dossier).
     #[cfg(test)]
     pub(crate) env: Vec<(String, String)>,
 }
@@ -661,7 +662,9 @@ pub(crate) fn login_ok(login: &str) -> bool {
     FORM.is_match(login)
 }
 
-/// Environnement d'un appel vers `host`, d'après l'environnement hérité.
+/// Environnement d'un appel vers `host`, d'après l'environnement hérité : liste blanche (`PASSED`, `KEPT`,
+/// les jetons de l'hôte), le reste retiré (redirection d'hôte ou de dépôt, traces, TLS, jetons d'autres
+/// outils, `LD_PRELOAD`…).
 fn forge_env(
     inherited: impl Iterator<Item = (OsString, OsString)>,
     host: &str,
@@ -673,20 +676,14 @@ fn forge_env(
     let github = host.is_empty() || host == "github.com";
     let mut env: Vec<(OsString, OsString)> = inherited
         .filter(|(k, _)| {
-            let Some(k) = k.to_str() else { return true };
+            let Some(k) = k.to_str() else { return false };
             let k = k.to_ascii_uppercase();
             let k = k.as_str();
-            if KEPT.contains(&k)
+            KEPT.contains(&k)
+                || PASSED.contains(&k)
+                || PASSED_PREFIXES.iter().any(|p| k.starts_with(p))
                 || (gitlab_com && GITLAB_TOKENS.contains(&k))
                 || (github && GITHUB_TOKENS.contains(&k))
-            {
-                return true;
-            }
-            !(DROPPED_PREFIXES.iter().any(|p| k.starts_with(p))
-                || DROPPED.contains(&k)
-                || GITLAB_TOKENS.contains(&k)
-                || LOCATION_VARS.contains(&k)
-                || k.contains("_CLI_AUTO_"))
         })
         .collect();
     env.extend(SET.iter().map(|(k, v)| ((*k).into(), (*v).into())));
@@ -695,9 +692,36 @@ fn forge_env(
     env
 }
 
-/// Préfixes retirés de l'environnement hérité (redirection d'hôte ou de dépôt, traces HTTP en-têtes compris,
-/// TLS, pagination, navigateur, CLI téléchargés, traces et configuration en ligne de git…), sauf `KEPT`.
-const DROPPED_PREFIXES: &[&str] = &["GH_", "GLAB_", "GITLAB_", "GITHUB_", "GL_", "GIT_"];
+/// Passés tels quels (casse ignorée) : chemins, utilisateur, langue, dossiers temporaires, mandataires,
+/// certificats ; Windows compris.
+const PASSED: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+];
+const PASSED_PREFIXES: &[&str] = &["LC_", "XDG_"];
 /// Gardés : dossiers de configuration de `gh`, de `glab` et de git (choisis par l'utilisateur).
 const KEPT: &[&str] = &[
     "GH_CONFIG_DIR",
@@ -712,31 +736,6 @@ const GITHUB_TOKENS: &[&str] = &["GH_TOKEN", "GITHUB_TOKEN"];
 /// Jetons de `glab` : passés vers gitlab.com seulement (l'hôte vient du dépôt). glab 1.140 ne les envoie
 /// qu'aux hôtes de sa configuration ; les versions plus anciennes, à tout hôte.
 const GITLAB_TOKENS: &[&str] = &["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"];
-/// Retirés aussi, sans préfixe.
-const DROPPED: &[&str] = &[
-    "DEBUG",
-    "CLICOLOR",
-    "CLICOLOR_FORCE",
-    "PAGER",
-    "BROWSER",
-    "EDITOR",
-    "VISUAL",
-    "CI_JOB_TOKEN",
-    "SKIP_TLS_VERIFY",
-    "CA_CERT",
-    "CLIENT_CERT",
-    "CLIENT_KEY",
-    "NO_PROMPT",
-    "REMOTE_ALIAS",
-    // Alias sans préfixe de `glab` (`glab config --help`).
-    "API_PROTOCOL",
-    "REMOTE_NICKNAME",
-    "USE_KEYRING",
-    "BRANCH_PREFIX",
-    "GLAMOUR_STYLE",
-    "ARTIFACT_CENTRAL_DOMAINS",
-    "CONTAINER_REGISTRY_DOMAINS",
-];
 /// Posés par Nyris, par-dessus.
 const SET: &[(&str, &str)] = &[
     ("GH_PROMPT_DISABLED", "1"),
@@ -1196,6 +1195,14 @@ pub(crate) mod tests {
             ("GIT_ASKPASS", "evil"),
             ("GIT_CONFIG_GLOBAL", "/g"),
             ("GLAB_CONFIG_DIR", "/glab"),
+            ("NPM_TOKEN", "n"),
+            ("AWS_SECRET_ACCESS_KEY", "a"),
+            ("LD_PRELOAD", "/evil.so"),
+            ("LC_ALL", "fr_FR.UTF-8"),
+            ("XDG_CONFIG_HOME", "/x"),
+            ("SSL_CERT_FILE", "/c"),
+            ("TMPDIR", "/t"),
+            ("no_proxy", "local"),
         ]);
         let env = |host: &str| -> HashMap<String, String> {
             forge_env(inherited.clone().into_iter(), host, Path::new("/d/forge"))
@@ -1230,6 +1237,11 @@ pub(crate) mod tests {
             ("GIT_TERMINAL_PROMPT", "0"),
             ("GIT_CONFIG_GLOBAL", "/g"),
             ("GLAB_CONFIG_DIR", "/glab"),
+            ("LC_ALL", "fr_FR.UTF-8"),
+            ("XDG_CONFIG_HOME", "/x"),
+            ("SSL_CERT_FILE", "/c"),
+            ("TMPDIR", "/t"),
+            ("no_proxy", "local"),
         ] {
             assert_eq!(gh.get(k).map(String::as_str), Some(v), "{k}");
         }
@@ -1269,6 +1281,9 @@ pub(crate) mod tests {
             "GIT_CONFIG_COUNT",
             "GIT_SSH_COMMAND",
             "GIT_ASKPASS",
+            "NPM_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "LD_PRELOAD",
         ] {
             assert!(!gh.contains_key(k), "{k} gardé");
         }

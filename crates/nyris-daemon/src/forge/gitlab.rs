@@ -231,8 +231,10 @@ pub(crate) struct Detail {
     pub full: Full,
     /// `diff_refs.start_sha` (commentaire de ligne).
     pub start_sha: String,
-    /// Relecteurs actuels : (id, login).
+    /// Relecteurs actuels : (id, login), `ITEMS_MAX` au plus.
     pub reviewers: Vec<(u64, String)>,
+    /// La liste lue en avait davantage : elle ne peut pas servir de base à un remplacement.
+    pub reviewers_truncated: bool,
     pub can_merge: bool,
     /// Pipeline de tête : `none`, `pending`, `success` ou `failure`.
     pub checks: String,
@@ -253,11 +255,15 @@ pub(crate) fn parse_detail(body: &[u8], host: &str, repo: &str) -> Option<Detail
     let m: Mr = serde_json::from_slice(body).ok()?;
     let (pr, checks) = summary_of(&m, host, repo)?;
     let refs = m.diff_refs.unwrap_or_default();
-    let reviewers: Vec<(u64, String)> = m
+    let all: Vec<User> = m
         .reviewers
         .unwrap_or_default()
         .into_iter()
         .flatten()
+        .collect();
+    let reviewers_truncated = all.len() > ITEMS_MAX;
+    let reviewers: Vec<(u64, String)> = all
+        .into_iter()
         .map(|u| (u.id, short(&u.username)))
         .filter(|(id, l)| *id > 0 && !l.is_empty())
         .take(ITEMS_MAX)
@@ -281,6 +287,7 @@ pub(crate) fn parse_detail(body: &[u8], host: &str, repo: &str) -> Option<Detail
         full,
         start_sha: hex(refs.start_sha),
         reviewers,
+        reviewers_truncated,
         can_merge: m.user.is_some_and(|u| u.can_merge),
         checks: checks.unwrap_or_else(|| "none".to_owned()),
         needs_rebase: m.detailed_merge_status.as_deref() == Some("need_rebase"),
@@ -360,10 +367,13 @@ struct Position {
     old_path: Option<String>,
     new_line: Option<u64>,
     old_line: Option<u64>,
+    /// Tête sur laquelle la note a été posée.
+    head_sha: Option<String>,
 }
 
 /// Une page de discussions dans `page` : note seule → commentaire ; fil → `ReviewThread` (`new_line` :
-/// RIGHT, `old_line` seul : LEFT, sans position : périmé, ligne 0). Notes système écartées. Vrai : page
+/// RIGHT, `old_line` seul : LEFT, sans position ou posé sur une autre tête que celle de la MR : périmé,
+/// ligne 0). Notes système écartées. Vrai : page
 /// pleine (il peut y en avoir une suite).
 pub(crate) fn discussions(page: &mut Page, body: &[u8], mr_url: &str) -> bool {
     let Ok(items) = serde_json::from_slice::<Vec<Value>>(body) else {
@@ -387,7 +397,7 @@ pub(crate) fn discussions(page: &mut Page, body: &[u8], mr_url: &str) -> bool {
         let comments: Vec<v1::ReviewComment> = notes
             .iter()
             .take(ITEMS_MAX)
-            .map(|n| {
+            .filter_map(|n| {
                 let author = n
                     .author
                     .as_ref()
@@ -410,6 +420,13 @@ pub(crate) fn discussions(page: &mut Page, body: &[u8], mr_url: &str) -> bool {
             },
             None => (None, 0, ""),
         };
+        // Posé sur une tête passée : la ligne ne désigne plus rien dans le diff de la tête.
+        let stale = first.position.as_ref().is_some_and(|p| {
+            p.head_sha
+                .as_deref()
+                .is_some_and(|h| !h.eq_ignore_ascii_case(&page.review.head_sha))
+        });
+        let line = if stale { 0 } else { line };
         let resolvable: Vec<&Note> = notes.iter().filter(|n| n.resolvable).collect();
         page.review.threads.push(v1::ReviewThread {
             id: short(&d.id),
@@ -417,7 +434,7 @@ pub(crate) fn discussions(page: &mut Page, body: &[u8], mr_url: &str) -> bool {
             path: path.filter(|p| p.len() <= PATH_MAX).unwrap_or_default(),
             line: u32::try_from(line).unwrap_or(0),
             side: side.into(),
-            outdated: first.position.is_none(),
+            outdated: first.position.is_none() || stale,
             resolved: !resolvable.is_empty() && resolvable.iter().all(|n| n.resolved),
             comments,
         });
@@ -435,18 +452,22 @@ pub(crate) fn user_id(body: &[u8], login: &str) -> Option<u64> {
         .map(|u| u.id)
 }
 
-/// Titre sans marque de brouillon (`Draft:`, `[Draft]`, `(Draft)`, casse ignorée).
+/// Titre sans marques de brouillon (`Draft:`, `[Draft]`, `(Draft)`, casse ignorée, répétées comprises :
+/// GitLab les retire toutes).
 pub(crate) fn undraft(title: &str) -> String {
-    let t = title.trim_start();
-    for mark in ["draft:", "[draft]", "(draft)"] {
-        if t.len() >= mark.len()
-            && t.is_char_boundary(mark.len())
-            && t[..mark.len()].eq_ignore_ascii_case(mark)
-        {
-            return t[mark.len()..].trim_start().to_owned();
+    let mut t = title.trim_start();
+    'marks: loop {
+        for mark in ["draft:", "[draft]", "(draft)"] {
+            if t.len() >= mark.len()
+                && t.is_char_boundary(mark.len())
+                && t[..mark.len()].eq_ignore_ascii_case(mark)
+            {
+                t = t[mark.len()..].trim_start();
+                continue 'marks;
+            }
         }
+        return t.to_owned();
     }
-    t.to_owned()
 }
 
 fn mr_cmd(args: Vec<String>) -> Write {
@@ -681,6 +702,7 @@ mod tests {
         assert_eq!(d.checks, "none");
         assert_eq!(undraft(&d.full.pr.title), "Ajoute X");
         assert_eq!(undraft("[DRAFT]  Y"), "Y");
+        assert_eq!(undraft("Draft: [Draft] (draft) Z"), "Z", "marques répétées");
         let a = parse_approved(
             br#"{"approved":true,"user_has_approved":true,"approved_by":[{"user":{"username":"carol"}},{"user":null}]}"#,
         )
@@ -714,6 +736,12 @@ mod tests {
             { "id": "d3", "individual_note": false, "notes": [note(4, Value::Null, false)] },
             { "id": "d4", "individual_note": true, "notes": [note(5, Value::Null, false)] },
             { "id": "d5", "individual_note": true, "notes": [note(6, Value::Null, true)] },
+            // Posé sur une tête passée : périmé, sans ligne (comme GitHub).
+            { "id": "d6", "individual_note": false, "notes": [
+                note(7, json!({ "new_path": "a.rs", "new_line": 4, "head_sha": "f".repeat(40) }), false)] },
+            { "id": "d7", "individual_note": false, "notes": [
+                note(8, json!({ "new_path": "a.rs", "new_line": 5,
+                                "head_sha": d.full.pr.head_sha.to_ascii_uppercase() }), false)] },
             "pas une discussion"
         ]);
         let summary = v1::ReviewSummary::default();
@@ -742,6 +770,8 @@ mod tests {
                 ("d1", "a.rs", 4, "RIGHT", false, true, 1),
                 ("d2", "old.rs", 9, "LEFT", false, false, 1),
                 ("d3", "", 0, "", true, true, 1),
+                ("d6", "a.rs", 0, "RIGHT", true, true, 1),
+                ("d7", "a.rs", 5, "RIGHT", false, true, 1),
             ]
         );
         let c = &r.threads[0].comments[0];

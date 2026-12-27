@@ -1,5 +1,6 @@
 //! Faux `gh` / `glab` des tests (jamais livré). Le nom sous lequel il est lancé (`argv[0]` sans `.exe`)
-//! dit lequel. Il lit `$FAKE_FORGE_DIR/scenario.json` :
+//! dit lequel. Il lit `$FAKE_FORGE_DIR/scenario.json` ; sans la variable (Nyris ne passe aux CLI qu'une
+//! liste blanche de l'environnement), `<dossier de l'exécutable>/../state` :
 //!
 //! ```json
 //! { "rules": [ { "cli": "gh", "args": ["api", "pulls"], "exit": 0, "status": 200, "reason": "OK",
@@ -32,7 +33,13 @@ fn main() {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let args = &args[1..];
-    let dir = PathBuf::from(std::env::var_os("FAKE_FORGE_DIR").expect("FAKE_FORGE_DIR"));
+    let dir = std::env::var_os("FAKE_FORGE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            Some(exe.parent()?.parent()?.join("state"))
+        })
+        .expect("FAKE_FORGE_DIR");
     let mut stdin = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut stdin);
     let env: serde_json::Map<String, Value> = std::env::vars()

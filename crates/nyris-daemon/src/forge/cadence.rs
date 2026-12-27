@@ -1243,6 +1243,15 @@ pub(crate) async fn net_allowed(
     projects: &Projects,
     places: impl IntoIterator<Item = (PathBuf, String)>,
 ) -> bool {
+    net_check(projects, places).await.is_ok()
+}
+
+/// [`net_allowed`] avec sa raison : `git_trust_required` pour un emplacement à approuver, sinon le code
+/// de la lecture de l'emplacement (dépôt disparu, git absent).
+pub(crate) async fn net_check(
+    projects: &Projects,
+    places: impl IntoIterator<Item = (PathBuf, String)>,
+) -> Result<(), v1::Error> {
     let mut seen = HashSet::new();
     for (root, checkout) in places {
         if !seen.insert(root.clone()) {
@@ -1250,12 +1259,12 @@ pub(crate) async fn net_allowed(
         }
         // Emplacement à approuver (crochets ou clé exécutable) et non approuvé : jamais interrogé, clé de
         // transport ou non (SPEC BOUNDARY) ; rien à approuver : interrogé (comme `gesture_guard`).
-        match read_location(projects, root, checkout, Queue::Background).await {
-            Ok(r) if r.approved || r.classified.is_empty() => {}
-            _ => return false,
+        let r = read_location(projects, root, checkout, Queue::Background).await?;
+        if !r.approved && !r.classified.is_empty() {
+            return Err(super::review::trust_required());
         }
     }
-    true
+    Ok(())
 }
 
 /// `Project.forge.state` des projets du dépôt d'après l'hôte : `rate_limited` (disjoncteur), `offline`

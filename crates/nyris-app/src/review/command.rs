@@ -54,7 +54,7 @@ pub(crate) fn run(shell: &Shell, cmd: Cmd, window: &mut Window, cx: &mut Context
     let review = super::workspace_of(&space, cx)
         .and_then(|w| w.review)
         .filter(|r| matches!(r.state.as_str(), "open" | "draft"));
-    let noun = super::create::noun(&forge.provider);
+    let noun = super::kind(&forge.provider);
     let Some(pr) = review else {
         return match cmd {
             Cmd::Create => super::create::open(&space, &project, &forge, window, cx),

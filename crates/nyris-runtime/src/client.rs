@@ -1083,6 +1083,10 @@ impl Connection {
         &self,
         req: v1::ProjectSettingsSet,
     ) -> Result<(), ClientError> {
+        // Un démon sans `forge.v1` ignorerait le distant choisi sans rien dire.
+        if req.forge_remote.is_some() {
+            self.require(nyris_protocol::CAP_FORGE)?;
+        }
         self.worktree_ok(Method::ProjectSettingsSet(req)).await
     }
 
@@ -1664,6 +1668,13 @@ mod tests {
                     code(
                         std::pin::pin!(conn.workspace_create(v1::WorkspaceCreate {
                             from_issue: "github:1".into(),
+                            ..Default::default()
+                        }))
+                        .poll(&mut cx),
+                    ),
+                    code(
+                        std::pin::pin!(conn.project_settings_set(v1::ProjectSettingsSet {
+                            forge_remote: Some("origin".into()),
                             ..Default::default()
                         }))
                         .poll(&mut cx),

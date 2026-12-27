@@ -34,14 +34,6 @@ const BODY_MAX: usize = 65_536;
 const DEBOUNCE: Duration = Duration::from_millis(150);
 const REFS: usize = 8;
 
-/// « PR » (GitHub) ou « MR » (GitLab).
-pub(crate) fn noun(provider: &str) -> &'static str {
-    match provider {
-        "gitlab" => "MR",
-        _ => "PR",
-    }
-}
-
 /// Ouvre le dialogue de l'espace `space` (projet `project`, hébergeur `forge`) : brouillon demandé
 /// d'abord ; refusé, un toast.
 pub(crate) fn open(
@@ -69,7 +61,7 @@ pub(crate) fn open(
             let got = asked.await;
             cx.update(|window, cx| match got {
                 Ok(ReviewCreated::Draft(draft)) => {
-                    let title = format!("Créer la {}", noun(&forge.provider));
+                    let title = format!("Créer la {}", super::kind(&forge.provider));
                     let view = cx.new(|cx| {
                         CreateReview::new(space, project, forge, draft, conn, window, cx)
                     });
@@ -253,7 +245,7 @@ impl FormView for CreateReview {
                 return;
             }
         };
-        let noun = noun(&self.forge.provider);
+        let noun = super::kind(&self.forge.provider);
         let (head, _) = escape_hidden(&self.draft.head);
         let (base, _) = escape_hidden(&req.base);
         let (repo, _) = escape_hidden(&self.draft.repo);
@@ -312,7 +304,7 @@ impl CreateReview {
 /// Issue de la création : faite, un toast ; refusée, son texte, et « Se connecter à … » si la connexion
 /// manque.
 fn done(space: &str, forge: &v1::ForgeRef, outcome: Result<(), ClientError>, cx: &mut App) {
-    let noun = noun(&forge.provider);
+    let noun = super::kind(&forge.provider);
     let e = match outcome {
         Ok(()) => {
             let text = format!("{noun} créée");

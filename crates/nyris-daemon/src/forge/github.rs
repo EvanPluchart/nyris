@@ -229,7 +229,8 @@ pub(crate) fn parse_issue(body: &[u8], host: &str, fetched_at: i64) -> Option<v1
 pub(crate) const BODY_MAX: usize = 64 * 1024;
 /// Pages lues au plus par liste (fils, commentaires).
 pub(crate) const PAGES_MAX: usize = 20;
-/// Corps gardés au plus, toutes listes confondues : au-delà, `truncated`.
+/// Corps et métadonnées (identifiants, auteurs, liens, chemins) gardés au plus, toutes listes
+/// confondues : au-delà, `truncated`.
 const TOTAL_MAX: usize = 4 * 1024 * 1024;
 /// Identifiant, login ou chemin venus de l'hébergeur : gardés s'ils tiennent.
 const ID_MAX: usize = 256;
@@ -264,7 +265,7 @@ pub(crate) fn review_query(repo: &str, number: u32, after: Option<&str>) -> Opti
          latestReviews(first: 100) {{ nodes {{ author {{ login }} state }} }} \
          participants(first: 100) {{ nodes {{ login }} }} \
          reviewThreads(first: 100{after}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ id path \
-         line diffSide isOutdated isResolved comments(first: 100) {{ nodes {{ id author {{ login }} \
+         line diffSide isOutdated isResolved comments(first: 100) {{ totalCount nodes {{ id author {{ login }} \
          body createdAt url }} }} }} }} }} }} }}"
     ))
 }
@@ -386,11 +387,17 @@ struct PagePull {
 #[serde(default)]
 struct Nodes<T> {
     nodes: Vec<Option<T>>,
+    /// Demandé pour les commentaires d'un fil seulement (`comments(first: 100)` ne dit pas la suite).
+    #[serde(rename = "totalCount")]
+    total_count: usize,
 }
 
 impl<T> Default for Nodes<T> {
     fn default() -> Self {
-        Nodes { nodes: Vec::new() }
+        Nodes {
+            nodes: Vec::new(),
+            total_count: 0,
+        }
     }
 }
 
@@ -495,6 +502,18 @@ impl Page {
         text
     }
 
+    /// Métadonnées de `n` octets comptées dans `TOTAL_MAX` ; faux (et `truncated`) si elles n'y tiennent
+    /// plus : l'élément n'est pas gardé.
+    fn room(&mut self, n: usize) -> bool {
+        if self.spent + n > TOTAL_MAX {
+            self.review.truncated = true;
+            return false;
+        }
+        self.spent += n;
+        true
+    }
+
+    /// Un commentaire, ou rien quand la page est pleine.
     pub(crate) fn comment(
         &mut self,
         id: String,
@@ -502,23 +521,32 @@ impl Page {
         body: &str,
         at: &str,
         url: &str,
-    ) -> v1::ReviewComment {
-        v1::ReviewComment {
-            id: short(&id),
-            author: short(author),
+    ) -> Option<v1::ReviewComment> {
+        let (id, author) = (short(&id), short(author));
+        let url = super::cadence::https(url, &self.host);
+        if !self.room(id.len() + author.len() + url.len()) {
+            return None;
+        }
+        Some(v1::ReviewComment {
+            id,
+            author,
             body: self.take(body),
             created_at: rfc3339_ms(at),
-            url: super::cadence::https(url, &self.host),
-        }
+            url,
+        })
     }
 
     /// Une page GraphQL : réglages et revues (première page), fils. Rend le curseur de la suite.
+    /// Une page illisible : `truncated`, rien de plus (la PR reste).
     pub(crate) fn graphql(&mut self, body: &[u8], first: bool) -> Option<String> {
-        let repo = serde_json::from_slice::<PageGql>(body)
-            .ok()?
-            .data?
-            .repository?;
-        let pull = repo.pull_request?;
+        let mut repo = serde_json::from_slice::<PageGql>(body)
+            .ok()
+            .and_then(|p| p.data?.repository);
+        let Some(pull) = repo.as_mut().and_then(|r| r.pull_request.take()) else {
+            self.review.truncated = true;
+            return None;
+        };
+        let repo = repo.unwrap_or_default();
         if first {
             let r = &mut self.review;
             for (on, m) in [
@@ -574,17 +602,25 @@ impl Page {
                 "LEFT" | "RIGHT" => t.diff_side.clone(),
                 _ => String::new(),
             };
+            self.review.truncated |= t.comments.total_count > ITEMS_MAX;
             let comments = t
                 .comments
                 .nodes
                 .into_iter()
                 .flatten()
                 .take(ITEMS_MAX)
-                .map(|c| {
+                .filter_map(|c| {
                     let author = c.author.map(|a| a.login).unwrap_or_default();
                     self.comment(c.id, &author, &c.body, &c.created_at, &c.url)
                 })
                 .collect();
+            // Coupé, un préfixe nommerait un autre fichier : écarté.
+            let path = Some(t.path)
+                .filter(|p| p.len() <= PATH_MAX)
+                .unwrap_or_default();
+            if !self.room(t.id.len() + path.len()) {
+                break;
+            }
             // Fil périmé : gardé, sans ligne (`line` nul chez GitHub).
             let line = match t.is_outdated {
                 true => 0,
@@ -592,7 +628,7 @@ impl Page {
             };
             self.review.threads.push(v1::ReviewThread {
                 id: short(&t.id),
-                path: bytes_max(&t.path, PATH_MAX),
+                path,
                 line,
                 side,
                 outdated: t.is_outdated,
@@ -618,7 +654,7 @@ impl Page {
             let body = c.body.unwrap_or_default();
             let comment =
                 self.comment(c.id.to_string(), &author, &body, &c.created_at, &c.html_url);
-            self.review.comments.push(comment);
+            self.review.comments.extend(comment);
         }
         full
     }
@@ -1040,6 +1076,40 @@ mod tests {
         long["base"]["ref"] = json!("b".repeat(256));
         let long = parse_full(long.to_string().as_bytes(), "github.com").unwrap();
         assert_eq!(long.base, "");
+    }
+
+    /// Fils bornés : chemin trop long écarté (jamais coupé), plus de 100 commentaires dans un fil ou une
+    /// page illisible → `truncated` ; métadonnées comptées dans les 4 Mio (au-delà, plus de commentaires).
+    #[test]
+    fn threads_bounded() {
+        let full = parse_full(full_json("").to_string().as_bytes(), "github.com").unwrap();
+        let comment = |i: usize| {
+            json!({ "id": format!("c{i}"), "author": { "login": "ana" }, "body": "", "createdAt": "",
+                    "url": format!("https://github.com/o/r/pull/7#discussion_r{i}") })
+        };
+        let page_with = |path: String, total: usize, n: usize| {
+            json!({ "data": { "repository": { "pullRequest": { "reviewThreads": {
+                "pageInfo": { "hasNextPage": false },
+                "nodes": [{ "id": "T1", "path": path, "line": 1, "diffSide": "RIGHT",
+                    "comments": { "totalCount": total, "nodes": (0..n).map(comment).collect::<Vec<_>>() } }] } } } } })
+            .to_string()
+        };
+        let mut page = page_of(&full);
+        page.graphql(page_with("a".repeat(PATH_MAX + 1), 1, 1).as_bytes(), false);
+        assert_eq!(page.review.threads[0].path, "", "chemin écarté");
+        assert!(!page.review.truncated);
+        page.graphql(page_with("a.rs".into(), 101, 100).as_bytes(), false);
+        assert!(page.review.truncated, "101 commentaires dans un fil");
+        let mut page = page_of(&full);
+        assert_eq!(page.graphql(b"{ \"data\": 3 }", true), None);
+        assert!(page.review.truncated, "page illisible");
+        let mut page = page_of(&full);
+        let long = "a".repeat(PATH_MAX);
+        for _ in 0..2_000 {
+            page.graphql(page_with(long.clone(), 100, 100).as_bytes(), false);
+        }
+        let kept: usize = page.review.threads.iter().map(|t| t.comments.len()).sum();
+        assert!(page.review.truncated && kept < 200_000, "{kept}");
     }
 
     /// Corps coupés à 64 Kio (sur un caractère), 4 Mio au plus en tout : au-delà, `truncated`.
