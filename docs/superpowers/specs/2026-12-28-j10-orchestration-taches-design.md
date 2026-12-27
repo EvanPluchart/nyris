@@ -277,8 +277,10 @@ leur jalon :
   - `check --wait` et `ask --wait` attendent sur les événements, `--timeout` 600 s par défaut et 1 800 s au plus,
     puis 124.
 - **Dépendances.**
-  - Un seul crate neuf : `keyring` 4.2 (feature `v1`, « MIT OR Apache-2.0 »), pour le trousseau (§4, §5.15). C'est
-    celui que J14i nommait, avancé ici.
+  - Crates neufs en dépendance directe, tous « MIT OR Apache-2.0 », pour le trousseau (§4, §5.15, §15) :
+    - `keyring` 4.2, que J14i nommait et qui est avancé ici ;
+    - `keyring-core`, pour injecter le magasin d'essai ;
+    - `zeroize`, déjà au lock par transitivité.
   - Forges par `gh` et `glab` (J5).
   - Linear et Jira par la commande `curl` du système, comme `git` : un binaire, pas un crate.
 - **Pas de vue web.** Les descriptions Markdown sont rendues par le `TextView` de gpui-base (J9) ; tableaux et planches
@@ -353,10 +355,11 @@ l'humain les colle dans l'app, et lus seulement pour l'appel `curl` qui en a bes
 la forme de J14i ; un jeton hors de l'environnement ne fuit plus vers chaque shell — coût si faux : J14i doit reprendre
 ce magasin au lieu de le créer (`vault/store.rs` posé ici, §14).
 
-Ruling: si aucun trousseau ne répond (Linux sans Secret Service, session SSH), le repli est une référence
-`env:<NOM>` ; le démon lit alors la valeur dans l'environnement de connexion de J2 et la passe à `curl` par stdin
-comme une valeur du trousseau — un serveur Linux sans bureau doit pouvoir lire ses tickets — coût si faux : la valeur
-reste dans le profil du shell de l'utilisateur, ce que l'app dit en clair à la connexion.
+Ruling: si aucun trousseau n'existe (Linux sans Secret Service, session SSH), le repli est un fichier
+`<NYRIS_HOME>/secrets/tracker-<id>` en 0600, dans un dossier en 0700, et jamais l'environnement ; l'app le dit en clair
+à la connexion — un serveur Linux sans bureau doit pouvoir lire ses tickets, et une variable d'environnement finirait
+dans chaque shell et chaque transcription d'agent (relecture, sécurité 5) — coût si faux : un secret en clair sur
+disque, protégé seulement par les droits du fichier, sur ces seules machines.
 
 **Chats travailleurs**
 
@@ -400,8 +403,9 @@ tâche.
 ### 5.2 Identité de l'appelant et expéditeurs (l. 548)
 
 - **Preuve.**
-  - Toute requête d'orchestration porte `Caller { terminal_id, chat_id, token, human }` (champ 1 des requêtes de
-    `orchestration.proto`). `AgentSend` et `ChatSend` le reçoivent en champ ajouté (§10.1).
+  - Toute requête d'orchestration porte `OrchCaller { terminal_id, chat_id, token, human }` (champ 1 des requêtes de
+    `orchestration.proto`) ; `AgentMessage` de J8b le reçoit en champ 7. **Le démon décide qui appelle** par
+    l'ascendance du pair (`ConnHandle.peer`, J8a) ; le jeton prouve un chat et contre-vérifie le terminal (§15, Q1).
   - Le démon compare l'empreinte SHA-256 du jeton, en temps constant (`subtle`, déjà au lock), à
     `terminals.agent_token_hash` (J6a, `agents/token.rs::check`) ou à `chats.agent_token_hash`. Un jeton faux donne
     `bad_agent_token` (code de J6).
@@ -828,7 +832,7 @@ réglable.
   - Aucun appel au trousseau au démarrage du démon : la liste des sources se lit en base.
   - La valeur lue est gardée 60 s en mémoire dans un `Zeroizing<String>`, puis effacée.
   - **Le protocole n'a aucune requête qui rend un jeton.** `TrackerSourceSet` en reçoit un. `TrackerSource` dit
-    seulement `secret: keychain|env:<NOM>|missing`.
+    seulement `secret: keychain|file|missing`.
   - Le magasin est injecté : les tests passent le magasin d'essai de `keyring-core`. Les essais contre un vrai
     trousseau sont `#[ignore]`.
 
@@ -837,8 +841,10 @@ réglable.
   contournement ; la confirmation dit « Nyris enverra ce jeton à <hôte> » (pour Jira Cloud sans adresse :
   `api.atlassian.com`) — connecter une source décide vers quel hôte part un secret et quelles skills les agents
   reçoivent — coût si faux : aucun.
-- **Repli `env:<NOM>`.** Il ne s'applique que quand `keyring` n'a pas de magasin (`NoStorageAccess`, `PlatformFailure`
-  au premier essai).
+- **Repli `file`** (§4, §15). Il s'applique quand aucun magasin du système ne s'ouvre (`NoDefaultStore`, ou échec à la
+  création du magasin). Le fichier est `<NYRIS_HOME>/secrets/tracker-<id>` (0600, dossier 0700).
+  `tracker_sources.secret` vaut alors `file`. Les points qui suivent décrivaient l'ancien repli par variable
+  d'environnement, retiré par la relecture : ils ne s'appliquent plus.
   - Le nom est validé (`^[A-Z_][A-Z0-9_]{0,63}$`).
   - La valeur est lue dans l'environnement de connexion (`terminals/login_env.rs`) au moment de l'appel.
   - La carte dit : « Aucun trousseau sur cette machine : la valeur reste dans le profil de votre shell ».
@@ -1012,13 +1018,13 @@ L'option `--current` de `linear` et de `jira` désigne l'élément lié à l'esp
 |---|---|
 | `orch_runs` | `id`, `objective`, `coordinator_kind`, `coordinator_id`, `parent_run_id?`, `workspace_id?`, `created_at`, `closed_at?` |
 | `orch_tasks` | `id`, `run_id`, `title`, `spec`, `item_ref?`, `deps` (JSON), `parent_id?`, `status`, `result?`, `note?`, `note_at?`, `created_by`, `created_at`, `updated_at` |
-| `orch_dispatches` | `id`, `task_id`, `run_id`, `retry_of?`, `chain_failures`, `target_kind`, `target_id`, `workspace_id`, `agent`, `model?`, `effort?`, `permission`, `depth`, `keep_open`, `state`, `stop_reason?`, `outcome?`, `report?`, `report_path?`, `files_modified?` (JSON), `auto_release_at?`, `released_at?`, `last_heard_at`, `started_at`, `settled_at?` |
-| `orch_messages` | `id`, `run_id?`, `from_kind`, `from_id`, `from_label`, `to_address`, `type`, `subject`, `body`, `thread_id?`, `task_id?`, `dispatch_id?`, `created_at`, `handled_at?` |
+| `orch_dispatches` | `id`, `task_id`, `run_id`, `retry_of?`, `chain_failures`, `target_kind`, `target_id`, `workspace_id`, `agent`, `model?`, `effort?`, `permission`, `surface`, `preamble`, `depth`, `keep_open`, `state`, `stop_reason?`, `outcome?`, `report?`, `report_path?`, `files_modified?` (JSON), `auto_release_at?`, `released_at?`, `last_heard_at`, `started_at`, `settled_at?` |
+| `orch_messages` | `id`, `run_id?`, `from_kind`, `from_id`, `from_label`, `to_address`, `type`, `subject`, `body`, `thread_id?`, `task_id?`, `dispatch_id?`, `files_modified?`, `report_path?`, `outcome?`, `created_at`, `handled_at?` |
 | `orch_gates` | `id`, `task_id`, `run_id`, `dispatch_id?`, `question`, `options` (JSON), `human_only`, `status`, `resolution?`, `resolved_by?`, `created_at`, `resolved_at?` |
 | `orch_human_cards` | `id`, `kind` (`approve`, `gate`, `full_access`, `trust`), `dispatch_id?`, `gate_id?`, `prompt_ref?`, `summary`, `reason?`, `state` (`open`, `allowed`, `denied`, `expired`), `created_at`, `answered_at?` |
 | `orch_requests` | `request_id`, `caller`, `command`, `state`, `result` (JSON), `created_at` (purge à 24 h) |
 | `activity_events` | `id`, `kind`, `workspace_id?`, `terminal_id?`, `chat_id?`, `run_id?`, `dispatch_id?`, `title`, `needs_human`, `created_at`, `read_at?`, `cleared_at?` |
-| `tracker_sources` | `id`, `kind` (`linear`, `jira_cloud`, `jira_dc`), `label`, `base_url?`, `email?`, `cloud_id?`, `secret` (`keychain` ou `env:<NOM>`, `CHECK`), `account_label?`, `hidden`, `status_sync` (JSON), `created_at` |
+| `tracker_sources` | `id`, `kind` (`linear`, `jira_cloud`, `jira_dc`), `label`, `base_url?`, `email?`, `cloud_id?`, `secret` (`keychain` ou `file`, `CHECK`), `link_key` (§15, Q15), `account_label?`, `hidden`, `status_sync` (JSON), `created_at` |
 | `chats` (J7a) | `+ agent_token_hash BLOB` |
 | `workspaces` | `+ created_by_dispatch TEXT` |
 | `terminals` | `+ team_id TEXT` |
@@ -1149,8 +1155,8 @@ Les budgets se mesurent par des tests `#[ignore]` lancés à la main (`-- --igno
 ## 8. Sécurité
 
 **Secrets.**
-- Les jetons de Linear et de Jira ne vivent que dans le trousseau du système, ou, en repli, dans le profil du shell de
-  l'utilisateur (`env:<NOM>`, §5.15).
+- Les jetons de Linear et de Jira ne vivent que dans le trousseau du système, ou, en repli sur une machine sans
+  trousseau, dans un fichier 0600 (§4, §5.15).
 - Jamais dans la base, `daemon_settings`, un journal, une trace, `argv`, l'environnement d'un enfant, un rapport de
   plantage ni le dépôt.
 - Aucune requête du protocole ne rend un jeton.
@@ -1219,7 +1225,7 @@ message, une consigne, un texte de ticket ni un jeton.
     `orch_authority`, `orch_marked_terminal`, `orch_settings_app_only`, `orch_limits` ;
   - `cleanup_worker_evidence`, `claude_teams_tmux`, `projects_v2_scope`, `forge_search_budget` ;
   - `tracker_connect_human_only`, `tracker_curl_guarded`, `vault_value_never_logged`, `vault_locked_timeout`,
-    `tracker_env_fallback_stripped`, `orca_linked_import`.
+    `tracker_file_fallback_0600`, `orca_linked_import`.
 - **CLI** (`assert_cmd`) :
   - chaque verbe du §5.20, en texte et en JSON ;
   - `check --wait --timeout 1` → 124 ;
@@ -1283,12 +1289,14 @@ s'arrête et le signale ; il ne déborde jamais sur le bloc d'un autre.
 
 | Ressource | J10a | J10b | J10c | J10d | J10e | Libre après J10 |
 |---|---|---|---|---|---|---|
-| `Request` (`daemon.proto`) | 216–233 | 234–242 | 243–245 | 246–251 | 252–258 | 259 |
+| `Request` (`daemon.proto`) | 216–233, 259 | 234–242 | 243–245 | 246–251 | 252–258 | — |
 | `Response` | 109–114 | 115–117 | 118 | 119–121 | 122–124 | 125–129 |
 | `Event` | 35 `orch_changed` | — | 36 `activity_changed` | 37 `task_items_changed` | 38 `trackers_changed` | 39–44 |
 | `AppCommand` (`cli.proto`) | 25 `run_show` (servi par J10c) | — | — | 26 `task_item_show` | — | 27–29 |
-| `AgentSend` (`agent.proto`, J6e 1–8 ; J10 : 9–18) | 9 `caller` | — | — | — | — | 10 |
-| `ChatSend` (`chat.proto`, J7a 1–4 ; J10 : 5–14) | 5 `caller` | — | — | — | — | 6 |
+| `AgentSend` (`agent.proto`, J6e 1–8 ; J10 : 9–18) | 9 `sender` (posé par le démon seul) | — | — | — | — | 10 |
+| `ChatSend` (`chat.proto`, blocs J7 jusqu'à 59 ; J10 : 60–69) | 60 `sender` | — | — | — | — | 61 |
+| `AgentMessage` (`cli.proto`, J8b 1–6 ; J10 : 7–16) | 7 `caller` (`OrchCaller`) | — | — | — | — | 8 |
+| `AgentHookEvent` (`agent.proto`, libre après J9 : 26 ; J10 : 26–35) | — | 26 `tool_input` | — | — | — | 27 |
 | `WorkspaceCreate` (`worktree.proto` ; J10 : 23–32) | 23 `no_parent` | — | — | 24 `from_item` | — | 25 |
 | `Workspace` (`project.proto` ; J10 : 54–63) | — | 54 `created_by_dispatch` | — | — | — | 55 |
 | `TerminalInfo` (`terminal.proto` ; J10 : 28–37) | — | 28 `dispatch_id`, 29 `team_id` | — | — | — | 30 |
@@ -1301,7 +1309,7 @@ s'arrête et le signale ; il ne déborde jamais sur le bloc d'un autre.
 - J10a : 216 `orch_run_create`, 217 `orch_run_use`, 218 `orch_run_list`, 219 `orch_run_get`, 220 `orch_task_create`,
   221 `orch_task_list`, 222 `orch_task_update`, 223 `orch_send`, 224 `orch_check`, 225 `orch_reply`, 226 `orch_inbox`,
   227 `orch_ask`, 228 `orch_gate_create`, 229 `orch_gate_resolve`, 230 `orch_gate_list`, 231 `orch_request_get`,
-  232 `orch_reset`, 233 `workspace_ps` ;
+  232 `orch_reset`, 233 `workspace_ps`, 259 `j10_settings_set` (§15, Q13) ;
 - J10b : 234 `worker_start`, 235 `worker_get`, 236 `worker_read`, 237 `worker_list`, 238 `worker_end`,
   239 `worker_permission`, 240 `orch_dispatch`, 241 `codex_prepare`, 242 `team_tmux` ;
 - J10c : 243 `activity_list`, 244 `activity_mark`, 245 `human_answer` ;
@@ -1378,7 +1386,7 @@ Chaque Ruling est écrit en entier à l'endroit où il sert. Liste :
   - réveil par `AgentSend` et `ChatSend` ;
   - `curl` du système, secret sur stdin ;
   - trousseau par `keyring` ;
-  - repli `env:<NOM>` ;
+  - repli par fichier 0600 ;
   - jeton des chats ;
   - pages numérotées.
 - **§5.2** : le jeton prouve un agent qui suit la CLI ; pas de `--from` ; en-tête d'expéditeur.
@@ -1439,3 +1447,110 @@ Aucune ne bloque la construction : chaque recommandation est appliquée par déf
 - **J11** : le jeton des chats et `Caller` servent au relais. Une requête relayée arrive `external`, sauf preuve de
   J11.
 - **J13** : le courrier vers les bots réutilise `orch_messages`, sur une adresse `bot:<id>` à ajouter par J13.
+
+## 15. Relecture de constructibilité : réponses adoptées
+
+Un sous-agent neuf a relu cette spec comme un constructeur (2026-12-27). Ses réponses sont adoptées ci-dessous.
+**Elles priment sur le texte des sections précédentes là où elles le précisent ou le contredisent.** Les plans du
+2026-12-28 les appliquent.
+
+### 15.1 Erreurs de fait corrigées
+
+1. **Identité.** J8a règle 0 : « le démon décide qui appelle ; la parole du client ne compte jamais ».
+   - L'identité vient de l'ascendance du pair : `ConnHandle.peer`, `HelloAck.caller_terminal_id`,
+     `caller_human_possible`, `caller_tty_trusted`.
+   - Le message proto prend le nom **`OrchCaller`**. `Caller` reste la struct de la CLI de J8a.
+   - Le jeton prouve un chat, que le pty-host n'héberge pas, et contre-vérifie le terminal. S'il désigne un autre
+     terminal ou chat que l'ascendance, `bad_agent_token`.
+   - `human` n'est vrai qu'avec `caller_human_possible`.
+2. **`agent send`** passe par `AgentMessage` de J8b (`cli.proto`, Request 154), pas par `AgentSend`.
+   - `AgentMessage.caller = 7` porte l'`OrchCaller`.
+   - Le démon construit lui-même l'`AgentSend` et l'en-tête : `AgentSend.sender = 9` est posé par le démon seul et
+     effacé s'il vient d'un client.
+3. **`ChatSend.sender = 60`.** Les blocs de J7 vont jusqu'à 59 dans chaque message créé par J7a.
+4. **Crates.**
+   - `keyring` 4.2, `keyring-core` et `zeroize` en dépendance directe.
+   - Le magasin global de la feature `v1` (`LazyLock`) n'est pas utilisé : `vault/store.rs` choisit et construit
+     lui-même le magasin du système à la première utilisation. Les tests injectent celui de `keyring-core`. Le
+     Step 0 de J10e vérifie l'API exacte dans les sources du crate.
+   - Le repli se déclenche sur `NoDefaultStore` ou sur un échec à la création du magasin. L'échec n'est pas gardé en
+     cache : « Tester » le refait.
+5. **Ambre.** `NyrisTokens.agent_working` vaut `theme.ring`, l'ambre (J6a), et `atelier.json` met l'ambre sur
+   `list.active` et `sidebar.primary`.
+   - Les surfaces de J10 ne montrent un état d'agent ou de tâche qu'avec une icône, un mot et des tons neutres ou
+     `agent_done`/`agent_waiting`. **Jamais `agent_working`.**
+   - Le test « ambre » de J10c porte sur les seules surfaces neuves de J10.
+   - L'écart de J6a avec la règle du coordinateur est signalé au §14 (note pour J6).
+6. **Permission en attente.** J6a ne garde ni commande ni identifiant de demande.
+   - `AgentHookEvent.tool_input = 26` (`agent.proto`, bloc J10 26–35) est posé par J10b : une chaîne de 4 Kio au
+     plus, la commande ou le chemin tirés du `tool_input` du hook de Claude (`PermissionRequest`).
+   - `prompt_ref = hex(sha256(terminal_id|session_id|since_ms))[..12]`.
+   - Codex : outil seul, « commande inconnue » sur la carte.
+7. **Nettoyage.** Nouvelle `KeepCause::OrchestrationWorker` (`"orchestration-worker"`, « travailleur actif ») ;
+   `PROTECTIONS` passe de 16 à 17 couples (`upkeep/cleanup/rules.rs`).
+8. **`WorkspaceCreate` n'a pas d'appelant.** Le démon infère le parent depuis le terminal ou le chat du pair (J8a).
+   `no_parent = 23` reste.
+
+### 15.2 Questions et réponses
+
+| Q | Réponse adoptée |
+|---|---|
+| Q1 qui fait foi | ascendance du pair (J8a) ; jeton = preuve d'un chat et contre-vérification ; `human` = déclaré **et** `caller_human_possible` ; question dans le terminal seulement avec `caller_tty_trusted` |
+| Q2 geste humain dans la CLI | toujours `HumanConfirm` de J8a (empreinte de la requête exacte, modale de l'app) ; repli dans le terminal seulement hors de l'app et dans un terminal de confiance ; `worker-start` est confirmé entier, à empreinte égale |
+| Q3 « Autoriser une fois » en terminal | touche d'acceptation du catalogue, garde de `deny_stale` (même session, même `since_ms`, rien tapé depuis 1 s) ; sinon la carte passe `expired`, et l'humain ouvre le terminal |
+| Q4 identifiant de demande | `prompt_ref` et `tool_input` (§15.1, point 6) |
+| Q5 états d'une affectation | `starting`, `ready`, `running`, `settled` (avec `outcome` : `succeeded`, `failed`, `exited`, `lost`, `abandoned`, `circuit_broken`), `released`, `outcome_unknown` ; la vie (`live`, `exited`, `unverifiable`) se calcule à l'affichage ; J10a publie la table des transitions dans `nyris-runtime/src/orch.rs` |
+| Q6 courrier de groupe | table `orch_deliveries (message_id, mailbox, handled_at?)` : une ligne par destinataire, créée à l'envoi ; `orch_messages.handled_at` disparaît |
+| Q7 exécution courante | table `orch_current (caller_key PRIMARY KEY, run_id)` dans `0015` |
+| Q8 attentes longues | `check --wait` et `ask --wait` sont des lectures hors `mutates`, avec un délai fixé par le client et `select!` sur la fermeture de la `WriteGate` ; le marquage « traité » se fait dans une écriture courte après le réveil |
+| Q9 délai de `LinearCall` et `JiraCall` | délai client de 35 s pour `trackers.v1` ; un seul appel au trousseau en vol, les autres sortent aussitôt en `vault_locked` |
+| Q10 dépendance échouée | les tâches dépendantes passent `blocked` (raison `dep_failed`) et une escalade part ; `completed → *` est permis à l'humain seul ; les autres transitions sont dans la table de Q5 |
+| Q11 parent et `from_item` | parent inféré par le démon ; `from_item = 24` reste (chaîne `linear:`, `jira:`, URL), car `from_issue = 12` est un numéro de J5d |
+| Q12 équipe tmux | `team_id` = id du terminal meneur, posé par le verbe `init` de `TeamTmux` ; un panneau créé avec un `team_id` est marqué d'office, même s'il est créé par le relais de l'app |
+| Q13 réglages | `Request` 259 `j10_settings_set { key, value_json }`, connexion `Desktop` effective seulement ; clés `orchestration.*`, `activity.retentionDays`, `tasks.lastSource`, `tasks.hiddenSources` |
+| Q14 liens d'Orca | relus à chaque connexion d'une source ; marque par source (`tasks.orca_links_copied.<source>`) |
+| Q15 lien vers une source | colonne `tracker_sources.link_key` : la clé d'URL de l'espace Linear, ou l'hôte du site Jira, en minuscules, comme l'exige `issue_link_ok` |
+| Q16 recherche multi-hôtes | un appel par hôte ; les `repo:` sont groupés en tranches de moins de 256 caractères (`QUERY_MAX`) |
+| Q17 `curl` sous Windows | le test au vrai `curl` en HTTPS local est `#[cfg(unix)]` ; Windows utilise le faux `curl` |
+| Q18 `--outcome` | ajouté à `send`, refusé hors du type `worker_done` |
+| Q19 qui est l'app | genre effectif `Desktop` de J8a (pas de « rôle app » dans `Hello`) |
+| Q20 `run-show --open` en J10a | `AppCommand` 25 défini ; la CLI sort avec 1 : « La vue Exécution arrive avec J10c » |
+
+### 15.3 Sécurité : réponses adoptées
+
+1. **Test humain sans jeton** (`env -u NYRIS_AGENT_TOKEN`). La règle Q1 le ferme : `caller_human_possible` est faux
+   dans un terminal marqué, quel que soit le jeton. Test `orch_human_without_token_refused`.
+2. **Jeton et confirmation.**
+   - `TrackerSourceSet` se confirme **sans** jeton.
+   - Le jeton suit dans `TrackerSourceSet { id, secret }`, accepté une seule fois, de la même connexion, dans les
+     2 min qui suivent la confirmation.
+   - Le champ `secret` est exclu du `Debug` de prost (`prost_build::Config::skip_debug`, `Debug` écrit à la main qui
+     masque la valeur).
+   - `vault_value_never_logged` couvre ce chemin.
+   - Depuis l'app (`Desktop`), le jeton part dans la requête unique.
+3. **`send-keys` du pont tmux** passe par `guard::input_refused` de J8a : il ne répond jamais à une permission ni à
+   une question de Nyris.
+4. **`claude-teams`.** Les options passent par une **liste blanche** (`--model`, `--resume`, `--continue`, `-p` et la
+   liste fixée au plan), pour la tête comme pour chaque `split-window`. `--settings`, `--permission-mode` sous toutes
+   leurs formes et `--dangerously-*` sont refusés à un appelant agent.
+5. **Repli des jetons** par fichier 0600, jamais l'environnement (§4).
+6. **Mode de permission inconnu** (agent tapé à la main, Codex sans hook) : refusé à l'adoption par un appelant agent.
+7. **`--report-path`** : un chemin seul, confiné au worktree de l'affectation, jamais lu par le démon.
+8. **Corps de `curl`** : refusé s'il commence par `@`. Toute copie du jeton (`format!` de l'en-tête) est en
+   `Zeroizing`.
+9. **`workspace ps`** lancé par un agent ne lit invites et réponses que dans son graphe d'exécution ; hors graphe,
+   seulement l'état J6.
+10. **Trousseau qui bloque** : un seul appel en vol (Q9).
+
+### 15.4 Tables et budgets touchés
+
+- §5.21 :
+  - `orch_messages` perd `handled_at` ;
+  - nouvelles tables `orch_deliveries` et `orch_current` ;
+  - `tracker_sources` : `secret` vaut `keychain` ou `file`, et gagne `link_key`.
+- §10.1 :
+  - `Request` 259 `j10_settings_set` (J10a) ;
+  - `AgentMessage.caller = 7`, `AgentSend.sender = 9` ;
+  - `ChatSend.sender = 60` ;
+  - `AgentHookEvent.tool_input = 26` (J10b).
+- **Note pour J6** (§14) : `agent_working` sur l'ambre contredit la règle « ambre réservé » ; J10 ne s'en sert pas.
