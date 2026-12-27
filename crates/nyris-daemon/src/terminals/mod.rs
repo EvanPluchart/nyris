@@ -1380,6 +1380,8 @@ impl Terminals {
                     tab_title: meta.tab_title.clone().unwrap_or_default(),
                     tab_color: meta.tab_color.clone().unwrap_or_default(),
                     agent: None,
+                    pending_launch: false,
+                    banner: None,
                 }
             })
             .collect();

@@ -152,6 +152,12 @@ message Request {
     AgentDetect agent_detect = 86;
     AgentStatesGet agent_states_get = 87;
     AgentHookEvent agent_hook_event = 88;
+    // J6b : intégrations, lancement, reprise (`agent.v1`). 94 à 99 : libres dans le bloc de J6b.
+    AgentIntegrationGet agent_integration_get = 89;
+    AgentIntegrationSet agent_integration_set = 90;
+    AgentLaunchNow agent_launch_now = 91;
+    AgentResume agent_resume = 92;
+    AgentBannerDismiss agent_banner_dismiss = 93;
   }
   reserved 55, 56, 57;
 }
@@ -229,6 +235,8 @@ message Response {
     // J6a : agents (`agent.v1`) ; `AgentCatalogGet`, `AgentDetect` et `AgentStatesGet` y répondent. 46 à 67 :
     // J6b à J6e.
     AgentReply agent_reply = 45;
+    // J6b : `AgentIntegrationGet` et `AgentIntegrationSet` y répondent. 47 à 51 : libres dans le bloc de J6b.
+    AgentIntegrations agent_integrations = 46;
   }
 }
 message Empty {}
@@ -265,6 +273,8 @@ message Event {
     UpkeepChanged upkeep_changed = 13;
     // J6a : agents (`agent.v1`) ; seulement aux clients qui l'annoncent.
     AgentChanged agent_changed = 14;
+    // J6b : seulement aux clients `agent.v1`. 16 : libre dans le bloc de J6b.
+    AgentIntegrationsChanged agent_integrations_changed = 15;
   }
 }
 message ShuttingDown {}

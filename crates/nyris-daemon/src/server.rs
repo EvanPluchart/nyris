@@ -400,7 +400,9 @@ impl ClientCaps {
             }
             Some(v1::event::Kind::GitChanged(_)) => self.git,
             Some(v1::event::Kind::UpkeepChanged(_)) => self.upkeep,
-            Some(v1::event::Kind::AgentChanged(_)) => self.agent,
+            Some(
+                v1::event::Kind::AgentChanged(_) | v1::event::Kind::AgentIntegrationsChanged(_),
+            ) => self.agent,
             Some(v1::event::Kind::LayoutChanged(l)) => {
                 // ponytail: une lecture JSON par événement et par connexion, à mettre en cache par
                 // version si les dispositions grossissent.
@@ -813,6 +815,10 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::SpaceScan(_)
                 | Method::CleanupPolicySet(_)
                 | Method::AgentHookEvent(_)
+                | Method::AgentIntegrationSet(_)
+                | Method::AgentLaunchNow(_)
+                | Method::AgentResume(_)
+                | Method::AgentBannerDismiss(_)
         )
     )
 }
@@ -1210,6 +1216,14 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
                 Err(e) => Error(e),
             }
         }
+        // J6b : remplacés par les intégrations, la reprise et le lancement.
+        Some(
+            Method::AgentIntegrationGet(_)
+            | Method::AgentIntegrationSet(_)
+            | Method::AgentLaunchNow(_)
+            | Method::AgentResume(_)
+            | Method::AgentBannerDismiss(_),
+        ) => Error(projects::err("unsupported", "not implemented yet")),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -2324,6 +2338,55 @@ mod tests {
             error_code(reply(rx.recv().await.unwrap())),
             "not_an_agent_terminal"
         );
+    }
+
+    /// Requêtes 89 à 93 (J6b) routées : `unsupported` tant que leur tâche ne les sert pas ; 90 à 93 passent
+    /// par la barrière d'écriture, 89 non.
+    #[tokio::test]
+    async fn j6b_requests_routed_but_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let get = Method::AgentIntegrationGet(Default::default());
+        assert!(!mutates(Some(&get)));
+        let writes = [
+            Method::AgentIntegrationSet(Default::default()),
+            Method::AgentLaunchNow(Default::default()),
+            Method::AgentResume(Default::default()),
+            Method::AgentBannerDismiss(Default::default()),
+        ];
+        for method in std::iter::once(get).chain(writes) {
+            let name = format!("{method:?}");
+            if !matches!(method, Method::AgentIntegrationGet(_)) {
+                assert!(mutates(Some(&method)), "{name}");
+            }
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            assert_eq!(
+                error_code(reply(rx.recv().await.unwrap())),
+                "unsupported",
+                "{name}"
+            );
+        }
+    }
+
+    /// `AgentIntegrationsChanged` ne part qu'aux clients `agent.v1`.
+    #[test]
+    fn integrations_changed_only_to_agent_clients() {
+        let changed = v1::Event {
+            kind: Some(v1::event::Kind::AgentIntegrationsChanged(
+                v1::AgentIntegrationsChanged {},
+            )),
+        };
+        let agent = ClientCaps::from_hello(&[nyris_protocol::CAP_AGENT.into()]);
+        assert!(agent.forwards(&changed));
+        let others = ClientCaps::from_hello(&[
+            nyris_protocol::CAP_PROJECT.into(),
+            nyris_protocol::CAP_WORKTREE.into(),
+            nyris_protocol::CAP_GIT.into(),
+            nyris_protocol::CAP_FORGE.into(),
+            nyris_protocol::CAP_UPKEEP.into(),
+        ]);
+        assert!(!others.forwards(&changed));
     }
 
     /// `agent.v1` est annoncé, les états se lisant (J6a).
