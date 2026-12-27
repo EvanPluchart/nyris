@@ -50,6 +50,23 @@ pub(crate) fn entered_done(
     after.is_some_and(|a| a.status == done && !a.seen) && before.is_none_or(|b| b.status != done)
 }
 
+/// Applique `input` à l'état de `id` dans `trackers` (verrou tenu) : `(changé, entré en done non vu)`.
+fn step_in(
+    trackers: &mut HashMap<String, state::Tracker>,
+    id: &str,
+    input: state::Input,
+    now_ms: i64,
+) -> (bool, bool) {
+    let tracker = trackers.entry(id.to_owned()).or_default();
+    let before = tracker.state();
+    let changed = tracker.step(input, now_ms);
+    let done = changed && entered_done(before.as_ref(), tracker.state().as_ref());
+    if tracker.state().is_none() {
+        trackers.remove(id);
+    }
+    (changed, done)
+}
+
 /// Agents du démon (dans `State`).
 pub(crate) struct Agents {
     terminals: Arc<Terminals>,
@@ -221,17 +238,15 @@ impl Agents {
     /// Applique `input` à l'état de `id` ; un changement est publié (regroupé sur 100 ms), une entrée en
     /// `done` non vu annoncée à `finished`.
     fn step(&self, id: &str, input: state::Input, now_ms: i64) {
-        let (changed, done) = {
+        let outcome = {
             let mut trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
-            let tracker = trackers.entry(id.to_owned()).or_default();
-            let before = tracker.state();
-            let changed = tracker.step(input, now_ms);
-            let done = changed && entered_done(before.as_ref(), tracker.state().as_ref());
-            if tracker.state().is_none() {
-                trackers.remove(id);
-            }
-            (changed, done)
+            step_in(&mut trackers, id, input, now_ms)
         };
+        self.after_step(id, outcome);
+    }
+
+    /// Publie un changement rendu par `step_in` : `(changé, entré en done)`.
+    fn after_step(&self, id: &str, (changed, done): (bool, bool)) {
         if changed {
             self.mark_changed(id);
         }
@@ -256,15 +271,19 @@ impl Agents {
             ));
         }
         let now = crate::db::now_ms();
-        for id in ids {
-            let known = self
-                .trackers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(id);
-            if known {
-                self.step(id, state::Input::Seen, now);
+        // Un seul passage sous le verrou ; publications après l'avoir rendu.
+        let outcomes: Vec<(&String, (bool, bool))> = {
+            let mut trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for id in ids {
+                if trackers.contains_key(id) {
+                    out.push((id, step_in(&mut trackers, id, state::Input::Seen, now)));
+                }
             }
+            out
+        };
+        for (id, outcome) in outcomes {
+            self.after_step(id, outcome);
         }
         Ok(())
     }

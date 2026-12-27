@@ -323,6 +323,7 @@ mod tests {
         while !finished.is_empty() && tokio::time::Instant::now() < deadline {
             tokio::task::yield_now().await;
         }
+        assert!(finished.is_empty(), "fin jamais lue");
         events.send(exited("t")).unwrap();
         drop(events);
         timeout(WAIT, task).await.unwrap().unwrap();
