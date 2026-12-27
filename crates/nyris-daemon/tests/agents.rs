@@ -315,7 +315,7 @@ async fn hook_end_to_end() {
         token: unhex(&other_env["NYRIS_AGENT_TOKEN"]),
         agent: "claude".into(),
         event: "UserPromptSubmit".into(),
-        stamp_ms: i64::MAX / 2,
+        stamp_ms: 1,
         ..Default::default()
     };
     match conn.agent_hook_event(ev).await {
@@ -481,6 +481,10 @@ async fn event_to_state_budget() {
     let token = unhex(&home.env_of(&conn, &id).await["NYRIS_AGENT_TOKEN"]);
     let mut events = conn.events();
     let mut took = Vec::new();
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
     for i in 0..20 {
         let ev = v1::AgentHookEvent {
             terminal_id: id.clone(),
@@ -493,7 +497,7 @@ async fn event_to_state_budget() {
             }
             .into(),
             session_id: "s".into(),
-            stamp_ms: i64::MAX / 4 + i,
+            stamp_ms: start + i,
             ..Default::default()
         };
         let at = Instant::now();
