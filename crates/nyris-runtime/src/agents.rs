@@ -8,9 +8,11 @@
 //! flag-prompt-startup}.ts` (arguments de reprise et drapeaux d'invite),
 //! `src/shared/program-status/agent-status-projector.ts` (`APP_TO_AGENT_TYPE`) et
 //! `src/shared/agent-launch/catalog/tui-agent-selection.ts` (`DEFAULT_DISABLED_TUI_AGENTS`, vide). Les
-//! champs propres à Windows, à WSL et au collage d'Electron ne sont pas repris ; une reprise qui demande la
-//! transcription ou le dossier (pi, prime-agent, dsh, hermes) ou dont la commande de lancement a des
-//! sous-commandes (kiro, rovo, muse, opencode2) attend J14. Valeurs de la spec, qui priment sur Orca :
+//! champs propres à Windows, à WSL et au collage d'Electron ne sont pas repris, ni `argvReservedPrompts`
+//! (minimax-code), ni la requête de démarrage de Hermes (son invite est tapée après le lancement) ; une
+//! reprise qui demande la transcription ou le dossier (pi, prime-agent, dsh, hermes), dont la commande de
+//! lancement porte des mots en plus (kiro, muse, opencode2) ou qui colle l'identifiant (copilot
+//! `--resume=<id>`) attend J14 ; rovo n'en a pas. Valeurs de la spec, qui priment sur Orca :
 //! `claude`, `codex` (`--no-daemon`, `-m`, effort par `-c`), `omp` (`--session-id`, `--model`,
 //! `--thinking`). Pas de `--prefill` pour Claude (spec §5.2).
 
@@ -44,6 +46,8 @@ pub struct AgentDef {
     pub name: &'static str,
     /// Commande cherchée dans le `PATH`, puis ses alias.
     pub detect: &'static [&'static str],
+    /// Autres commandes qui doivent aussi être dans le `PATH` pour que l'agent compte comme installé.
+    pub requires: &'static [&'static str],
     /// Commande de lancement, mot par mot.
     pub launch: &'static [&'static str],
     /// Noms courts du processus au premier plan qui identifient l'agent.
@@ -66,6 +70,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "claude",
         name: "Claude",
         detect: &["claude"],
+        requires: &[],
         launch: &["claude"],
         process: &["claude"],
         prompt: PromptMode::Argv,
@@ -81,6 +86,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "claude-agent-teams",
         name: "Claude Agent Teams",
         detect: &["orca", "orca-dev", "orca-ide"],
+        requires: &["claude"],
         launch: &["orca", "claude-teams"],
         process: &["claude"],
         prompt: PromptMode::StdinAfterStart,
@@ -96,6 +102,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "codebuddy",
         name: "CodeBuddy",
         detect: &["codebuddy", "cbc"],
+        requires: &[],
         launch: &["codebuddy"],
         process: &["codebuddy"],
         prompt: PromptMode::Argv,
@@ -111,6 +118,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "openclaude",
         name: "OpenClaude",
         detect: &["openclaude"],
+        requires: &[],
         launch: &["openclaude"],
         process: &["openclaude"],
         prompt: PromptMode::Argv,
@@ -126,6 +134,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "codex",
         name: "Codex",
         detect: &["codex"],
+        requires: &[],
         launch: &["codex", "--no-daemon"],
         process: &["codex"],
         prompt: PromptMode::Argv,
@@ -141,6 +150,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "autohand",
         name: "Autohand Code",
         detect: &["autohand"],
+        requires: &[],
         launch: &["autohand"],
         process: &["autohand"],
         prompt: PromptMode::StdinAfterStart,
@@ -156,6 +166,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "ante",
         name: "Ante",
         detect: &["ante"],
+        requires: &[],
         launch: &["ante"],
         process: &["ante"],
         prompt: PromptMode::StdinAfterStart,
@@ -171,6 +182,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "trae",
         name: "Trae",
         detect: &["traecli"],
+        requires: &[],
         launch: &["traecli"],
         process: &["traecli"],
         prompt: PromptMode::Argv,
@@ -186,6 +198,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "opencode",
         name: "OpenCode",
         detect: &["opencode"],
+        requires: &[],
         launch: &["opencode"],
         process: &["opencode"],
         prompt: PromptMode::Flag("--prompt"),
@@ -201,6 +214,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "opencode2",
         name: "OpenCode 2",
         detect: &["opencode2"],
+        requires: &[],
         launch: &["opencode2", "--standalone"],
         process: &["opencode2"],
         prompt: PromptMode::Flag("--prompt"),
@@ -216,6 +230,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "mimo-code",
         name: "MiMo Code",
         detect: &["mimo"],
+        requires: &[],
         launch: &["mimo"],
         process: &["mimo"],
         prompt: PromptMode::Flag("--prompt"),
@@ -231,6 +246,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "minimax-code",
         name: "MiniMax Code",
         detect: &["mcode"],
+        requires: &[],
         launch: &["mcode"],
         process: &["minimax-code"],
         prompt: PromptMode::Argv,
@@ -246,6 +262,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "pi",
         name: "Pi",
         detect: &["pi"],
+        requires: &[],
         launch: &["pi"],
         process: &["pi"],
         prompt: PromptMode::Argv,
@@ -261,6 +278,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "omp",
         name: "OMP",
         detect: &["omp"],
+        requires: &[],
         launch: &["omp"],
         process: &["omp"],
         prompt: PromptMode::Argv,
@@ -276,6 +294,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "prime-agent",
         name: "Prime Agent",
         detect: &["prime-agent"],
+        requires: &[],
         launch: &["prime-agent"],
         process: &["prime-agent"],
         prompt: PromptMode::Argv,
@@ -291,6 +310,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "qoder",
         name: "Qoder CLI",
         detect: &["qodercli", "qoder"],
+        requires: &[],
         launch: &["qodercli"],
         process: &["qodercli"],
         prompt: PromptMode::Flag("--prompt-interactive"),
@@ -306,6 +326,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "qoder-cn",
         name: "Qoder CLI China",
         detect: &["qoderclicn", "qodercn"],
+        requires: &[],
         launch: &["qoderclicn"],
         process: &["qoderclicn"],
         prompt: PromptMode::Flag("--prompt-interactive"),
@@ -321,6 +342,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "gemini",
         name: "Gemini",
         detect: &["gemini"],
+        requires: &[],
         launch: &["gemini"],
         process: &["gemini"],
         prompt: PromptMode::Flag("--prompt-interactive"),
@@ -336,6 +358,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "antigravity",
         name: "Antigravity",
         detect: &["agy"],
+        requires: &[],
         launch: &["agy"],
         process: &["agy"],
         prompt: PromptMode::Flag("--prompt-interactive"),
@@ -351,6 +374,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "aider",
         name: "Aider",
         detect: &["aider"],
+        requires: &[],
         launch: &["aider"],
         process: &["aider"],
         prompt: PromptMode::StdinAfterStart,
@@ -366,6 +390,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "goose",
         name: "Goose",
         detect: &["goose"],
+        requires: &[],
         launch: &["goose"],
         process: &["goose"],
         prompt: PromptMode::StdinAfterStart,
@@ -381,6 +406,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "amp",
         name: "Amp",
         detect: &["amp"],
+        requires: &[],
         launch: &["amp"],
         process: &["amp"],
         prompt: PromptMode::StdinAfterStart,
@@ -396,6 +422,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "kilo",
         name: "Kilocode",
         detect: &["kilo"],
+        requires: &[],
         launch: &["kilo"],
         process: &["kilo"],
         prompt: PromptMode::StdinAfterStart,
@@ -411,6 +438,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "kiro",
         name: "Kiro",
         detect: &["kiro-cli"],
+        requires: &[],
         launch: &["kiro-cli", "chat", "--tui"],
         process: &["kiro-cli"],
         prompt: PromptMode::StdinAfterStart,
@@ -426,6 +454,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "crush",
         name: "Charm",
         detect: &["crush"],
+        requires: &[],
         launch: &["crush"],
         process: &["crush"],
         prompt: PromptMode::StdinAfterStart,
@@ -441,6 +470,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "aug",
         name: "Auggie",
         detect: &["auggie"],
+        requires: &[],
         launch: &["auggie"],
         process: &["auggie"],
         prompt: PromptMode::StdinAfterStart,
@@ -456,6 +486,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "cline",
         name: "Cline",
         detect: &["cline"],
+        requires: &[],
         launch: &["cline"],
         process: &["cline"],
         prompt: PromptMode::StdinAfterStart,
@@ -471,6 +502,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "freebuff",
         name: "Freebuff",
         detect: &["freebuff"],
+        requires: &[],
         launch: &["freebuff"],
         process: &["freebuff"],
         prompt: PromptMode::StdinAfterStart,
@@ -486,6 +518,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "codebuff",
         name: "Codebuff",
         detect: &["codebuff"],
+        requires: &[],
         launch: &["codebuff"],
         process: &["codebuff"],
         prompt: PromptMode::StdinAfterStart,
@@ -501,6 +534,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "command-code",
         name: "Command Code",
         detect: &["command-code"],
+        requires: &[],
         launch: &["command-code", "--trust"],
         process: &["command-code"],
         prompt: PromptMode::Argv,
@@ -516,6 +550,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "continue",
         name: "Continue",
         detect: &["cn"],
+        requires: &[],
         launch: &["cn"],
         process: &["cn"],
         prompt: PromptMode::StdinAfterStart,
@@ -531,6 +566,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "cursor",
         name: "Cursor",
         detect: &["cursor-agent"],
+        requires: &[],
         launch: &["cursor-agent"],
         process: &["cursor-agent"],
         prompt: PromptMode::Argv,
@@ -546,6 +582,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "droid",
         name: "Droid",
         detect: &["droid"],
+        requires: &[],
         launch: &["droid"],
         process: &["droid"],
         prompt: PromptMode::Argv,
@@ -561,6 +598,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "kimi",
         name: "Kimi",
         detect: &["kimi", "kimi-code"],
+        requires: &[],
         launch: &["kimi"],
         process: &["kimi"],
         prompt: PromptMode::StdinAfterStart,
@@ -576,6 +614,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "mistral-vibe",
         name: "Mistral Vibe",
         detect: &["vibe", "mistral-vibe"],
+        requires: &[],
         launch: &["vibe"],
         process: &["vibe"],
         prompt: PromptMode::StdinAfterStart,
@@ -591,6 +630,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "qwen-code",
         name: "Qwen Code",
         detect: &["qwen"],
+        requires: &[],
         launch: &["qwen"],
         process: &["qwen"],
         prompt: PromptMode::StdinAfterStart,
@@ -606,6 +646,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "rovo",
         name: "Rovo Dev",
         detect: &["acli"],
+        requires: &[],
         launch: &["acli", "rovodev", "run"],
         process: &["acli"],
         prompt: PromptMode::StdinAfterStart,
@@ -621,9 +662,10 @@ pub static CATALOG: &[AgentDef] = &[
         id: "hermes",
         name: "Hermes",
         detect: &["hermes"],
+        requires: &[],
         launch: &["hermes", "--tui"],
         process: &["hermes"],
-        prompt: PromptMode::None,
+        prompt: PromptMode::StdinAfterStart,
         separator: false,
         model_flag: None,
         effort_flag: None,
@@ -636,6 +678,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "openclaw",
         name: "OpenClaw",
         detect: &["openclaw"],
+        requires: &[],
         launch: &["openclaw"],
         process: &["openclaw"],
         prompt: PromptMode::StdinAfterStart,
@@ -651,6 +694,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "copilot",
         name: "GitHub Copilot",
         detect: &["copilot"],
+        requires: &[],
         launch: &["copilot"],
         process: &["copilot"],
         prompt: PromptMode::Flag("-i"),
@@ -666,6 +710,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "grok",
         name: "Grok",
         detect: &["grok"],
+        requires: &[],
         launch: &["grok"],
         process: &["grok"],
         prompt: PromptMode::Argv,
@@ -681,6 +726,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "muse",
         name: "Muse",
         detect: &["muse"],
+        requires: &[],
         launch: &["muse", "--trust-workspace"],
         process: &["muse"],
         prompt: PromptMode::StdinAfterStart,
@@ -696,6 +742,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "dsh",
         name: "DeepSeek Harness",
         detect: &["dsh-tui", "dst"],
+        requires: &["dsh"],
         launch: &["dsh-tui", "."],
         process: &["dsh"],
         prompt: PromptMode::StdinAfterStart,
@@ -711,6 +758,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "zcode",
         name: "ZCode",
         detect: &["zcode"],
+        requires: &[],
         launch: &["zcode"],
         process: &["zcode-cli"],
         prompt: PromptMode::StdinAfterStart,
@@ -726,6 +774,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "devin",
         name: "Devin",
         detect: &["devin"],
+        requires: &[],
         launch: &["devin"],
         process: &["devin"],
         prompt: PromptMode::Argv,
@@ -741,6 +790,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "jcode",
         name: "Jcode",
         detect: &["jcode"],
+        requires: &[],
         launch: &["jcode"],
         process: &["jcode"],
         prompt: PromptMode::StdinAfterStart,
@@ -756,6 +806,7 @@ pub static CATALOG: &[AgentDef] = &[
         id: "reasonix",
         name: "Reasonix",
         detect: &["reasonix"],
+        requires: &[],
         launch: &["reasonix"],
         process: &["reasonix"],
         prompt: PromptMode::StdinAfterStart,
@@ -810,6 +861,8 @@ pub struct LaunchSpec<'a> {
 /// Reprise d'une session.
 #[derive(Debug, Clone, Copy)]
 pub struct ResumeSpec<'a> {
+    /// Surcharge de la commande (`agents.<id>.command`) : remplace [`AgentDef::launch`].
+    pub command: Option<&'a [String]>,
     pub session_id: &'a str,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
@@ -855,7 +908,7 @@ pub fn launch_argv(def: &AgentDef, spec: &LaunchSpec) -> Vec<String> {
         argv.extend([flag.to_owned(), id.to_owned()]);
     }
     argv.extend(options(def, spec.model, spec.effort, spec.permission));
-    if let Some(prompt) = spec.prompt.filter(|p| !p.is_empty()) {
+    if let Some(prompt) = spec.prompt.map(str::trim).filter(|p| !p.is_empty()) {
         match def.prompt {
             PromptMode::Argv => {
                 if def.separator {
@@ -870,15 +923,32 @@ pub fn launch_argv(def: &AgentDef, spec: &LaunchSpec) -> Vec<String> {
     argv
 }
 
-/// Ligne de commande de la reprise de `spec.session_id` ; `None` pour un agent sans reprise.
+/// Ligne de commande de la reprise de `spec.session_id` ; `None` pour un agent sans reprise. Une
+/// sous-commande suit le binaire, ses drapeaux de lancement après elle (`codex resume --no-daemon <id>`,
+/// spec §5.7).
 pub fn resume_argv(def: &AgentDef, spec: &ResumeSpec) -> Option<Vec<String>> {
-    let word = match def.resume {
-        Resume::None => return None,
-        Resume::Flag(word) | Resume::Sub(word) => word,
+    let launch: Vec<String> = match spec.command.filter(|c| !c.is_empty()) {
+        Some(command) => command.to_vec(),
+        None => def.launch.iter().map(|&w| w.to_owned()).collect(),
     };
-    let mut argv: Vec<String> = def.launch.iter().map(|&w| w.to_owned()).collect();
-    argv.extend(options(def, spec.model, spec.effort, spec.permission));
-    argv.extend([word.to_owned(), spec.session_id.to_owned()]);
+    let options = options(def, spec.model, spec.effort, spec.permission);
+    let mut argv = Vec::new();
+    match def.resume {
+        Resume::None => return None,
+        Resume::Flag(flag) => {
+            argv.extend(launch);
+            argv.extend(options);
+            argv.push(flag.to_owned());
+        }
+        Resume::Sub(sub) => {
+            let mut words = launch.into_iter();
+            argv.extend(words.next());
+            argv.push(sub.to_owned());
+            argv.extend(words);
+            argv.extend(options);
+        }
+    }
+    argv.push(spec.session_id.to_owned());
     Some(argv)
 }
 
@@ -1016,6 +1086,12 @@ mod tests {
             s(&["gemini", "--prompt-interactive", "go"])
         );
         assert_eq!(launch_argv(find("aider").unwrap(), &go), s(&["aider"]));
+        let blank = LaunchSpec {
+            prompt: Some("   "),
+            ..Default::default()
+        };
+        assert_eq!(launch_argv(find("claude").unwrap(), &blank), s(&["claude"]));
+        assert_eq!(find("claude-agent-teams").unwrap().requires, ["claude"]);
     }
 
     #[test]
@@ -1023,6 +1099,7 @@ mod tests {
         let claude = find("claude").unwrap();
         let spec = ResumeSpec {
             session_id: "id",
+            command: None,
             model: Some("m"),
             effort: Some("high"),
             permission: None,
@@ -1034,6 +1111,7 @@ mod tests {
             ])
         );
         let with = |p| ResumeSpec {
+            command: None,
             session_id: "id",
             model: None,
             effort: None,
@@ -1051,7 +1129,16 @@ mod tests {
         );
         assert_eq!(
             resume_argv(find("codex").unwrap(), &with(None)).unwrap(),
-            s(&["codex", "--no-daemon", "resume", "id"])
+            s(&["codex", "resume", "--no-daemon", "id"])
+        );
+        let command = s(&["/opt/claude"]);
+        let over = ResumeSpec {
+            command: Some(&command),
+            ..with(None)
+        };
+        assert_eq!(
+            resume_argv(claude, &over).unwrap(),
+            s(&["/opt/claude", "--resume", "id"])
         );
         assert_eq!(resume_argv(find("aider").unwrap(), &with(None)), None);
     }

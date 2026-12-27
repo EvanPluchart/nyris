@@ -21,8 +21,9 @@ CREATE TABLE agent_sessions (
 CREATE INDEX agent_sessions_terminal ON agent_sessions (terminal_id, ended_at);
 
 -- Lignes écrites par un agent (attribution, J6e) : 64 premiers bits du SHA-256 de la ligne, rangés signés.
+-- Effacées avec leur espace.
 CREATE TABLE agent_lines (
-  workspace_id TEXT NOT NULL,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   path TEXT NOT NULL,                     -- relatif au dossier de l'espace
   hash INTEGER NOT NULL,
   agent TEXT NOT NULL,
@@ -62,15 +63,16 @@ CREATE TABLE usage_scan (
 CREATE INDEX usage_scan_cwd ON usage_scan (cwd);
 
 -- Dédoublonnage des entrées d'usage entre fichiers (J6d ; Orca `claude-usage/scanner.ts`).
+-- Colonnes de clé `NOT NULL` (une clé SQLite admet sinon des NULL tous distincts) ; compte par défaut : ''.
 CREATE TABLE usage_keys (
-  provider TEXT, account_id TEXT, key TEXT,
+  provider TEXT NOT NULL, account_id TEXT NOT NULL, key TEXT NOT NULL,
   path TEXT, day TEXT, model TEXT,
   input INTEGER, output INTEGER, cache_read INTEGER, cache_write INTEGER,
   PRIMARY KEY (provider, account_id, key));
 
 -- Agrégats par jour (J6d).
 CREATE TABLE usage_daily (
-  day TEXT, provider TEXT, account_id TEXT, model TEXT,
+  day TEXT NOT NULL, provider TEXT NOT NULL, account_id TEXT NOT NULL, model TEXT NOT NULL,
   input INTEGER, output INTEGER, cache_read INTEGER, cache_write INTEGER, cost_micros INTEGER,
   PRIMARY KEY (day, provider, account_id, model));
 

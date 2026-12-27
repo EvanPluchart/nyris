@@ -321,7 +321,7 @@ Règles du dépôt et de la machine :
     `extra_args` → la surcharge remplace `launch`, arguments à la suite).
   - `resume_argv_rules` (`claude` modèle et effort → `["claude", "--model", "m", "--effort", "high", "--resume",
     "<id>"]` ; permission `default` et `bypassPermissions` jamais émises, `plan` émise ; `codex` → `["codex",
-    "--no-daemon", "resume", "<id>"]` ; agent sans reprise → `None`).
+    "resume", "--no-daemon", "<id>"]` (ordre de la spec §5.7) ; agent sans reprise → `None`).
   - `session_ids_are_lowercase_v4` (version 4, aucune majuscule).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « runtime : catalogue des agents (d'après Orca) et arguments de lancement ».
