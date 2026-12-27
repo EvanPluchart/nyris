@@ -379,25 +379,25 @@ impl SpaceView {
         cx.notify();
     }
 
-    /// Le prochain espace de la file, une fois aucun dialogue ouvert (celui du précédent fermé) ; la file
-    /// vide, la racine n'est plus observée.
+    /// Le prochain espace de la file, une fois aucun dialogue ouvert (celui du précédent fermé) ; un espace
+    /// qui n'ouvre pas de dialogue (parti, déjà en suppression) est passé. La file vide, la racine n'est plus
+    /// observée.
     fn next_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.queue.is_empty() {
-            self._queue = None;
-            return;
-        }
         if window.has_active_dialog(cx) {
             return;
         }
         let Some(shell) = shell_of(window.window_handle(), cx) else {
             return;
         };
-        let Some(id) = self.queue.pop() else {
-            return;
-        };
-        shell.update(cx, |s, cx| {
-            crate::sidebar::delete::delete_workspace(s, &id, true, window, cx)
-        });
+        while let Some(id) = self.queue.pop() {
+            shell.update(cx, |s, cx| {
+                crate::sidebar::delete::delete_workspace(s, &id, true, window, cx)
+            });
+            if window.has_active_dialog(cx) {
+                return;
+            }
+        }
+        self._queue = None;
     }
 
     fn row_el(&self, r: &Row, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1004,5 +1004,23 @@ pub(crate) mod tests {
             2,
             "second dialogue ouvert"
         );
+    }
+
+    /// Un espace de la file qui n'ouvre aucun dialogue (parti de l'instantané) ne bloque pas la file : le
+    /// suivant s'ouvre aussitôt.
+    #[gpui::test]
+    fn delete_queue_skips_space_without_dialog(cx: &mut TestAppContext) {
+        let fake = fake(cx, vec![entry("api-y", 1 << 30, false, 1)]);
+        let (win, view) = opened(cx, &fake);
+        cx.update_window(win.1, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.queue = vec!["api-y".into(), "parti".into()];
+                v.next_delete(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(fake.asked("WorkspaceDeleteCheck"), 1, "api-y ouvert");
+        assert!(view.read_with(cx, |v, _| v.queue.is_empty()));
     }
 }
