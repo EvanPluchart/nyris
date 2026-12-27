@@ -203,8 +203,9 @@ pub(crate) struct ReviewPage {
     last_base: Option<(String, String)>,
     /// Tête ou base changée depuis une lecture précédente : la page le dit.
     moved: bool,
-    /// (sha de base, sha de tête) dont l'utilisateur a ouvert « Fichiers » (geste).
-    seen: Option<(String, String)>,
+    /// (branche de base, sha de base, sha de tête) dont l'utilisateur a ouvert « Fichiers » (geste) : une
+    /// PR reciblée vers une autre branche au même sha n'est pas celle vue.
+    seen: Option<(String, String, String)>,
     pub(crate) convo: Convo,
     pub(crate) focus: FocusHandle,
     stale: bool,
@@ -393,7 +394,7 @@ impl ReviewPage {
             && !r.base_ref_sha.is_empty()
             && !r.head_sha.is_empty()
         {
-            self.seen = Some((r.base_ref_sha.clone(), r.head_sha.clone()));
+            self.seen = Some((r.base.clone(), r.base_ref_sha.clone(), r.head_sha.clone()));
         }
         cx.notify();
     }
@@ -472,18 +473,19 @@ impl ReviewPage {
     }
 
     /// « Approuver », « Fusionner » et « Fusion automatique » permis : base vérifiée par le démon
-    /// (`base_ref_sha`), et l'utilisateur a ouvert « Fichiers » (geste) sur ces base et tête, leur diff
+    /// (`base_ref_sha`), et l'utilisateur a ouvert « Fichiers » (geste) sur cette branche de base et ces
+    /// shas de base et de tête, leur diff
     /// chargé. Un diff remplacé sous ses yeux ne compte pas ; sans base vérifiée, rien.
     pub(crate) fn approvable(&self, cx: &App) -> bool {
         let Some(Ok(r)) = &self.review else {
             return false;
         };
-        let pair = (r.base_ref_sha.clone(), r.head_sha.clone());
-        !pair.0.is_empty()
-            && !pair.1.is_empty()
-            && self.seen.as_ref() == Some(&pair)
+        let now = (r.base.clone(), r.base_ref_sha.clone(), r.head_sha.clone());
+        !now.1.is_empty()
+            && !now.2.is_empty()
+            && self.seen.as_ref() == Some(&now)
             && self.files.as_ref().is_some_and(|((_, base, head), diff)| {
-                (base, head) == (&pair.0, &pair.1) && diff.read(cx).combined.is_some()
+                (base, head) == (&now.1, &now.2) && diff.read(cx).combined.is_some()
             })
     }
 
@@ -1175,6 +1177,38 @@ pub(crate) mod tests {
         click(cx, &p, "review-merge");
         click(cx, &p, "scm-confirm-ok");
         until(cx, "fusion envoyée", |_| !sent_actions(&p).is_empty());
+        assert_eq!(sent_actions(&p)[0].expected_base, "dev");
+    }
+
+    /// PR reciblée vers une autre branche au même sha (base et tête inchangées) : la page le dit,
+    /// « Approuver » n'envoie rien tant que « Fichiers » n'est pas rouvert ; ensuite l'approbation porte la
+    /// nouvelle branche (`expected_base`).
+    #[gpui::test]
+    fn retarget_same_sha_holds_approve(cx: &mut TestAppContext) {
+        let p = page_fake(cx, LEAF, review(false));
+        let page = loaded(cx, &p);
+        let _ = files_loaded(cx, &p, &page);
+        p.review.lock().unwrap().base = "dev".into();
+        page.update(cx, |pg, cx| pg.reload(cx));
+        until(cx, "relue", |cx| {
+            page.read_with(
+                cx,
+                |pg, _| matches!(&pg.review, Some(Ok(r)) if r.base == "dev"),
+            )
+        });
+        click(cx, &p, "review-tab-conversation");
+        assert!(painted(cx, &p, "review-head-moved"));
+        click(cx, &p, "review-approve");
+        cx.run_until_parked();
+        assert!(
+            sent_actions(&p).is_empty(),
+            "rien avant « Fichiers » rouvert"
+        );
+        click(cx, &p, "review-tab-files");
+        click(cx, &p, "review-tab-conversation");
+        assert!(!painted(cx, &p, "review-head-moved"));
+        click(cx, &p, "review-approve");
+        until(cx, "approbation envoyée", |_| !sent_actions(&p).is_empty());
         assert_eq!(sent_actions(&p)[0].expected_base, "dev");
     }
 
