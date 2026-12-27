@@ -182,8 +182,9 @@ fn at_risk_digest(a: Option<&AtRisk>) -> String {
     )
 }
 
-/// `live-agent` si un agent y travaille ou attend l'utilisateur (J6c), `running-terminal` si un terminal
-/// vivant de l'espace est occupé, `terminal-liveness-unknown` si l'un d'eux ne se sonde pas. Un terminal parti entre-temps ne compte pas.
+/// `live-agent` si un agent y travaille ou attend l'utilisateur (J6c), `running-terminal` si un
+/// terminal vivant de l'espace est occupé, `terminal-liveness-unknown` si l'un d'eux ne se sonde pas.
+/// Un terminal parti entre-temps ne compte pas.
 async fn terminal_blockers(ctx: &OpCtx, ws: &str) -> Vec<Blocker> {
     let mut out = Vec::new();
     let live = ctx.terminals.live_in(ws);
