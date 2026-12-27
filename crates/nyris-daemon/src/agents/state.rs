@@ -191,7 +191,14 @@ impl Tracker {
         if !ev.message.is_empty() {
             self.line = clean_notice(&ev.message, LINE_MAX);
         }
-        if let Some((status, kind)) = hook_state(ev, self.seen) {
+        // `PreToolUse` est asynchrone et peut arriver après le `PermissionRequest` de la même commande, au
+        // même `stamp_ms` ou plus tard : il ne lève pas un `blocked`. `PostToolUse`, `PostToolBatch`,
+        // `ElicitationResult`, `UserPromptSubmit`, `Stop`, `Interrupt` et `SessionEnd` le lèvent.
+        let keep_blocked = ev.event == "PreToolUse"
+            && self
+                .hook
+                .is_some_and(|h| h.status == v1::AgentStatus::Blocked);
+        if let Some((status, kind)) = hook_state(ev, self.seen).filter(|_| !keep_blocked) {
             if status == v1::AgentStatus::Working {
                 self.line.clear();
             }
@@ -397,6 +404,34 @@ mod tests {
         t.step(hook("SubagentStop"), 104);
         assert_eq!(t.state().unwrap().subagents, 1);
         assert_eq!(t.state().unwrap().agent, "claude");
+    }
+
+    /// `PreToolUse` reçu après le `PermissionRequest` de la même commande (même horodatage ou plus tard) :
+    /// reste `blocked` ; `PostToolUse` (outil approuvé) le lève, comme `Stop` ou `UserPromptSubmit`.
+    #[test]
+    fn pre_tool_use_keeps_blocked() {
+        for lift in [
+            "PostToolUse",
+            "UserPromptSubmit",
+            "Stop",
+            "Interrupt",
+            "SessionEnd",
+        ] {
+            let mut t = Tracker::default();
+            t.step(hook("UserPromptSubmit"), 0);
+            t.step(hook("PermissionRequest"), 10);
+            t.step(hook("PreToolUse"), 10);
+            assert_eq!(status(&t), Some((S::Blocked, K::Permission)), "même ms");
+            t.step(hook("PreToolUse"), 12);
+            assert_eq!(status(&t), Some((S::Blocked, K::Permission)), "plus tard");
+            t.step(hook(lift), 13);
+            assert_ne!(status(&t).map(|s| s.0), Some(S::Blocked), "{lift}");
+        }
+        // Hors `blocked`, `PreToolUse` mène toujours à `working`.
+        let mut t = Tracker::default();
+        t.step(hook("Stop"), 0);
+        t.step(hook("PreToolUse"), 1);
+        assert_eq!(status(&t), Some((S::Working, K::None)));
     }
 
     /// `blocked` par hook puis rapport 7501 `working` : reste `blocked` ; après 2 min de silence des hooks
