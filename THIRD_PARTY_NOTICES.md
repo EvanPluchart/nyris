@@ -565,6 +565,35 @@ plus `streaming-iterator` 0.1.9 (MIT ou Apache-2.0).
     `src/main/git/worktrees/removal/regenerable-local-paths.ts` et
     `src/shared/worktree/removal/at-risk-local-files.ts` : fichiers ignorés à risque, liste du régénérable,
     plafonds, tri `.env*` d'abord, dans `crates/nyris-daemon/src/upkeep/cleanup/at_risk.rs`.
+- Hébergeurs GitHub et GitLab (J5d), même commit ; valeurs, règles et ordres repris, code écrit pour Nyris :
+  - détection : `src/shared/git/remotes/public-forge-host.ts` (hôtes publics),
+    `src/main/source-control/forge-provider-detection.ts` (GitLab d'abord) et
+    `src/main/gitlab/projects/gitlab-known-host-probe.ts` (hôte inconnu gardé 5 min, sonde qui recule de 15 s
+    à 5 min), dans `crates/nyris-daemon/src/forge/detect.rs` ; PR liée prioritaire sur la recherche par
+    branche (`src/main/github/client/lookup/get-pr-for-branch.ts`), dans `crates/nyris-daemon/src/forge/cadence.rs` ;
+  - créneaux : `src/main/github/execution/github-operation-slots.ts` (4 appels à la fois, globaux), dans
+    `crates/nyris-daemon/src/forge/exec.rs` ;
+  - budget et disjoncteur : `src/main/github/api/rate-limit.ts` (planchers, niveaux),
+    `src/main/git/command-runner/hosted-cli/gh-rate-limit-breaker.ts` (70 s pour `search`, 5 min sinon) et
+    `src/main/git/command-runner/hosted-cli/gh-retry-policy.ts` (réessais), dans
+    `crates/nyris-daemon/src/forge/budget.rs` et `exec.rs` ; seuils d'affichage
+    (`src/renderer/src/components/github/github-rate-limit-display.tsx`), dans `crates/nyris-app/src/status_bar.rs` ;
+  - cadence : `src/shared/source-control/hosted-review/review-refresh-policy.ts` (intervalles par priorité),
+    `src/main/github/pull-requests/refresh/pr-refresh-pacing.ts` (répit, plafond) et
+    `src/main/github/pull-requests/refresh/pr-refresh-coordinator.ts:50` (20 lectures par 5 min), dans
+    `crates/nyris-daemon/src/forge/poll.rs` ;
+  - modèles de PR : `src/main/source-control/pull-request-template.ts:5-20` (ordre des emplacements), dans
+    `crates/nyris-daemon/src/forge/create.rs` ;
+  - format des échecs : `src/shared/source-control/checks/pr-checks-fix-prompt.ts` (fin des journaux, échecs
+    envoyés au terminal), dans `crates/nyris-runtime/src/review.rs` (`format_failures`) ;
+  - nommage « Smart » : `src/renderer/src/components/new-workspace/name-field/smart-workspace-name-field-model.ts`
+    (nom proposé depuis une PR, une MR ou une issue, modes Smart, GitHub, GitLab), dans
+    `crates/nyris-app/src/sidebar/new_workspace.rs` et `crates/nyris-daemon/src/forge/items.rs` ;
+  - indices de palette : `src/renderer/src/lib/workspace/search/worktrees/worktree-palette-evidence.ts:169-203`
+    et `src/renderer/src/components/cmd-j/worktree-checks-review-index.ts` (`#123`, `!45`, état des
+    vérifications), dans `crates/nyris-app/src/jump/model.rs` ;
+  - mentions `@` : `src/renderer/src/components/pull-request-page/mentions/options.ts` et `mentions/query.ts`,
+    dans `crates/nyris-app/src/review/mentions.rs`.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

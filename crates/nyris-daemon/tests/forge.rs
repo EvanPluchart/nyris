@@ -543,6 +543,18 @@ mod cadence {
                 .await;
         }
 
+        /// `launch`, avec les variables `extra` de plus dans l'environnement du démon.
+        async fn launch_with(&mut self, extra: &[(&str, &std::ffi::OsStr)]) {
+            let ssh = self.root.join("fake-ssh.sh");
+            let mut env = vec![
+                ("PATH", self.path.as_os_str()),
+                ("FAKE_FORGE_DIR", self.state.as_os_str()),
+                ("GIT_SSH", ssh.as_os_str()),
+            ];
+            env.extend_from_slice(extra);
+            self.conn = self.home.desktop_git_with(&env).await;
+        }
+
         async fn stop(&mut self) {
             let other = connect(&self.home.paths, v1::ClientKind::Desktop);
             other.await.unwrap().shutdown().await.unwrap();
@@ -3299,5 +3311,259 @@ mod cadence {
             assert!(Instant::now() < deadline, "faux gh tué : jamais fini");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    // Tâche 13 : bout en bout (démon réel, faux CLI, dépôt nu).
+
+    /// `Workspace.review` de `ws` jusqu'à ce que `done` le dise.
+    async fn until_ws(
+        f: &Forged,
+        ws: &str,
+        what: &str,
+        done: impl Fn(&v1::ReviewSummary) -> bool,
+    ) -> v1::ReviewSummary {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(r) = review_of(&f.conn, ws).await.filter(|r| done(r)) {
+                return r;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what} : {:?} {}",
+                review_of(&f.conn, ws).await,
+                log(&f.home)
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// `ForgeRefresh` de l'espace : un tour aussitôt (intervalle et recul passés).
+    async fn refresh(f: &Forged, ws: &str) {
+        let req = v1::ForgeRefresh {
+            workspace_id: ws.into(),
+            ..Default::default()
+        };
+        f.conn.request(Method::ForgeRefresh(req)).await.unwrap();
+    }
+
+    /// PR 9 de `o/r` (tête `main` à `sha`, base `dev`), état GitHub `state` (`merged_at` si fusionnée).
+    fn pull9(sha: &str, state: &str, merged: bool) -> Value {
+        json!({ "number": 9, "title": "Ma PR", "state": state, "draft": false,
+                "merged_at": if merged { json!("2026-12-27T10:00:00Z") } else { Value::Null },
+                "html_url": "https://github.com/o/r/pull/9", "body": "", "user": { "login": "octo" },
+                "base": { "ref": "dev", "sha": "c".repeat(40), "repo": { "full_name": "o/r" } },
+                "head": { "ref": "main", "sha": sha, "repo": { "full_name": "o/r" } } })
+    }
+
+    /// Règles du cycle de la PR 9 : fusion d'abord, la PR, les listes ouverte et fermée, vérifications
+    /// `checks` (GraphQL), puis la détection.
+    fn cycle_rules(sha: &str, checks: &str, merged: bool) -> Value {
+        let state = if merged { "closed" } else { "open" };
+        let pr = pull9(sha, state, merged);
+        let (open, closed) = match merged {
+            true => (json!([]), json!([pr])),
+            false => (json!([pr]), json!([])),
+        };
+        let gql = json!({ "data": { "repository": { "p9": { "reviewDecision": "",
+            "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": checks } } }] } } } } });
+        let auth = json!({ "hosts": { "github.com": [{
+            "state": "success", "active": true, "host": "github.com", "login": "octo" }] } });
+        json!([
+            { "cli": "gh", "args": ["repos/o/r/pulls/9/merge", "--method=PUT"], "status": 200,
+              "stdout": json!({ "merged": true, "sha": sha }).to_string() },
+            { "cli": "gh", "args": ["repos/o/r/pulls/9"], "status": 200, "stdout": pr.to_string() },
+            { "cli": "gh", "args": ["auth", "status"], "stdout": auth.to_string() },
+            { "cli": "gh", "args": ["--version"], "stdout": "gh version 2.83.0 (2025-01-01)\n" },
+            { "cli": "gh", "args": ["graphql"], "status": 200, "stdout": gql.to_string() },
+            { "cli": "gh", "args": ["pulls?state=closed"], "status": 200, "stdout": closed.to_string() },
+            { "cli": "gh", "args": ["pulls?state=open"], "status": 200, "stdout": open.to_string() },
+        ])
+    }
+
+    /// Une branche jusqu'à sa PR fusionnée : espace, poussée vers le dépôt nu et PR créée, vérifications en
+    /// cours puis réussies, fusion (liée à la tête vue) → `ReviewSummary.state = merged`.
+    #[tokio::test]
+    async fn branch_to_merged_review() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (bare, config) = ssh_push(&f, "distant.git", "github.com/o/r", "");
+        let (p, ws) = project_with(&f, &pairs(&config)).await;
+        let sha = head_sha(&f);
+        f.rules(create_rules(
+            json!({ "status": 201, "stdout": created("o/r", &sha).to_string() }),
+        ));
+        let draft = draft_of(&f, &ws).await;
+        let (done, _) = create_until_done(&f, create_req(&ws, &draft)).await;
+        assert!(
+            matches!(done, Some(v1::operation_done::Outcome::Result(_))),
+            "{done:?}"
+        );
+        assert_eq!(
+            common::git_out(&bare, &["rev-parse", "refs/heads/main"]),
+            sha
+        );
+        assert_eq!(linked_review(&snapshot(&f.conn).await, &ws), "github:9");
+
+        f.rules(cycle_rules(&sha, "PENDING", false));
+        refresh(&f, &ws).await;
+        let r = until_ws(&f, &ws, "vérifications en cours", |r| {
+            r.checks == "pending"
+        })
+        .await;
+        assert_eq!((r.number, r.state.as_str()), (9, "open"));
+
+        f.rules(cycle_rules(&sha, "SUCCESS", false));
+        refresh(&f, &ws).await;
+        until_ws(&f, &ws, "vérifications réussies", |r| {
+            r.checks == "success"
+        })
+        .await;
+
+        let merge = v1::ReviewAction {
+            project_id: p.clone(),
+            number: 9,
+            kind: v1::ReviewActionKind::Merge.into(),
+            merge_method: "squash".into(),
+            expected_head: sha.clone(),
+            expected_base: "dev".into(),
+            ..Default::default()
+        };
+        f.conn.request(Method::ReviewAction(merge)).await.unwrap();
+        let put = calls(&f.state)
+            .into_iter()
+            .find(|c| c["args"].to_string().contains("pulls/9/merge"))
+            .expect("fusion envoyée");
+        assert!(put["stdin"].as_str().unwrap().contains(&sha), "{put}");
+
+        f.rules(cycle_rules(&sha, "SUCCESS", true));
+        refresh(&f, &ws).await;
+        let r = until_ws(&f, &ws, "fusionnée", |r| r.state == "merged").await;
+        assert_eq!(r.number, 9);
+        assert!(!r.stale);
+    }
+
+    /// GitLab : `glab auth status` noté (hôte gitlab.com détecté par lui), dépôt en sous-groupes
+    /// (`g/sub/p`), MR `!7` de la branche liée à l'espace.
+    #[tokio::test]
+    async fn gitlab_detection_and_mr() {
+        let zero = "0".repeat(40);
+        let f = forged_with(&["glab"], glab_rules(&mr("main", &zero, &zero))).await;
+        let (p, ws) = project_at(&f, "https://gitlab.com/g/sub/p.git", &[]).await;
+        let sha = head_sha(&f);
+        f.rules(glab_rules(&mr("main", &sha, &sha)));
+        tracked(&f);
+        f.conn.git_status_get(&ws).await.unwrap();
+        let auth = crate::detection::calls_with(&f.state, "glab", "auth");
+        assert_eq!(
+            auth[0]["args"],
+            json!(["auth", "status", "--all", "-F", "json"])
+        );
+        let s = snapshot(&f.conn).await;
+        let forge = s.projects.iter().find(|x| x.id == p).unwrap().forge.clone();
+        let forge = forge.expect("Project.forge");
+        assert_eq!(
+            (
+                forge.provider.as_str(),
+                forge.host.as_str(),
+                forge.repo.as_str()
+            ),
+            ("gitlab", "gitlab.com", "g/sub/p")
+        );
+        select(&f.conn, &ws).await;
+        refresh(&f, &ws).await;
+        let r = until_ws(&f, &ws, "MR liée", |r| r.number == 7).await;
+        assert_eq!((r.provider.as_str(), r.state.as_str()), ("gitlab", "open"));
+        assert_eq!(r.url, "https://gitlab.com/g/sub/p/-/merge_requests/7");
+        let listed = crate::detection::calls_with(&f.state, "glab", "merge_requests?state=opened");
+        assert!(
+            listed[0]["args"]
+                .to_string()
+                .contains("projects/g%2Fsub%2Fp/merge_requests"),
+            "{listed:?}"
+        );
+    }
+
+    /// Hors ligne puis de retour : la PR gardée, `stale` et datée d'avant, `Project.forge.state = offline` ;
+    /// au retour, fraîche et `ok`.
+    #[tokio::test]
+    async fn offline_then_back() {
+        let f = forged(gh_rules(json!([pull(7, "main")]))).await;
+        let (p, ws) = project(&f, None).await;
+        tracked(&f);
+        f.conn.git_status_get(&ws).await.unwrap();
+        select(&f.conn, &ws).await;
+        let first = until_review(&f, &ws).await;
+        assert!(!first.stale);
+        f.rules(json!([{ "cli": "gh", "args": ["api"], "exit": 1,
+                         "stderr": "dial tcp: lookup api.github.com: no such host" }]));
+        refresh(&f, &ws).await;
+        let stale = until_ws(&f, &ws, "hors ligne", |r| r.stale).await;
+        assert_eq!((stale.number, stale.fetched_at), (7, first.fetched_at));
+        let state = |s: v1::ProjectSnapshot| {
+            let p = s.projects.into_iter().find(|x| x.id == p).unwrap();
+            p.forge.unwrap().state
+        };
+        assert_eq!(state(snapshot(&f.conn).await), "offline");
+        f.rules(gh_rules(json!([pull(7, "main")])));
+        refresh(&f, &ws).await;
+        let fresh = until_ws(&f, &ws, "de retour", |r| !r.stale).await;
+        assert!(fresh.fetched_at > first.fetched_at);
+        assert_eq!(state(snapshot(&f.conn).await), "ok");
+    }
+
+    /// Aucun argv du faux ne porte un corps ni un jeton : création (titre, corps), commentaire, avec
+    /// `GH_TOKEN` hérité ; le jeton n'arrive que par l'environnement, les corps que par stdin.
+    #[tokio::test]
+    async fn token_never_on_argv() {
+        const TOKEN: &str = "ghp_SECRETtokenNEVERonARGV0123456789";
+        let mut f = forged(gh_rules(json!([]))).await;
+        f.stop().await;
+        f.launch_with(&[("GH_TOKEN", std::ffi::OsStr::new(TOKEN))])
+            .await;
+        let (_, config) = ssh_push(&f, "distant.git", "github.com/o/r", "");
+        let (p, ws) = project_with(&f, &pairs(&config)).await;
+        let sha = head_sha(&f);
+        f.rules(create_rules(
+            json!({ "status": 201, "stdout": created("o/r", &sha).to_string() }),
+        ));
+        let draft = draft_of(&f, &ws).await;
+        let mut req = create_req(&ws, &draft);
+        req.title = "TITRE-SECRET".into();
+        req.body = "CORPS-SECRET".into();
+        let (done, _) = create_until_done(&f, req).await;
+        assert!(
+            matches!(done, Some(v1::operation_done::Outcome::Result(_))),
+            "{done:?}"
+        );
+        let mut rules = cycle_rules(&sha, "SUCCESS", false);
+        let comment = json!({ "cli": "gh", "args": ["issues/9/comments", "--method=POST"], "status": 201,
+                              "stdout": "{}" });
+        rules.as_array_mut().unwrap().insert(0, comment);
+        f.rules(rules);
+        refresh(&f, &ws).await;
+        until_ws(&f, &ws, "PR liée", |r| r.number == 9).await;
+        let comment = v1::ReviewAction {
+            project_id: p,
+            number: 9,
+            kind: v1::ReviewActionKind::Comment.into(),
+            body: "COMMENTAIRE-SECRET".into(),
+            ..Default::default()
+        };
+        f.conn.request(Method::ReviewAction(comment)).await.unwrap();
+        let all = calls(&f.state);
+        let stdin: String = all.iter().map(|c| c["stdin"].to_string()).collect();
+        for body in ["TITRE-SECRET", "CORPS-SECRET", "COMMENTAIRE-SECRET"] {
+            assert!(stdin.contains(body), "{body} jamais envoyé : {all:?}");
+        }
+        for c in &all {
+            let argv = c["args"].to_string();
+            assert!(
+                !argv.contains("SECRET"),
+                "corps ou jeton sur l'argv : {argv}"
+            );
+        }
+        assert!(
+            all.iter().any(|c| c["env"]["GH_TOKEN"] == TOKEN),
+            "le jeton passe par l'environnement"
+        );
     }
 }
