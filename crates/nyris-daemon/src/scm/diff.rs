@@ -127,7 +127,7 @@ fn parse_raw_numstat_z(z: &[u8], limit: usize) -> (Vec<v1::DiffFileEntry>, u32) 
 const FIELD_MAX: usize = 64 << 10;
 
 /// Appelle `f` pour chaque champ fini par NUL de `chunk` ; le dernier, inachevé, attend dans `partial`.
-fn nul_fields(partial: &mut Vec<u8>, chunk: &[u8], mut f: impl FnMut(&[u8])) {
+pub(crate) fn nul_fields(partial: &mut Vec<u8>, chunk: &[u8], mut f: impl FnMut(&[u8])) {
     let keep = |partial: &mut Vec<u8>, bytes: &[u8]| {
         let room = FIELD_MAX.saturating_sub(partial.len()).min(bytes.len());
         partial.extend_from_slice(&bytes[..room]);

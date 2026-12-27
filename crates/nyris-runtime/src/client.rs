@@ -900,6 +900,82 @@ impl Connection {
         self.conflict(Method::GitConflictResolve(req)).await
     }
 
+    /// Requête d'entretien (J5e) : démon sans `CAP_UPKEEP` → `unknown_method`, rien d'envoyé.
+    async fn upkeep_request(&self, method: Method) -> Result<Reply, ClientError> {
+        self.require(nyris_protocol::CAP_UPKEEP)?;
+        self.request(method).await
+    }
+
+    async fn upkeep_ok(&self, method: Method) -> Result<(), ClientError> {
+        match self.upkeep_request(method).await? {
+            Reply::Ok(_) => Ok(()),
+            other => Err(unexpected("Ok", other)),
+        }
+    }
+
+    /// Ports à l'écoute attribués à `ws` (vide : à tous les espaces) ; `rescan` relit avant de répondre.
+    pub async fn ports_list(&self, ws: &str, rescan: bool) -> Result<v1::Ports, ClientError> {
+        let list = v1::PortsList {
+            workspace_id: ws.into(),
+            rescan,
+        };
+        match self.upkeep_request(Method::PortsList(list)).await? {
+            Reply::Ports(ports) => Ok(ports),
+            other => Err(unexpected("Ports", other)),
+        }
+    }
+
+    /// Arrête le processus d'identité `(pid, start)` ; une identité périmée est refusée par le démon.
+    pub async fn port_kill(&self, pid: u32, start: u64) -> Result<(), ClientError> {
+        self.upkeep_ok(Method::PortKill(v1::PortKill { pid, start }))
+            .await
+    }
+
+    /// Mesure l'espace disque de `ids` (vide : tous) ; rend l'identifiant de l'opération.
+    pub async fn space_scan(&self, ids: Vec<String>) -> Result<String, ClientError> {
+        let scan = v1::SpaceScan { workspace_ids: ids };
+        match self.upkeep_request(Method::SpaceScan(scan)).await? {
+            Reply::OperationStarted(started) => Ok(started.op_id),
+            other => Err(unexpected("OperationStarted", other)),
+        }
+    }
+
+    /// Dernier relevé d'espace disque de chaque espace, sans relire le disque.
+    pub async fn space_report_get(&self) -> Result<v1::SpaceReport, ClientError> {
+        match self
+            .upkeep_request(Method::SpaceReportGet(v1::SpaceReportGet {}))
+            .await?
+        {
+            Reply::SpaceReport(report) => Ok(report),
+            other => Err(unexpected("SpaceReport", other)),
+        }
+    }
+
+    /// Remplace la règle de nettoyage automatique.
+    pub async fn cleanup_policy_set(&self, p: v1::CleanupPolicy) -> Result<(), ClientError> {
+        let set = v1::CleanupPolicySet { policy: Some(p) };
+        self.upkeep_ok(Method::CleanupPolicySet(set)).await
+    }
+
+    /// Plan de nettoyage ; `refresh` relit les preuves au lieu de rendre le plan en mémoire.
+    pub async fn cleanup_preview(&self, refresh: bool) -> Result<v1::CleanupPlan, ClientError> {
+        let preview = v1::CleanupPreview { refresh };
+        match self.upkeep_request(Method::CleanupPreview(preview)).await? {
+            Reply::CleanupPlan(plan) => Ok(plan),
+            other => Err(unexpected("CleanupPlan", other)),
+        }
+    }
+
+    /// Exécute ce que le client a validé : rien ne disparaît sans cet appel. Rend l'identifiant du lot, que
+    /// porte l'`UpkeepChanged` de sa fin (vide : démon plus ancien, qui ne le dit pas).
+    pub async fn cleanup_run(&self, req: v1::CleanupRun) -> Result<String, ClientError> {
+        match self.upkeep_request(Method::CleanupRun(req)).await? {
+            Reply::CleanupStarted(started) => Ok(started.batch_id),
+            Reply::Ok(_) => Ok(String::new()),
+            other => Err(unexpected("CleanupStarted", other)),
+        }
+    }
+
     /// Annule une opération en cours. Les méthodes de worktrees qui suivent échouent toutes en
     /// `unknown_method`, sans rien envoyer, face à un démon sans `CAP_WORKTREE`.
     pub async fn operation_cancel(&self, op_id: &str) -> Result<(), ClientError> {
@@ -1272,6 +1348,7 @@ async fn handshake(
             nyris_protocol::CAP_GIT.into(),
             // Événements `GitChanged{review|checks}` (J5d).
             nyris_protocol::CAP_FORGE.into(),
+            nyris_protocol::CAP_UPKEEP.into(),
         ],
         auth: Some(Auth::LocalToken(token.to_vec())),
     });
@@ -1770,6 +1847,205 @@ mod tests {
         };
         assert_eq!(conn.git_diff_file(req).await.unwrap().path, "f");
         drop(fake.await.unwrap());
+    }
+
+    /// Démon sans `workspace.upkeep.v1`, même avec `git.v1` : chaque méthode d'entretien (J5e) échoue
+    /// en `unknown_method` (« Démon trop ancien » dans l'app) sans rien envoyer.
+    #[test]
+    fn upkeep_methods_need_cap() {
+        use std::task::{Context, Poll, Waker};
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+                let conn = conn_with(
+                    &[
+                        nyris_protocol::CAP_PROJECT,
+                        nyris_protocol::CAP_WORKTREE,
+                        nyris_protocol::CAP_GIT,
+                    ],
+                    ours,
+                );
+                // Un seul tour : le refus local est immédiat, une requête envoyée attendrait le démon.
+                let mut cx = Context::from_waker(Waker::noop());
+                fn code<T: std::fmt::Debug>(r: Poll<Result<T, ClientError>>) -> String {
+                    match r {
+                        Poll::Ready(Err(ClientError::Daemon(e))) => {
+                            assert!(e.message.contains(nyris_protocol::CAP_UPKEEP), "{e:?}");
+                            e.code
+                        }
+                        other => panic!("unknown_method attendu : {other:?}"),
+                    }
+                }
+                let codes = [
+                    code(std::pin::pin!(conn.ports_list("w", true)).poll(&mut cx)),
+                    code(std::pin::pin!(conn.port_kill(4242, 7)).poll(&mut cx)),
+                    code(std::pin::pin!(conn.space_scan(vec!["w".into()])).poll(&mut cx)),
+                    code(std::pin::pin!(conn.space_report_get()).poll(&mut cx)),
+                    code(std::pin::pin!(conn.cleanup_policy_set(Default::default())).poll(&mut cx)),
+                    code(std::pin::pin!(conn.cleanup_preview(true)).poll(&mut cx)),
+                    code(std::pin::pin!(conn.cleanup_run(Default::default())).poll(&mut cx)),
+                ];
+                assert!(codes.iter().all(|c| c == "unknown_method"), "{codes:?}");
+                drop(conn);
+                let mut sent = Vec::new();
+                daemon.read_to_end(&mut sent).await.unwrap();
+                assert!(sent.is_empty(), "{} octets envoyés", sent.len());
+            });
+    }
+
+    /// Avec `workspace.upkeep.v1`, les sept méthodes partent avec leurs champs (numéros 78 à 84 du
+    /// `Request`) et chaque réponse revient : `Ports`, `SpaceReport`, `CleanupPlan`, `OperationStarted`
+    /// (l'identifiant d'opération) ou `Empty`.
+    #[test]
+    fn upkeep_round_trip() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(upkeep_round_trip_served());
+    }
+
+    async fn upkeep_round_trip_served() {
+        let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+        let conn = conn_with(&[nyris_protocol::CAP_UPKEEP], ours);
+        let fake = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for _ in 0..7 {
+                let request = match read_frame::<_, Envelope>(&mut daemon).await.unwrap() {
+                    Some(Envelope {
+                        kind: Some(Kind::Request(request)),
+                    }) => request,
+                    other => panic!("requête attendue : {other:?}"),
+                };
+                let result = match request.method.expect("méthode") {
+                    Method::PortsList(list) => {
+                        assert_eq!((list.workspace_id.as_str(), list.rescan), ("w", true));
+                        seen.push("ports_list");
+                        Reply::Ports(v1::Ports {
+                            items: vec![v1::Port {
+                                workspace_id: "w".into(),
+                                port: 3000,
+                                pid: 4242,
+                                start: 7,
+                                matched_by: "cwd".into(),
+                                ..Default::default()
+                            }],
+                            scanned_at: 5,
+                            backoff_until: 9,
+                            truncated: true,
+                        })
+                    }
+                    Method::PortKill(kill) => {
+                        assert_eq!((kill.pid, kill.start), (4242, 7));
+                        seen.push("port_kill");
+                        Reply::Ok(v1::Empty {})
+                    }
+                    Method::SpaceScan(scan) => {
+                        assert_eq!(scan.workspace_ids, ["w"]);
+                        seen.push("space_scan");
+                        Reply::OperationStarted(v1::OperationStarted {
+                            op_id: "op1".into(),
+                        })
+                    }
+                    Method::SpaceReportGet(_) => {
+                        seen.push("space_report_get");
+                        Reply::SpaceReport(v1::SpaceReport {
+                            items: vec![v1::SpaceEntry {
+                                workspace_id: "w".into(),
+                                bytes: 10,
+                                reclaimable_bytes: 4,
+                                scanned_at: 3,
+                                incomplete: true,
+                            }],
+                            total_bytes: 10,
+                        })
+                    }
+                    Method::CleanupPolicySet(set) => {
+                        let policy = set.policy.expect("politique");
+                        assert!(policy.merged && policy.inactive_action == "sleep");
+                        seen.push("cleanup_policy_set");
+                        Reply::Ok(v1::Empty {})
+                    }
+                    Method::CleanupPreview(preview) => {
+                        assert!(preview.refresh);
+                        seen.push("cleanup_preview");
+                        Reply::CleanupPlan(v1::CleanupPlan {
+                            items: vec![v1::CleanupCandidate {
+                                workspace_id: "w".into(),
+                                action: "delete".into(),
+                                fingerprint: "f".into(),
+                                ..Default::default()
+                            }],
+                            evaluated_at: 8,
+                            pending: true,
+                            ..Default::default()
+                        })
+                    }
+                    Method::CleanupRun(run) => {
+                        assert_eq!(run.delete[0].workspace_id, "w");
+                        assert_eq!(run.delete[0].fingerprint, "f");
+                        assert!(run.later);
+                        seen.push("cleanup_run");
+                        Reply::CleanupStarted(v1::CleanupStarted {
+                            batch_id: "lot".into(),
+                        })
+                    }
+                    other => panic!("méthode d'entretien attendue : {other:?}"),
+                };
+                let response = Envelope {
+                    kind: Some(Kind::Response(v1::Response {
+                        id: request.id,
+                        result: Some(result),
+                    })),
+                };
+                write_frame(&mut daemon, &response).await.unwrap();
+            }
+            (daemon, seen)
+        });
+
+        let ports = conn.ports_list("w", true).await.unwrap();
+        assert_eq!((ports.items[0].port, ports.items[0].pid), (3000, 4242));
+        assert_eq!((ports.scanned_at, ports.backoff_until), (5, 9));
+        assert!(ports.truncated);
+        conn.port_kill(4242, 7).await.unwrap();
+        assert_eq!(conn.space_scan(vec!["w".into()]).await.unwrap(), "op1");
+        let report = conn.space_report_get().await.unwrap();
+        assert_eq!((report.total_bytes, report.items[0].bytes), (10, 10));
+        let policy = v1::CleanupPolicy {
+            merged: true,
+            inactive_action: "sleep".into(),
+            ..Default::default()
+        };
+        conn.cleanup_policy_set(policy).await.unwrap();
+        let plan = conn.cleanup_preview(true).await.unwrap();
+        assert_eq!(plan.items[0].fingerprint, "f");
+        assert!(plan.pending);
+        let run = v1::CleanupRun {
+            delete: vec![v1::CleanupTarget {
+                workspace_id: "w".into(),
+                fingerprint: "f".into(),
+            }],
+            later: true,
+            ..Default::default()
+        };
+        assert_eq!(conn.cleanup_run(run).await.unwrap(), "lot");
+        let (daemon, seen) = fake.await.unwrap();
+        drop(daemon);
+        assert_eq!(
+            seen,
+            [
+                "ports_list",
+                "port_kill",
+                "space_scan",
+                "space_report_get",
+                "cleanup_policy_set",
+                "cleanup_preview",
+                "cleanup_run"
+            ]
+        );
     }
 
     /// Démon à worktrees sans `CAP_SETUP_TRUST_ONLY` : `setup_trust` refusé sur place, rien

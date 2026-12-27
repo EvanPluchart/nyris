@@ -101,6 +101,8 @@ pub(crate) const WATCHED_VIEWS: &[&str] = &["diff", "conflict", "graph", "review
 
 /// Texte du toast « Démon trop ancien » d'un démon sans `git.v1` (barre de droite absente).
 pub(crate) const NO_GIT: &str = "Démon trop ancien : git indisponible";
+/// Démon sans `workspace.upkeep.v1` (J5e) : ni panneau Ports ni compteurs.
+pub(crate) const NO_UPKEEP: &str = "Démon trop ancien : ports indisponibles";
 
 #[cfg(test)]
 thread_local! {
@@ -264,6 +266,7 @@ impl Link {
             }
         });
         cx.set_global(LinkHandle(link.clone()));
+        crate::space::cleanup_dialog::watch(&link, cx);
         link
     }
 

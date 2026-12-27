@@ -518,11 +518,111 @@ pub(crate) async fn search(
     Ok(v1::response::Result::RefList(v1::RefList { refs }))
 }
 
+/// Noms courts que la base `name` protège : rangée sous un nom complet (`refs/heads/x`,
+/// `refs/remotes/<distant>/x`) ou court (`x`, `origin/x`), chaque suffixe après un `/` (un distant peut
+/// contenir `/` ; protéger trop est le sens sûr). Une étiquette (`refs/tags/…`, rangée par `pin`) ne protège
+/// aucune branche : vide. `None` : pas un nom (`HEAD`, révision `x~1`, `-x`…), impossible de dire ce qu'elle
+/// protège.
+pub(crate) fn protected_names(name: &str) -> Option<Vec<String>> {
+    if name
+        .strip_prefix("refs/tags/")
+        .is_some_and(|t| !t.is_empty() && !t.contains("..") && scm::journal::ref_ok(name))
+    {
+        return Some(Vec::new());
+    }
+    let short = name
+        .strip_prefix("refs/heads/")
+        .or_else(|| name.strip_prefix("refs/remotes/"))
+        .unwrap_or(name);
+    let odd = |c: char| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c);
+    let ok = !short.contains(odd)
+        && !short.contains("..")
+        && !short.contains("@{")
+        && short != "HEAD"
+        && !short.starts_with("refs/")
+        && scm::journal::ref_ok(&format!("refs/heads/{short}"));
+    if !ok {
+        return None;
+    }
+    let suffixes = short
+        .match_indices('/')
+        .map(|(at, _)| short[at + 1..].to_owned());
+    Some(std::iter::once(short.to_owned()).chain(suffixes).collect())
+}
+
+/// Branches qu'aucune suppression ne prend dans l'emplacement `checkout` : sa branche par défaut `default`
+/// (vide : inconnue), sa base rangée et celle de chacun de ses espaces (`extra` : celle d'un espace déjà
+/// oublié). `None` : une base illisible (ou la base de données), aucune branche n'est sûre. Une base sur
+/// une étiquette ne garde rien, et seule elle est sautée. Causes journalisées, jamais le texte du dépôt.
+pub(crate) fn protected(
+    db: &crate::db::Db,
+    checkout: &crate::db::CheckoutRow,
+    default: &str,
+    extra: Option<&str>,
+) -> Option<std::collections::HashSet<String>> {
+    let rows = db.workspaces().ok()?;
+    let ours = rows
+        .into_iter()
+        .filter(|w| w.checkout_id.as_ref() == Some(&checkout.id))
+        .filter_map(|w| w.base_ref);
+    let bases = ours
+        .chain(checkout.base_ref.clone())
+        .chain(extra.map(str::to_owned))
+        .chain([default.to_owned()])
+        .filter(|b| !b.is_empty());
+    let mut set = std::collections::HashSet::new();
+    for name in bases {
+        match protected_names(&name) {
+            Some(names) if names.is_empty() => {
+                tracing::info!(checkout = %checkout.id, cause = "base-tag", "base sur une étiquette : ne garde aucune branche");
+            }
+            Some(names) => set.extend(names),
+            None => {
+                tracing::info!(checkout = %checkout.id, cause = "base-unreadable", "base illisible : aucune branche supprimée");
+                return None;
+            }
+        }
+    }
+    Some(set)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::projects::create::tests::{ctx, project};
     use crate::projects::test_git::{isolated_env, repo, sh_git};
+
+    /// Base rangée sous toutes ses formes : le nom court protégé (et chaque suffixe) ; une étiquette ne
+    /// protège rien (vide) ; une forme illisible ne dit rien de sûr (`None`).
+    #[test]
+    fn protected_names_forms() {
+        let names = |n: &str| protected_names(n);
+        let set = |v: &[&str]| Some(v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert_eq!(names("develop"), set(&["develop"]));
+        assert_eq!(names("refs/heads/develop"), set(&["develop"]));
+        assert_eq!(names("origin/develop"), set(&["origin/develop", "develop"]));
+        assert_eq!(
+            names("refs/remotes/origin/develop"),
+            set(&["origin/develop", "develop"])
+        );
+        assert_eq!(names("refs/heads/feat/x"), set(&["feat/x", "x"]));
+        assert_eq!(names("refs/tags/v1"), set(&[]), "étiquette");
+        for odd in [
+            "HEAD",
+            "refs/tags/",
+            "refs/tags/a..b",
+            "refs/heads/",
+            "main~1",
+            "main^",
+            "-x",
+            "a..b",
+            "x@{u}",
+            "a b",
+            "refs/remotes/",
+        ] {
+            assert_eq!(names(odd), None, "{odd}");
+        }
+    }
 
     /// Clone `<dir>/<name>` de `<dir>/repo`.
     fn clone(dir: &Path, name: &str) -> PathBuf {

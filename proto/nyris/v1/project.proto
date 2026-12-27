@@ -117,9 +117,13 @@ message Workspace {
   // `jira:<site>/<CLÉ-n>`. Vide : aucun.
   string linked_review = 37;
   string linked_issue = 38;
+  // 39-40 : J5e ; 41 : J5d. Entretien (`workspace.upkeep.v1`) : ports à l'écoute attribués à l'espace (triés, sans
+  // doublon), octets mesurés par le dernier `SpaceScan` (absent tant que non mesuré).
+  repeated uint32 ports = 39;
+  optional uint64 disk_bytes = 40;
   // `forge.v1` (T11 tour 1) : `off` pour un espace créé depuis la PR d'un fork, dont tout git de Nyris qui
   // écrit coupe les crochets, toujours. Vide : ceux du dépôt.
-  string review_hooks = 39;
+  string review_hooks = 41;
 }
 message StringList { repeated string items = 1; }
 

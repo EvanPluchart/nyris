@@ -67,6 +67,36 @@ pub const CAP_GIT: &str = "git.v1";
 /// Capacité du démon (`HelloAck`) : hébergeurs GitHub et GitLab (`ForgeStatus`, `ReviewGet`…).
 pub const CAP_FORGE: &str = "forge.v1";
 
+/// Capacité annoncée par le démon (`HelloAck`) et par le client (`Hello`) : entretien des espaces
+/// (`PortsList`, `SpaceScan`, `CleanupRun`…, `UpkeepChanged`). Sans elle côté client, le démon ne lui
+/// envoie pas `UpkeepChanged`.
+pub const CAP_UPKEEP: &str = "workspace.upkeep.v1";
+
+/// Plafonds de `upkeep.proto` (textes en octets, coupés à une frontière UTF-8) : le démon les applique et
+/// pose le drapeau `…truncated` du message ; l'app les connaît. Une réponse entière reste sous la moitié
+/// de [`MAX_FRAME_LEN`] (`upkeep_worst_case_fits_frame`).
+pub mod upkeep {
+    /// `Ports.items`.
+    pub const PORTS_MAX: usize = 1000;
+    /// `Port.process`.
+    pub const PROCESS_MAX: usize = 256;
+    /// `Port.command`.
+    pub const COMMAND_MAX: usize = 1024;
+    /// `Port.address`.
+    pub const ADDRESS_MAX: usize = 64;
+    /// `CleanupPlan.items` (et cibles d'un `CleanupRun`).
+    pub const CANDIDATES_MAX: usize = 500;
+    /// `CleanupPlan.branches` (et `CleanupRun.branches`).
+    pub const BRANCHES_MAX: usize = 1000;
+    /// `CleanupCandidate.blockers`.
+    pub const BLOCKERS_MAX: usize = 10;
+    /// `CleanupCandidate.ignored_paths` montrés ; le total est dans `ignored_count`.
+    pub const IGNORED_SHOWN: usize = 10;
+    /// Chaque texte du dépôt d'un plan : `reason`, `keep_cause`, un blocage, un chemin ignoré,
+    /// `KeptBranch.branch`.
+    pub const TEXT_MAX: usize = 512;
+}
+
 /// Taille maximale d'une trame (corps protobuf, préfixe exclu), en octets.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
@@ -90,5 +120,87 @@ mod tests {
             text.contains("ProjectClone") && !text.contains("s3cret"),
             "{text}"
         );
+    }
+
+    /// Pire réponse d'entretien, chaque plafond de [`super::upkeep`] rempli : loin sous la trame (la
+    /// moitié), et les drapeaux de coupe existent.
+    #[test]
+    fn upkeep_worst_case_fits_frame() {
+        use super::upkeep::*;
+        let text = |n: usize| "é".repeat(n / 2);
+        let id = || "i".repeat(64);
+        let ports = v1::Ports {
+            items: (0..PORTS_MAX)
+                .map(|_| v1::Port {
+                    workspace_id: id(),
+                    port: 65535,
+                    address: text(ADDRESS_MAX),
+                    pid: u32::MAX,
+                    start: u64::MAX,
+                    process: text(PROCESS_MAX),
+                    command: text(COMMAND_MAX),
+                    matched_by: "command".into(),
+                })
+                .collect(),
+            scanned_at: i64::MAX,
+            backoff_until: i64::MAX,
+            truncated: true,
+        };
+        let candidate = v1::CleanupCandidate {
+            workspace_id: id(),
+            action: "delete".into(),
+            reason: text(TEXT_MAX),
+            keep_cause: text(TEXT_MAX),
+            blockers: vec![text(TEXT_MAX); BLOCKERS_MAX],
+            blockers_truncated: true,
+            ignored_paths: vec![text(TEXT_MAX); IGNORED_SHOWN],
+            ignored_count: u32::MAX,
+            ignored_complete: false,
+            ignored_truncated: true,
+            fingerprint: id(),
+            waiting_elapsed_days: u32::MAX,
+            waiting_after_days: u32::MAX,
+            dismissed: true,
+            reclaimable_bytes: u64::MAX,
+            reclaimable_known: true,
+        };
+        let branch = v1::KeptBranch {
+            project_id: id(),
+            branch: text(TEXT_MAX),
+            sha: id(),
+            proof: "review".into(),
+        };
+        let plan = v1::CleanupPlan {
+            policy: Some(v1::CleanupPolicy::default()),
+            items: vec![candidate; CANDIDATES_MAX],
+            branches: vec![branch; BRANCHES_MAX],
+            evaluated_at: i64::MAX,
+            pending: true,
+            items_truncated: true,
+            branches_truncated: true,
+        };
+        // Fin d'un lot : une entrée par cible et par branche d'un `CleanupRun` au plafond.
+        let done = v1::CleanupDone {
+            workspace_id: text(TEXT_MAX),
+            project_id: text(TEXT_MAX),
+            branch: text(TEXT_MAX),
+            outcome: "skipped".into(),
+            keep_cause: "uncommitted-changes".into(),
+            journaled: true,
+            branch_deleted: true,
+        };
+        let end = v1::UpkeepChanged {
+            kinds: vec!["cleanup".into()],
+            workspace_ids: Vec::new(),
+            batch_id: id(),
+            done: vec![done; CANDIDATES_MAX + BRANCHES_MAX],
+        };
+        for (what, len) in [
+            ("Ports", prost::Message::encoded_len(&ports)),
+            ("CleanupPlan", prost::Message::encoded_len(&plan)),
+            ("UpkeepChanged", prost::Message::encoded_len(&end)),
+        ] {
+            assert!(len <= super::MAX_FRAME_LEN / 2, "{what} : {len} octets");
+        }
     }
 }

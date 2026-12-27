@@ -19,6 +19,7 @@ use serde_json::{Map, Value};
 
 use crate::daemon_link::Link;
 use crate::menus::{AppSettings, save_settings, show_toast};
+use crate::ports_panel::PortsPanel;
 use crate::review::panel::ReviewPanel;
 use crate::settings::Settings;
 use crate::source_control::ScPanel;
@@ -38,21 +39,23 @@ pub(crate) fn clamp_width(w: f32, window: f32, left: f32) -> f32 {
     MIN_WIDTH.max(w.min(window - MIN_REST - left))
 }
 
-/// Panneaux de la barre, dans l'ordre par défaut de la bande. Ports (J5e) vient avec son plan.
+/// Panneaux de la barre, dans l'ordre par défaut de la bande (spec : Modifications, Revue, Ports).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Panel {
     Changes,
     Review,
+    Ports,
 }
 
 impl Panel {
-    pub(crate) const ALL: [Panel; 2] = [Panel::Changes, Panel::Review];
+    pub(crate) const ALL: [Panel; 3] = [Panel::Changes, Panel::Review, Panel::Ports];
 
     /// Clé dans `ui.windows` et dans `right_bar`.
     pub(crate) fn id(self) -> &'static str {
         match self {
             Panel::Changes => "changes",
             Panel::Review => "review",
+            Panel::Ports => "ports",
         }
     }
 
@@ -60,6 +63,7 @@ impl Panel {
         match self {
             Panel::Changes => "Modifications",
             Panel::Review => "Revue",
+            Panel::Ports => "Ports",
         }
     }
 
@@ -67,12 +71,20 @@ impl Panel {
         match self {
             Panel::Changes => IconName::GitBranch,
             Panel::Review => IconName::Check,
+            Panel::Ports => IconName::Server,
         }
     }
 
-    /// Offert par ce démon : « Revue » demande `forge.v1`.
-    fn available(self, cx: &App) -> bool {
-        self != Panel::Review || crate::review::supported(cx)
+    /// Offert par ce démon : « Revue » demande `forge.v1`, Ports `workspace.upkeep.v1` ; sans elle, ni
+    /// icône ni panneau.
+    pub(crate) fn available(self, cx: &App) -> bool {
+        match self {
+            Panel::Changes => true,
+            Panel::Review => crate::review::supported(cx),
+            Panel::Ports => Link::global(cx)
+                .and_then(|l| l.read(cx).connection())
+                .is_some_and(|c| c.supports(nyris_protocol::CAP_UPKEEP)),
+        }
     }
 }
 
@@ -244,6 +256,8 @@ pub(crate) struct RightBar {
     pub(crate) changes: Entity<ScPanel>,
     /// Panneau « Revue » de la fenêtre.
     pub(crate) review: Entity<ReviewPanel>,
+    /// Panneau « Ports » de la fenêtre.
+    pub(crate) ports: Entity<PortsPanel>,
 }
 
 impl RightBar {
@@ -253,6 +267,7 @@ impl RightBar {
         state: Option<&RightState>,
         changes: Entity<ScPanel>,
         review: Entity<ReviewPanel>,
+        ports: Entity<PortsPanel>,
     ) -> Self {
         let mut bar = RightBar {
             open: false,
@@ -262,6 +277,7 @@ impl RightBar {
             window_id,
             changes,
             review,
+            ports,
         };
         bar.restore(state);
         bar
@@ -279,6 +295,19 @@ impl RightBar {
             .find(|p| p.id() == state.panel)
             .unwrap_or(Panel::Changes);
         self.width = state.width;
+    }
+
+    /// Le panneau montré (`effective`) : l'enregistré s'il est dans la bande, sinon le premier ; l'état
+    /// enregistré n'est pas réécrit pour autant.
+    pub(crate) fn current(&self, cx: &App) -> Panel {
+        effective(self.panel, cx)
+    }
+
+    /// Ports vient d'être montré : relu.
+    fn opened(&self, cx: &mut Context<Self>) {
+        if self.open && self.current(cx) == Panel::Ports {
+            self.ports.update(cx, |p, cx| p.stale(cx));
+        }
     }
 
     /// L'état écrit dans l'enregistrement de la fenêtre (une écriture d'`ui.windows`, différée).
@@ -301,6 +330,7 @@ impl RightBar {
     pub(crate) fn toggle(&mut self, cx: &mut Context<Self>) {
         self.open = !self.open;
         self.save(cx);
+        self.opened(cx);
     }
 
     /// Ouverte sur `panel`, qui prend le focus.
@@ -308,6 +338,7 @@ impl RightBar {
         self.open = true;
         self.panel = panel;
         self.save(cx);
+        self.opened(cx);
         window.focus(&self.focus, cx);
     }
 
@@ -317,6 +348,7 @@ impl RightBar {
             self.open = true;
             self.panel = panel;
             self.save(cx);
+            self.opened(cx);
         }
     }
 
@@ -335,7 +367,7 @@ impl RightBar {
 pub(crate) fn band(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
     let (open, shown) = {
         let b = bar.read(cx);
-        (b.open, effective(b.panel, cx))
+        (b.open, b.current(cx))
     };
     let panels = shown_panels(cx);
     let theme = cx.theme();
@@ -424,7 +456,7 @@ pub(crate) fn band(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
                 .child(Icon::new(panel.icon()).small())
                 .on_click(move |_, window, cx| {
                     bar.update(cx, |b, cx| {
-                        if b.open && b.panel == panel {
+                        if b.open && b.current(cx) == panel {
                             b.toggle(cx)
                         } else {
                             b.show(panel, window, cx)
@@ -436,9 +468,14 @@ pub(crate) fn band(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
 
 /// La zone du panneau montré : un `TabPanel` nommé, son en-tête puis son contenu.
 pub(crate) fn panel(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
-    let (panel, changes, review) = {
+    let (panel, changes, review, ports) = {
         let b = bar.read(cx);
-        (effective(b.panel, cx), b.changes.clone(), b.review.clone())
+        (
+            b.current(cx),
+            b.changes.clone(),
+            b.review.clone(),
+            b.ports.clone(),
+        )
     };
     v_flex()
         .id("right-bar-panel")
@@ -459,6 +496,7 @@ pub(crate) fn panel(bar: &Entity<RightBar>, cx: &App) -> impl IntoElement {
         .child(div().flex_1().min_h_0().child(match panel {
             Panel::Changes => changes.into_any_element(),
             Panel::Review => review.into_any_element(),
+            Panel::Ports => ports.into_any_element(),
         }))
 }
 
@@ -485,10 +523,16 @@ mod tests {
             serde_json::json!({"order": ["x", "review"], "hidden": [], "autre": 1}),
         );
         let prefs = BandPrefs::read(&s);
-        assert_eq!(prefs.ordered(), [Panel::Review, Panel::Changes]);
+        assert_eq!(
+            prefs.ordered(),
+            [Panel::Review, Panel::Changes, Panel::Ports]
+        );
         let all = [Panel::Review, Panel::Changes];
         let down = prefs.moved(Panel::Review, false, &all);
-        assert_eq!(down.ordered(), [Panel::Changes, Panel::Review]);
+        assert_eq!(
+            down.ordered(),
+            [Panel::Changes, Panel::Review, Panel::Ports]
+        );
         let now = down.ordered();
         assert_eq!(down.moved(Panel::Changes, true, &now), down, "déjà en tête");
         let hidden = prefs.toggled(Panel::Review);
@@ -496,7 +540,10 @@ mod tests {
         assert_eq!(hidden.toggled(Panel::Review).hidden, Vec::<String>::new());
         down.write(&mut s);
         let table = s.root_value("right_bar").unwrap();
-        assert_eq!(table["order"], serde_json::json!(["changes", "review"]));
+        assert_eq!(
+            table["order"],
+            serde_json::json!(["changes", "review", "ports"])
+        );
         assert_eq!(table["autre"], 1);
     }
 }

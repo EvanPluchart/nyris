@@ -19,7 +19,7 @@ use nyris_runtime::client::ClientError;
 use nyris_ui::zoom::{scaled, ui_zoom};
 
 use super::toolbar::grouped;
-use super::{GraphView, absolute, hex, relative};
+use super::{GraphView, hex, local, relative};
 use crate::source_control::list::{OpenEntry, SelectNext, SelectPrev};
 use crate::source_control::{error_text, toast};
 use crate::terminal::hyperlink::display;
@@ -147,9 +147,9 @@ pub(crate) fn files_title(n: usize, truncated: bool) -> String {
     }
 }
 
-/// « 2026-12-26 14:45 UTC (il y a 3 h) ».
+/// « 2026-12-26 15:45 (il y a 3 h) », en heure locale.
 fn time_text(now: i64, t: i64) -> String {
-    format!("{} ({})", absolute(t), relative(now, t))
+    format!("{} ({})", local(t), relative(now, t))
 }
 
 /// Parents montrés en boutons, au plus ; les autres dits.

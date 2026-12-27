@@ -134,6 +134,7 @@ actions!(
         ClearFilters,
         ToggleRightSidebar,
         ShowSourceControl,
+        TogglePortsPanel,
         GitFetch,
         GitPull,
         GitPush,
@@ -159,7 +160,9 @@ actions!(
         RerunFailedChecks,
         SendFailuresToTerminal,
         ShowForgeStatus,
-        NewWorkspaceFromItem
+        NewWorkspaceFromItem,
+        OpenDiskSpace,
+        OpenCleanupPreview
     ]
 );
 
@@ -840,6 +843,7 @@ pub fn commands() -> Vec<CommandInfo> {
     v.extend(organisation_commands());
     v.extend(git_commands());
     v.extend(forge_commands());
+    v.extend(space_commands());
     v
 }
 
@@ -903,6 +907,28 @@ fn forge_commands() -> Vec<CommandInfo> {
     ]
 }
 
+/// Espaces (J5e, spec J5 §5.18) : la vue « Espace disque » et l'aperçu du nettoyage.
+fn space_commands() -> Vec<CommandInfo> {
+    let command = |action: Box<dyn Action>, label, keywords: &'static [&'static str]| CommandInfo {
+        action,
+        label,
+        category: "Espaces",
+        keywords,
+    };
+    vec![
+        command(
+            Box::new(OpenDiskSpace),
+            "Espace disque",
+            &["disque", "taille", "espace", "mesurer", "place"],
+        ),
+        command(
+            Box::new(OpenCleanupPreview),
+            "Aperçu du nettoyage",
+            &["nettoyage", "supprimer", "espaces", "règles", "disque"],
+        ),
+    ]
+}
+
 /// Git (J5a, spec J5 §5.19) : sur l'espace de la fenêtre ; sans espace git, le panneau
 /// Modifications s'ouvre sur son état vide.
 fn git_commands() -> Vec<CommandInfo> {
@@ -928,6 +954,18 @@ fn git_commands() -> Vec<CommandInfo> {
             Box::new(ShowSourceControl),
             "Ouvrir Modifications",
             &["git", "changements", "index", "panneau", "scm"],
+        ),
+        command(
+            Box::new(TogglePortsPanel),
+            "Ouvrir Ports",
+            &[
+                "ports",
+                "serveur",
+                "localhost",
+                "écoute",
+                "processus",
+                "panneau",
+            ],
         ),
         command(
             Box::new(OpenGitGraph),
@@ -1478,17 +1516,18 @@ mod tests {
         // publier, valider, valider et pousser, modifier, remiser, restaurer, annuler, continuer,
         // abandonner, passer (17) ; J5b : ouvrir les modifications de l'espace, de la branche, indexées et
         // en onglets, envoyer les notes, bloc suivant et précédent, noter la ligne, retour à la ligne, côte
-        // à côte, ignorer les espaces (11) ; J5c : ouvrir le graphe, accélérer le graphe (2).
-        // J5d : ouvrir Revue (1).
+        // à côte, ignorer les espaces (11) ; J5c : ouvrir le graphe, accélérer le graphe (2) ; J5d : ouvrir
+        // Revue (1) ; J5e : ouvrir Ports (1).
         let git = list.iter().filter(|c| c.category == "Git").count();
-        assert_eq!(git, 31);
+        assert_eq!(git, 32);
         // J5d : créer, ouvrir, ouvrir dans le navigateur, rafraîchir, relancer, envoyer les échecs, état
         // des hébergeurs.
         let hebergeurs = list.iter().filter(|c| c.category == "Hébergeurs").count();
         assert_eq!(hebergeurs, 7);
-        // J5d : créer un espace depuis une PR ou une issue (J5e en ajoute deux).
+        // J5d : créer un espace depuis une PR ou une issue ; J5e : « Espace disque », « Aperçu du
+        // nettoyage ».
         let espaces = list.iter().filter(|c| c.category == "Espaces").count();
-        assert_eq!(espaces, 1);
+        assert_eq!(espaces, 3);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

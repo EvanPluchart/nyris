@@ -530,6 +530,41 @@ plus `streaming-iterator` 0.1.9 (MIT ou Apache-2.0).
     colonne `line_end` de `crates/nyris-daemon/migrations/0009_git.sql` ;
   - `src/shared/shell/launch/shell-path-quoting.ts` (déjà cité plus haut) : citation du chemin de « Copier la
     commande git diff », dans `crates/nyris-app/src/diff/model.rs`.
+- Espace disque (J5e), même commit ; règles seulement, code écrit pour Nyris :
+  `src/main/workspaces/space-analysis/workspace-reclaimable-bytes.ts` (blocs de 512 o, inode à plusieurs
+  liens compté une fois et récupérable seulement si tous ses liens sont dans l'espace, `.pnpm` exclu sous un
+  `node_modules/.modules.yaml`), dans `crates/nyris-daemon/src/upkeep/space.rs`.
+- Ports (J5e), même commit ; règles et valeurs reprises, code écrit pour Nyris :
+  - `src/main/ports/local-workspace-platform-port-scanner.ts` (`lsof -b -w`, `netstat -ano` sans `-p TCP`,
+    écoute reconnue à l'adresse distante `0.0.0.0:0` ou `[::]:0` plutôt qu'à la colonne d'état traduite),
+    `src/main/ports/darwin-process-metadata.ts`, `src/main/ports/linux-socket-owners.ts` et
+    `src/shared/process-observation/lsof-nonblocking-args.ts` : relevé des ports à l'écoute et de leur
+    processus, dans `crates/nyris-daemon/src/upkeep/ports/scan.rs` ;
+  - `src/main/ports/local-workspace-port-attribution.ts` et `src/main/ports/workspace-port-path-index.ts` :
+    attribution à un espace (dossier courant, ligne de commande, image ; frontière de chemin, espace le plus
+    profond), dans `crates/nyris-daemon/src/upkeep/ports/attribute.rs` ;
+  - `src/main/ports/workspace-port-scan-timeout-backoff.ts` : recul après un scan en échec, dans
+    `crates/nyris-daemon/src/upkeep/ports/mod.rs` ;
+  - `native/orca-terminal-host/src/process_inspect.rs` (`process_start_identity`) : identité d'un processus
+    (PID et instant de départ) vérifiée avant `PortKill`, dans `crates/nyris-daemon/src/upkeep/ports/identity.rs`.
+- Nettoyage (J5e), même commit ; règles, valeurs et listes reprises, code écrit pour Nyris :
+  - `src/shared/workspace-cleanup/workspace-cleanup-policy.ts` : règles, valeurs par défaut, réparation
+    champ par champ, bornes des jours, dans `crates/nyris-daemon/src/upkeep/cleanup/policy.rs` ;
+  - `src/shared/workspace-cleanup/workspace-cleanup.ts` et
+    `src/shared/workspace-cleanup/workspace-cleanup-evaluation.ts` : bloquants et ordre des protections,
+    raisons, empreinte, grâce d'une heure (`evaluateWorkspaceCleanup`), dans
+    `crates/nyris-daemon/src/upkeep/cleanup/rules.rs` ;
+  - `src/main/ipc/workspace-cleanup/workspace-cleanup-git-evidence.ts`,
+    `src/main/ipc/workspace-cleanup/workspace-cleanup-merge-evidence.ts`,
+    `src/main/ipc/workspace-cleanup/workspace-cleanup-candidate.ts`,
+    `src/renderer/src/store/slices/workspace-cleanup/workspace-cleanup-local-evidence.ts`,
+    `src/shared/worktree/base-refs/base-ref.ts` et `src/shared/git/branches/git-branch-tree-proof.ts` :
+    ordre des preuves, choix de la base, preuve de squash par `merge-tree`, commits non poussés, dans
+    `crates/nyris-daemon/src/upkeep/cleanup/evidence.rs` ;
+  - `src/main/git/worktrees/removal/worktree-at-risk-local-files.ts`,
+    `src/main/git/worktrees/removal/regenerable-local-paths.ts` et
+    `src/shared/worktree/removal/at-risk-local-files.ts` : fichiers ignorés à risque, liste du régénérable,
+    plafonds, tri `.env*` d'abord, dans `crates/nyris-daemon/src/upkeep/cleanup/at_risk.rs`.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

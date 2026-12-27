@@ -19,6 +19,15 @@ pub(crate) const SECTION_CAP: usize = 50;
 pub(crate) const MORE_STEP: usize = 20;
 pub(crate) const MAX_QUERY: usize = 2048;
 
+/// Mots-clés des ports d'un espace (J5e) : `3000`, `:3000`, `localhost:3000` chacun. Les ports
+/// seulement : jamais le nom ni la commande du processus, écrits par lui.
+fn port_keywords(ports: &[u32]) -> Vec<String> {
+    ports
+        .iter()
+        .flat_map(|p| [p.to_string(), format!(":{p}"), format!("localhost:{p}")])
+        .collect()
+}
+
 /// Un espace ; `id` `""` : « Hors projet ».
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SpaceItem {
@@ -194,6 +203,7 @@ pub(crate) fn candidates(
         .into_iter()
         .flatten()
         .filter(|k| !k.is_empty())
+        .chain(port_keywords(&w.ports))
         .collect();
         spaces.push(SpaceItem {
             id: w.id.clone(),
@@ -864,6 +874,24 @@ pub(crate) mod tests {
         .project
         .clone();
         assert_eq!(projects[0], first);
+    }
+
+    /// « 5173 » (ou « :5173 », « localhost:5173 ») : l'espace qui écoute ce port en tête des espaces.
+    #[test]
+    fn port_finds_space() {
+        let mut snap = fixture();
+        let ws = snap
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == "feat-a")
+            .unwrap();
+        ws.ports = vec![3000, 5173];
+        let label = plan::label(ws);
+        let c = candidates(&snap, &[], &[], "w2");
+        for query in ["5173", ":5173", "localhost:5173"] {
+            let s = sections(&c, query, &Filter::All, &none(), Mode::Jump).unwrap();
+            assert_eq!(labels(section(&s, Kind::Spaces))[0], label, "{query}");
+        }
     }
 
     #[test]

@@ -564,6 +564,15 @@ impl Link {
         self.full_open().next().map(|(_, open)| open.handle)
     }
 
+    /// La dernière fenêtre complète active, sinon la première.
+    pub(crate) fn last_full(&self) -> Option<AnyWindowHandle> {
+        let focused = self.windows.doc.focused.as_deref();
+        self.full_open()
+            .find(|(r, _)| Some(r.id.as_str()) == focused)
+            .map(|(_, open)| open.handle)
+            .or_else(|| self.first_full())
+    }
+
     /// Fenêtres complètes ouvertes (Réglages n'en est pas).
     pub(crate) fn full_windows(&self) -> usize {
         self.full_open().count()

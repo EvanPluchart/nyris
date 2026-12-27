@@ -288,6 +288,7 @@ pub(crate) fn start(
             host: host.clone(),
             db: Some(db.clone()),
             reap,
+            local_url: Arc::default(),
         },
         clients: Mutex::new(HashMap::new()),
         streams: Arc::default(),
@@ -392,6 +393,11 @@ impl Terminals {
         self.out.events.clone()
     }
 
+    /// Signal du service des ports : une URL locale vient de paraître dans un terminal.
+    pub(crate) fn local_url(&self) -> Arc<Notify> {
+        self.out.local_url.clone()
+    }
+
     pub(crate) fn activity(&self) -> broadcast::Receiver<Activity> {
         self.activity.subscribe()
     }
@@ -406,6 +412,18 @@ impl Terminals {
             }
         }
         live
+    }
+
+    /// Terminaux non sortis de l'espace `ws`.
+    pub(crate) fn live_in(&self, ws: &str) -> Vec<String> {
+        self.map()
+            .iter()
+            .filter(|(_, term)| {
+                let meta = term.meta();
+                meta.workspace_id.as_deref() == Some(ws) && meta.exit.is_none()
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// Espace du terminal `terminal_id`, `None` hors espace ou s'il est inconnu.
@@ -1805,6 +1823,7 @@ pub(crate) mod tests {
                 host,
                 db: None,
                 reap: mpsc::unbounded_channel().0,
+                local_url: Arc::default(),
             },
             clients: Mutex::default(),
             streams: Arc::default(),
@@ -1834,6 +1853,20 @@ pub(crate) mod tests {
     ) {
         host.send_replace(Some(fake_host(Fake::Spawns).0));
         add(terminals, id).meta().workspace_id = Some(workspace_id.into());
+    }
+
+    /// Terminal vivant de l'espace `workspace_id`, sans PTY ni pty-host, au dernier repère `phase` :
+    /// sa sonde rend `Busy` (`Running`), `Idle` ou `Unknown` (aucun repère).
+    pub(crate) fn add_in_phase(
+        terminals: &Terminals,
+        id: &str,
+        workspace_id: &str,
+        phase: Option<v1::CommandPhase>,
+    ) {
+        let term = add(terminals, id);
+        let mut meta = term.meta();
+        meta.workspace_id = Some(workspace_id.into());
+        meta.last_phase = phase;
     }
 
     pub(crate) fn kill_requested(terminals: &Terminals, id: &str) -> bool {
@@ -1914,6 +1947,52 @@ pub(crate) mod tests {
             assert_eq!(refused, !accepted, "{id} : {reply:?}");
         }
         assert_eq!(activity.try_recv().unwrap(), Activity::Typed("w".into()));
+        assert!(activity.try_recv().is_err());
+    }
+
+    #[test]
+    fn mentions_local_port_cases() {
+        for (bytes, want) in [
+            (&b"  Local:   http://localhost:5173/"[..], true),
+            (b"listening on localhost", false),
+            (b"localhost: ready", false),
+            (b"http://127.0.0.1:8080", true),
+            (b"[::1]:3000", true),
+            (b"host:80", false),
+            (b"", false),
+        ] {
+            assert_eq!(
+                session::mentions_local_port(bytes),
+                want,
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    }
+
+    /// Une URL locale par tranche, dix tranches : un seul signal dans les 5 s (le premier), aucune
+    /// activité (`last_activity_at` inchangé).
+    #[tokio::test]
+    async fn local_url_throttled() {
+        let (terminals, _host) = bare();
+        let term = add(&terminals, "t");
+        let mut activity = terminals.activity();
+        let url = terminals.local_url();
+        let line = b"  Local:   http://localhost:5173/\r\n";
+        let mut end = 0;
+        let mut feed = |n: usize| {
+            for _ in 0..n {
+                end += line.len() as u64;
+                term.feed(line.to_vec(), end);
+            }
+        };
+        let signalled = || async { timeout(Duration::ZERO, url.notified()).await.is_ok() };
+        feed(1);
+        until("tranche traitée", || term.pending() == 0).await;
+        assert!(signalled().await, "premier signal");
+        feed(9);
+        until("tranches traitées", || term.pending() == 0).await;
+        assert!(!signalled().await, "un seul signal en 5 s");
         assert!(activity.try_recv().is_err());
     }
 

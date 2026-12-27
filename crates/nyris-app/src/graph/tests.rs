@@ -434,8 +434,12 @@ fn dates_in_french() {
     assert_eq!(relative(1_000, 990), "à l'instant");
     assert_eq!(relative(10_000, 10_000 - 3 * 3_600), "il y a 3 h");
     assert_eq!(relative(0, -2 * 365 * 86_400), "il y a 2 ans");
-    assert_eq!(absolute(0), "1970-01-01 00:00 UTC");
-    assert_eq!(absolute(1_798_303_500), "2026-12-26 16:45 UTC");
+    assert_eq!(absolute(0, None), "1970-01-01 00:00 UTC");
+    assert_eq!(absolute(1_798_303_500, None), "2026-12-26 16:45 UTC");
+    // Heure locale : décalée, sans « UTC », et le jour change à minuit local.
+    assert_eq!(absolute(1_798_303_500, Some(3_600)), "2026-12-26 17:45");
+    assert_eq!(absolute(1_798_303_500, Some(8 * 3_600)), "2026-12-27 00:45");
+    assert_eq!(absolute(0, Some(-3_600)), "1969-12-31 23:00");
     assert_eq!(unhex(&hex(&[0, 0xab, 0xff])), Some(vec![0, 0xab, 0xff]));
     assert_eq!(unhex("zz"), None);
 }

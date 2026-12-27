@@ -2,6 +2,7 @@
 //! le vrai magasin lu en alternatif. D'après Orca (MIT, `src/shared/git/objects/git-object-quarantine.ts`),
 //! code écrit pour Nyris.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -80,16 +81,6 @@ pub(crate) async fn merge_preview(
     if !blocking_keys(&r.classified, r.approved).is_empty() {
         return Err(unavailable("local configuration not approved"));
     }
-    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-    let common = git(&r, Kind::Read(GIT_TIMEOUT), &args)
-        .run(None, |_| {})
-        .await?
-        .stdout;
-    let common = String::from_utf8(common).map_err(|_| err("io", "non-UTF-8 git directory"))?;
-    let objects = Path::new(common.trim_end_matches(['\n', '\r'])).join("objects");
-    let dir = crate::projects::git::quarantine_dir().join(uuid::Uuid::now_v7().to_string());
-    crate::private::dir(&dir).map_err(|e| err("io", format!("quarantine: {e}")))?;
-    let _quarantine = Quarantine(dir.clone());
     let merge = [
         "merge-tree",
         "--write-tree",
@@ -99,7 +90,45 @@ pub(crate) async fn merge_preview(
         &req.ours,
         &req.theirs,
     ];
-    let mut cmd = git(&r, Kind::Read(PREVIEW_TIMEOUT), &merge);
+    in_quarantine(
+        &r,
+        Queue::Interactive,
+        &merge,
+        PREVIEW_TIMEOUT,
+        |cmd| async move {
+            tokio::time::timeout(PREVIEW_TIMEOUT, read(cmd))
+                .await
+                .unwrap_or_else(|_| Err(unavailable("timed out")))
+        },
+    )
+    .await
+}
+
+/// `git <args>` dans l'espace de `r` (neutralisé, file `queue`, aucun transport) dont les objets écrits
+/// vont dans un dossier jetable (0700, effacé quand il est lâché), le vrai magasin lu en alternatif ; sa
+/// sortie lue par `run`. `limit` : délai de git (`Kind::Read`), que `run` borne aussi s'il lit en flux.
+pub(crate) async fn in_quarantine<T, F, Fut>(
+    r: &Reader,
+    queue: Queue,
+    args: &[&str],
+    limit: Duration,
+    run: F,
+) -> Result<T, v1::Error>
+where
+    F: FnOnce(GitCmd) -> Fut,
+    Fut: Future<Output = Result<T, v1::Error>>,
+{
+    let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let common = git(r, queue, Kind::Read(GIT_TIMEOUT), &common)
+        .run(None, |_| {})
+        .await?
+        .stdout;
+    let common = String::from_utf8(common).map_err(|_| err("io", "non-UTF-8 git directory"))?;
+    let objects = Path::new(common.trim_end_matches(['\n', '\r'])).join("objects");
+    let dir = crate::projects::git::quarantine_dir().join(uuid::Uuid::now_v7().to_string());
+    crate::private::dir(&dir).map_err(|e| err("io", format!("quarantine: {e}")))?;
+    let _quarantine = Quarantine(dir.clone());
+    let mut cmd = git(r, queue, Kind::Read(limit), args);
     cmd.env.push((
         "GIT_OBJECT_DIRECTORY".into(),
         dir.to_string_lossy().into_owned(),
@@ -108,14 +137,12 @@ pub(crate) async fn merge_preview(
         "GIT_ALTERNATE_OBJECT_DIRECTORIES".into(),
         alternate(&objects.to_string_lossy()),
     ));
-    tokio::time::timeout(PREVIEW_TIMEOUT, read(cmd))
-        .await
-        .unwrap_or_else(|_| Err(unavailable("timed out")))
+    run(cmd).await
 }
 
-/// Git dans l'espace de `r`, neutralisé, file `Interactive`, aucun transport.
-fn git(r: &Reader, kind: Kind, args: &[&str]) -> GitCmd {
-    let mut cmd = GitCmd::new(&r.path, Queue::Interactive, kind, args);
+/// Git dans l'espace de `r`, neutralisé, file `queue`, aucun transport.
+fn git(r: &Reader, queue: Queue, kind: Kind, args: &[&str]) -> GitCmd {
+    let mut cmd = GitCmd::new(&r.path, queue, kind, args);
     r.neutral.apply(&mut cmd);
     cmd.no_net = true;
     cmd

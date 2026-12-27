@@ -16,10 +16,10 @@ use nyris_ui::ThemeChoice;
 
 use crate::commands::{
     BringAllToFront, CloseTab, CloseWindow, GitCommit, GitFetch, GitPull, GitPush, MinimizeWindow,
-    MoveSpaceToNewWindow, MoveTabToNewWindow, NewTerminal, NewWindow, OpenGitGraph,
+    MoveSpaceToNewWindow, MoveTabToNewWindow, NewTerminal, NewWindow, OpenDiskSpace, OpenGitGraph,
     OpenJumpPalette, OpenKeybindings, OpenKeybindingsFile, OpenSettings, Quit,
     ReturnTabToMainWindow, ShowSourceControl, ThemeDark, ThemeLight, ThemeSystem, ToggleFullScreen,
-    ToggleRightSidebar, ToggleStatusBar, ZoomIn, ZoomOut, ZoomReset, ZoomWindow,
+    TogglePortsPanel, ToggleRightSidebar, ToggleStatusBar, ZoomIn, ZoomOut, ZoomReset, ZoomWindow,
 };
 use crate::settings::{self, Loaded, Settings};
 use crate::settings_window::{Section, open_keymap_file, open_settings};
@@ -221,7 +221,9 @@ fn build_menus(cx: &mut App) {
             MenuItem::action("Barre de droite", ToggleRightSidebar),
             MenuItem::action("Modifications", ShowSourceControl),
             MenuItem::action("Revue", crate::commands::ShowReview),
+            MenuItem::action("Ports", TogglePortsPanel),
             MenuItem::action("Graphe", OpenGitGraph),
+            MenuItem::action("Espace disque", OpenDiskSpace),
             MenuItem::action("Palette de saut", OpenJumpPalette),
             MenuItem::separator(),
             MenuItem::submenu(Menu::new("Thème").items([
@@ -565,7 +567,9 @@ mod tests {
                         "Barre de droite",
                         "Modifications",
                         "Revue",
+                        "Ports",
                         "Graphe",
+                        "Espace disque",
                         "Palette de saut",
                         "—",
                         "Thème ›",

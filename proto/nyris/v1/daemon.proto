@@ -5,6 +5,7 @@ import "nyris/v1/forge.proto";
 import "nyris/v1/git.proto";
 import "nyris/v1/project.proto";
 import "nyris/v1/terminal.proto";
+import "nyris/v1/upkeep.proto";
 import "nyris/v1/worktree.proto";
 
 message Envelope {
@@ -135,6 +136,14 @@ message Request {
     CheckLogGet check_log_get = 75;
     WorkItemSearch work_item_search = 76;
     ForgeRefresh forge_refresh = 77;
+    // J5e : entretien des espaces (`workspace.upkeep.v1`). 70 à 77 : J5d.
+    PortsList ports_list = 78;
+    PortKill port_kill = 79;
+    SpaceScan space_scan = 80;
+    SpaceReportGet space_report_get = 81;
+    CleanupPolicySet cleanup_policy_set = 82;
+    CleanupPreview cleanup_preview = 83;
+    CleanupRun cleanup_run = 84;
   }
   reserved 55, 56, 57;
 }
@@ -204,6 +213,11 @@ message Response {
     Checks checks = 38;
     CheckLog check_log = 39;
     WorkItems work_items = 40;
+    // J5e : entretien des espaces (`workspace.upkeep.v1`). 35 à 40 : J5d.
+    Ports ports = 41;
+    SpaceReport space_report = 42;
+    CleanupPlan cleanup_plan = 43;
+    CleanupStarted cleanup_started = 44;
   }
 }
 message Empty {}
@@ -236,6 +250,8 @@ message Event {
     OperationProgress operation_progress = 10;
     OperationDone operation_done = 11;
     GitChanged git_changed = 12;
+    // J5e : entretien des espaces (`workspace.upkeep.v1`).
+    UpkeepChanged upkeep_changed = 13;
   }
 }
 message ShuttingDown {}

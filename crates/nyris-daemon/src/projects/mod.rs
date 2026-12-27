@@ -82,6 +82,8 @@ pub(crate) struct Projects {
     /// PR / MR et issue de chaque espace (`Workspace.review`, `.issue`), tenues par la cadence des
     /// hébergeurs (`forge::cadence`).
     reviews: Mutex<HashMap<String, Reviewed>>,
+    /// Entretien des espaces (J5e) : ports à l'écoute.
+    pub(crate) upkeep: crate::upkeep::Upkeep,
 }
 
 /// PR / MR et issue d'un espace.
@@ -108,6 +110,7 @@ impl Projects {
             scm: crate::scm::Scm::default(),
             forge: Mutex::default(),
             reviews: Mutex::default(),
+            upkeep: crate::upkeep::Upkeep::default(),
         })
     }
 
@@ -222,7 +225,7 @@ impl Projects {
         // Révision lue avant les lignes : une écriture concurrente laisse au client une révision plus
         // ancienne (il relira), jamais une plus récente sur des lignes périmées.
         let revision = self.revision();
-        let (groups, projects, checkouts, workspaces, active, mut links) = {
+        let (groups, projects, checkouts, workspaces, active, mut links, space) = {
             let db = self.db();
             (
                 db.groups()?,
@@ -231,7 +234,17 @@ impl Projects {
                 db.workspaces()?,
                 db.meta_get("active_workspace")?,
                 db.workspace_links_all()?,
+                db.space_all()?,
             )
+        };
+        // Mesure incomplète ou en échec : jamais une taille montrée comme vraie (`SpaceReport` la marque).
+        let disk: HashMap<String, u64> = {
+            let incomplete = self.upkeep.space.incomplete();
+            space
+                .into_iter()
+                .filter(|(ws, ..)| !incomplete.contains(ws))
+                .map(|(ws, b, _, _)| (ws, b))
+                .collect()
         };
         // Hors du verrou de la base : `path_key` et `is_dir` touchent le disque.
         let git = lock(&self.git).clone();
@@ -296,6 +309,8 @@ impl Projects {
                     linked_review: linked_review.unwrap_or_default(),
                     linked_issue: linked_issue.unwrap_or_default(),
                     review_hooks: create::ReviewMark::shown(create::review_mark(&w.extra_json)),
+                    ports: self.upkeep.ports.ports_of(&w.id),
+                    disk_bytes: disk.get(&w.id).copied(),
                 }
             })
             .collect();
@@ -726,6 +741,9 @@ mod tests {
             ("main", "abc", true)
         );
         assert_eq!(w.links, ["https://exemple.test"]);
+        // Entretien (J5e) : aucun port sans scan, aucune taille sans mesure.
+        assert!(w.ports.is_empty());
+        assert_eq!(w.disk_bytes, None);
         assert_eq!(w.visibility(), Visible);
         assert_eq!(s.active_workspace_id, "w");
     }
