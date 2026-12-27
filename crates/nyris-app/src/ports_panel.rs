@@ -89,15 +89,16 @@ pub(crate) fn error_text(e: &ClientError) -> String {
     }
 }
 
-/// « Analyse ralentie : prochain essai à 14:32 UTC » tant que le démon recule (`backoff_until`, ms) ;
-/// `None` sinon.
-// ponytail: heure UTC, aucune base de fuseaux dans l'app (même choix que `graph::absolute`) ; l'heure
-// locale quand un crate de dates y entre.
-pub(crate) fn retry_text(backoff_until: i64, now: i64) -> Option<String> {
+/// « Analyse ralentie : prochain essai à 15:32 » tant que le démon recule (`backoff_until`, ms), en heure
+/// locale (`offset` : son décalage sur UTC, en secondes) ; décalage inconnu : « … à 14:32 UTC ». `None` sans
+/// recul.
+pub(crate) fn retry_text(backoff_until: i64, now: i64, offset: Option<i64>) -> Option<String> {
     (backoff_until > now).then(|| {
-        let s = backoff_until.div_euclid(1000).rem_euclid(86_400);
+        let at = backoff_until.div_euclid(1000);
+        let s = (at + offset.unwrap_or(0)).rem_euclid(86_400);
+        let utc = if offset.is_some() { "" } else { " UTC" };
         format!(
-            "Analyse ralentie : prochain essai à {:02}:{:02} UTC",
+            "Analyse ralentie : prochain essai à {:02}:{:02}{utc}",
             s / 3_600,
             s % 3_600 / 60
         )
@@ -454,16 +455,19 @@ impl Render for PortsPanel {
                     .children(rows),
             );
         }
-        root.children(retry_text(ports.backoff_until, now).map(|t| note("ports-backoff", t, cx)))
-            .children(empty.map(|t| note("ports-empty", t, cx)))
-            .child(list)
-            .when(ports.truncated, |r| {
-                r.child(note(
-                    "ports-truncated",
-                    "Liste coupée : 1 000 ports au plus sont montrés",
-                    cx,
-                ))
-            })
+        let offset = nyris_runtime::clock::utc_offset(ports.backoff_until.div_euclid(1000));
+        root.children(
+            retry_text(ports.backoff_until, now, offset).map(|t| note("ports-backoff", t, cx)),
+        )
+        .children(empty.map(|t| note("ports-empty", t, cx)))
+        .child(list)
+        .when(ports.truncated, |r| {
+            r.child(note(
+                "ports-truncated",
+                "Liste coupée : 1 000 ports au plus sont montrés",
+                cx,
+            ))
+        })
     }
 }
 
@@ -613,12 +617,22 @@ mod tests {
     fn retry_text_forms() {
         // 14:32:10 UTC.
         let at = (14 * 3_600 + 32 * 60 + 10) * 1000;
+        // Heure locale : UTC+1, puis UTC-5 (veille au soir).
         assert_eq!(
-            retry_text(at, at - 60_000).as_deref(),
+            retry_text(at, at - 60_000, Some(3_600)).as_deref(),
+            Some("Analyse ralentie : prochain essai à 15:32")
+        );
+        assert_eq!(
+            retry_text(at, at - 60_000, Some(-15 * 3_600)).as_deref(),
+            Some("Analyse ralentie : prochain essai à 23:32")
+        );
+        // Décalage inconnu (Windows) : UTC, dit.
+        assert_eq!(
+            retry_text(at, at - 60_000, None).as_deref(),
             Some("Analyse ralentie : prochain essai à 14:32 UTC")
         );
-        assert_eq!(retry_text(at, at), None);
-        assert_eq!(retry_text(0, at), None);
+        assert_eq!(retry_text(at, at, Some(0)), None);
+        assert_eq!(retry_text(0, at, Some(0)), None);
     }
 
     /// Deux espaces à l'écoute : celui de la fenêtre (`api`) d'abord, même s'il vient après dans la

@@ -2,6 +2,7 @@
 //! client du démon Nyris, arbre de disposition des panneaux et onglets, format des notes de revue.
 
 pub mod client;
+pub mod clock;
 pub mod endpoint;
 pub mod hidden;
 pub mod layout;

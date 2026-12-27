@@ -430,12 +430,14 @@ impl Cleanup {
         let unchanged = policy.unchanged.as_mut().unwrap();
         unchanged.enabled = true;
         unchanged.after_days = 1;
-        self.conn.cleanup_policy_set(policy).await.unwrap();
+        let set = self.conn.cleanup_policy_set(policy);
+        self.announced(set).await.unwrap();
     }
 
     /// Aperçu frais ; l'espace `ws` y est à supprimer : sa cible.
     async fn target(&self, ws: &str) -> v1::CleanupTarget {
-        let plan = self.conn.cleanup_preview(true).await.unwrap();
+        let plan = self.announced(self.conn.cleanup_preview(true)).await;
+        let plan = plan.unwrap();
         let c = plan
             .items
             .iter()
@@ -448,21 +450,21 @@ impl Cleanup {
         }
     }
 
-    /// `CleanupRun` : répond avant le lot ; rend une fois le lot fini (`UpkeepChanged{cleanup}`).
+    /// `call`, puis l'annonce `UpkeepChanged{cleanup}` qu'elle pousse (aperçu frais, politique) : lue ici,
+    /// elle ne peut plus arriver en retard dans `run` et passer pour la fin d'un lot.
+    async fn announced<T>(&self, call: impl std::future::Future<Output = T>) -> T {
+        let mut events = self.conn.events();
+        let out = call.await;
+        cleanup_announced(&mut events, "annonce de l'appel").await;
+        out
+    }
+
+    /// `CleanupRun` : répond avant le lot ; rend une fois le lot fini (`UpkeepChanged{cleanup}`). Chaque
+    /// appel qui annonce passe par `announced` : la seule annonce restante est celle du lot.
     async fn run(&self, req: v1::CleanupRun) {
         let mut events = self.conn.events();
         self.conn.cleanup_run(req).await.unwrap();
-        tokio::time::timeout(common::GUARD, async {
-            loop {
-                if let Some(v1::event::Kind::UpkeepChanged(u)) = events.recv().await.unwrap().kind
-                    && u.kinds == ["cleanup"]
-                {
-                    return;
-                }
-            }
-        })
-        .await
-        .expect("fin du lot annoncée");
+        cleanup_announced(&mut events, "fin du lot annoncée").await;
     }
 
     /// Ligne gardée de l'espace `ws` (aperçu en mémoire, sans réévaluer).
@@ -480,6 +482,21 @@ impl Cleanup {
     fn branch(&self, name: &str) -> Option<String> {
         branch_sha(&self.root, &self.repo, name)
     }
+}
+
+/// Prochain `UpkeepChanged{cleanup}` de `events`.
+async fn cleanup_announced(events: &mut tokio::sync::broadcast::Receiver<v1::Event>, what: &str) {
+    tokio::time::timeout(common::GUARD, async {
+        loop {
+            if let Some(v1::event::Kind::UpkeepChanged(u)) = events.recv().await.unwrap().kind
+                && u.kinds == ["cleanup"]
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect(what);
 }
 
 /// SHA de la branche `name` de `repo`, si elle existe.
@@ -539,18 +556,8 @@ async fn run_skips_when_only_fingerprint_differs() {
     let mut target = b.target("w").await;
     target.fingerprint = format!("{}-autre", target.fingerprint);
     b.run(delete_of(vec![target])).await;
-    // `run` peut rendre sur l'annonce de l'aperçu, arrivée en retard : le plan est attendu.
-    let kept = tokio::time::timeout(common::GUARD, async {
-        loop {
-            let kept = b.kept("w").await;
-            if kept.action == "keep" {
-                return kept;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("cible sautée");
+    let kept = b.kept("w").await;
+    assert_eq!(kept.action, "keep");
     assert_eq!(kept.keep_cause, "changed");
     assert!(b.alive("w").await && b.space("w").is_dir());
 }
@@ -602,7 +609,7 @@ async fn kept_branch_deleted_and_undone() {
     )
     .await;
     let sha = b.branch("fini").unwrap();
-    let plan = b.conn.cleanup_preview(true).await.unwrap();
+    let plan = b.announced(b.conn.cleanup_preview(true)).await.unwrap();
     let kept = v1::KeptBranch {
         project_id: "p".into(),
         branch: "fini".into(),
@@ -896,7 +903,9 @@ async fn submodule_never_forced() {
     inactive.enabled = true;
     inactive.after_days = 1;
     policy.inactive_action = "delete".into();
-    b.conn.cleanup_policy_set(policy).await.unwrap();
+    b.announced(b.conn.cleanup_policy_set(policy))
+        .await
+        .unwrap();
     let target = b.target("w").await;
     b.run(delete_of(vec![target])).await;
     assert!(b.alive("w").await, "espace gardé");
