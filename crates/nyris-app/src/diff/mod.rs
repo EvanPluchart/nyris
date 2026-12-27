@@ -3146,7 +3146,9 @@ pub(crate) mod tests {
         // Construite par l'app depuis la source, le chemin et `-w` : jamais grisée sur un diff lu.
         assert_eq!(
             t.read_with(cx, |t, _| t.more_entries()[4].what.clone()),
-            More::Copy(Some(model::DiffCommand::Text("git diff -- src/app.rs".into())))
+            More::Copy(Some(model::DiffCommand::Text(
+                "git diff -- src/app.rs".into()
+            )))
         );
         t.update(cx, |t, cx| {
             t.spec.wrap = true;

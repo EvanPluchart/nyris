@@ -112,6 +112,7 @@ actions!(
         NewWorkspace,
         DeleteWorkspace,
         RunSetup,
+        EnableWorkspaceHooks,
         CloneRepository,
         ProjectSettings,
         NewGroup,
@@ -816,6 +817,12 @@ pub fn commands() -> Vec<CommandInfo> {
             &["script", "installer", "orca.yaml"],
         ),
         command(
+            EnableWorkspaceHooks,
+            "Activer les hooks git de cet espace…",
+            "Projets",
+            &["crochets", "fork", "pr", "husky", "pre-commit"],
+        ),
+        command(
             CloneRepository,
             "Cloner un dépôt…",
             "Projets",
@@ -1333,7 +1340,7 @@ mod tests {
         // projet », « Mettre l'espace en veille… », « Changer l'icône du projet… », « Filtrer la
         // barre… » et « Effacer les filtres » (J3d).
         let projets = list.iter().filter(|c| c.category == "Projets").count();
-        assert_eq!(projets, 47);
+        assert_eq!(projets, 48);
         // Barre de gauche, barre d'état, fermer la fenêtre, zoom avant, arrière, taille réelle,
         // réduire, zoom de la fenêtre, plein écran, tout ramener au premier plan, historique des
         // espaces (2), nouvelle fenêtre, déplacer l'espace vers une nouvelle fenêtre, déplacer

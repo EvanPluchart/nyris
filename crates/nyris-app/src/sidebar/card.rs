@@ -124,6 +124,16 @@ pub struct ReviewBadge {
     pub aria: String,
 }
 
+/// Crochets git d'un espace créé depuis la PR d'un fork (`review_hooks`, J5d T11 tour 1) ; autre espace :
+/// aucun texte. Jamais en ambre : un état, pas une alerte.
+pub fn hooks_text(ws: &v1::Workspace) -> Option<&'static str> {
+    match ws.review_hooks.as_str() {
+        "off" => Some("hooks git coupés"),
+        "on" => Some("hooks git activés"),
+        _ => None,
+    }
+}
+
 /// Titre d'une PR dans l'infobulle, au plus.
 const BADGE_TITLE_MAX: usize = 80;
 
@@ -222,6 +232,17 @@ mod tests {
 
     /// `#412` / `!45`, une icône par état, le point des vérifications, l'infobulle et le libellé
     /// AccessKit ; hors ligne : grisée et dit ; titre de l'hébergeur échappé et coupé.
+    #[test]
+    fn hooks_text_by_state() {
+        let ws = |state: &str| v1::Workspace {
+            review_hooks: state.into(),
+            ..Default::default()
+        };
+        assert_eq!(hooks_text(&ws("off")), Some("hooks git coupés"));
+        assert_eq!(hooks_text(&ws("on")), Some("hooks git activés"));
+        assert_eq!(hooks_text(&ws("")), None);
+    }
+
     #[test]
     fn badge_states_and_a11y() {
         let b = review_badge(&reviewed("github", "open", "failure", false)).unwrap();

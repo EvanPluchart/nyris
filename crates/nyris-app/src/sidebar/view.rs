@@ -1442,6 +1442,15 @@ impl SidebarView {
             .child(dot_el(dot, theme))
             .child(title)
             .children(card::review_badge(ws).map(|b| badge_el(&ws.id, b, theme, cx)))
+            .children(card::hooks_text(ws).map(|text| {
+                let key = format!("card-hooks-ws:{}", ws.id);
+                div()
+                    .debug_selector(move || key)
+                    .flex_none()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(text)
+            }))
             .when(ws.kind == "main", |l| {
                 l.child(div().text_xs().text_color(muted).child("★"))
             })
@@ -2066,6 +2075,7 @@ fn card_label(ws: &v1::Workspace, snap: &v1::ProjectSnapshot) -> String {
             String::new()
         },
         card::review_badge(ws).map(|b| b.aria).unwrap_or_default(),
+        card::hooks_text(ws).unwrap_or_default().into(),
         ws.gone_at
             .map(|_| "dossier introuvable".into())
             .unwrap_or_default(),

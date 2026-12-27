@@ -3234,9 +3234,8 @@ pub(crate) mod tests {
             v.choose_item(issue_item(), cx);
         });
         view.update(cx, |v, _| v.issue_approved = Some("h1".into()));
-        let sent = |cx: &mut VisualTestContext| {
-            view.read_with(cx, |v, _| v.request().approved_issue_hash)
-        };
+        let sent =
+            |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.request().approved_issue_hash);
         assert_eq!(sent(cx), "h1");
         view.update(cx, |v, _| {
             v.preview.issue_command.as_mut().unwrap().hash = "h2".into();
@@ -3267,7 +3266,9 @@ pub(crate) mod tests {
             v.set_tab(Tab::Smart, window, cx);
             v.choose_item(pr, cx);
         });
-        let (_, expanded) = view.read_with(cx, |v, _| v.issue_command()).expect("commande");
+        let (_, expanded) = view
+            .read_with(cx, |v, _| v.issue_command())
+            .expect("commande");
         assert_eq!(
             expanded.as_deref(),
             Some("claude https://github.com/o/r/pull/7 7")

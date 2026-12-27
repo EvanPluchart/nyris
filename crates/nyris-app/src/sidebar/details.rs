@@ -459,6 +459,32 @@ mod tests {
         assert!(!reference("https://a.test") && !reference("#412"));
     }
 
+    /// `set_ui_zoom(2.0)` : les champs « PR liée » / « Issue liée » et leur « Délier » à l'échelle.
+    #[gpui::test]
+    fn linked_fields_scale_with_zoom(cx: &mut gpui::TestAppContext) {
+        use crate::sidebar::new_workspace::tests::{WORKTREE, fake_with, window};
+        use crate::test_support::frame;
+        let (conn, _dir, _) = fake_with(cx, &WORKTREE, |_| None);
+        let cx = window(cx);
+        let linked = v1::Workspace {
+            linked_review: "github:412".into(),
+            ..ws()
+        };
+        cx.update(|window, cx| open(conn, &linked, window, cx));
+        frame(cx);
+        let height = |cx: &mut gpui::VisualTestContext| {
+            cx.debug_bounds("details-unlink-review")
+                .expect("« Délier »")
+                .size
+                .height
+        };
+        let one = height(cx);
+        cx.update(|_, cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
+        frame(cx);
+        let two = height(cx);
+        assert!(two > one, "{one:?} → {two:?}");
+    }
+
     /// Rien de changé (aux espaces près) : aucune requête.
     #[test]
     fn nothing_changed_sends_nothing() {

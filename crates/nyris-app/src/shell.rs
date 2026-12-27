@@ -26,21 +26,21 @@ use crate::commands::{
 use crate::commands::{
     AddProject, ChooseTabColor, ClearPaneTitle, ClearTabTitle, CloneRepository, CloseOtherTabs,
     ClosePane, CloseTab, CloseTabsToRight, CopyTerminalContext, CopyWorkspaceBranch,
-    CopyWorkspacePath, CreateRepository, DeleteWorkspace, EqualizePanes, FocusNextPane,
-    FocusNextRegion, FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease,
-    FontSizeReset, ForgetWorkspace, GoToTab1, GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6,
-    GoToTab7, GoToTab8, GoToTab9, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
-    GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject,
-    HistoryBack, HistoryForward, ImportFromOrca, ImportTerminalConfig, MovePaneToNewTab,
-    MoveSpaceToNewWindow, MoveTabLeft, MoveTabRight, MoveTabToNewWindow, MoveTabToSplit,
-    NewTerminal, NewWindow, NewWorkspace, NextTab, NextTabSameKind, NextWorkspace, OpenJumpPalette,
-    OpenPalette, OpenQuickCommands, OpenSettings, PrevTab, PrevTabSameKind, PrevWorkspace,
-    ProjectSettings, RecentTab, RemoveProject, RenamePane, RenameTab, RenameWorkspace, ResetLayout,
-    RetryDaemon, ReturnTabToMainWindow, RevealWorkspace, RunSetup, SplitDown, SplitRight,
-    TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious,
-    TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
-    ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
-    ToggleZoomPane,
+    CopyWorkspacePath, CreateRepository, DeleteWorkspace, EnableWorkspaceHooks, EqualizePanes,
+    FocusNextPane, FocusNextRegion, FocusPrevPane, FocusPrevRegion, FontSizeDecrease,
+    FontSizeIncrease, FontSizeReset, ForgetWorkspace, GoToTab1, GoToTab2, GoToTab3, GoToTab4,
+    GoToTab5, GoToTab6, GoToTab7, GoToTab8, GoToTab9, GoToWorkspace1, GoToWorkspace2,
+    GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8,
+    GoToWorkspace9, HideProject, HistoryBack, HistoryForward, ImportFromOrca, ImportTerminalConfig,
+    MovePaneToNewTab, MoveSpaceToNewWindow, MoveTabLeft, MoveTabRight, MoveTabToNewWindow,
+    MoveTabToSplit, NewTerminal, NewWindow, NewWorkspace, NextTab, NextTabSameKind, NextWorkspace,
+    OpenJumpPalette, OpenPalette, OpenQuickCommands, OpenSettings, PrevTab, PrevTabSameKind,
+    PrevWorkspace, ProjectSettings, RecentTab, RemoveProject, RenamePane, RenameTab,
+    RenameWorkspace, ResetLayout, RetryDaemon, ReturnTabToMainWindow, RevealWorkspace, RunSetup,
+    SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext,
+    TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode,
+    ToggleAllProjects, ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar,
+    ToggleWorkspaceUnread, ToggleZoomPane,
 };
 use crate::daemon_link::{Link, LinkEvent};
 use crate::daemon_state::DaemonState;
@@ -1844,6 +1844,11 @@ impl Render for Shell {
             .on_action(cx.listener(|s, a: &RunSetup, w, cx| {
                 if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
                     trust::run_setup(s, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &EnableWorkspaceHooks, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::enable_hooks(s, w, cx);
                 }
             }))
             .on_action(
