@@ -55,6 +55,8 @@ const AUTHOR_W: f32 = 140.;
 const DATE_W: f32 = 96.;
 const SHA_W: f32 = 64.;
 const LABELS_MAX_W: f32 = 280.;
+/// Hauteur de la pastille de PR d'une étiquette.
+pub(crate) const PR_BADGE_H: f32 = 14.;
 // Menu de la ligne choisie au clavier (Maj-F10, touche menu), celui du clic droit.
 gpui::actions!(graph, [GraphRowMenu]);
 
@@ -272,6 +274,13 @@ pub(crate) struct GraphView {
     /// Menu ouvert par un dépôt de branche, et le rang du dernier.
     pub(crate) drop: Option<drag::DropMenu>,
     drop_seq: u64,
+    /// PR ouvertes du dépôt (cache du démon) : pastilles des branches de tête, « Ouvrir la PR ».
+    pub(crate) reviews: labels::Reviews,
+    /// Hébergeur dont `reviews` a été lu (projet, fournisseur, hôte, dépôt, distant).
+    reviews_of: Option<[String; 5]>,
+    /// `GitChanged{review}` de l'emplacement, ou reconnexion : relire au prochain rendu.
+    reviews_stale: bool,
+    _reviews: Task<()>,
     /// Lignes bâties par la liste (tests : seules les visibles le sont).
     #[cfg(test)]
     pub(crate) built: usize,
@@ -340,6 +349,10 @@ impl GraphView {
             pressed: Default::default(),
             drop: None,
             drop_seq: 0,
+            reviews: Default::default(),
+            reviews_of: None,
+            reviews_stale: false,
+            _reviews: Task::ready(()),
             #[cfg(test)]
             built: 0,
             #[cfg(test)]
@@ -417,7 +430,18 @@ impl GraphView {
             {
                 self.open(cx)
             }
+            // PR de l'emplacement changées (cadence, action) : relues au prochain rendu.
+            LinkEvent::Event(v1::Event {
+                kind: Some(v1::event::Kind::GitChanged(c)),
+                ..
+            }) if c.kinds.iter().any(|k| k == "review")
+                && self.checkout(cx).is_some_and(|id| id == c.checkout_id) =>
+            {
+                self.reviews_stale = true;
+                cx.notify();
+            }
             LinkEvent::Connected { .. } => {
+                self.reviews_stale = true;
                 self.cache.unblock(None);
                 // Lecture du détail restée sans démon : refaite.
                 if self.detail.sha.is_some() {
@@ -429,6 +453,44 @@ impl GraphView {
             }
             _ => {}
         }
+    }
+
+    /// PR ouvertes du dépôt, lues dans le cache du démon (`ForgeStatus { cached }` : ni détection ni
+    /// réseau) quand l'hébergeur du projet change dans l'instantané, ou marquées à relire ; jamais par
+    /// ligne. Démon sans `forge.v1`, aucun hébergeur ou emplacement à approuver : aucune.
+    fn follow_reviews(&mut self, cx: &mut Context<Self>) {
+        let forge = crate::review::forge_of(&self.space, cx)
+            .filter(|(_, f)| f.state != "git_trust_required" && crate::review::supported(cx));
+        let of = forge
+            .as_ref()
+            .map(|(p, f)| [&p[..], &f.provider, &f.host, &f.repo, &f.remote].map(str::to_owned));
+        if of == self.reviews_of && !self.reviews_stale {
+            return;
+        }
+        let Some((project, forge)) = forge else {
+            self.reviews_of = None;
+            self.reviews = Default::default();
+            self._reviews = Task::ready(());
+            return;
+        };
+        let Some(conn) = Link::global(cx).and_then(|l| l.read(cx).connection()) else {
+            return;
+        };
+        self.reviews_of = of;
+        self.reviews_stale = false;
+        let task = crate::sidebar::call(cx, async move { conn.open_reviews(&project).await });
+        let remote = forge.remote;
+        self._reviews = cx.spawn(async move |this, cx| {
+            // Refus (démon relancé…) : les pastilles d'avant restent jusqu'à la prochaine lecture.
+            let Ok(open) = task.await else {
+                return;
+            };
+            this.update(cx, |v, cx| {
+                v.reviews = labels::Reviews { remote, open };
+                cx.notify();
+            })
+            .ok();
+        });
     }
 
     /// Emplacement de l'espace de la vue, d'après le dernier instantané.
@@ -628,7 +690,12 @@ impl GraphView {
         let refs: Vec<&v1::GraphRef> = (r.refs.iter())
             .filter_map(|&i| table.get(i as usize))
             .collect();
-        actions::row_menu(&hex(&r.sha), &refs, &menu::exec_ctx(&self.space, cx))
+        actions::row_menu(
+            &hex(&r.sha),
+            &refs,
+            &menu::exec_ctx(&self.space, cx),
+            &self.reviews,
+        )
     }
 
     /// Couloirs de la colonne du graphe (au moins un).
@@ -770,7 +837,19 @@ impl GraphView {
                     .cursor_col_resize()
                     .on_drag(ResizeGraph, |_, _, _, cx| cx.new(|_| EmptyView)),
             );
-        let (shown, hidden) = labels::labels(&r.refs, table, &self.space, labels::MAX);
+        let (shown, hidden) =
+            labels::labels(&r.refs, table, &self.space, &self.reviews, labels::MAX);
+        // Lu avec la ligne : « PR #412 » de chaque étiquette montrée.
+        let prs: Vec<String> = (shown.iter())
+            .filter_map(|l| l.review.as_ref())
+            .map(|p| {
+                format!(
+                    "{} {}",
+                    crate::review::kind(&p.provider),
+                    crate::review::number(p)
+                )
+            })
+            .collect();
         // Cible d'un dépôt sur la ligne : sa première branche locale (montrée ou repliée).
         let first_local = (r.refs.iter())
             .filter_map(|&i| table.get(i as usize))
@@ -794,7 +873,13 @@ impl GraphView {
                     .border_color(theme.border)
                     .text_color(fg)
                     .when(l.bold, |d| d.font_weight(FontWeight::BOLD))
-                    .child(format!("{} {}", l.icon, l.text));
+                    .child(format!("{} {}", l.icon, l.text))
+                    .when_some(l.review.as_ref(), |chip, p| {
+                        chip.flex()
+                            .items_center()
+                            .gap(scaled(4., cx))
+                            .child(pr_badge(ix, k, p, cx))
+                    });
                 let Some(full) = l.branch else {
                     return chip;
                 };
@@ -830,7 +915,10 @@ impl GraphView {
                 c.child(div().text_color(muted).child(format!("+{hidden}")))
             });
         let now = crate::source_control::banners::now_ms() / 1000;
-        let spoken = labels::row_label(r, table, now);
+        let mut spoken = labels::row_label(r, table, now);
+        if !prs.is_empty() {
+            spoken = format!("{spoken}, {}", prs.join(", "));
+        }
         let tip: SharedString = absolute(r.time).into();
         let sha = hex(&r.sha);
         // Trait de dépôt ambre sous la ligne visée, jamais sous la sienne.
@@ -920,8 +1008,34 @@ impl GraphView {
     }
 }
 
+/// Pastille « #412 » (« !45 ») de la PR `p` sur l'étiquette `k` de la ligne `ix` : neutre (l'ambre reste au
+/// focus), son titre d'hébergeur échappé et coupé en infobulle.
+fn pr_badge(ix: usize, k: usize, p: &v1::ReviewSummary, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let tip: SharedString = format!(
+        "{} {} — {}",
+        crate::review::number(p),
+        crate::review::one_line(&p.title, 120),
+        crate::review::state_word(&p.state)
+    )
+    .into();
+    let sel = format!("graph-pr-{ix}-{k}");
+    h_flex()
+        .id(SharedString::from(sel.clone()))
+        .debug_selector(move || sel)
+        .flex_none()
+        .h(scaled(PR_BADGE_H, cx))
+        .px(scaled(3., cx))
+        .rounded_sm()
+        .bg(theme.muted)
+        .text_color(theme.muted_foreground)
+        .child(crate::review::number(p))
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+}
+
 impl Render for GraphView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.follow_reviews(cx);
         // Sa place (`ViewSlot`) prend le focus à l'activation de l'onglet : la liste le reprend, pour
         // que ses touches (contexte `Graph`) l'atteignent ; ⌘W de la place reste sur le chemin.
         let slot_focused = window

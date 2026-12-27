@@ -26,19 +26,21 @@ use crate::commands::{
 use crate::commands::{
     AddProject, ChooseTabColor, ClearPaneTitle, ClearTabTitle, CloneRepository, CloseOtherTabs,
     ClosePane, CloseTab, CloseTabsToRight, CopyTerminalContext, CopyWorkspaceBranch,
-    CopyWorkspacePath, CreateRepository, DeleteWorkspace, EqualizePanes, FocusNextPane,
-    FocusNextRegion, FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease,
-    FontSizeReset, ForgetWorkspace, GoToTab1, GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6,
-    GoToTab7, GoToTab8, GoToTab9, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
-    GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject,
-    HistoryBack, HistoryForward, ImportFromOrca, ImportTerminalConfig, MovePaneToNewTab,
-    MoveSpaceToNewWindow, MoveTabLeft, MoveTabRight, MoveTabToNewWindow, MoveTabToSplit,
-    NewTerminal, NewWindow, NewWorkspace, NextTab, NextTabSameKind, NextWorkspace, OpenJumpPalette,
-    OpenPalette, OpenQuickCommands, OpenSettings, PrevTab, PrevTabSameKind, PrevWorkspace,
-    ProjectSettings, RecentTab, RemoveProject, RenamePane, RenameTab, RenameWorkspace, ResetLayout,
-    RetryDaemon, ReturnTabToMainWindow, RevealWorkspace, RunSetup, SplitDown, SplitRight,
-    TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious,
-    TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
+    CopyWorkspacePath, CreateRepository, CreateReview, DeleteWorkspace, EqualizePanes,
+    FocusNextPane, FocusNextRegion, FocusPrevPane, FocusPrevRegion, FontSizeDecrease,
+    FontSizeIncrease, FontSizeReset, ForgeRefresh, ForgetWorkspace, GoToTab1, GoToTab2, GoToTab3,
+    GoToTab4, GoToTab5, GoToTab6, GoToTab7, GoToTab8, GoToTab9, GoToWorkspace1, GoToWorkspace2,
+    GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8,
+    GoToWorkspace9, HideProject, HistoryBack, HistoryForward, ImportFromOrca, ImportTerminalConfig,
+    MovePaneToNewTab, MoveSpaceToNewWindow, MoveTabLeft, MoveTabRight, MoveTabToNewWindow,
+    MoveTabToSplit, NewTerminal, NewWindow, NewWorkspace, NewWorkspaceFromItem, NextTab,
+    NextTabSameKind, NextWorkspace, OpenJumpPalette, OpenPalette, OpenQuickCommands, OpenReview,
+    OpenReviewInBrowser, OpenSettings, PrevTab, PrevTabSameKind, PrevWorkspace, ProjectSettings,
+    RecentTab, RemoveProject, RenamePane, RenameTab, RenameWorkspace, RerunFailedChecks,
+    ResetLayout, RetryDaemon, ReturnTabToMainWindow, RevealWorkspace, RunSetup,
+    SendFailuresToTerminal, ShowForgeStatus, ShowReview, SplitDown, SplitRight, TerminalClear,
+    TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
+    TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
     ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
     ToggleZoomPane,
 };
@@ -1310,6 +1312,23 @@ impl Shell {
     }
 
     /// La barre de droite, si elle est peinte : fenêtre complète, démon `git.v1`.
+    /// « Ouvrir Revue » : la barre de droite ouverte sur « Revue », remis dans la bande s'il en était
+    /// masqué ; démon sans `forge.v1` : dit, rien d'ouvert.
+    fn show_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::review::old_daemon(cx) {
+            let text = crate::review::OLD_DAEMON;
+            return crate::source_control::toast(Notification::info(text), text, cx);
+        }
+        let bar = self
+            .right_shown(cx)
+            .filter(|_| crate::review::supported(cx));
+        let Some(bar) = bar.cloned() else {
+            return crate::terminal::view::offline_hint(cx);
+        };
+        right_bar::unhide(right_bar::Panel::Review, cx);
+        bar.update(cx, |b, cx| b.show(right_bar::Panel::Review, window, cx));
+    }
+
     pub(crate) fn right_shown(&self, cx: &App) -> Option<&Entity<RightBar>> {
         let git = self
             .link
@@ -1743,6 +1762,13 @@ impl Render for Shell {
                     bar.update(cx, |b, cx| b.show(right_bar::Panel::Changes, w, cx));
                 }
             }))
+            .on_action(cx.listener(|s, _: &ShowReview, w, cx| s.show_review(w, cx)))
+            .map(|root| forge_actions(root, cx))
+            .on_action(cx.listener(|s, a: &NewWorkspaceFromItem, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    new_workspace::new_workspace_from_item(s, w, cx)
+                }
+            }))
             .on_action(cx.listener(|s, _: &OpenGitGraph, w, cx| crate::graph::open_graph(s, w, cx)))
             .on_action(cx.listener(|s, _: &AccelerateGitGraph, _, cx| {
                 crate::graph::toolbar::accelerate(&s.current_space(cx), cx)
@@ -2135,6 +2161,21 @@ fn git_actions(root: Div, cx: &mut Context<Shell>) -> Div {
     let root = on::<GitContinue>(root, C::Continue, cx);
     let root = on::<GitAbort>(root, C::Abort, cx);
     on::<GitSkip>(root, C::Skip, cx)
+}
+
+/// Hébergeurs (J5d, spec J5 §5.19) : la PR de l'espace de la fenêtre (`review::command`).
+fn forge_actions(root: Div, cx: &mut Context<Shell>) -> Div {
+    use crate::review::command::{Cmd, run};
+    fn on<A: gpui::Action>(root: Div, cmd: Cmd, cx: &mut Context<Shell>) -> Div {
+        root.on_action(cx.listener(move |s, _: &A, w, cx| run(s, cmd, w, cx)))
+    }
+    let root = on::<CreateReview>(root, Cmd::Create, cx);
+    let root = on::<OpenReview>(root, Cmd::Open, cx);
+    let root = on::<OpenReviewInBrowser>(root, Cmd::Browser, cx);
+    let root = on::<ForgeRefresh>(root, Cmd::Refresh, cx);
+    let root = on::<RerunFailedChecks>(root, Cmd::Rerun, cx);
+    let root = on::<SendFailuresToTerminal>(root, Cmd::SendFailures, cx);
+    on::<ShowForgeStatus>(root, Cmd::Hosts, cx)
 }
 
 /// Diffs de l'espace de la fenêtre (spec J5 §5.8) : combinés, ou un onglet par fichier.

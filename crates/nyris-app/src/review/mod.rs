@@ -6,6 +6,7 @@
 //! par `hyperlink::display` (caractères cachés en `\u{…}`) puis est coupée (`one_line`) ; plusieurs
 //! lignes, par `trust::escape_hidden`. Les deux lisent la table unique `nyris_runtime::hidden`.
 
+pub(crate) mod command;
 pub(crate) mod conversation;
 pub(crate) mod create;
 pub(crate) mod hosts;

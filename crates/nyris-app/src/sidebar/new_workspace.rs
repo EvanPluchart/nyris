@@ -123,6 +123,8 @@ pub(crate) struct Init {
     pub base: String,
     /// Recherche de PR ou d'issue à l'ouverture (⌘J « Créer un espace depuis #n ») : mode « Smart ».
     pub item: String,
+    /// Ouvert en mode « Smart », même sans recherche (« Créer un espace depuis une PR ou une issue »).
+    pub smart: bool,
     /// Hébergeur (`github`, `gitlab`) de chaque projet qui en a un.
     pub forges: Vec<(String, String)>,
 }
@@ -168,6 +170,7 @@ impl Init {
             name: String::new(),
             base: String::new(),
             item: String::new(),
+            smart: false,
             forges,
         }
     }
@@ -238,7 +241,53 @@ pub fn open(
         base.unwrap_or_default(),
         String::new(),
     );
-    open_with(shell, project_id, fields, supported, window, cx);
+    open_with(shell, project_id, fields, false, supported, window, cx);
+}
+
+/// « Créer un espace depuis une PR ou une issue » (palette) : le dialogue en mode « Smart » sur le projet de
+/// l'espace affiché s'il a un hébergeur, sinon le premier (par nom) qui en a un ; aucun : un toast.
+pub fn new_workspace_from_item(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    if window.has_active_dialog(cx) {
+        return;
+    }
+    let Some(conn) = project_conn(shell, cx) else {
+        return;
+    };
+    let snap = shell
+        .projects
+        .read(cx)
+        .snapshot()
+        .cloned()
+        .unwrap_or_default();
+    let forged = |id: &str| {
+        (snap.projects.iter()).any(|p| {
+            p.id == id
+                && has_location(p)
+                && p.forge.as_ref().is_some_and(|f| !f.provider.is_empty())
+        })
+    };
+    let current = shell.current_space(cx);
+    let here = (snap.workspaces.iter())
+        .find(|w| w.id == current && forged(&w.project_id))
+        .map(|w| w.project_id.clone());
+    let first = || {
+        (Init::new(&snap, "", Ok(Default::default()))
+            .projects
+            .into_iter())
+        .map(|c| c.id)
+        .find(|id| forged(id))
+    };
+    let Some(project) = here.or_else(first) else {
+        struct NoForge;
+        show_toast(
+            Notification::info("Aucun projet relié à GitHub ou GitLab").id::<NoForge>(),
+            cx,
+        );
+        return;
+    };
+    let fields = (String::new(), String::new(), String::new());
+    let supported = model::worktree_supported(&conn);
+    open_with(shell, Some(project), fields, true, supported, window, cx);
 }
 
 /// `open` en mode « Smart », la recherche `query` (`#412`, `!45`, URL) lancée : ⌘J « Créer un espace
@@ -252,14 +301,15 @@ pub fn open_item(
     cx: &mut Context<Shell>,
 ) {
     let fields = (String::new(), String::new(), query);
-    open_with(shell, project_id, fields, supported, window, cx);
+    open_with(shell, project_id, fields, false, supported, window, cx);
 }
 
-/// `open` : (nom, base, recherche de PR ou d'issue).
+/// `open` : (nom, base, recherche de PR ou d'issue) ; `smart` : mode « Smart » même sans recherche.
 fn open_with(
     shell: &Shell,
     project_id: Option<String>,
     (name, base, item): (String, String, String),
+    smart: bool,
     supported: bool,
     window: &mut Window,
     cx: &mut Context<Shell>,
@@ -311,6 +361,7 @@ fn open_with(
                 init.name = name;
                 init.base = base;
                 init.item = item;
+                init.smart = smart;
                 show(init, Some(conn), launch, window, cx);
             }
         })
@@ -713,6 +764,9 @@ impl NewWorkspace {
         match init.preview {
             Ok(preview) => view.set_preview(preview, window, cx),
             Err(e) => view.preview_error = Some(e),
+        }
+        if init.smart && !view.provider().is_empty() {
+            view.tab = Tab::Smart;
         }
         if !init.item.is_empty() {
             view.tab = Tab::Smart;
@@ -2321,6 +2375,44 @@ pub(crate) mod tests {
             OPEN.with(|c| c.borrow().is_none()),
             "pas de second dialogue"
         );
+    }
+
+    /// « Créer un espace depuis une PR ou une issue » : le dialogue en mode « Smart » sur le projet de
+    /// l'espace affiché s'il a un hébergeur, sinon le premier (par nom) qui en a un.
+    #[gpui::test]
+    fn from_item_opens_smart(cx: &mut TestAppContext) {
+        let (conn, _dir) = fake(cx, &WORKTREE);
+        let (shell, cx) = shell_on(cx, conn, "w2");
+        let mut snap = plan::fixture();
+        for p in &mut snap.projects {
+            if p.id == "p-api" {
+                p.forge = Some(v1::ForgeRef {
+                    provider: "github".into(),
+                    ..Default::default()
+                });
+            }
+        }
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| m.set_snapshot(snap, cx));
+        OPEN.with(|c| c.borrow_mut().take());
+        shell.update_in(cx, |s, window, cx| new_workspace_from_item(s, window, cx));
+        wait_for(cx, "dialogue ouvert", dialog_open);
+        let view = OPEN.with(|c| c.borrow().clone()).expect("dialogue");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.project_id, "p-api");
+            assert_eq!(v.tab, Tab::Smart);
+        });
+    }
+
+    /// Aucun projet relié à un hébergeur : un toast, aucun dialogue.
+    #[gpui::test]
+    fn from_item_without_forge_toasts(cx: &mut TestAppContext) {
+        let (conn, _dir) = fake(cx, &WORKTREE);
+        let (shell, cx) = shell_on(cx, conn, "w2");
+        shell.update_in(cx, |s, window, cx| new_workspace_from_item(s, window, cx));
+        frame(cx);
+        assert!(!dialog_open(cx));
+        assert_eq!(toasts(cx), 1, "« Aucun projet relié à GitHub ou GitLab »");
     }
 
     /// Ouvert avec un nom (⌘J, « Créer l'espace ») : le champ « Nom » le porte (texte, pas

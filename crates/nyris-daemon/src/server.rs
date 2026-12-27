@@ -1902,16 +1902,21 @@ mod tests {
     async fn forge_status_served() {
         let dir = tempfile::tempdir().unwrap();
         let state = bare_state(dir.path());
-        let method = Method::ForgeStatus(v1::ForgeStatus {
-            project_id: "absent".into(),
-        });
-        assert!(!mutates(Some(&method)));
-        let (request, mut rx) = request_of(&state, method).await;
-        request.await;
-        assert_eq!(
-            error_code(reply(rx.recv().await.unwrap())),
-            "unknown_project"
-        );
+        // Lecture du cache seul (`cached`, étiquettes du graphe) : même refus.
+        for cached in [false, true] {
+            let method = Method::ForgeStatus(v1::ForgeStatus {
+                project_id: "absent".into(),
+                cached,
+            });
+            assert!(!mutates(Some(&method)));
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            assert_eq!(
+                error_code(reply(rx.recv().await.unwrap())),
+                "unknown_project",
+                "cached {cached}"
+            );
+        }
     }
 
     /// `GitWatch` et `GitStatusGet` sont servis, hors de la barrière d'écriture : un ensemble suivi

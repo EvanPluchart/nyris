@@ -212,6 +212,14 @@ pub(crate) fn shown_panels(cx: &App) -> Vec<Panel> {
     }
 }
 
+/// `panel` remis dans la bande s'il en était masqué (« Ouvrir Revue » sur une bande qui le cachait).
+pub(crate) fn unhide(panel: Panel, cx: &mut App) {
+    let prefs = band_prefs(cx);
+    if prefs.hides(panel) {
+        set_band_prefs(prefs.toggled(panel), cx);
+    }
+}
+
 /// Le panneau montré pour `panel` : lui s'il est dans la bande, sinon le premier de la bande.
 pub(crate) fn effective(panel: Panel, cx: &App) -> Panel {
     let shown = shown_panels(cx);

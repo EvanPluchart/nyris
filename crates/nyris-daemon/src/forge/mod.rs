@@ -289,24 +289,44 @@ pub(crate) async fn status(
             open_reviews: Vec::new(),
         });
     }
+    if req.cached {
+        // Cache seul, hors d'un geste : l'hébergeur déjà retenu, rien de lancé. Emplacement à approuver
+        // (jamais relu) : aucune PR montrée.
+        let (_, folder) = checkout_kind(&projects.db(), &req.project_id)?;
+        let known = projects.forge_of(&req.project_id);
+        let Some(f) = known.filter(|f| !folder && f.state != "git_trust_required") else {
+            return Ok(v1::ForgeState::default());
+        };
+        return Ok(v1::ForgeState {
+            hosts: Vec::new(),
+            open_reviews: open_reviews(projects, &f)?,
+        });
+    }
     let found = detect_project(projects, terminals, &req.project_id, true).await?;
     let Some(f) = found else {
         return Ok(v1::ForgeState::default());
     };
     let hosts = vec![host_row(cli_of(&f.provider), &f.host, terminals).await];
+    Ok(v1::ForgeState {
+        hosts,
+        open_reviews: open_reviews(projects, &f)?,
+    })
+}
+
+/// PR ouvertes du dépôt de `f`, du cache (`OPEN_REVIEWS_MAX` au plus).
+fn open_reviews(
+    projects: &Projects,
+    f: &v1::ForgeRef,
+) -> Result<Vec<v1::ReviewSummary>, v1::Error> {
     let rows = projects
         .db()
         .cache_open(&f.provider, &f.host, &f.repo)
         .map_err(db_err)?;
-    let open_reviews = rows
+    Ok(rows
         .iter()
         .take(OPEN_REVIEWS_MAX)
         .filter_map(|r| summary_of(&r.summary_json))
-        .collect();
-    Ok(v1::ForgeState {
-        hosts,
-        open_reviews,
-    })
+        .collect())
 }
 
 /// `ReviewSummary` d'une ligne de `review_cache` (`summary_json` aux clés du contrat, écrit par la

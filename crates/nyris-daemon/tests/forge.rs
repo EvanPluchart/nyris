@@ -228,7 +228,7 @@ mod detection {
     }
 
     /// Appels du faux `cli` dont l'argv contient `needle`.
-    fn calls_with(state: &Path, cli: &str, needle: &str) -> Vec<Value> {
+    pub(super) fn calls_with(state: &Path, cli: &str, needle: &str) -> Vec<Value> {
         calls(state)
             .into_iter()
             .filter(|c| c["cli"] == cli && c["args"].to_string().contains(needle))
@@ -2024,10 +2024,12 @@ mod cadence {
             (".husky/pre-commit", hc.as_str()),
             (".husky/pre-push", hp.as_str()),
         ];
-        let (config, files): (&[(&str, &str)], &[(&str, &str)]) = match husky {
-            true => (&[("core.hooksPath", ".husky")], &tracked),
-            false => (&[], &[]),
+        let config: &[(&str, &str)] = if husky {
+            &[("core.hooksPath", ".husky")]
+        } else {
+            &[]
         };
+        let files: &[(&str, &str)] = if husky { &tracked } else { &[] };
         let (p, sha) = review_project_with(&f, None, fetch, config, files).await;
         if !husky {
             let dir = f.root.join("app").join("repo").join(".git").join("hooks");
@@ -2393,6 +2395,37 @@ mod cadence {
         let again = until_review(&f, &ws).await;
         assert_eq!((again.number, again.fetched_at), (7, r.fetched_at));
         assert!(again.stale);
+    }
+
+    /// `ForgeStatus { cached }` (étiquettes du graphe, hors d'un geste) : les PR ouvertes du cache, sans
+    /// hôtes ; ni sonde (`auth status`) ni version lancées.
+    #[tokio::test]
+    async fn open_reviews_cached_without_probe() {
+        let f = forged(gh_rules(json!([pull(7, "main"), pull(8, "autre")]))).await;
+        let (p, ws) = project(&f, None).await;
+        tracked(&f);
+        f.conn.git_status_get(&ws).await.unwrap();
+        select(&f.conn, &ws).await;
+        until_review(&f, &ws).await;
+        let probes = |f: &Forged| {
+            let calls = |n| crate::detection::calls_with(&f.state, "gh", n).len();
+            calls("auth") + calls("--version")
+        };
+        let before = probes(&f);
+        let open = f.conn.open_reviews(&p).await.unwrap();
+        assert!(open.iter().any(|r| r.number == 7), "{open:?}");
+        assert!(open.iter().all(|r| r.state == "open"), "{open:?}");
+        assert_eq!(probes(&f), before, "aucune sonde");
+        let cached = v1::ForgeStatus {
+            project_id: p.clone(),
+            cached: true,
+        };
+        match f.conn.request(Method::ForgeStatus(cached)).await.unwrap() {
+            response::Result::ForgeState(s) => assert!(s.hosts.is_empty(), "sans hôtes : {s:?}"),
+            other => panic!("{other:?}"),
+        }
+        // La forme pleine (geste) rend aussi les hôtes.
+        assert!(!f.conn.forge_status(&p).await.unwrap().hosts.is_empty());
     }
 
     /// `ReviewAction COMMENT` en vol (`gh` bloqué sur le `POST`), puis `Shutdown` : le démon sort dans le

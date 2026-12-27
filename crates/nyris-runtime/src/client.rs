@@ -752,9 +752,26 @@ impl Connection {
     pub async fn forge_status(&self, project_id: &str) -> Result<v1::ForgeState, ClientError> {
         let status = v1::ForgeStatus {
             project_id: project_id.into(),
+            cached: false,
         };
         match self.forge_request(Method::ForgeStatus(status)).await? {
             Reply::ForgeState(state) => Ok(state),
+            other => Err(unexpected("ForgeState", other)),
+        }
+    }
+
+    /// PR ouvertes du projet, du cache du démon seul (`ForgeStatus { cached }`) : ni détection ni réseau,
+    /// lisibles hors d'un geste.
+    pub async fn open_reviews(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<v1::ReviewSummary>, ClientError> {
+        let status = v1::ForgeStatus {
+            project_id: project_id.into(),
+            cached: true,
+        };
+        match self.forge_request(Method::ForgeStatus(status)).await? {
+            Reply::ForgeState(state) => Ok(state.open_reviews),
             other => Err(unexpected("ForgeState", other)),
         }
     }

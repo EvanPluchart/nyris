@@ -48,7 +48,9 @@ message IssueSummary {
 
 // Requêtes.
 
-message ForgeStatus { string project_id = 1; }
+// `cached` (J5d T12) : les PR ouvertes du cache seules (`open_reviews`, sans `hosts`) ; ni détection, ni
+// sonde, ni réseau : lisible hors d'un geste (étiquettes du graphe). Emplacement à approuver : aucune.
+message ForgeStatus { string project_id = 1; bool cached = 2; }
 // `workspace_id` : sa PR (`Workspace.review`) ; sinon `project_id` + `number`.
 message ReviewGet { string workspace_id = 1; string project_id = 2; uint32 number = 3; }
 enum ReviewActionKind {

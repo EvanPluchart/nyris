@@ -150,7 +150,16 @@ actions!(
         GitAbort,
         GitSkip,
         OpenGitGraph,
-        AccelerateGitGraph
+        AccelerateGitGraph,
+        ShowReview,
+        CreateReview,
+        OpenReview,
+        OpenReviewInBrowser,
+        ForgeRefresh,
+        RerunFailedChecks,
+        SendFailuresToTerminal,
+        ShowForgeStatus,
+        NewWorkspaceFromItem
     ]
 );
 
@@ -830,7 +839,68 @@ pub fn commands() -> Vec<CommandInfo> {
     ];
     v.extend(organisation_commands());
     v.extend(git_commands());
+    v.extend(forge_commands());
     v
+}
+
+/// Hébergeurs (J5d, spec J5 §5.19) : la PR de l'espace de la fenêtre ; sans raccourci (panneau Revue
+/// sans touche). « Ouvrir Revue » va dans « Git », « Créer un espace depuis… » dans « Espaces ».
+fn forge_commands() -> Vec<CommandInfo> {
+    let command = |action: Box<dyn Action>, label, keywords: &'static [&'static str]| CommandInfo {
+        action,
+        label,
+        category: "Hébergeurs",
+        keywords,
+    };
+    vec![
+        command(
+            Box::new(CreateReview),
+            "Créer la PR",
+            &["pull request", "merge request", "mr", "github", "gitlab"],
+        ),
+        command(
+            Box::new(OpenReview),
+            "Ouvrir la PR",
+            &["pull request", "merge request", "mr", "page", "revue"],
+        ),
+        command(
+            Box::new(OpenReviewInBrowser),
+            "Ouvrir la PR dans le navigateur",
+            &["pull request", "merge request", "web", "github", "gitlab"],
+        ),
+        command(
+            Box::new(ForgeRefresh),
+            "Rafraîchir la revue",
+            &["pull request", "vérifications", "relire", "actualiser"],
+        ),
+        command(
+            Box::new(RerunFailedChecks),
+            "Relancer les vérifications en échec",
+            &["ci", "checks", "pipeline", "rerun", "jobs"],
+        ),
+        command(
+            Box::new(SendFailuresToTerminal),
+            "Envoyer les échecs au terminal",
+            &["ci", "checks", "journal", "agent", "terminal"],
+        ),
+        command(
+            Box::new(ShowForgeStatus),
+            "État des hébergeurs",
+            &["gh", "glab", "connexion", "budget", "compte"],
+        ),
+        CommandInfo {
+            action: Box::new(ShowReview),
+            label: "Ouvrir Revue",
+            category: "Git",
+            keywords: &["revue", "pull request", "panneau", "vérifications"],
+        },
+        CommandInfo {
+            action: Box::new(NewWorkspaceFromItem),
+            label: "Créer un espace depuis une PR ou une issue",
+            category: "Espaces",
+            keywords: &["pull request", "merge request", "issue", "worktree", "#"],
+        },
+    ]
 }
 
 /// Git (J5a, spec J5 §5.19) : sur l'espace de la fenêtre ; sans espace git, le panneau
@@ -1292,6 +1362,69 @@ mod tests {
         }
     }
 
+    /// Les neuf commandes de J5d : libellés et catégories de la spec, aucune liée à une touche.
+    #[test]
+    fn forge_commands_are_in_the_palette() {
+        let list = commands();
+        let found = |name: &str| {
+            list.iter()
+                .find(|c| c.action.name() == name)
+                .map(|c| (c.label, c.category))
+        };
+        for (name, label, category) in [
+            ("nyris::CreateReview", "Créer la PR", "Hébergeurs"),
+            ("nyris::OpenReview", "Ouvrir la PR", "Hébergeurs"),
+            (
+                "nyris::OpenReviewInBrowser",
+                "Ouvrir la PR dans le navigateur",
+                "Hébergeurs",
+            ),
+            ("nyris::ForgeRefresh", "Rafraîchir la revue", "Hébergeurs"),
+            (
+                "nyris::RerunFailedChecks",
+                "Relancer les vérifications en échec",
+                "Hébergeurs",
+            ),
+            (
+                "nyris::SendFailuresToTerminal",
+                "Envoyer les échecs au terminal",
+                "Hébergeurs",
+            ),
+            (
+                "nyris::ShowForgeStatus",
+                "État des hébergeurs",
+                "Hébergeurs",
+            ),
+            ("nyris::ShowReview", "Ouvrir Revue", "Git"),
+            (
+                "nyris::NewWorkspaceFromItem",
+                "Créer un espace depuis une PR ou une issue",
+                "Espaces",
+            ),
+        ] {
+            assert_eq!(found(name), Some((label, category)), "{name}");
+        }
+        // Spec §5.19 : panneau Revue et hébergeurs sans touche, sur aucun système.
+        for os in [
+            crate::keymap::Os::MacOs,
+            crate::keymap::Os::Linux,
+            crate::keymap::Os::Windows,
+        ] {
+            for (keys, action, _) in crate::keymap::default_bindings(os) {
+                let category = list
+                    .iter()
+                    .find(|c| c.action.name() == action.name())
+                    .map(|c| c.category);
+                let named = ["nyris::ShowReview", "nyris::NewWorkspaceFromItem"];
+                assert!(
+                    category != Some("Hébergeurs") && !named.contains(&action.name()),
+                    "{os:?} : {keys} → {}",
+                    action.name()
+                );
+            }
+        }
+    }
+
     #[test]
     fn every_command_has_label_and_category() {
         let list = commands();
@@ -1346,8 +1479,16 @@ mod tests {
         // abandonner, passer (17) ; J5b : ouvrir les modifications de l'espace, de la branche, indexées et
         // en onglets, envoyer les notes, bloc suivant et précédent, noter la ligne, retour à la ligne, côte
         // à côte, ignorer les espaces (11) ; J5c : ouvrir le graphe, accélérer le graphe (2).
+        // J5d : ouvrir Revue (1).
         let git = list.iter().filter(|c| c.category == "Git").count();
-        assert_eq!(git, 30);
+        assert_eq!(git, 31);
+        // J5d : créer, ouvrir, ouvrir dans le navigateur, rafraîchir, relancer, envoyer les échecs, état
+        // des hébergeurs.
+        let hebergeurs = list.iter().filter(|c| c.category == "Hébergeurs").count();
+        assert_eq!(hebergeurs, 7);
+        // J5d : créer un espace depuis une PR ou une issue (J5e en ajoute deux).
+        let espaces = list.iter().filter(|c| c.category == "Espaces").count();
+        assert_eq!(espaces, 1);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {
