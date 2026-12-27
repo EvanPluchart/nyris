@@ -844,7 +844,7 @@ Repris de l'ancienne spec §5.2, ajusté au code.
 
 ### 5.20 Tour d'horizon et entretien de la mémoire (l. 741, 742)
 
-- **Tour d'horizon** (Orca `bot-look-around*.ts`) : Claude et Codex seulement ; préréglages toutes les 4 h
+- **Tour d'horizon** (Orca `bot-look-around*.ts`) : Claude seulement (Orca permet aussi Codex ; refusé ici, §5.4) ; préréglages toutes les 4 h
   (8, 12, 16, 20 ; défaut), toutes les 2 h, deux fois par jour (8, 13), le matin (8) ; jours ouvrés par défaut ;
   « focus » de 500 caractères. Premier tour un intervalle après la première conversation ; créneau dormi rattrapé le
   jour même ; jamais les créneaux d'avant l'activation. Durée 10 min ; arrêt après 10 échecs de suite (carte).

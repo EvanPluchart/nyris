@@ -180,12 +180,23 @@ prévérification en avertissement, plafonds, différence fichier par fichier ti
   `grant_modal_sends_shown_digest` ; `modal_default_cancel` ; `hidden_chars_visible`.
 - [ ] **Step 2 :** → FAIL ; implémenter ; → PASS. Commit « J13c : éditeur et modale d'accord ».
 
-### Task 9 : `ShowAutomation` et « Nouvelle automatisation »
+### Task 9 : `ShowAutomation`, panneau « Besoin de vous », plafonds, jetons
 
-**Files :** Modify `crates/nyris-app/src/app_command.rs`, `keymap/defaults.rs` ; Test : `#[cfg(test)]`.
+**Files :** Create `crates/nyris-app/src/needs_you_panel.rs`, `crates/nyris-app/src/settings_window/automations.rs` ;
+Modify `crates/nyris-app/src/{app_command.rs,right_bar.rs,keymap/defaults.rs}`, `crates/nyris-ui/src/tokens.rs` ;
+Test : `#[cfg(test)]`, tests de contraste de `nyris-ui`.
 **Interfaces :** `AppCommand.show_automation` ouvre la page sur l'automatisation (et l'exécution) sans voler le focus
-(garde de J8a) ; ⌘⌥N / Ctrl+Alt+N dans la page ouvre l'éditeur ; palette « Automatisations : … ».
-- [ ] **Step 1 : tests rouges** : `show_automation_selects_run` ; `focus_guard_respected` ; `new_shortcut_in_page`.
+(garde de J8a) ; ⌘⌥N / Ctrl+Alt+N dans la page ouvre l'éditeur ; palette « Automatisations : … » ; **panneau « Besoin
+de vous »** de la barre de droite (⌘⌥Y / Ctrl+Alt+Y, global) : cartes de `NeedsYouOp.list` par genre (accord →
+modale de T8 ; permission : « Oui une fois », « Non » + raison ; question ; `setup` ; `send`, `held`, `access` rendus
+par les vues de J13f et J13g quand elles existent, sinon résumé texte et « Ouvrir ») ; pastille sur l'icône du rail
+(compte, texte lisible au lecteur d'écran ; non-lu en ambre) ; **Réglages ▸ Automatisations** : plafonds du §5.7
+(`LimitsOp.set`, app seule), interrupteur « Activer les bots » ; **jetons** `needs_you`, `automation_paused`,
+`run_skipped` dans `NyrisTokens` (tirés du thème, contraste AA dans les deux thèmes) ; animations courtes coupées par
+« Réduire les animations ».
+- [ ] **Step 1 : tests rouges** : `show_automation_selects_run` ; `focus_guard_respected` ; `new_shortcut_in_page` ;
+  `needs_you_panel_answers_permission` ; `rail_badge_count_accessible` ; `limits_form_writes_via_app` ;
+  `new_tokens_contrast_aa`.
 - [ ] **Step 2 :** → FAIL ; implémenter ; → PASS. Commit « J13c : ouverture depuis la CLI ».
 
 ### Task 10 : bout en bout, notices (seule)
@@ -206,7 +217,8 @@ prévérification en avertissement, plafonds, différence fichier par fichier ti
 
 ## Self-review
 
-- **Couverture** : §5.8 → 2, 3, 5 ; §5.5 attentes → 4 ; §5.9 → 6–9 ; §5.3 modale → 8 ; §5.32 → 6, 9 ; §5.35 → 7
+- **Couverture** : §5.8 → 2, 3, 5 ; §5.5 attentes → 4 ; §5.9 → 6–9 ; §5.13 réponse dans l'app, §5.7 réglages,
+  §5.33 jetons → 9 ; §5.3 modale → 8 ; §5.32 → 6, 9 ; §5.35 → 7
   (`page_keyboard_only`) ; §11 points 3, 12, 15 → 2, 3, 8, 6.
 - **Types** : `Trigger` (T1) repris par T3, T5, T8 ; `PrRow` étendu (T2) par T3.
 - **Review Focus** : cinq lignes, cinq tests.
