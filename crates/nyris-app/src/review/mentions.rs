@@ -11,13 +11,21 @@ use nyris_protocol::v1;
 /// Personnes proposées au plus.
 pub(crate) const SHOWN: usize = 8;
 
-/// Personnes de la PR, dans l'ordre : auteur, participants, assignables ; doublons (casse ignorée), vides
-/// et `ghost` écartés.
+/// Login d'hébergeur proposable : `[A-Za-z0-9._-]`, 40 caractères au plus (inséré tel quel dans le corps).
+fn login_ok(login: &str) -> bool {
+    (1..=40).contains(&login.len())
+        && login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Personnes de la PR, dans l'ordre : auteur, participants, assignables ; doublons (casse ignorée), vides,
+/// `ghost` et logins d'une autre forme (`login_ok`) écartés.
 pub(crate) fn options(review: &v1::Review) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for login in std::iter::once(&review.author).chain(&review.participants) {
         let known = out.iter().any(|o| o.eq_ignore_ascii_case(login));
-        if !login.is_empty() && login != "ghost" && !known {
+        if login_ok(login) && login != "ghost" && !known {
             out.push(login.clone());
         }
     }
@@ -81,5 +89,22 @@ mod tests {
         assert_eq!(query("a@bo", 4), None, "adresse, pas une mention");
         assert_eq!(query("@bo ici", 7), None, "mention finie");
         assert_eq!(query("(@an", 4), Some((1, "an".into())));
+    }
+
+    /// Logins venus de l'hébergeur : seuls ceux de forme `[A-Za-z0-9._-]`, 40 caractères au plus, sont
+    /// proposés (ils sont insérés tels quels dans le corps).
+    #[test]
+    fn mention_options_refuse_odd_logins() {
+        let review = v1::Review {
+            author: "ana".into(),
+            participants: vec![
+                "bob\u{202e}x".into(),
+                "a b".into(),
+                "x".repeat(41),
+                "ok.name-1_2".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(options(&review), ["ana", "ok.name-1_2"]);
     }
 }

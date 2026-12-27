@@ -535,6 +535,17 @@ pub(crate) fn render(
                 }),
         );
     }
+    if prefs.shows(Item::Forge) && crate::review::old_daemon(cx) {
+        bar = bar.left(
+            div()
+                .id("status-forge-old")
+                .debug_selector(|| "status-forge-old".into())
+                .role(Role::Status)
+                .whitespace_nowrap()
+                .text_color(cx.theme().muted_foreground)
+                .child(crate::review::OLD_DAEMON),
+        );
+    }
     if prefs.shows(Item::Resources)
         && let Some(r) = resources(shell, cx)
     {

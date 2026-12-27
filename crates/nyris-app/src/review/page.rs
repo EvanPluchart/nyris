@@ -197,11 +197,14 @@ pub(crate) struct ReviewPage {
     /// Onglet « Fichiers » : le diff, et ce qu'il montre (espace, sha de base, sha de tête).
     pub(crate) files: Option<((String, String, String), Entity<DiffTab>)>,
     _files_sub: Option<Subscription>,
-    /// La tête a changé depuis une lecture précédente : « Approuver » et « Fusionner » attendent que le
-    /// diff de la tête lue soit montré (`head_unseen`).
+    /// Tête, et (branche, sha vérifié) de la base, de la dernière lecture réussie : une lecture en échec
+    /// ne les efface jamais.
+    last_head: Option<String>,
+    last_base: Option<(String, String)>,
+    /// Tête ou base changée depuis une lecture précédente : la page le dit.
     moved: bool,
-    /// Tête dont l'utilisateur a ouvert « Fichiers » (geste) depuis le changement.
-    seen_head: String,
+    /// (sha de base, sha de tête) dont l'utilisateur a ouvert « Fichiers » (geste).
+    seen: Option<(String, String)>,
     pub(crate) convo: Convo,
     pub(crate) focus: FocusHandle,
     stale: bool,
@@ -241,8 +244,10 @@ impl ReviewPage {
             prepared: Prepared::default(),
             files: None,
             _files_sub: None,
+            last_head: None,
+            last_base: None,
             moved: false,
-            seen_head: String::new(),
+            seen: None,
             convo: Convo::new(window, cx),
             focus: cx.focus_handle(),
             stale: false,
@@ -333,11 +338,18 @@ impl ReviewPage {
         cx: &mut Context<Self>,
     ) {
         if let Ok(r) = &review {
-            if let Some(Ok(old)) = &self.review
-                && old.head_sha != r.head_sha
-            {
-                self.moved = true;
-            }
+            let head_moved = self.last_head.as_ref().is_some_and(|h| *h != r.head_sha);
+            let base_moved = self.last_base.as_ref().is_some_and(|(b, sha)| {
+                *b != r.base
+                    || (!sha.is_empty() && !r.base_ref_sha.is_empty() && *sha != r.base_ref_sha)
+            });
+            self.moved |= head_moved || base_moved;
+            self.last_head = Some(r.head_sha.clone());
+            let sha = match (&self.last_base, r.base_ref_sha.is_empty()) {
+                (Some((_, old)), true) => old.clone(),
+                _ => r.base_ref_sha.clone(),
+            };
+            self.last_base = Some((r.base.clone(), sha));
             let title = r.summary.as_ref().map_or("", |s| s.title.as_str());
             self.set_title(title, cx);
             self.prepared = Prepared::of(r);
@@ -377,8 +389,11 @@ impl ReviewPage {
     pub(crate) fn select(&mut self, tab: PageTab, cx: &mut Context<Self>) {
         self.tab = tab;
         self.ensure_files(cx);
-        if let (PageTab::Files, Some(Ok(r))) = (tab, &self.review) {
-            self.seen_head = r.head_sha.clone();
+        if let (PageTab::Files, Some(Ok(r))) = (tab, &self.review)
+            && !r.base_ref_sha.is_empty()
+            && !r.head_sha.is_empty()
+        {
+            self.seen = Some((r.base_ref_sha.clone(), r.head_sha.clone()));
         }
         cx.notify();
     }
@@ -410,7 +425,7 @@ impl ReviewPage {
             let leaf = format!("{}-files", self.leaf_id);
             let doc = self.doc.clone();
             let diff = cx.new(|cx| DiffTab::new(leaf, &extra, doc, cx));
-            // Diff chargé : « Approuver » et « Fusionner » se réévaluent (`head_unseen`).
+            // Diff chargé : « Approuver » et « Fusionner » se réévaluent (`approvable`).
             self._files_sub = Some(cx.observe(&diff, |_, _, cx| cx.notify()));
             self.files = Some((key, diff));
         }
@@ -456,19 +471,25 @@ impl ReviewPage {
         self.reload(cx);
     }
 
-    /// La tête lue a changé depuis une lecture précédente, et l'utilisateur n'a pas encore ouvert
-    /// « Fichiers » sur cette tête avec son diff chargé : « Approuver » et « Fusionner » n'envoient rien
-    /// (ils seraient liés à une tête jamais vue). Un diff remplacé sous ses yeux ne compte pas : il faut le
-    /// geste.
-    pub(crate) fn head_unseen(&self, cx: &App) -> bool {
+    /// « Approuver », « Fusionner » et « Fusion automatique » permis : base vérifiée par le démon
+    /// (`base_ref_sha`), et l'utilisateur a ouvert « Fichiers » (geste) sur ces base et tête, leur diff
+    /// chargé. Un diff remplacé sous ses yeux ne compte pas ; sans base vérifiée, rien.
+    pub(crate) fn approvable(&self, cx: &App) -> bool {
         let Some(Ok(r)) = &self.review else {
             return false;
         };
-        let shown = self.seen_head == r.head_sha
-            && self.files.as_ref().is_some_and(|((_, _, head), diff)| {
-                *head == r.head_sha && diff.read(cx).combined.is_some()
-            });
-        self.moved && !shown
+        let pair = (r.base_ref_sha.clone(), r.head_sha.clone());
+        !pair.0.is_empty()
+            && !pair.1.is_empty()
+            && self.seen.as_ref() == Some(&pair)
+            && self.files.as_ref().is_some_and(|((_, base, head), diff)| {
+                (base, head) == (&pair.0, &pair.1) && diff.read(cx).combined.is_some()
+            })
+    }
+
+    /// Tête ou base changée depuis une lecture précédente, son diff pas encore ouvert.
+    pub(crate) fn moved(&self, cx: &App) -> bool {
+        self.moved && !self.approvable(cx)
     }
 
     /// Résumé montré : celui de la PR lue, sinon celui de la cadence (espace sur cette PR).
@@ -565,7 +586,7 @@ impl Render for ReviewPage {
             );
         }
         let tabs = self.tabs(cx);
-        let moved = self.head_unseen(cx).then(|| {
+        let moved = self.moved(cx).then(|| {
             div()
                 .id("review-head-moved")
                 .debug_selector(|| "review-head-moved".into())
@@ -814,6 +835,16 @@ pub(crate) mod tests {
     /// Fenêtre sur `lab` (PR #412 en cours), document : terminal `l1` et la feuille `leaf` (active) ;
     /// `ReviewGet` rend `review` à chaque lecture.
     pub(crate) fn page_fake(cx: &mut TestAppContext, leaf: &str, review: v1::Review) -> P {
+        page_fake_in(cx, leaf, review, true)
+    }
+
+    /// `page_fake` ; `on_pr` faux : aucun espace du projet sur la PR (page en lecture seule).
+    pub(crate) fn page_fake_in(
+        cx: &mut TestAppContext,
+        leaf: &str,
+        review: v1::Review,
+        on_pr: bool,
+    ) -> P {
         crate::source_control::TOASTS.with(|t| t.borrow_mut().clear());
         crate::source_control::CONFIRMS.with(|c| c.borrow_mut().clear());
         let lab = format!(
@@ -832,7 +863,7 @@ pub(crate) mod tests {
         crate::diff::tests::trusted_lab(&fake, false);
         set_snapshot(&fake, |snap| {
             for w in &mut snap.workspaces {
-                if w.id == "lab" {
+                if w.id == "lab" && on_pr {
                     w.review = Some(summary(false));
                 }
             }
@@ -1061,8 +1092,110 @@ pub(crate) mod tests {
         assert_eq!(sent(&p)[0].expected_head, NEW_HEAD);
     }
 
+    /// Actions de la PR envoyées au faux démon.
+    pub(crate) fn sent_actions(p: &P) -> Vec<v1::ReviewAction> {
+        p.fake.sent(|m| match m {
+            Method::ReviewAction(a) => Some(a.clone()),
+            _ => None,
+        })
+    }
+
+    /// Lecture A, lecture en échec, lecture B : la tête a bougé (l'échec n'efface pas la dernière tête
+    /// lue) ; « Approuver » et « Fusionner » attendent le diff de B.
+    #[gpui::test]
+    fn error_between_reads_still_moves(cx: &mut TestAppContext) {
+        let p = page_fake(cx, LEAF, review(false));
+        let page = loaded(cx, &p);
+        let _ = files_loaded(cx, &p, &page);
+        p.fake
+            .replies
+            .lock()
+            .unwrap()
+            .entry("ReviewGet".into())
+            .or_default()
+            .push_back(crate::source_control::tests::refused(
+                "forge_offline",
+                "offline",
+            ));
+        page.update(cx, |pg, cx| pg.reload(cx));
+        until(cx, "lecture en échec", |cx| {
+            page.read_with(cx, |pg, _| matches!(pg.review, Some(Err(_))))
+        });
+        p.review.lock().unwrap().head_sha = NEW_HEAD.into();
+        page.update(cx, |pg, cx| pg.reload(cx));
+        until(cx, "B lue", |cx| {
+            page.read_with(
+                cx,
+                |pg, _| matches!(&pg.review, Some(Ok(r)) if r.head_sha == NEW_HEAD),
+            )
+        });
+        click(cx, &p, "review-tab-conversation");
+        assert!(painted(cx, &p, "review-head-moved"));
+        click(cx, &p, "review-approve");
+        cx.run_until_parked();
+        assert!(sent_actions(&p).is_empty());
+    }
+
+    /// PR reciblée (autre branche de base, autre base vérifiée) : « Fusionner » n'envoie rien tant que le
+    /// diff de la nouvelle base n'est pas ouvert ; ensuite la fusion porte la base vue (`expected_base`).
+    #[gpui::test]
+    fn retargeted_base_holds_merge(cx: &mut TestAppContext) {
+        let p = page_fake(cx, LEAF, review(false));
+        let page = loaded(cx, &p);
+        let _ = files_loaded(cx, &p, &page);
+        {
+            let mut r = p.review.lock().unwrap();
+            r.base = "dev".into();
+            r.base_ref_sha = NEW_HEAD.into();
+        }
+        page.update(cx, |pg, cx| pg.reload(cx));
+        until(cx, "relue", |cx| {
+            page.read_with(
+                cx,
+                |pg, _| matches!(&pg.review, Some(Ok(r)) if r.base == "dev"),
+            )
+        });
+        click(cx, &p, "review-tab-conversation");
+        assert!(painted(cx, &p, "review-head-moved"));
+        click(cx, &p, "review-merge");
+        assert!(crate::source_control::tests::confirms().is_empty());
+        let second = {
+            click(cx, &p, "review-tab-files");
+            page.read_with(cx, |pg, _| pg.files.clone().unwrap().1)
+        };
+        until(cx, "diff neuf", |cx| {
+            second.read_with(cx, |t, _| t.state.is_some())
+        });
+        let lists = p.fake.sent(|m| match m {
+            Method::GitDiffList(l) => l.source.clone().map(|s| s.a),
+            _ => None,
+        });
+        assert_eq!(lists.last().map(String::as_str), Some(NEW_HEAD));
+        click(cx, &p, "review-tab-conversation");
+        click(cx, &p, "review-merge");
+        click(cx, &p, "scm-confirm-ok");
+        until(cx, "fusion envoyée", |_| !sent_actions(&p).is_empty());
+        assert_eq!(sent_actions(&p)[0].expected_base, "dev");
+    }
+
+    /// Aucun espace du projet sur la PR : ni « Relancer les échecs » ni « Envoyer les échecs », qui
+    /// seraient toujours refusés.
+    #[gpui::test]
+    fn no_rerun_without_workspace(cx: &mut TestAppContext) {
+        let p = page_fake_in(cx, LEAF, review(false), false);
+        let _ = loaded(cx, &p);
+        click(cx, &p, "review-tab-checks");
+        until(cx, "vérifications", |cx| painted(cx, &p, "review-checks"));
+        assert!(!painted(cx, &p, "review-rerun"));
+        assert!(!painted(cx, &p, "review-send-failures"));
+    }
+
     /// L'onglet « Fichiers » ouvert, son diff chargé.
-    fn files_loaded(cx: &mut TestAppContext, p: &P, page: &Entity<ReviewPage>) -> Entity<DiffTab> {
+    pub(crate) fn files_loaded(
+        cx: &mut TestAppContext,
+        p: &P,
+        page: &Entity<ReviewPage>,
+    ) -> Entity<DiffTab> {
         click(cx, p, "review-tab-files");
         until(cx, "diff bâti", |cx| {
             page.read_with(cx, |pg, _| pg.files.is_some())

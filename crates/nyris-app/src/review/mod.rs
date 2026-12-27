@@ -30,6 +30,13 @@ pub(crate) fn supported(cx: &App) -> bool {
         .is_some_and(|c| c.supports(nyris_protocol::CAP_FORGE))
 }
 
+/// Connecté à un démon sans `forge.v1` (ruling c2 : l'état des hébergeurs le dit, sans toast).
+pub(crate) fn old_daemon(cx: &App) -> bool {
+    Link::global(cx)
+        .and_then(|l| l.read(cx).connection())
+        .is_some_and(|c| !c.supports(nyris_protocol::CAP_FORGE))
+}
+
 /// Texte d'hébergeur sur une ligne : caractères cachés et fins de ligne échappés, au plus `max`
 /// caractères, « … » au-delà.
 pub(crate) fn one_line(text: &str, max: usize) -> String {

@@ -98,6 +98,9 @@ message ReviewAction {
   uint32 old_line = 16;
   // LINE_COMMENT : ancien chemin d'un fichier renommé (GitLab `old_path`) ; vide : `path`.
   string old_path = 17;
+  // APPROVE, MERGE, AUTO_MERGE : branche de base vue par l'utilisateur (GitHub `base.ref`, GitLab
+  // `target_branch`), exigée ; la PR relue sur une autre base (reciblée) : refus « base moved ».
+  string expected_base = 18;
 }
 // `dry_run` : réponse `ReviewDraft` ; sinon `OperationStarted`.
 message ReviewCreate {

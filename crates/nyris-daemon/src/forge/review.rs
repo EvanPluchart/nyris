@@ -261,6 +261,15 @@ async fn act(
     if !req.expected_head.is_empty() && !req.expected_head.eq_ignore_ascii_case(head) {
         return Err(err("invalid_argument", "head moved"));
     }
+    let bound = matches!(
+        req.kind(),
+        v1::ReviewActionKind::Approve
+            | v1::ReviewActionKind::Merge
+            | v1::ReviewActionKind::AutoMerge
+    );
+    if bound && req.expected_base != full.base {
+        return Err(err("invalid_argument", "base moved"));
+    }
     // Jamais une description coupée (la page la borne à `BODY_MAX`) : changée alors qu'elle dépasse, refus.
     if req.kind() == v1::ReviewActionKind::Edit
         && edited(req, "body")
@@ -441,6 +450,15 @@ fn check(a: &v1::ReviewAction, cli: Cli) -> Result<(), v1::Error> {
     }
     if !a.expected_head.is_empty() && !sha_ok(&a.expected_head) {
         return bad("expected_head: 40 or 64 hexadecimal characters");
+    }
+    // Avis et fusion liés à la base vue : une PR reciblée depuis n'est ni approuvée ni fusionnée.
+    if matches!(kind, K::Approve | K::Merge | K::AutoMerge) {
+        if a.expected_base.is_empty() {
+            return bad("expected_base required");
+        }
+        if !ref_ok(&a.expected_base) {
+            return bad("expected_base: branch name");
+        }
     }
     match kind {
         K::Unspecified => Err(unsupported()),
@@ -907,11 +925,18 @@ async fn refs(
             .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ').map(str::to_owned))
     };
     let fresh = at(&head).is_some_and(|sha| sha.eq_ignore_ascii_case(&full.pr.head_sha));
-    if fresh {
+    // Base vérifiée : celle de l'hébergeur (GitHub `base.sha`, GitLab `diff_refs.base_sha`, la base de
+    // fusion) est un ancêtre de la branche de base récupérée. Sinon (PR reciblée, base usurpée ou
+    // périmée) : rien rendu, récupération ; sans base vérifiée, rien ne s'approuve ni ne se fusionne.
+    let verified = match &base {
+        Some(b) if at(b).is_some() => base_in(&root, &full.base_sha, b).await,
+        _ => false,
+    };
+    if fresh && verified {
         review.head_ref = head;
-        if let Some((b, sha)) = base.and_then(|b| at(&b).map(|sha| (b, sha))) {
+        if let Some(b) = base {
             review.base_ref = b;
-            review.base_ref_sha = sha;
+            review.base_ref_sha = full.base_sha.to_ascii_lowercase();
         }
         return;
     }
@@ -919,6 +944,7 @@ async fn refs(
     let mut operands = vec![remote.to_owned()];
     operands.extend(specs);
     let want = full.pr.head_sha.clone();
+    let base_sha = full.base_sha.clone();
     tokio::spawn(async move {
         match fetch(&projects, root.clone(), checkout.clone(), operands).await {
             // Seulement si la tête récupérée est celle de la PR : sinon la page rechargée relancerait un
@@ -932,7 +958,11 @@ async fn refs(
                 )
                 .await
                 .unwrap_or_default();
-                if !want.is_empty() && got.trim().eq_ignore_ascii_case(&want) {
+                let based = match &base {
+                    Some(b) => base_in(&root, &base_sha, b).await,
+                    None => false,
+                };
+                if !want.is_empty() && got.trim().eq_ignore_ascii_case(&want) && based {
                     review_changed(&projects, ws, checkout);
                 }
             }
@@ -940,6 +970,15 @@ async fn refs(
             Err(e) => tracing::debug!(code = %e.code, "références de PR non récupérées"),
         }
     });
+}
+
+/// `sha` (de l'hébergeur) est un commit ancêtre de (ou égal à) la référence `base` de `root`.
+async fn base_in(root: &Path, sha: &str, base: &str) -> bool {
+    if sha.is_empty() || !sha_ok(sha) {
+        return false;
+    }
+    let args = ["merge-base", "--is-ancestor", sha, base];
+    git::git(root, &args, &[], Mode::Read).await.is_ok()
 }
 
 /// `fetch` des refspecs : relevé sous `status_lock`, lâché avant le réseau ; crochets coupés, jamais dans
@@ -1244,8 +1283,42 @@ pub(crate) mod tests {
             project_id: "p0".into(),
             number: 7,
             kind: kind.into(),
+            expected_base: "main".into(),
             ..Default::default()
         }
+    }
+
+    /// Approuver et fusionner liés à la base vue : sans base, refus ; PR reciblée (autre base relue),
+    /// « base moved », rien d'écrit.
+    #[tokio::test]
+    async fn approve_and_merge_bound_to_seen_base() {
+        let e = ready(json!({})).await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        for kind in [K::Approve, K::Merge, K::AutoMerge] {
+            let mut req = act_req(kind);
+            req.merge_method = "merge".into();
+            req.expected_head = A.into();
+            req.expected_base.clear();
+            let missing = action(&ctx, req.clone()).await.unwrap_err();
+            assert_eq!(missing.message, "expected_base required", "{kind:?}");
+            req.expected_base = "dev".into();
+            let moved = action(&ctx, req).await.unwrap_err();
+            assert_eq!(
+                (moved.code.as_str(), moved.message.as_str()),
+                ("invalid_argument", "base moved"),
+                "{kind:?}"
+            );
+        }
+        let writes = e
+            .calls()
+            .iter()
+            // Une lecture GraphQL de la cadence n'est pas une écriture : seules les mutations comptent.
+            .filter(|c| {
+                args(c).iter().any(|a| a.starts_with("--method="))
+                    || c["stdin"].as_str().is_some_and(|i| i.contains("mutation"))
+            })
+            .count();
+        assert_eq!(writes, 0, "rien d'écrit");
     }
 
     fn args(c: &Value) -> Vec<String> {

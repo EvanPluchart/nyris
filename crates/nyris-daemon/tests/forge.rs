@@ -953,7 +953,7 @@ mod cadence {
             format!("refs/nyris/pull/origin/7/base {base}\nrefs/nyris/pull/origin/7/head {head}")
         );
         assert_eq!(mine(), before, "branches de l'utilisateur touchées");
-        let again = f.conn.review_get(req).await.unwrap();
+        let again = f.conn.review_get(req.clone()).await.unwrap();
         assert_eq!(
             (again.head_ref.as_str(), again.base_ref.as_str()),
             (
@@ -961,8 +961,27 @@ mod cadence {
                 "refs/nyris/pull/origin/7/base"
             )
         );
-        // Diff de l'app par shas immuables : la base résolue est rendue avec sa référence.
+        // Diff de l'app par shas immuables : la base de l'hébergeur, vérifiée sur la base récupérée.
         assert_eq!(again.base_ref_sha, base);
+        // Base de l'hébergeur absente de la branche de base récupérée (PR reciblée, base usurpée) : rien
+        // de vérifié, aucune base rendue ; une récupération repart.
+        let mut stale = pr.clone();
+        stale["base"] = json!({ "ref": "main", "sha": "d".repeat(40) });
+        f.rules(json!([
+            { "cli": "gh", "args": ["repos/o/r/pulls/7"], "status": 200, "stdout": stale.to_string() },
+            { "cli": "gh", "args": ["reviewThreads"], "status": 200, "stdout": "{}" },
+            { "cli": "gh", "args": ["issues/7/comments"], "status": 200, "stdout": "[]" },
+            { "cli": "gh", "args": ["auth", "status"], "stdout": "{\"hosts\":{}}" },
+            { "cli": "gh", "args": ["pulls?state"], "status": 200, "stdout": "[]" },
+        ]));
+        let unverified = f.conn.review_get(req).await.unwrap();
+        assert_eq!(
+            (
+                unverified.base_ref_sha.as_str(),
+                unverified.base_ref.as_str()
+            ),
+            ("", "")
+        );
     }
 
     /// MR GitLab `7` (branche `branch`, sous-groupes `g/sub/p` sur gitlab.com), tête `head`, base `main` à
@@ -1035,6 +1054,7 @@ mod cadence {
                 kind: kind.into(),
                 merge_method: method.into(),
                 expected_head: HEAD.into(),
+                expected_base: "main".into(),
                 ..Default::default()
             };
             f.conn.review_action(req).await.unwrap();
@@ -1093,6 +1113,7 @@ mod cadence {
             number: 7,
             kind: v1::ReviewActionKind::Approve.into(),
             expected_head: HEAD.into(),
+            expected_base: "main".into(),
             ..Default::default()
         };
         f.conn.review_action(req).await.unwrap();

@@ -46,15 +46,16 @@ pub(crate) fn failed(state: &str) -> bool {
     matches!(state, "failure" | "cancelled" | "timed_out")
 }
 
-/// État d'ensemble des vérifications : la pire gagne (échec, puis en cours) ; liste incomplète :
-/// jamais « réussi ».
+/// État d'ensemble des vérifications : la pire gagne (échec, puis en cours) ; liste incomplète ou état
+/// inconnu : jamais « réussi ».
 pub(crate) fn worst(checks: &v1::Checks) -> &'static str {
     let states = || checks.checks.iter().map(|c| c.state.as_str());
+    let known = |s: &str| failed(s) || matches!(s, "queued" | "running" | "success" | "skipped");
     if states().any(failed) {
         "failure"
     } else if states().any(|s| matches!(s, "queued" | "running")) {
         "pending"
-    } else if checks.truncated {
+    } else if checks.truncated || !states().all(known) {
         "partial"
     } else if checks.checks.is_empty() {
         "none"
@@ -516,19 +517,21 @@ impl ReviewPanel {
             .child(
                 h_flex()
                     .gap(scaled(6., cx))
-                    .child(
-                        Button::new("review-browser")
-                            .debug_selector(|| "review-browser".into())
-                            .label("Ouvrir dans le navigateur")
-                            .xsmall()
-                            .on_click(move |_, _, cx| {
-                                if !open_url(&url, &host, cx) {
-                                    let text =
-                                        "Adresse hors de l'hébergeur du projet : rien ouvert";
-                                    toast(Notification::warning(text), text, cx);
-                                }
-                            }),
-                    )
+                    .when(!url.is_empty(), |row| {
+                        row.child(
+                            Button::new("review-browser")
+                                .debug_selector(|| "review-browser".into())
+                                .label("Ouvrir dans le navigateur")
+                                .xsmall()
+                                .on_click(move |_, _, cx| {
+                                    if !open_url(&url, &host, cx) {
+                                        let text =
+                                            "Adresse hors de l'hébergeur du projet : rien ouvert";
+                                        toast(Notification::warning(text), text, cx);
+                                    }
+                                }),
+                        )
+                    })
                     .child(
                         Button::new("review-open-page")
                             .debug_selector(|| "review-open-page".into())
@@ -627,7 +630,8 @@ pub(crate) fn checks_list(
         .take(SENT_MAX)
         .map(|c| (c.name.clone(), c.id.clone()))
         .collect();
-    let rerun_ok = failures.iter().any(|c| !c.id.is_empty());
+    // Sans espace du projet sur la PR, le démon refuse toute action : aucun bouton.
+    let rerun_ok = space.is_some() && failures.iter().any(|c| !c.id.is_empty());
     let (project, n, seen) = (project.to_owned(), s.number, checks.clone());
     list.child(
         h_flex()
@@ -1049,6 +1053,11 @@ pub(crate) mod tests {
         assert_eq!(worst(&of(&["success", "skipped"], false)), "success");
         assert_eq!(worst(&of(&["success"], true)), "partial", "jamais réussi");
         assert_eq!(worst(&of(&[], false)), "none");
+        assert_eq!(
+            worst(&of(&["success", "bizarre"], false)),
+            "partial",
+            "état inconnu : jamais réussi"
+        );
         let mut c = check("1", "c", "success", "");
         (c.started_at, c.finished_at) = (1_000, 81_000);
         assert_eq!(duration(&c), "1 min 20 s");
@@ -1168,6 +1177,8 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert!(painted(cx, &win, "right-bar-tab-changes"));
         assert!(!painted(cx, &win, "right-bar-tab-review"), "démon J5c");
+        // Ruling c2 : l'état des hébergeurs le dit, sans toast.
+        assert!(painted(cx, &win, "status-forge-old"));
     }
 
     /// Marges du panneau au zoom de l'interface : 12 px à 100 %, 24 px à 200 %.

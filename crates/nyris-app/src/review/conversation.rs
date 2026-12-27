@@ -38,8 +38,12 @@ const MD_MAX: usize = 16 * 1024;
 const BODY_CUT: usize = 64 * 1024 - 4;
 /// Commentaires montrés d'abord, puis par « Afficher plus ».
 const SHOWN_STEP: usize = 30;
-/// Nouvelle tête lue, son diff pas encore montré.
-pub(crate) const HEAD_MOVED: &str = "La PR a une nouvelle tête : ouvrez « Fichiers » pour voir son diff avant d'approuver ou de fusionner";
+/// Nouvelle tête ou nouvelle base lue, son diff pas encore montré.
+pub(crate) const HEAD_MOVED: &str = "La PR a changé (tête ou base) : ouvrez « Fichiers » pour voir son diff avant d'approuver ou de fusionner";
+/// Diff jamais ouvert : rien ne s'approuve ni ne se fusionne.
+const DIFF_UNSEEN: &str = "Ouvrez « Fichiers » pour voir le diff avant d'approuver ou de fusionner";
+/// Titre envoyé au plus (limite de GitHub), en caractères.
+const TITLE_MAX: usize = 256;
 
 /// Source Markdown sûre : caractères cachés échappés ; chaque image (`![alt](url)`, `![alt][ref]`)
 /// remplacée par « [image : alt] » ; au-delà de `MD_MAX` caractères, coupée (vrai).
@@ -169,10 +173,14 @@ pub(crate) struct Convo {
     reviewer: Entity<InputState>,
     /// « Modifier » : titre, description, et leurs valeurs de départ.
     edit: Option<(Entity<InputState>, Entity<TextareaState>, String, String)>,
-    replies: HashMap<String, Entity<TextareaState>>,
+    pub(crate) replies: HashMap<String, Entity<TextareaState>>,
     /// Méthode de fusion choisie.
     pub(crate) method: String,
     shown: usize,
+    /// Fils montrés, puis par « Afficher plus ».
+    pub(crate) threads_shown: usize,
+    /// Relecteur ajouté : le champ se vide au prochain rendu.
+    clear_reviewer: bool,
     /// Tête changée pendant une action : redemandée après la relecture (`bool` : relue).
     retry: Option<(Ask, bool)>,
     mention: Option<Mention>,
@@ -188,7 +196,7 @@ impl Convo {
                 .auto_grow(3, 12)
                 .placeholder("Commenter… (@ pour mentionner)")
         });
-        let reviewer = cx.new(|cx| InputState::new(window, cx).placeholder("Login"));
+        let reviewer = cx.new(|cx| InputState::new(window, cx).placeholder("Identifiant"));
         let subs = vec![watch(&comment, window, cx)];
         Convo {
             comment,
@@ -197,6 +205,8 @@ impl Convo {
             replies: HashMap::new(),
             method: String::new(),
             shown: SHOWN_STEP,
+            threads_shown: SHOWN_STEP,
+            clear_reviewer: false,
             retry: None,
             mention: None,
             clear: false,
@@ -245,24 +255,26 @@ fn watch(
 }
 
 impl ReviewPage {
-    /// La requête de `kind` sur cette PR, liée à la tête lue.
+    /// La requête de `kind` sur cette PR, liée à la tête et à la branche de base lues.
     fn req(&self, kind: K) -> v1::ReviewAction {
-        let head = match &self.review {
-            Some(Ok(r)) => r.head_sha.clone(),
-            _ => String::new(),
+        let (head, base) = match &self.review {
+            Some(Ok(r)) => (r.head_sha.clone(), r.base.clone()),
+            _ => Default::default(),
         };
         v1::ReviewAction {
             project_id: self.leaf.project.clone(),
             number: self.leaf.number,
             kind: kind.into(),
             expected_head: head,
+            expected_base: base,
             ..Default::default()
         }
     }
 
     /// Confirmation de `ask` (tête relue au moment de demander), puis envoi.
     pub(crate) fn ask(&mut self, mut ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
-        ask.req.expected_head = self.req(K::Unspecified).expected_head;
+        let now = self.req(K::Unspecified);
+        (ask.req.expected_head, ask.req.expected_base) = (now.expected_head, now.expected_base);
         let head: String = ask.req.expected_head.chars().take(7).collect();
         let this = cx.entity().downgrade();
         let again = ask.clone();
@@ -291,21 +303,25 @@ impl ReviewPage {
             let text = "65 536 caractères au plus : rien envoyé";
             return toast(Notification::warning(text), text, cx);
         }
-        if matches!(req.kind(), K::Approve | K::Merge | K::AutoMerge) && self.head_unseen(cx) {
-            return toast(Notification::warning(HEAD_MOVED), HEAD_MOVED, cx);
+        if req.title.chars().count() > TITLE_MAX {
+            let text = "256 caractères au plus pour le titre : rien envoyé";
+            return toast(Notification::warning(text), text, cx);
+        }
+        if matches!(req.kind(), K::Approve | K::Merge | K::AutoMerge) && !self.approvable(cx) {
+            return toast(Notification::warning(DIFF_UNSEEN), DIFF_UNSEEN, cx);
         }
         let Some(conn) = crate::daemon_link::Link::global(cx).and_then(|l| l.read(cx).connection())
         else {
             return crate::terminal::view::offline_hint(cx);
         };
-        let kind = req.kind();
+        let (kind, thread) = (req.kind(), req.thread_id.clone());
         let task = crate::sidebar::call(cx, async move { conn.review_action(req).await });
         cx.spawn(async move |this, cx| {
             let got = task.await;
             this.update(cx, |p, cx| {
                 match got {
                     Ok(()) => {
-                        p.sent(kind, cx);
+                        p.sent(kind, &thread, cx);
                         let text = done_text(kind);
                         toast(Notification::success(text), text, cx);
                     }
@@ -327,10 +343,12 @@ impl ReviewPage {
     }
 
     /// Action faite : les saisies qu'elle a envoyées se vident.
-    fn sent(&mut self, kind: K, cx: &mut Context<Self>) {
+    fn sent(&mut self, kind: K, thread: &str, cx: &mut Context<Self>) {
         match kind {
-            // Vidée au prochain rendu (il a la fenêtre).
+            // Vidée au prochain rendu (il a la fenêtre) ; jamais avant le succès : un échec garde le texte.
             K::Comment | K::RequestChanges => self.convo.clear = true,
+            K::Reviewers => self.convo.clear_reviewer = true,
+            K::Reply => drop(self.convo.replies.remove(thread)),
             K::Edit => self.convo.edit = None,
             _ => {}
         }
@@ -360,6 +378,11 @@ impl ReviewPage {
                 .comment
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
+        if std::mem::take(&mut self.convo.clear_reviewer) {
+            self.convo
+                .reviewer
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
         let r = match &self.review {
             None => return note("review-page-reading", "Lecture…", cx).into_any_element(),
             Some(Err(text)) => {
@@ -386,6 +409,13 @@ impl ReviewPage {
                 "Lecture seule : aucun espace de ce projet n'est sur cette PR",
                 cx,
             ));
+        }
+        let open = r
+            .summary
+            .as_ref()
+            .is_some_and(|s| matches!(s.state.as_str(), "open" | "draft"));
+        if writable && open && !self.approvable(cx) && !self.moved(cx) {
+            col = col.child(note("review-diff-unseen", DIFF_UNSEEN, cx));
         }
         col = col.child(self.description(&r, writable, cx));
         if writable {
@@ -548,7 +578,7 @@ impl ReviewPage {
             .to_owned();
         let label = self.leaf.label();
         let open = matches!(state.as_str(), "open" | "draft");
-        let unseen = self.head_unseen(cx);
+        let unseen = !self.approvable(cx);
         h_flex()
             .gap(scaled(6., cx))
             .flex_wrap()
@@ -621,12 +651,13 @@ impl ReviewPage {
     /// « Rebaser la branche » quand la MR le demande ; rien sans le droit de fusionner.
     fn merge_box(&self, r: &v1::Review, cx: &mut Context<Self>) -> gpui::AnyElement {
         let state = r.summary.as_ref().map_or("", |s| s.state.as_str());
-        if !r.can_merge || !matches!(state, "open" | "draft") || r.merge_methods.is_empty() {
+        // Brouillon : l'hébergeur refuse la fusion (« Prête pour la revue » d'abord).
+        if !r.can_merge || state != "open" || r.merge_methods.is_empty() {
             return div().into_any_element();
         }
         let base = one_line(&r.base, 60);
         let label = self.leaf.label();
-        let unseen = self.head_unseen(cx);
+        let unseen = !self.approvable(cx);
         let mut methods = h_flex().gap(scaled(4., cx));
         for m in &r.merge_methods {
             let name = match m.as_str() {
@@ -650,14 +681,20 @@ impl ReviewPage {
         merge.merge_method = self.convo.method.clone();
         let mut auto = self.req(K::AutoMerge);
         auto.merge_method = self.convo.method.clone();
+        // La méthode est dite : squash et rebase réécrivent l'historique.
+        let verb = match self.convo.method.as_str() {
+            "squash" => "Squash et fusionner",
+            "rebase" => "Rebaser et fusionner",
+            _ => "Fusionner",
+        };
         let merge = Ask {
             req: merge,
-            title: format!("Fusionner {label} dans {base} ?"),
+            title: format!("{verb} {label} dans {base} ?"),
             ok: "Fusionner",
         };
         let auto = Ask {
             req: auto,
-            title: format!("Fusionner {label} dans {base} quand ses vérifications passent ?"),
+            title: format!("{verb} {label} dans {base} quand ses vérifications passent ?"),
             ok: "Fusion automatique",
         };
         let rebase = Ask {
@@ -777,14 +814,11 @@ impl ReviewPage {
                             ),
                         )
                         .child(Self::button("review-reviewer-add", "Ajouter").on_click(
-                            cx.listener(|p, _, window, cx| {
+                            cx.listener(|p, _, _, cx| {
                                 let login = p.convo.reviewer.read(cx).value().trim().to_owned();
                                 if login.is_empty() {
                                     return;
                                 }
-                                p.convo
-                                    .reviewer
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
                                 let mut req = p.req(K::Reviewers);
                                 req.add_reviewers = vec![login];
                                 p.send(req, None, cx)
@@ -846,7 +880,7 @@ impl ReviewPage {
         let mut col = v_flex()
             .gap(scaled(8., cx))
             .child(Self::section(format!("Fils ({})", r.threads.len()), cx));
-        for (i, t) in r.threads.iter().enumerate().take(self.convo.shown) {
+        for (i, t) in r.threads.iter().enumerate().take(self.convo.threads_shown) {
             let place = match (t.path.is_empty(), t.line) {
                 (true, _) => "Conversation".to_owned(),
                 (false, 0) => one_line(&t.path, 80),
@@ -892,7 +926,7 @@ impl ReviewPage {
                     .child(Textarea::new(&reply).aria_label("Réponse"))
                     .child(
                         Self::button(format!("review-reply-send-{i}"), "Envoyer").on_click(
-                            cx.listener(move |p, _, window, cx| {
+                            cx.listener(move |p, _, _, cx| {
                                 let Some(input) = p.convo.replies.get(&rid).cloned() else {
                                     return;
                                 };
@@ -900,8 +934,6 @@ impl ReviewPage {
                                 if body.trim().is_empty() {
                                     return;
                                 }
-                                input.update(cx, |s, cx| s.set_value("", window, cx));
-                                p.convo.replies.remove(&rid);
                                 let mut req = p.req(K::Reply);
                                 req.thread_id = rid.clone();
                                 req.body = body;
@@ -915,7 +947,7 @@ impl ReviewPage {
             card = card.child(
                 h_flex()
                     .gap(scaled(6., cx))
-                    .when(writable, |row| {
+                    .when(writable && !t.id.is_empty(), |row| {
                         let rid = id.clone();
                         row.child(
                             Self::button(format!("review-reply-{i}"), "Répondre")
@@ -930,7 +962,7 @@ impl ReviewPage {
                                     cx.notify();
                                 })),
                         )
-                        .when(!t.id.is_empty(), |row| {
+                        .map(|row| {
                             let kind = if resolve {
                                 K::UnresolveThread
                             } else {
@@ -959,6 +991,16 @@ impl ReviewPage {
                     }),
             );
             col = col.child(card);
+        }
+        if r.threads.len() > self.convo.threads_shown {
+            col = col.child(
+                Self::button("review-threads-more", "Afficher plus de fils")
+                    .ghost()
+                    .on_click(cx.listener(|p, _, _, cx| {
+                        p.convo.threads_shown += SHOWN_STEP;
+                        cx.notify();
+                    })),
+            );
         }
         let _ = window;
         col
@@ -1084,7 +1126,9 @@ mod tests {
 
     use super::*;
     use crate::daemon_link::tests::until;
-    use crate::review::page::tests::{LEAF, click, loaded, page_fake, painted, review};
+    use crate::review::page::tests::{
+        LEAF, click, files_loaded, loaded, page_fake, painted, review,
+    };
     use crate::review::panel::tests::HEAD;
 
     /// Image (en ligne, par référence, dans un lien) → « [image : alt] », aucune URL d'image laissée ;
@@ -1129,15 +1173,22 @@ mod tests {
     #[gpui::test]
     fn merge_sends_expected_head(cx: &mut TestAppContext) {
         let p = page_fake(cx, LEAF, review(false));
-        let _ = loaded(cx, &p);
+        let page = loaded(cx, &p);
+        let _ = files_loaded(cx, &p, &page);
+        click(cx, &p, "review-tab-conversation");
         click(cx, &p, "review-method-squash");
         click(cx, &p, "review-merge");
         let asked = crate::source_control::tests::confirms();
-        assert_eq!(asked.last().unwrap().0, "Fusionner #412 dans main ?");
+        assert_eq!(
+            asked.last().unwrap().0,
+            "Squash et fusionner #412 dans main ?"
+        );
         let mut vcx = crate::windows::tests::frame(cx, p.win.1);
         vcx.simulate_keystrokes("enter");
         vcx.run_until_parked();
         assert!(actions(&p).is_empty(), "Entrée ne fusionne pas");
+        // Le banc ne donne pas le focus clavier au dialogue : Entrée n'y fait rien (le focus initial sur
+        // « Annuler » est démontré dans `source_control::confirm`).
         if !painted(cx, &p, "scm-confirm-ok") {
             click(cx, &p, "review-merge");
         }
@@ -1154,6 +1205,92 @@ mod tests {
             ),
             ("p-lab", 412, "squash", HEAD)
         );
+        assert_eq!(a.expected_base, "main");
+    }
+
+    /// Sans diff ouvert, rien ne s'approuve ni ne se fusionne : la page dit d'ouvrir « Fichiers ».
+    #[gpui::test]
+    fn approve_needs_the_diff(cx: &mut TestAppContext) {
+        let p = page_fake(cx, LEAF, review(false));
+        let _ = loaded(cx, &p);
+        assert!(painted(cx, &p, "review-diff-unseen"));
+        click(cx, &p, "review-approve");
+        cx.run_until_parked();
+        assert!(actions(&p).is_empty());
+    }
+
+    /// Réponse refusée : son texte reste dans le champ, jamais perdu.
+    #[gpui::test]
+    fn failed_reply_keeps_text(cx: &mut TestAppContext) {
+        let p = page_fake(cx, LEAF, review(false));
+        let page = loaded(cx, &p);
+        click(cx, &p, "review-reply-0");
+        let input = page.read_with(cx, |pg, _| pg.convo.replies.get("t1").cloned().unwrap());
+        let mut vcx = crate::windows::tests::frame(cx, p.win.1);
+        vcx.update(|w, cx| input.update(cx, |s, cx| s.set_value("ma réponse", w, cx)));
+        p.fake
+            .replies
+            .lock()
+            .unwrap()
+            .entry("ReviewAction".into())
+            .or_default()
+            .push_back(crate::source_control::tests::refused(
+                "forge_offline",
+                "offline",
+            ));
+        click(cx, &p, "review-reply-send-0");
+        until(cx, "refus", |_| !actions(&p).is_empty());
+        cx.run_until_parked();
+        let kept = page.read_with(cx, |pg, cx| {
+            pg.convo
+                .replies
+                .get("t1")
+                .map(|i| i.read(cx).value().to_string())
+        });
+        assert_eq!(kept.as_deref(), Some("ma réponse"));
+    }
+
+    /// Plus de 30 fils, aucun commentaire : « Afficher plus » des fils montre les suivants ; un fil sans
+    /// identifiant n'offre pas « Répondre ».
+    #[gpui::test]
+    fn threads_past_thirty_reachable(cx: &mut TestAppContext) {
+        let mut r = review(false);
+        r.comments.clear();
+        let one = r.threads[0].clone();
+        r.threads = (0..35)
+            .map(|i| v1::ReviewThread {
+                id: if i == 34 {
+                    String::new()
+                } else {
+                    format!("t{i}")
+                },
+                ..one.clone()
+            })
+            .collect();
+        let p = page_fake(cx, LEAF, r);
+        let _ = loaded(cx, &p);
+        let page = crate::review::page::tests::page(cx, &p);
+        // Fenêtre assez haute pour que le bouton, sous 30 fils, soit à l'écran.
+        let vcx = crate::windows::tests::frame(cx, p.win.1);
+        vcx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(9000.)));
+        vcx.run_until_parked();
+        let shown = |cx: &mut TestAppContext| page.read_with(cx, |pg, _| pg.convo.threads_shown);
+        assert_eq!(shown(cx), 30);
+        click(cx, &p, "review-threads-more");
+        assert_eq!(shown(cx), 60);
+        assert!(painted(cx, &p, "review-thread-card-34"));
+        assert!(!painted(cx, &p, "review-reply-34"));
+    }
+
+    /// Brouillon : aucune fusion offerte (l'hébergeur la refuse).
+    #[gpui::test]
+    fn no_merge_on_draft(cx: &mut TestAppContext) {
+        let mut r = review(false);
+        r.summary.as_mut().unwrap().state = "draft".into();
+        let p = page_fake(cx, LEAF, r);
+        let _ = loaded(cx, &p);
+        assert!(painted(cx, &p, "review-ready"));
+        assert!(!painted(cx, &p, "review-merge"));
     }
 
     /// Fil d'une PR qui n'est pas d'un fork : ses commentaires restent écrits par d'autres, donc l'aperçu
