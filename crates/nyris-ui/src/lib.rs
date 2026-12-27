@@ -353,13 +353,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         init_and_settle(cx, ThemeChoice::Dark, dir.path());
         let dark = cx.update(|cx| tokens(cx).agent_working);
-        assert_eq!(rgb_u8(dark), atelier_color(DARK_THEME, "ring"));
+        assert_eq!(rgb_u8(dark), atelier_color(DARK_THEME, "foreground"));
         cx.update(|cx| set_theme_choice(ThemeChoice::Light, None, cx));
         cx.update(|cx| {
             let light = tokens(cx).agent_working;
             assert_ne!(light, dark);
-            assert_eq!(light, cx.theme().ring);
-            assert_eq!(rgb_u8(light), atelier_color(LIGHT_THEME, "ring"));
+            assert_eq!(light, cx.theme().foreground);
+            assert_eq!(rgb_u8(light), atelier_color(LIGHT_THEME, "foreground"));
         });
+        // « travaille » jamais en ambre (réservé au focus et au non-lu), lisible (3:1) sur les deux fonds.
+        for theme in [DARK_THEME, LIGHT_THEME] {
+            let rgb = |key| {
+                let [r, g, b, _] = atelier_color(theme, key);
+                [r, g, b]
+            };
+            assert_ne!(rgb("foreground"), rgb("ring"), "{theme}");
+            assert!(
+                contrast::ratio(rgb("foreground"), rgb("background")) >= 3.,
+                "{theme}"
+            );
+        }
     }
 }

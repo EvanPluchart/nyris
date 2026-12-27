@@ -155,7 +155,7 @@ Règles du dépôt et de la machine :
 - **Anti-code-mort (C6)** : tout item `pub(crate)` ajouté a un appelant hors test à la porte de sa tâche ; les items
   `pub` de `nyris-runtime` en sont exemptés.
 - **Interface en français**, libellés exacts donnés par la tâche 12 ; couleurs par `NyrisTokens` (J1) : `agent_working`
-  ambre, `agent_waiting` danger, `agent_done` succès, `agent_idle` atténué. L'état ne passe jamais par la seule couleur
+  premier plan (`foreground`, jamais l'ambre du focus et du non-lu) + icône d'activité, `agent_waiting` danger, `agent_done` succès, `agent_idle` atténué. L'état ne passe jamais par la seule couleur
   (icône du motif, libellé accessible).
 - **Machine** : `uptime` avant un build complet ; `nice -n 10 cargo … -j 3`, tests `-- --test-threads=3` ; les
   implémenteurs ne lancent jamais `nyris-app` (tests sans tête) ; aucun processus laissé derrière soi.
@@ -648,7 +648,7 @@ main.rs}`, `crates/nyris-runtime/src/client.rs` (le `Hello` de l'app annonce `ag
     la connexion et à chaque `AgentChanged` (une relecture en vol à la fois, la suivante regroupée) ; vide si le démon
     n'annonce pas `agent.v1`.
   - `agent_badge.rs` : `pub fn badge(state: &v1::AgentState, tokens: &NyrisTokens) -> Option<Badge>` (`Badge { color,
-    icon: Option<IconName>, label: SharedString }`) : `working` → `agent_working` ; `blocked` → `agent_waiting` + icône
+    icon: Option<IconName>, label: SharedString }`) : `working` → `agent_working` + icône d'activité ; `blocked` → `agent_waiting` + icône
     cadenas (`permission`), point d'interrogation (`question`), clé (`auth`) ; `done` non vu → `agent_done` ; `idle` et
     `error` → `agent_idle` (`error` avec l'icône d'avertissement). Libellés exacts : « <Nom> travaille », « <Nom> attend
     votre permission », « <Nom> attend votre réponse », « <Nom> attend une connexion », « <Nom> a fini », « <Nom> au
@@ -657,12 +657,12 @@ main.rs}`, `crates/nyris-runtime/src/client.rs` (le `Hello` de l'app annonce `ag
     de l'onglet devient « <titre>, <libellé> ».
 - [ ] **Step 1 (12a) : tests rouges** : `agent_badge.rs` `badge_mapping` (chaque statut et motif → couleur, icône,
   libellé exact) ; `tab_bar.rs` `tab_shows_agent_badge` (faux démon avec `agent.v1` : `AgentChanged` puis
-  `AgentStates` `working` → point ambre, libellé « api, Claude travaille ») ; `no_badge_without_capability` (faux démon
+  `AgentStates` `working` → point `agent_working`, libellé « api, Claude travaille ») ; `no_badge_without_capability` (faux démon
   sans `agent.v1` → aucune requête 87, aucun point).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes ; **Step 5 :** commit « app : pastille
   d'état des agents sur les onglets ».
 - [ ] **Step 6 (12b, après fusion de D et A) :** test `tab_badge_end_to_end` (démon réel, app sans tête : faux agent
-  `claude` qui envoie un rapport 7501 `working` → pastille ambre ; puis hook `Stop` → `done`) ; `THIRD_PARTY_NOTICES.md`
+  `claude` qui envoie un rapport 7501 `working` → pastille « travaille » ; puis hook `Stop` → `done`) ; `THIRD_PARTY_NOTICES.md`
   (section Orca : catalogue, grammaire et sonde 7501, règles d'états et de titre, clés d'agent importées) ;
   `docs/features.md` : lignes 255, 259 (réception), 260 (règles intégrées), 264, 303 cochées « J6a » ; 256 et 257
   annotées « J6a, sans WSL ni variables d'environnement » ; 271–302 annotées « état J6a ». Portes complètes.

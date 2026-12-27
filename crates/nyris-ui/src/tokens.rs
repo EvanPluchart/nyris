@@ -93,7 +93,8 @@ impl NyrisTokens {
             over(theme.danger, LINE_ALPHA, bg),
         );
         Self {
-            agent_working: theme.ring,
+            // Premier plan neutre : l'ambre (`ring`) reste au focus, au non-lu, au setup et à la ligne de dépôt.
+            agent_working: theme.foreground,
             agent_waiting: theme.danger,
             agent_done: theme.success,
             agent_idle: theme.muted_foreground,

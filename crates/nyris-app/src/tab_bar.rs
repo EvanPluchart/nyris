@@ -1714,7 +1714,7 @@ mod menu_tests {
             .to_owned()
     }
 
-    /// Faux démon avec `agent.v1` : états relus à la connexion (`working` : point ambre, libellé
+    /// Faux démon avec `agent.v1` : états relus à la connexion (`working` : point `agent_working`, libellé
     /// « <titre>, Claude travaille »), puis à chaque `AgentChanged` (`blocked{permission}`).
     #[gpui::test]
     fn tab_shows_agent_badge(cx: &mut TestAppContext) {
@@ -1746,8 +1746,11 @@ mod menu_tests {
                 .unwrap()
                 .color
         });
-        let amber = f.cx.update(|_, cx| nyris_ui::tokens(cx).agent_working);
-        assert_eq!(color, amber);
+        use gpui_kit::component::ActiveTheme as _;
+        let (working, ring) =
+            f.cx.update(|_, cx| (nyris_ui::tokens(cx).agent_working, cx.theme().ring));
+        assert_eq!(color, working);
+        assert_ne!(color, ring, "jamais l'ambre du point non-lu");
         *f.agents.lock().unwrap() = vec![agent(
             "a",
             v1::AgentStatus::Blocked,

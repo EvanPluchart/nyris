@@ -580,7 +580,8 @@ installé, comme `agentStatusHooksEnabled` d'Orca. Le démon pose, vérifie et r
 
 ### 5.8 Attention et notifications
 
-- **Pastilles** (jetons de J1 : ambre = travaille, danger = besoin de vous, succès = fini, atténué = au repos) :
+- **Pastilles** (jetons de J1 : premier plan neutre + icône d'activité = travaille, danger = besoin de vous, succès =
+  fini, atténué = au repos) :
   - onglet : point à gauche du titre ; un `blocked` ajoute l'icône du motif (cadenas, point d'interrogation, clé) ;
   - carte d'espace (reporté de J3 §8) : un point par état présent, avec un compte (`◉2`) ; la carte n'est jamais en
     veille tant qu'un agent y vit (report J3 §8) ; « Mettre en veille » liste les agents vivants avant de confirmer ;
@@ -836,8 +837,9 @@ les notifications de cet espace ».
 
 ### 5.21 Apparence
 
-Atelier : graphite `#0e0f11`, un seul accent ambre `#e0a458`, dense. L'ambre ne sert qu'à « travaille », au focus et
-au style « relancé » (J1) ; besoin de vous = danger, fini = succès, au repos = atténué ; la couleur ne porte jamais
+Atelier : graphite `#0e0f11`, un seul accent ambre `#e0a458`, dense. L'ambre reste réservé au focus, au non-lu, au
+setup en cours, à la ligne de dépôt et au style « relancé » (J1) ; « travaille » = premier plan neutre (`foreground`)
+avec l'icône d'activité, jamais confondu avec le point non-lu ambre ; besoin de vous = danger, fini = succès, au repos = atténué ; la couleur ne porte jamais
 seule l'information (icône du motif, texte de l'infobulle). Le marqueur d'attribution est un trait atténué, pas une
 couleur nouvelle. Thèmes clair et sombre recalculés par `NyrisTokens` (J1).
 
