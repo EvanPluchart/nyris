@@ -119,6 +119,11 @@ impl Projects {
             .unwrap_or_default()
     }
 
+    /// Espaces qui ont une PR ou une issue retenue.
+    pub(crate) fn reviewed_ids(&self) -> Vec<String> {
+        lock(&self.reviews).keys().cloned().collect()
+    }
+
     /// Retient la PR et l'issue de l'espace ; republié (au plus une fois par 2 s) si autre chose que
     /// `fetched_at` change. Rend (vérifications changées, reste de la PR changé).
     pub(crate) fn set_reviewed(&self, workspace_id: &str, new: Reviewed) -> (bool, bool) {
@@ -145,7 +150,10 @@ impl Projects {
             };
             let checks = checks_of(&a) != checks_of(&b);
             let review = without_checks(&a) != without_checks(&b);
-            map.insert(workspace_id.to_owned(), new);
+            match new == Reviewed::default() {
+                true => map.remove(workspace_id),
+                false => map.insert(workspace_id.to_owned(), new),
+            };
             (checks, review, a != b)
         };
         if any {

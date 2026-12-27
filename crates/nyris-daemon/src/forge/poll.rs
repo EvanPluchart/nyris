@@ -121,8 +121,8 @@ impl Pacer {
             .is_some_and(|s| s.forced || s.pushed.is_some_and(|at| at <= now && respite(s, now)))
     }
 
-    /// Dépôts à interroger à `now`, priorité la plus haute d'abord. Plafond atteint : `Live`, puis `Shown`
-    /// attendent la fenêtre suivante, jamais `Selected`.
+    /// Dépôts à interroger à `now`, priorité la plus haute d'abord. Le tour vérifie la place (`room`) :
+    /// plafond atteint, il ne lit rien et marque ses résumés `stale` (repoussé).
     pub(crate) fn due(&self, now: i64) -> Vec<RepoKey> {
         let mut due: Vec<(&RepoKey, &Slot)> = self
             .repos
@@ -130,18 +130,16 @@ impl Pacer {
             .filter(|(k, s)| self.urgent(k, now) || periodic(s, now))
             .collect();
         due.sort_by(|a, b| (a.1.priority, a.0).cmp(&(b.1.priority, b.0)));
-        // Un tour calme (304) ne coûte rien : chacun part s'il reste de la place, et chaque lecture la
-        // revérifie (`room`) ; un tour coupé reprend au suivant.
-        let room = self.left(now) > 0;
-        due.into_iter()
-            .filter(|(k, s)| room || s.priority == Priority::Selected || self.urgent(k, now))
-            .map(|(k, _)| k.clone())
-            .collect()
+        due.into_iter().map(|(k, _)| k.clone()).collect()
     }
 
-    /// Une lecture comptable de `priority` peut partir à `now` (`Selected` toujours).
+    /// Une lecture comptable de `priority` peut partir à `now`. Le plafond vaut pour toutes les priorités ;
+    /// `Selected` a en plus la part que `left` réserve, les autres sont repoussées d'abord.
     pub(crate) fn room(&self, priority: Priority, now: i64) -> bool {
-        priority == Priority::Selected || self.left(now) > 0
+        match priority {
+            Priority::Selected => self.window(now) < CAP,
+            _ => self.left(now) > 0,
+        }
     }
 
     /// Lectures encore permises aux priorités 2 et 3 : le plafond, moins celles des 5 dernières min hors
@@ -189,7 +187,6 @@ impl Pacer {
     }
 
     /// Lectures comptées des 5 dernières min (toutes priorités).
-    #[cfg(test)]
     pub(crate) fn window(&self, now: i64) -> usize {
         self.reads
             .iter()
@@ -277,7 +274,7 @@ mod tests {
 
     /// 12 dépôts d'un hôte (1 sélectionné, 3 montrés, 8 à terminal vivant), chaque tour coûtant 2 lectures
     /// comptées, sur 30 min d'horloge : jamais plus de 20 lectures comptées en 5 min glissantes ; le
-    /// sélectionné interrogé toutes les 60 s, jamais repoussé ; les autres le sont (le plafond sert).
+    /// sélectionné interrogé toutes les 60 s (sa part réservée) ; les autres sont repoussés d'abord.
     #[test]
     fn cadence_by_priority() {
         let mut pacer = Pacer::default();

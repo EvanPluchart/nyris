@@ -1671,19 +1671,34 @@ pub(crate) mod tests {
             .with_max_level(tracing::Level::TRACE)
             .with_writer(move || writer.clone())
             .finish();
-        // Abonné de ce seul fil, l'appel tenu dans sa portée (runtime à un fil) ; l'intérêt des sites,
-        // qu'un test parallèle sans abonné a pu mettre en cache à « jamais », est recalculé dedans.
+        // Abonné de ce seul fil, l'appel tenu dans sa portée (runtime à un fil). L'intérêt du site est
+        // global : un test parallèle sans abonné qui l'enregistre en même temps peut le figer à « jamais »
+        // juste après un recalcul. Un second essai, le site alors enregistré et l'intérêt recalculé, est
+        // vu.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let e = tracing::subscriber::with_default(subscriber, || {
-            tracing::callsite::rebuild_interest_cache();
-            runtime.block_on(fake.forge.run(fake.call(Cli::Gh, &["api", "user"])))
-        })
-        .unwrap_err();
-        assert!(!e.message.contains(&token), "{}", e.message);
-        assert!(!e.message.contains("A1b2C3d4E5"), "{}", e.message);
+        let muted = || {
+            let logged = captured.0.lock().unwrap();
+            !String::from_utf8_lossy(&logged).contains("appel d'hébergeur en échec")
+        };
+        let errors = tracing::subscriber::with_default(subscriber, || {
+            let mut errors = Vec::new();
+            for _ in 0..2 {
+                tracing::callsite::rebuild_interest_cache();
+                let call = fake.call(Cli::Gh, &["api", "user"]);
+                errors.push(runtime.block_on(fake.forge.run(call)).unwrap_err());
+                if !muted() {
+                    break;
+                }
+            }
+            errors
+        });
+        for e in &errors {
+            assert!(!e.message.contains(&token), "{}", e.message);
+            assert!(!e.message.contains("A1b2C3d4E5"), "{}", e.message);
+        }
         let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         assert!(
             logged.contains("appel d'hébergeur en échec"),

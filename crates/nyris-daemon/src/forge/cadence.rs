@@ -6,8 +6,9 @@
 //! la liste lues une à une, les PR fermées d'une branche sans PR ouverte toutes les 15 min, puis, si la
 //! liste a changé ou si une vérification est en cours, une requête GraphQL (GitHub) ou le détail et les
 //! approbations de chaque MR liée (GitLab), et l'issue liée. Priorités, intervalles et plafond : `poll.rs`.
-//! Hors ligne ou disjoncteur : aucun appel, les résumés restent, `stale` et datés. Un emplacement non
-//! approuvé à clé de transport (`no_net`) : aucun appel, le cache seul répond.
+//! Hors ligne, disjoncteur, plafond ou lecture en échec : les résumés restent s'ils tiennent encore
+//! (même dépôt, même lien ou même amont), `stale` et datés ; sinon retirés. Un emplacement à approuver qui
+//! ne l'est pas : aucun appel, l'hébergeur du projet dit `git_trust_required`.
 //!
 //! Tout ce que rend l'hébergeur est borné à la lecture (`pr`, `issue`) et gardé brut : l'app l'échappe à
 //! l'affichage (table des caractères cachés).
@@ -17,7 +18,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nyris_protocol::git_config::is_transport;
 use nyris_protocol::v1;
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinSet;
@@ -29,7 +29,7 @@ use super::poll::{Pacer, Priority, RepoKey, RepoState, interval};
 use super::{github, gitlab, summary_of};
 use crate::db::forge::CacheRow;
 use crate::projects::discovery::db_err;
-use crate::projects::{Projects, err, git};
+use crate::projects::{Projects, Reviewed, err, git};
 use crate::scm::admission::Queue;
 use crate::scm::read_location;
 use crate::server::WriteGate;
@@ -74,7 +74,7 @@ impl Pr {
     }
 }
 
-/// PR bornée : numéro dans `u32` (0 refusé), titre 256 caractères, branche 255 octets, sha hexadécimal,
+/// PR bornée : numéro dans `u32` (0 refusé), titre 256 caractères, branche 255 octets (sinon écartée), sha hexadécimal,
 /// URL https vers `host`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pr(
@@ -88,12 +88,16 @@ pub(crate) fn pr(
     host: &str,
 ) -> Option<Pr> {
     let number = u32::try_from(number).ok().filter(|n| *n > 0)?;
+    // Écartée, jamais coupée : deux branches de même préfixe se confondraient.
+    if head_branch.len() > BRANCH_MAX {
+        return None;
+    }
     let sha_ok = head_sha.len() <= 64 && head_sha.bytes().all(|b| b.is_ascii_hexdigit());
     Some(Pr {
         number,
         title: chars(title, TITLE_MAX),
         state: state.to_owned(),
-        head_branch: bytes(head_branch, BRANCH_MAX),
+        head_branch: head_branch.to_owned(),
         head_repo: head_repo.filter(|r| r.len() <= 1024),
         head_sha: if sha_ok {
             head_sha.to_owned()
@@ -130,14 +134,6 @@ pub(crate) fn issue(
 
 fn chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
-}
-
-fn bytes(s: &str, max: usize) -> String {
-    let mut end = s.len().min(max);
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_owned()
 }
 
 /// `url` si c'est une URL https vers `host` (ASCII visible, 2 048 octets au plus), sinon vide.
@@ -215,7 +211,7 @@ struct Repo {
     key: RepoKey,
     projects: Vec<String>,
     spaces: Vec<Space>,
-    /// Un emplacement non approuvé à clé de transport : aucun appel.
+    /// Un emplacement à approuver qui ne l'est pas : aucun appel (`git_trust_required`).
     no_net: bool,
     /// `(dossier, checkout)` de chaque emplacement, relevés avant tout appel (`net_allowed`).
     checkouts: Vec<(PathBuf, String)>,
@@ -306,7 +302,7 @@ impl Poller {
     }
 
     /// Tours dus à `now`, par hôte libre. `live` : terminaux vivants par espace.
-    fn plan(
+    async fn plan(
         &mut self,
         now: i64,
         live: &HashMap<String, u32>,
@@ -318,7 +314,8 @@ impl Poller {
         let projects = &*projects;
         let factor = refresh_factor(projects);
         let repos = gather(projects, live);
-        self.seed(&repos);
+        sweep(projects, &repos);
+        self.seed(&repos).await;
         let known: HashSet<&str> = repos
             .iter()
             .flat_map(|r| r.projects.iter().map(String::as_str))
@@ -345,12 +342,16 @@ impl Poller {
                 // `no_net` : jamais dû (le cache seul répond).
                 let (priority, every) = cadence_of(r, projects, factor);
                 st.pacer.set(&r.key, priority, every.filter(|_| !r.no_net));
-                if r.projects.iter().any(|p| self.pending.projects.remove(p)) && !r.no_net {
+                let asked = r
+                    .projects
+                    .iter()
+                    .filter(|p| self.pending.projects.remove(*p));
+                if asked.count() > 0 && !r.no_net {
                     st.pacer.force(&r.key);
                 }
                 self.pending.pushed.retain(|(p, at)| {
                     let mine = r.projects.contains(p);
-                    if mine {
+                    if mine && !r.no_net {
                         st.pacer.after_push(&r.key, *at);
                     }
                     !mine
@@ -399,46 +400,115 @@ impl Poller {
     /// Tests : les tours dus à `now`, faits l'un après l'autre.
     #[cfg(test)]
     async fn step(&mut self, now: i64, live: &HashMap<String, u32>) {
-        for (_, host, jobs) in self.plan(now, live) {
+        for (_, host, jobs) in self.plan(now, live).await {
             run_jobs(&self.ctx, &host, jobs).await;
         }
     }
 
     /// Amorce depuis `review_cache` (`stale: true` jusqu'à la première lecture) chaque espace sans résumé :
-    /// sa PR liée, sinon la plus récente de la branche de son amont qui n'est pas d'un fork.
-    fn seed(&mut self, repos: &[Repo]) {
-        let projects = &self.ctx.projects;
-        for r in repos {
+    /// sa PR liée, sinon la plus récente de la branche de son amont, si l'amont est ce dépôt (sur cet hôte)
+    /// et la PR n'est pas d'un fork ; un amont sur un fork n'est pas amorcé (le cache ne dit pas lequel).
+    async fn seed(&mut self, repos: &[Repo]) {
+        let projects = self.ctx.projects.clone();
+        for r in repos.iter().filter(|r| !r.no_net) {
             for s in &r.spaces {
-                if self.seeded.contains(&s.id) {
+                if self.seeded.contains(&s.id) || projects.reviewed(&s.id).review.is_some() {
                     continue;
                 }
                 let k = &r.key;
                 let found = if let Some(n) = s.linked_review {
                     let row = projects.db().cache_get(&k.provider, &k.host, &k.repo, n);
-                    row.ok().flatten()
+                    row.ok()
+                        .flatten()
+                        .and_then(|row| summary_of(&row.summary_json))
                 } else {
                     let Some(summary) = projects.scm.summary(&s.id) else {
                         continue;
                     };
-                    let branch = summary.upstream.split_once('/').map(|(_, b)| b.to_owned());
-                    let rows = branch.map(|b| {
-                        let db = projects.db();
-                        db.cache_by_branch(&k.provider, &k.host, &k.repo, &b)
-                    });
-                    let rows = rows.and_then(Result::ok).unwrap_or_default();
+                    let remotes = git::remote_urls(&s.root).await.unwrap_or_default();
+                    let up = upstream_of(Some(summary), &remotes, self.ctx.forge, &k.host);
+                    let Upstream::Known(Some((repo, branch))) = up else {
+                        self.seeded.insert(s.id.clone());
+                        continue;
+                    };
+                    let rows = match repo.eq_ignore_ascii_case(&k.repo) {
+                        true => projects
+                            .db()
+                            .cache_by_branch(&k.provider, &k.host, &k.repo, &branch)
+                            .unwrap_or_default(),
+                        false => Vec::new(),
+                    };
                     rows.into_iter()
-                        .find(|row| summary_of(&row.summary_json).is_some_and(|s| !s.fork))
+                        .filter_map(|row| summary_of(&row.summary_json))
+                        .find(|s| !s.fork && s.head_branch == branch)
                 };
                 self.seeded.insert(s.id.clone());
+                let Some(mut review) = found.filter(|f| of_repo(k, &f.url)) else {
+                    continue;
+                };
+                review.stale = true;
                 let mut cur = projects.reviewed(&s.id);
-                if cur.review.is_none()
-                    && let Some(mut review) = found.and_then(|row| summary_of(&row.summary_json))
-                {
-                    review.stale = true;
-                    cur.review = Some(review);
-                    projects.set_reviewed(&s.id, cur);
+                cur.review = Some(review);
+                set_reviewed(&projects, &s.id, &s.checkout_id, cur);
+            }
+        }
+    }
+}
+
+/// Résumés qui ne tiennent plus sans lecture : espace qui n'est plus suivi (projet sans hébergeur, espace
+/// parti) ou PR d'un autre dépôt que celui de son projet (hébergeur changé) : retirés ; dépôt à approuver
+/// et non approuvé : `stale`, l'hébergeur dit `git_trust_required`.
+fn sweep(projects: &Projects, repos: &[Repo]) {
+    let mut followed: HashMap<&str, (&Repo, &Space)> = HashMap::new();
+    for r in repos {
+        for s in &r.spaces {
+            followed.insert(&s.id, (r, s));
+        }
+    }
+    for id in projects.reviewed_ids() {
+        let mut cur = projects.reviewed(&id);
+        let before = cur.clone();
+        match followed.get(id.as_str()) {
+            None => cur = Reviewed::default(),
+            Some((r, _)) => {
+                cur.review = cur.review.filter(|x| of_repo(&r.key, &x.url));
+                cur.issue = cur.issue.filter(|x| of_repo(&r.key, &x.url));
+                if r.no_net {
+                    for stale in [
+                        cur.review.as_mut().map(|x| &mut x.stale),
+                        cur.issue.as_mut().map(|x| &mut x.stale),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        *stale = true;
+                    }
                 }
+            }
+        }
+        if cur != before {
+            let checkout = match followed.get(id.as_str()) {
+                Some((_, s)) => s.checkout_id.clone(),
+                None => projects
+                    .db()
+                    .workspaces()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|w| w.id == id)
+                    .and_then(|w| w.checkout_id)
+                    .unwrap_or_default(),
+            };
+            set_reviewed(projects, &id, &checkout, cur);
+        }
+    }
+    for r in repos.iter().filter(|r| r.no_net) {
+        for p in &r.projects {
+            if let Some(mut f) = projects
+                .forge_of(p)
+                .filter(|f| f.state != "git_trust_required")
+            {
+                f.state = "git_trust_required".into();
+                projects.set_forge(p, Some(f));
             }
         }
     }
@@ -514,11 +584,13 @@ fn gather(projects: &Projects, live: &HashMap<String, u32>) -> Vec<Repo> {
             repo: f.repo.clone(),
         };
         let mine: Vec<_> = checkouts.iter().filter(|c| c.project_id == p.id).collect();
+        // Relevé connu et non approuvé : jamais dû. Pas encore relevé : le tour relève avant tout appel
+        // (`net_allowed`), fermé par défaut.
         let no_net = mine.iter().any(|c| {
             projects
                 .scm
                 .trust_of(&c.id)
-                .is_some_and(|t| !t.approved && t.keys.iter().any(|k| is_transport(&k.key)))
+                .is_some_and(|t| !t.approved && !(t.keys.is_empty() && t.hooks.is_empty()))
         });
         let spaces = workspaces
             .iter()
@@ -724,6 +796,29 @@ struct Fresh {
     picks: Vec<Pick>,
     /// Issue de chaque espace : `None` = rien de su.
     issues: Vec<Option<Option<v1::IssueSummary>>>,
+    /// Vérifications pas relues (lecture en échec) : les PR choisies passent `stale`.
+    checks_unknown: bool,
+}
+
+/// Erreur d'une lecture d'un seul espace : hors ligne ou quota arrêtent le tour ; toute autre (404, droits,
+/// GraphQL) ne touche que cet espace, gardé `stale`.
+fn per_space(e: v1::Error) -> Result<(), v1::Error> {
+    if matches!(e.code.as_str(), "forge_offline" | "forge_rate_limited") {
+        return Err(e);
+    }
+    tracing::warn!(code = %e.code, "lecture d'un espace en échec");
+    Ok(())
+}
+
+impl Fresh {
+    /// Rien d'appris pour `n` espaces.
+    fn kept(n: usize) -> Fresh {
+        Fresh {
+            picks: vec![Pick::Keep; n],
+            issues: vec![None; n],
+            ..Fresh::default()
+        }
+    }
 }
 
 fn in_progress(m: &Memo, n: u32) -> bool {
@@ -743,11 +838,7 @@ async fn read_repo(
         false => gitlab::list_path(&key.repo),
     };
     let Some(got) = r.get(&path, true).await? else {
-        return Ok(Fresh {
-            picks: vec![Pick::Keep; spaces.len()],
-            issues: vec![None; spaces.len()],
-            ..Fresh::default()
-        });
+        return Ok(Fresh::kept(spaces.len()));
     };
     let parsed = match gh {
         true => github::parse_list(&got.body, &key.host),
@@ -760,10 +851,20 @@ async fn read_repo(
         write_list: got.fresh,
         ..Fresh::default()
     };
+    let repo_priority = r.priority;
     for (s, up) in spaces.iter().zip(ups) {
-        let pick = pick(r, m, &prs, s, up, &mut fresh.extra).await?;
+        // Lectures d'un espace : à la priorité de l'espace (la sélection du dépôt ne les exempte pas).
+        r.priority = repo_priority.max(s.priority);
+        let pick = match pick(r, m, &prs, s, up, &mut fresh.extra).await {
+            Ok(p) => p,
+            Err(e) => {
+                per_space(e)?;
+                Pick::Keep
+            }
+        };
         fresh.picks.push(pick);
     }
+    r.priority = repo_priority;
     // Vérifications : PR ouvertes choisies, et fusionnées dont les vérifications tournent encore.
     let mut numbers: Vec<u32> = fresh
         .picks
@@ -778,10 +879,20 @@ async fn read_repo(
     let unknown = numbers.iter().any(|n| !m.checks.contains_key(n));
     let known = numbers.iter().filter_map(|n| m.checks.get(n)).map(|c| &c.0);
     if !numbers.is_empty() && needs_graphql(changed || unknown, m.owed, known) {
-        m.owed = !checks(r, m, &numbers).await?;
-        fresh.write_list = true;
+        match checks(r, m, &numbers).await {
+            Ok(done) => {
+                m.owed = !done;
+                fresh.write_list = true;
+            }
+            Err(e) => {
+                per_space(e)?;
+                m.owed = true;
+                fresh.checks_unknown = true;
+            }
+        }
     }
     for s in spaces {
+        r.priority = repo_priority.max(s.priority);
         let issue = match s.linked_issue {
             None => Some(None),
             Some(n) => {
@@ -789,7 +900,14 @@ async fn read_repo(
                     true => github::issue_path(&key.repo, n),
                     false => gitlab::issue_path(&key.repo, n),
                 };
-                match r.get(&path, true).await? {
+                let got = match r.get(&path, true).await {
+                    Ok(got) => got,
+                    Err(e) => {
+                        per_space(e)?;
+                        None
+                    }
+                };
+                match got {
                     None => None,
                     Some(got) => Some(match gh {
                         true => github::parse_issue(&got.body, &key.host, r.now),
@@ -800,6 +918,7 @@ async fn read_repo(
         };
         fresh.issues.push(issue);
     }
+    r.priority = repo_priority;
     fresh.list = prs;
     Ok(fresh)
 }
@@ -951,6 +1070,12 @@ async fn checks(r: &mut Reader<'_>, m: &mut Memo, numbers: &[u32]) -> Result<boo
             return Ok(false);
         };
         m.checks.extend(github::parse_graphql(&body, numbers));
+        // Alias absent ou `null` : connu (`none`), jamais payé de nouveau à chaque tour calme.
+        for n in numbers {
+            m.checks
+                .entry(*n)
+                .or_insert_with(|| ("none".to_owned(), String::new()));
+        }
         return Ok(true);
     }
     // ponytail: la sélection n'est jamais repoussée par le plafond, donc hors geste une seule MR liée par
@@ -986,10 +1111,16 @@ async fn checks(r: &mut Reader<'_>, m: &mut Memo, numbers: &[u32]) -> Result<boo
 async fn round(ctx: &Ctx, st: &mut Host, job: Job) {
     let Job { repo, gesture, now } = job;
     let priority = repo.priority();
-    if !gesture && !st.pacer.room(priority, now) {
+    let ups = upstreams(ctx, &repo).await;
+    let Host { pacer, repos } = st;
+    let memo = repos.entry(repo.key.clone()).or_default();
+    // Plafond atteint : repoussé ; rien de lu, résumés `stale` (et vérifiés contre l'identité actuelle).
+    if !gesture && !pacer.room(priority, now) {
+        let kept = Fresh::kept(repo.spaces.len());
+        apply(ctx, &repo, memo, kept, &ups, now).await;
         return;
     }
-    st.pacer.polled(&repo.key, now);
+    pacer.polled(&repo.key, now);
     let cli = cli_of(&repo.key.provider);
     let Some(bin) = ctx.bins[at(cli)].clone() else {
         return;
@@ -1001,25 +1132,10 @@ async fn round(ctx: &Ctx, st: &mut Host, job: Job) {
             .map(|s| (s.root.clone(), s.checkout_id.clone())),
     );
     if !net_allowed(&ctx.projects, places).await {
+        let kept = Fresh::kept(repo.spaces.len());
+        apply(ctx, &repo, memo, kept, &ups, now).await;
         return;
     }
-    let mut remotes: HashMap<PathBuf, Vec<(String, String)>> = HashMap::new();
-    for s in &repo.spaces {
-        if !remotes.contains_key(&s.root) {
-            let urls = git::remote_urls(&s.root).await.unwrap_or_default();
-            remotes.insert(s.root.clone(), urls);
-        }
-    }
-    let ups: Vec<Upstream> = repo
-        .spaces
-        .iter()
-        .map(|s| {
-            let summary = ctx.projects.scm.summary(&s.id);
-            upstream_of(summary, &remotes[&s.root], ctx.forge, &repo.key.host)
-        })
-        .collect();
-    let Host { pacer, repos } = st;
-    let memo = repos.entry(repo.key.clone()).or_default();
     let mut reader = Reader {
         ctx,
         bin,
@@ -1031,29 +1147,38 @@ async fn round(ctx: &Ctx, st: &mut Host, job: Job) {
         pacer,
     };
     match read_repo(&mut reader, memo, &repo.spaces, &ups).await {
-        Ok(fresh) => apply(ctx, &repo, memo, fresh, now).await,
+        Ok(fresh) => apply(ctx, &repo, memo, fresh, &ups, now).await,
         Err(e) => {
             tracing::warn!(host = %repo.key.host, code = %e.code, "lecture d'hébergeur en échec");
-            if matches!(e.code.as_str(), "forge_offline" | "forge_rate_limited") {
-                for s in &repo.spaces {
-                    let mut cur = ctx.projects.reviewed(&s.id);
-                    if let Some(r) = cur.review.as_mut() {
-                        r.stale = true;
-                    }
-                    if let Some(i) = cur.issue.as_mut() {
-                        i.stale = true;
-                    }
-                    ctx.projects.set_reviewed(&s.id, cur);
-                }
-            }
+            // Tout échec du tour : résumés gardés s'ils tiennent encore, `stale` (jamais frais).
+            let kept = Fresh::kept(repo.spaces.len());
+            apply(ctx, &repo, memo, kept, &ups, now).await;
         }
     }
     overlay_state(ctx, &repo, now);
 }
 
-/// Chaque emplacement du dépôt relevé avant tout appel (SPEC BOUNDARY) : un relevé en échec, ou une clé
-/// de transport locale non approuvée (`no_net`), et le tour ne fait aucun appel. Un emplacement jamais
-/// relevé n'est donc jamais tenu pour approuvé.
+/// Amont de chaque espace du dépôt (distants lus en local, jamais `ssh`).
+async fn upstreams(ctx: &Ctx, repo: &Repo) -> Vec<Upstream> {
+    let mut remotes: HashMap<PathBuf, Vec<(String, String)>> = HashMap::new();
+    for s in &repo.spaces {
+        if !remotes.contains_key(&s.root) {
+            let urls = git::remote_urls(&s.root).await.unwrap_or_default();
+            remotes.insert(s.root.clone(), urls);
+        }
+    }
+    repo.spaces
+        .iter()
+        .map(|s| {
+            let summary = ctx.projects.scm.summary(&s.id);
+            upstream_of(summary, &remotes[&s.root], ctx.forge, &repo.key.host)
+        })
+        .collect()
+}
+
+/// Chaque emplacement du dépôt relevé avant tout appel (SPEC BOUNDARY) : un relevé en échec, ou un
+/// emplacement à approuver qui ne l'est pas, et le tour ne fait aucun appel. Un emplacement jamais relevé
+/// n'est donc jamais tenu pour approuvé.
 /// Aussi la page de PR (`review`), pour les emplacements de son projet.
 pub(crate) async fn net_allowed(
     projects: &Projects,
@@ -1064,8 +1189,10 @@ pub(crate) async fn net_allowed(
         if !seen.insert(root.clone()) {
             continue;
         }
+        // Emplacement à approuver (crochets ou clé exécutable) et non approuvé : jamais interrogé, clé de
+        // transport ou non (SPEC BOUNDARY) ; rien à approuver : interrogé (comme `gesture_guard`).
         match read_location(projects, root, checkout, Queue::Background).await {
-            Ok(r) if !r.neutral.no_net => {}
+            Ok(r) if r.approved || r.classified.is_empty() => {}
             _ => return false,
         }
     }
@@ -1085,7 +1212,13 @@ fn overlay_state(ctx: &Ctx, repo: &Repo, now: i64) {
         f.state = match (breaker, offline) {
             (true, _) => "rate_limited".into(),
             (false, true) => "offline".into(),
-            _ if matches!(f.state.as_str(), "offline" | "rate_limited") => "ok".into(),
+            _ if matches!(
+                f.state.as_str(),
+                "offline" | "rate_limited" | "git_trust_required"
+            ) =>
+            {
+                "ok".into()
+            }
             _ => f.state,
         };
         ctx.projects.set_forge(p, Some(f));
@@ -1138,7 +1271,54 @@ pub(crate) fn cache_row(key: &RepoKey, p: &Pr, s: &v1::ReviewSummary) -> CacheRo
     }
 }
 
-async fn apply(ctx: &Ctx, repo: &Repo, m: &Memo, fresh: Fresh, now: i64) {
+/// Le résumé `r` d'une PR tient encore pour l'espace `s` : PR de ce dépôt (`url`), et son lien, sinon la
+/// branche et le dépôt de tête de l'amont actuel (un fork : sous le même amont qu'au choix, `m.owner`).
+/// Amont inconnu ou absent : ne tient pas.
+fn holds(key: &RepoKey, r: &v1::ReviewSummary, s: &Space, up: &Upstream, m: &Memo) -> bool {
+    if !of_repo(key, &r.url) {
+        return false;
+    }
+    if let Some(n) = s.linked_review {
+        return r.number == n;
+    }
+    let Upstream::Known(Some((repo, branch))) = up else {
+        return false;
+    };
+    let ident = (repo.to_ascii_lowercase(), branch.clone());
+    r.head_branch == *branch
+        && match repo.eq_ignore_ascii_case(&key.repo) {
+            true => !r.fork,
+            false => r.fork && m.owner.get(&s.id) == Some(&ident),
+        }
+}
+
+/// `url` (déjà passée par `https`) est une page du dépôt `key`.
+fn of_repo(key: &RepoKey, url: &str) -> bool {
+    let base = format!("https://{}/{}/", key.host, key.repo).to_ascii_lowercase();
+    url.to_ascii_lowercase().starts_with(&base)
+}
+
+/// Résumé gardé sans lecture : seulement s'il tient encore, et `stale`.
+fn kept_review(
+    key: &RepoKey,
+    cur: Option<v1::ReviewSummary>,
+    s: &Space,
+    up: &Upstream,
+    m: &Memo,
+) -> Option<v1::ReviewSummary> {
+    let mut r = cur.filter(|r| holds(key, r, s, up, m))?;
+    r.stale = true;
+    Some(r)
+}
+
+/// Issue gardée sans lecture : celle du lien, de ce dépôt, `stale`.
+fn kept_issue(key: &RepoKey, cur: Option<v1::IssueSummary>, s: &Space) -> Option<v1::IssueSummary> {
+    let mut i = cur.filter(|i| Some(i.number) == s.linked_issue && of_repo(key, &i.url))?;
+    i.stale = true;
+    Some(i)
+}
+
+async fn apply(ctx: &Ctx, repo: &Repo, m: &Memo, fresh: Fresh, ups: &[Upstream], now: i64) {
     let key = &repo.key;
     let mut rows: Vec<CacheRow> = Vec::new();
     if fresh.write_list {
@@ -1185,27 +1365,36 @@ async fn apply(ctx: &Ctx, repo: &Repo, m: &Memo, fresh: Fresh, now: i64) {
             }
         }
     }
-    for ((s, pick), issue) in repo.spaces.iter().zip(fresh.picks).zip(fresh.issues) {
+    let spaces = repo.spaces.iter().zip(ups);
+    for ((s, up), (pick, issue)) in spaces.zip(fresh.picks.into_iter().zip(fresh.issues)) {
         let mut cur = ctx.projects.reviewed(&s.id);
-        match pick {
-            Pick::Keep => {}
-            Pick::None => cur.review = None,
-            Pick::Pr(p) => cur.review = Some(summary(key, &p, m, now)),
-        }
-        if let Some(issue) = issue {
-            cur.issue = issue;
-        }
-        let (checks, review) = ctx.projects.set_reviewed(&s.id, cur);
-        // Un genre par événement : un client `git.v1` seul ne perd jamais un autre genre.
-        for (changed, kind) in [(checks, "checks"), (review, "review")] {
-            if changed {
-                ctx.projects
-                    .publish(v1::event::Kind::GitChanged(v1::GitChanged {
-                        workspace_id: s.id.clone(),
-                        checkout_id: s.checkout_id.clone(),
-                        kinds: vec![kind.to_owned()],
-                    }));
-            }
+        cur.review = match pick {
+            Pick::Keep => kept_review(key, cur.review, s, up, m),
+            Pick::None => None,
+            Pick::Pr(p) => Some(v1::ReviewSummary {
+                stale: fresh.checks_unknown,
+                ..summary(key, &p, m, now)
+            }),
+        };
+        cur.issue = match issue {
+            Some(issue) => issue,
+            None => kept_issue(key, cur.issue, s),
+        };
+        set_reviewed(&ctx.projects, &s.id, &s.checkout_id, cur);
+    }
+}
+
+/// Retient la PR et l'issue de l'espace ; un genre par événement (un client `git.v1` seul ne perd jamais
+/// un autre genre).
+fn set_reviewed(projects: &Projects, workspace_id: &str, checkout_id: &str, cur: Reviewed) {
+    let (checks, review) = projects.set_reviewed(workspace_id, cur);
+    for (changed, kind) in [(checks, "checks"), (review, "review")] {
+        if changed {
+            projects.publish(v1::event::Kind::GitChanged(v1::GitChanged {
+                workspace_id: workspace_id.to_owned(),
+                checkout_id: checkout_id.to_owned(),
+                kinds: vec![kind.to_owned()],
+            }));
         }
     }
 }
@@ -1264,7 +1453,36 @@ pub(crate) fn spawn(
     terminals: Arc<Terminals>,
     writes: WriteGate,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    tokio::spawn(supervise(RESTART, move || {
+        run(projects.clone(), terminals.clone(), writes.clone())
+    }))
+}
+
+/// Délai avant de relancer une cadence qui a paniqué (jamais en boucle serrée).
+const RESTART: Duration = Duration::from_secs(5);
+
+/// Lance `make()` et le relance après `pause` s'il panique (journalisé) ; une fin normale (canal fermé)
+/// arrête. Annulé (arrêt du démon), la tâche en cours l'est aussi (`JoinSet` rendu).
+async fn supervise<F, Fut>(pause: Duration, mut make: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    loop {
+        let mut task = JoinSet::new();
+        task.spawn(make());
+        match task.join_next().await {
+            Some(Err(e)) if e.is_panic() => {
+                tracing::error!("cadence des hébergeurs : panique, relancée");
+                tokio::time::sleep(pause).await;
+            }
+            _ => return,
+        }
+    }
+}
+
+async fn run(projects: Arc<Projects>, terminals: Arc<Terminals>, writes: WriteGate) {
+    {
         let forge = super::exec::forge();
         let mut events = projects.events();
         let mut poller = Poller::new(forge, projects, writes);
@@ -1277,7 +1495,7 @@ pub(crate) fn spawn(
             }
             let now = forge.now();
             let live = terminals.live_by_workspace();
-            for (name, host, jobs) in poller.plan(now, &live) {
+            for (name, host, jobs) in poller.plan(now, &live).await {
                 if !busy.values().any(|h| *h == name) {
                     let ctx = poller.ctx.clone();
                     let task = running.spawn(async move { run_jobs(&ctx, &host, jobs).await });
@@ -1294,12 +1512,15 @@ pub(crate) fn spawn(
                 () = forge.wake.notified() => {}
                 open = projects_changed(&mut events) => if !open { return },
                 Some(done) = running.join_next_with_id(), if !running.is_empty() => {
+                    if let Err(e) = &done && e.is_panic() {
+                        tracing::error!("tour d'hébergeur : panique");
+                    }
                     let id = done.map_or_else(|e| e.id(), |(id, ())| id);
                     busy.remove(&id);
                 }
             }
         }
-    })
+    }
 }
 
 /// Attend un `ProjectsChanged` (ou des événements perdus) ; faux : canal fermé.

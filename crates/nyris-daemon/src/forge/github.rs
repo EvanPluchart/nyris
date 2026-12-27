@@ -900,11 +900,12 @@ mod tests {
         for n in 10..200 {
             items.push(pull(n, "x", "o/r"));
         }
+        items[2]["head"]["ref"] = json!("b".repeat(255));
         let prs = list(&items);
         assert_eq!(prs.len(), ITEMS_MAX - 3);
         let two = &prs[0];
         assert_eq!((two.number, two.title.chars().count()), (2, 256));
-        assert!(two.head_branch.len() <= 255 && two.url.is_empty() && two.head_sha.is_empty());
+        assert!(two.head_branch.len() == 255 && two.url.is_empty() && two.head_sha.is_empty());
         assert_eq!(prs[1].url, "", "autre hôte");
         assert_eq!(parse_list(b"{}", "github.com"), None);
         let i = parse_issue(

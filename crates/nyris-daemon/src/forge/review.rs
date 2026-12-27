@@ -25,7 +25,6 @@ use super::cadence::{Upstream, cache_row, link_number, net_allowed, upstream_of}
 use super::exec::{Cli, CliOutput, Forge, ForgeCall, Intent, host_ok, repo_ok};
 use super::github::{self, Full, PAGES_MAX};
 use super::poll::RepoKey;
-use super::summary_of;
 use crate::projects::discovery::db_err;
 use crate::projects::git::{self, Mode};
 use crate::projects::{Projects, err};
@@ -54,7 +53,7 @@ pub(crate) async fn get(ctx: &Ctx, req: v1::ReviewGet) -> Result<v1::Review, v1:
     let (project_id, number, place) = which(&ctx.projects, &req)?;
     let (key, remote) = repo_of(&ctx.projects, &project_id)?;
     if !net_allowed(&ctx.projects, locations(&ctx.projects, &project_id)).await {
-        return cached(&ctx.projects, &key, number);
+        return Err(trust_required());
     }
     let bin = ctx.gh.clone().ok_or_else(cli_missing)?;
     let full = pull(ctx, &bin, &key, number).await?;
@@ -97,10 +96,7 @@ pub(crate) async fn action(ctx: &Ctx, req: v1::ReviewAction) -> Result<(), v1::E
     check(&req)?;
     let (key, _) = repo_of(&ctx.projects, &req.project_id)?;
     if !net_allowed(&ctx.projects, locations(&ctx.projects, &req.project_id)).await {
-        return Err(err(
-            "git_trust_required",
-            "unapproved repository settings reach the network: approve the repository first",
-        ));
+        return Err(trust_required());
     }
     let bin = ctx.gh.clone().ok_or_else(cli_missing)?;
     let closing = ctx.writes.closing();
@@ -401,20 +397,12 @@ async fn store(ctx: &Ctx, key: &RepoKey, full: &Full, s: &v1::ReviewSummary) {
     }
 }
 
-/// Sans réseau : la PR du cache, `stale`, rien d'autre.
-fn cached(projects: &Projects, key: &RepoKey, number: u32) -> Result<v1::Review, v1::Error> {
-    let row = projects
-        .db()
-        .cache_get(&key.provider, &key.host, &key.repo, number)
-        .map_err(db_err)?;
-    let summary = row.and_then(|r| summary_of(&r.summary_json)).map(|mut s| {
-        s.stale = true;
-        s
-    });
-    Ok(v1::Review {
-        summary,
-        ..Default::default()
-    })
+/// Emplacement à approuver et non approuvé (ou relevé en échec) : ni page ni action (SPEC BOUNDARY).
+fn trust_required() -> v1::Error {
+    err(
+        "git_trust_required",
+        "this repository runs commands: approve it to see its pull requests",
+    )
 }
 
 /// Espaces vivants du projet dont la PR retenue est `full`, son identité relue : lien explicite, ou tête de
@@ -1007,28 +995,31 @@ pub(crate) mod tests {
         assert_eq!(e.calls().len(), before, "rien lancé");
     }
 
-    /// Clé de transport locale non approuvée : `ReviewGet` répond du cache (`stale`), sans aucun appel ni
-    /// récupération ; une action est refusée.
+    /// Emplacement à approuver et non approuvé (clé de transport, ou seulement exécutable) : la page dit
+    /// `git_trust_required`, une action aussi, et rien n'est appelé.
     #[tokio::test]
-    async fn review_get_no_net_still_answers() {
-        let mut e = ready(json!({})).await;
-        let calls = e.calls().len();
-        let root = e.dir.path().join("p0").join("repo");
-        crate::projects::test_git::sh_git(&root, &["config", "http.proxy", "http://127.0.0.1:9"]);
-        e.fake.forge.advance(1);
-        let ctx = ctx_of(&e, WriteGate::default());
-        let req = v1::ReviewGet {
-            workspace_id: "w0".into(),
-            ..Default::default()
-        };
-        let r = get(&ctx, req).await.unwrap();
-        let s = r.summary.unwrap();
-        assert_eq!((s.number, s.stale), (7, true));
-        assert!(r.head_ref.is_empty() && r.base_ref.is_empty());
-        let refused = action(&ctx, act_req(K::Close)).await.unwrap_err();
-        assert_eq!(refused.code, "git_trust_required");
-        e.step().await;
-        assert_eq!(e.calls().len(), calls, "aucun appel");
+    async fn review_get_unapproved_says_trust_required() {
+        for (key, value) in [
+            ("http.proxy", "http://127.0.0.1:9"),
+            ("core.fsmonitor", "./x"),
+        ] {
+            let mut e = ready(json!({})).await;
+            let calls = e.calls().len();
+            let root = e.dir.path().join("p0").join("repo");
+            crate::projects::test_git::sh_git(&root, &["config", key, value]);
+            e.fake.forge.advance(1);
+            let ctx = ctx_of(&e, WriteGate::default());
+            let req = v1::ReviewGet {
+                workspace_id: "w0".into(),
+                ..Default::default()
+            };
+            let refused = get(&ctx, req).await.unwrap_err();
+            assert_eq!(refused.code, "git_trust_required", "{key}");
+            let refused = action(&ctx, act_req(K::Close)).await.unwrap_err();
+            assert_eq!(refused.code, "git_trust_required", "{key}");
+            e.step().await;
+            assert_eq!(e.calls().len(), calls, "{key} : aucun appel");
+        }
     }
 
     #[test]
