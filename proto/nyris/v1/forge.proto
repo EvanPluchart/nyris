@@ -191,7 +191,9 @@ message Check {
   int64 finished_at = 6;
   string url = 7;
 }
-message Checks { repeated Check checks = 1; string head_sha = 2; }
+// `truncated` : plus de vérifications que les pages lues (`CHECK_PAGES` de 100) ; l'état d'ensemble n'est
+// alors jamais « réussi ».
+message Checks { repeated Check checks = 1; string head_sha = 2; bool truncated = 3; }
 // `text` : les `tail_lines` (défaut et maximum 150) dernières lignes des 256 derniers Kio, séquences de
 // terminal retirées, jetons masqués, jamais écrit en base ; `truncated` : début manquant.
 message CheckLog { string check_id = 1; string text = 2; bool truncated = 3; }

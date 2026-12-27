@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::budget::Bucket;
-use super::cadence::{ITEMS_MAX, encode, https};
+use super::cadence::{encode, https};
 use super::exec::{Cli, LOG_KEEP};
 use super::github::{Write, bytes_max, rfc3339_ms};
 use super::poll::RepoKey;
@@ -26,6 +26,10 @@ use crate::projects::redact::redact;
 const TAIL_LINES: u32 = 150;
 /// Nom ou étape gardés, en octets.
 const NAME_MAX: usize = 256;
+/// Pages de 100 lues au plus par liste (check-runs, statuts, jobs) ; au-delà, `Checks.truncated`.
+const CHECK_PAGES: u32 = 3;
+/// Éléments gardés par liste.
+const CHECKS_MAX: usize = 100 * CHECK_PAGES as usize;
 
 /// Identifiant de job (GitHub Actions ou GitLab) venu du client : il va dans un chemin REST.
 pub(crate) fn id_ok(id: &str) -> bool {
@@ -61,51 +65,84 @@ pub(crate) async fn get(ctx: &Ctx, req: v1::ChecksGet) -> Result<v1::Checks, v1:
             (d.full.pr.head_sha, d.pipeline)
         }
     };
-    let found = of_head(ctx, &bin, &key, &head, (req.number, pipeline)).await?;
+    let (found, truncated) = of_head(ctx, &bin, &key, &head, (req.number, pipeline)).await?;
     Ok(v1::Checks {
         checks: found.into_iter().map(|f| f.check).collect(),
         head_sha: head,
+        truncated,
     })
 }
 
 /// Vérifications de la tête `head` : GitHub, check-runs et statuts ; GitLab, jobs du pipeline de tête
-/// `pipeline` de la MR `iid` s'il est bien celui de `head` (`linked`) ; sinon rien.
+/// `pipeline` de la MR `iid` s'il est bien celui de `head` (`linked`) ; sinon rien. Vrai : une liste
+/// dépassait `CHECK_PAGES` pages.
 async fn of_head(
     ctx: &Ctx,
     bin: &Path,
     key: &RepoKey,
     head: &str,
     (iid, pipeline): (u32, Option<(u64, String, String)>),
-) -> Result<Vec<Found>, v1::Error> {
+) -> Result<(Vec<Found>, bool), v1::Error> {
     if !review::sha_ok(head) {
         return Err(err("forge_failed", "pull request without a readable head"));
     }
-    let read = |path: String| review::read(ctx, bin, key, vec!["api".into(), path], Bucket::Core);
     match review::cli_of(key) {
         Cli::Gh => {
             let base = format!("repos/{}/commits/{head}", key.repo);
-            let runs = read(format!("{base}/check-runs?per_page=100")).await?;
-            let statuses = read(format!("{base}/status?per_page=100")).await?;
-            Ok(merge(&runs.body, &statuses.body, key))
+            let runs_of = |b: &[u8]| object::<CheckRuns>(b).check_runs;
+            let path = format!("{base}/check-runs?filter=latest&per_page=100");
+            let (runs, cut_runs) = pages(ctx, bin, key, &path, runs_of).await?;
+            // Tous les statuts, le plus récent d'abord, avec leur auteur (`creator`) ; la vue combinée
+            // `/status` n'en garde qu'un par contexte, quel qu'en soit l'auteur.
+            let list = |b: &[u8]| serde_json::from_slice::<Vec<Value>>(b).unwrap_or_default();
+            let path = format!("{base}/statuses?per_page=100");
+            let (statuses, cut_statuses) = pages(ctx, bin, key, &path, list).await?;
+            Ok((merge(runs, statuses, key), cut_runs || cut_statuses))
         }
         Cli::Glab => match linked(ctx, bin, key, head, iid, pipeline).await? {
-            None => Ok(Vec::new()),
+            None => Ok((Vec::new(), false)),
             Some(id) => {
                 let path = format!(
                     "projects/{}/pipelines/{id}/jobs?per_page=100",
                     encode(&key.repo)
                 );
-                Ok(jobs(&read(path).await?.body, &key.host))
+                let list = |b: &[u8]| serde_json::from_slice::<Vec<Value>>(b).unwrap_or_default();
+                let (list, cut) = pages(ctx, bin, key, &path, list).await?;
+                Ok((jobs(list, &key.host), cut))
             }
         },
     }
+}
+
+/// `path` lu page par page (`&page=N`, 100 éléments chacune) jusqu'à une page incomplète ou
+/// `CHECK_PAGES` ; `list` tire les éléments d'une réponse. Vrai : la dernière page lue était pleine (la
+/// suite manque peut-être).
+async fn pages(
+    ctx: &Ctx,
+    bin: &Path,
+    key: &RepoKey,
+    path: &str,
+    list: impl Fn(&[u8]) -> Vec<Value>,
+) -> Result<(Vec<Value>, bool), v1::Error> {
+    let mut all = Vec::new();
+    for page in 1..=CHECK_PAGES {
+        let at = format!("{path}&page={page}");
+        let out = review::read(ctx, bin, key, vec!["api".into(), at], Bucket::Core).await?;
+        let got = list(&out.body);
+        let full = got.len() >= 100;
+        all.extend(got);
+        if !full {
+            return Ok((all, false));
+        }
+    }
+    Ok((all, true))
 }
 
 /// Le pipeline de tête GitLab `pipeline` (id, sha, ref) de la MR `iid`, s'il est celui de `head` : même
 /// sha, ou pipeline de résultat fusionné de cette MR (ref `refs/merge-requests/<iid>/merge` ou `/train`)
 /// dont le commit, relu par `repository/commits/<sha>`, a exactement deux parents, `head` en second (un
 /// simple descendant de `head` ne compte pas). Sinon (pipeline périmé, sha illisible) : aucun.
-async fn linked(
+pub(super) async fn linked(
     ctx: &Ctx,
     bin: &Path,
     key: &RepoKey,
@@ -178,19 +215,20 @@ struct Id {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct Combined {
-    statuses: Vec<Value>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
 struct Status {
     context: Option<String>,
     state: Option<String>,
     target_url: Option<String>,
     created_at: Option<String>,
     updated_at: Option<String>,
-    creator: Option<Id>,
+    creator: Option<Creator>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Creator {
+    id: u64,
+    login: Option<String>,
 }
 
 fn time(s: &Option<String>) -> i64 {
@@ -206,21 +244,22 @@ fn object<T: for<'de> Deserialize<'de> + Default>(body: &[u8]) -> T {
         .unwrap_or_default()
 }
 
-/// Éléments lisibles d'une liste (un élément mal formé ne retire que lui), `ITEMS_MAX` au plus.
+/// Éléments lisibles d'une liste (un élément mal formé ne retire que lui), `CHECKS_MAX` au plus.
 fn items<T: for<'de> Deserialize<'de>>(list: Vec<Value>) -> impl Iterator<Item = T> {
     list.into_iter()
         .filter_map(|v| serde_json::from_value(v).ok())
-        .take(ITEMS_MAX)
+        .take(CHECKS_MAX)
 }
 
-/// Check-runs (`commits/<tête>/check-runs`) puis statuts (`commits/<tête>/status`). Doublons écartés par
-/// provenance, jamais par nom seul (une autre app cacherait un échec sous un succès du même nom) :
-/// check-runs par (app, suite, nom), le premier (le plus récent) gardé ; statuts par (auteur, contexte). Un
-/// check-run ne cache jamais un statut. Aucun état n'est fusionné ici : chaque vérification est rendue.
-fn merge(runs: &[u8], statuses: &[u8], key: &RepoKey) -> Vec<Found> {
+/// Check-runs (`commits/<tête>/check-runs`) puis statuts (`commits/<tête>/statuses`, le plus récent
+/// d'abord). Doublons écartés par provenance, jamais par nom seul (une autre app ou un autre auteur
+/// cacherait un échec sous un succès du même nom) : check-runs par (app, suite, nom), statuts par (auteur,
+/// contexte), le plus récent gardé dans chaque groupe. Un check-run ne cache jamais un statut. Aucun état
+/// n'est fusionné ici : chaque groupe est rendu, l'app prend le pire.
+fn merge(runs: Vec<Value>, statuses: Vec<Value>, key: &RepoKey) -> Vec<Found> {
     let mut out: Vec<Found> = Vec::new();
     let mut seen = HashSet::new();
-    for r in items::<CheckRun>(object::<CheckRuns>(runs).check_runs) {
+    for r in items::<CheckRun>(runs) {
         let name = bytes_max(r.name.as_deref().unwrap_or_default(), NAME_MAX);
         let app = r.app.unwrap_or_default();
         let suite = r.check_suite.map_or(0, |s| s.id);
@@ -252,10 +291,18 @@ fn merge(runs: &[u8], statuses: &[u8], key: &RepoKey) -> Vec<Found> {
             },
         });
     }
-    for st in items::<Status>(object::<Combined>(statuses).statuses) {
+    let mut seen_status = HashSet::new();
+    for st in items::<Status>(statuses) {
         let name = bytes_max(st.context.as_deref().unwrap_or_default(), NAME_MAX);
-        let creator = st.creator.map_or(0, |c| c.id);
-        if name.is_empty() || !seen.insert(("status", creator, 0, name.clone())) {
+        // Auteur : son identifiant, sinon son login ; sans l'un ni l'autre, un groupe à part.
+        let creator = st.creator.map_or_else(
+            || "?".to_owned(),
+            |c| match c.id {
+                0 => format!("login:{}", c.login.unwrap_or_default()),
+                id => id.to_string(),
+            },
+        );
+        if name.is_empty() || !seen_status.insert((creator, name.clone())) {
             continue;
         }
         let state = match st.state.as_deref() {
@@ -294,12 +341,11 @@ struct Job {
 }
 
 /// Jobs d'un pipeline GitLab (`pipelines/:id/jobs`), étape (`stage`) gardée.
-fn jobs(body: &[u8], host: &str) -> Vec<Found> {
-    let list: Vec<Value> = serde_json::from_slice(body).unwrap_or_default();
+fn jobs(list: Vec<Value>, host: &str) -> Vec<Found> {
     list.into_iter()
         .filter_map(|v| serde_json::from_value::<Job>(v).ok())
         .filter(|j| j.id > 0)
-        .take(ITEMS_MAX)
+        .take(CHECKS_MAX)
         .map(|j| {
             let state = match (j.status.as_deref(), j.failure_reason.as_deref()) {
                 (Some("success"), _) => "success",
@@ -338,7 +384,7 @@ pub(crate) async fn rerun_writes(
     req: &v1::ReviewAction,
     pipeline: Option<(u64, String, String)>,
 ) -> Result<Vec<Write>, v1::Error> {
-    let found = of_head(ctx, bin, key, &req.expected_head, (req.number, pipeline)).await?;
+    let (found, _) = of_head(ctx, bin, key, &req.expected_head, (req.number, pipeline)).await?;
     let wanted = found
         .iter()
         .filter(|f| failed(&f.check) && req.check_ids.contains(&f.check.id));
@@ -469,14 +515,15 @@ mod tests {
         }
     }
 
-    /// Check-runs et statuts fusionnés par nom (le check-run gagne) ; états, run Actions (même dépôt
-    /// seulement), URL https vers l'hôte ; éléments illisibles écartés.
+    /// Check-runs dédoublés par (app, suite, nom), statuts par (auteur, contexte), le plus récent gardé ;
+    /// un check-run ne cache jamais un statut ; états, run Actions (même dépôt seulement), URL https vers
+    /// l'hôte ; éléments illisibles écartés.
     #[test]
     fn merge_check_runs_and_statuses() {
         let job = |run: u64, id: u64| format!("https://github.com/o/r/actions/runs/{run}/job/{id}");
         let actions = json!({ "id": 15368, "slug": "github-actions" });
         let evil = json!({ "id": 666, "slug": "evil-app" });
-        let runs = json!({ "check_runs": [
+        let runs = json!([
             { "id": 1, "name": "test", "status": "completed", "conclusion": "failure",
               "started_at": "2026-01-02T03:04:05Z", "completed_at": "2026-01-02T03:05:05Z",
               "html_url": job(900, 1), "details_url": job(900, 1), "app": actions,
@@ -490,19 +537,17 @@ mod tests {
               "check_suite": { "id": 70 } },
             { "id": 5, "name": "ci", "status": "completed", "conclusion": "neutral", "app": actions,
               "check_suite": { "id": 70 } },
-            null, "texte", { "id": 4, "name": "", "status": "queued" } ] });
-        // Un statut n'est jamais caché par un check-run du même nom ; dédoublé par (auteur, contexte).
-        let statuses = json!({ "statuses": [
-            { "context": "ci", "state": "failure", "creator": { "id": 9 } },
-            { "context": "ci", "state": "success", "creator": { "id": 9 } },
-            { "context": "ci", "state": "success", "creator": { "id": 10 } },
+            null, "texte", { "id": 4, "name": "", "status": "queued" } ]);
+        // `commits/<tête>/statuses` : le plus récent d'abord, chacun avec son auteur. Un statut n'est jamais
+        // caché par un check-run du même nom ; dédoublé par (auteur, contexte), le plus récent gagne.
+        let statuses = json!([
+            { "context": "ci", "state": "failure", "creator": { "id": 9, "login": "ci-bot" } },
+            { "context": "ci", "state": "success", "creator": { "id": 9, "login": "ci-bot" } },
+            { "context": "ci", "state": "success", "creator": { "id": 10, "login": "autre" } },
             { "context": "deploy", "state": "pending", "target_url": "https://github.com/o/r/d",
-              "created_at": "2026-01-02T03:04:05Z", "creator": { "id": 9 } } ] });
-        let got = merge(
-            runs.to_string().as_bytes(),
-            statuses.to_string().as_bytes(),
-            &key(),
-        );
+              "created_at": "2026-01-02T03:04:05Z", "creator": { "id": 9, "login": "ci-bot" } } ]);
+        let list = |v: Value| v.as_array().cloned().unwrap();
+        let got = merge(list(runs), list(statuses), &key());
         let rows: Vec<(&str, &str, &str, bool)> = got
             .iter()
             .map(|f| {
@@ -529,7 +574,7 @@ mod tests {
         assert_eq!(got[0].check.finished_at - got[0].check.started_at, 60_000);
         assert_eq!(got[1].check.url, "");
         assert_eq!(got[5].check.url, "https://github.com/o/r/d");
-        assert!(merge(b"[]", b"\"x\"", &key()).is_empty());
+        assert!(merge(Vec::new(), vec![json!("x")], &key()).is_empty());
     }
 
     /// Les 150 dernières lignes des 256 derniers Kio, première ligne coupée retirée ; un petit journal
@@ -575,7 +620,7 @@ mod tests {
               "failure_reason": "job_execution_timeout" },
             { "id": 13, "name": "deploy", "stage": "deploy", "status": "manual" },
             { "id": 0, "name": "x" }, "texte" ]);
-        let got = jobs(body.to_string().as_bytes(), "gitlab.example.com");
+        let got = jobs(body.as_array().cloned().unwrap(), "gitlab.example.com");
         let rows: Vec<(&str, &str, &str)> = got
             .iter()
             .map(|f| {
@@ -595,7 +640,7 @@ mod tests {
             ]
         );
         assert_eq!(got[0].check.url, "https://gitlab.example.com/g/p/-/jobs/11");
-        assert!(jobs(b"{}", "h").is_empty());
+        assert!(jobs(vec![json!({})], "h").is_empty());
     }
 
     /// Un `check_id` va dans un chemin REST : chiffres seulement (1 à 20).

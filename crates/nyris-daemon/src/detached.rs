@@ -365,10 +365,19 @@ mod tests {
             .unwrap();
         assert_eq!(out.stdout, b"xfin-du-log");
         assert_eq!(run("printf court").await.unwrap().stdout, b"court");
-        let at = std::time::Instant::now();
-        let r = run("head -c 200000 /dev/zero; sleep 3").await;
+        // Le processus attend le fichier `go`, posé seulement après la réponse : `TooLarge` arrive donc
+        // sans attendre la fin (sans quoi l'attente bornée échoue), quelle que soit la charge.
+        let gate = tempfile::tempdir().unwrap();
+        let go = gate.path().join("go");
+        let script = format!(
+            "head -c 200000 /dev/zero; while [ ! -e '{}' ]; do sleep 0.05; done",
+            go.display()
+        );
+        let r = tokio::time::timeout(Duration::from_secs(60), run(&script))
+            .await
+            .expect("attendu la fin du processus");
         assert!(matches!(r, Err(RunError::TooLarge)), "{r:?}");
-        assert!(at.elapsed() < Duration::from_secs(2), "attendu la fin");
+        std::fs::write(&go, b"").unwrap();
         until("fichiers effacés", || {
             std::fs::read_dir(tmp.path()).unwrap().next().is_none()
         })

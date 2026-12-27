@@ -1020,7 +1020,7 @@ mod cadence {
     #[tokio::test]
     async fn gitlab_merge_argv() {
         let mut m = mr("main", HEAD, HEAD);
-        m["head_pipeline"] = json!({ "status": "running" });
+        m["head_pipeline"] = json!({ "id": 55, "status": "running", "sha": HEAD });
         let f = forged_with(&["glab"], glab_rules(&m)).await;
         let (p, _) = gitlab_ready(&f).await;
         for (kind, method) in [
@@ -1050,7 +1050,8 @@ mod cadence {
             stdin,
             [
                 json!({ "sha": HEAD, "squash": false }),
-                json!({ "sha": HEAD, "squash": true, "merge_when_pipeline_succeeds": true })
+                json!({ "sha": HEAD, "squash": true, "merge_when_pipeline_succeeds": true,
+                        "auto_merge": true })
             ]
         );
         for c in &merges {
@@ -1354,7 +1355,7 @@ mod cadence {
             job(2, 900),
             job(3, 901),
             json!({ "cli": "gh", "args": ["/check-runs"], "status": 200, "stdout": runs.to_string() }),
-            json!({ "cli": "gh", "args": ["/status"], "status": 200, "stdout": "{\"statuses\":[]}" }),
+            json!({ "cli": "gh", "args": ["/statuses?"], "status": 200, "stdout": "[]" }),
             json!({ "cli": "gh", "args": ["repos/o/r/pulls/7"], "status": 200,
                     "stdout": pull(7, "main").to_string() }),
         ]

@@ -358,7 +358,7 @@ async fn gitlab_without_headers_uses_cap() {
         json!({ "iid": 5, "title": format!("MR {i}"), "state": "opened", "source_branch": "feat",
                 "source_project_id": i, "target_project_id": i, "sha": "b".repeat(40),
                 "web_url": format!("https://gitlab.example.com/g/p{i}/-/merge_requests/5"),
-                "head_pipeline": { "status": "running" } })
+                "head_pipeline": { "status": "running", "sha": "b".repeat(40) } })
     };
     let mut rules = vec![json!({ "args": ["approvals"], "status": 200,
                                  "stdout": r#"{"approved":false,"approvals_left":1}"# })];
@@ -555,7 +555,7 @@ async fn gitlab_selected_pipelines_bounded() {
         json!({ "iid": iid, "title": format!("MR {iid}"), "state": "opened", "source_branch": branch,
                 "source_project_id": 1, "target_project_id": 1, "sha": "b".repeat(40),
                 "web_url": format!("https://gitlab.example.com/g/p0/-/merge_requests/{iid}"),
-                "head_pipeline": { "status": "running" } })
+                "head_pipeline": { "status": "running", "sha": "b".repeat(40) } })
     };
     let all: Vec<Value> = (0..4).map(|i| mr(5 + i as u64, branches[i])).collect();
     let mut rules = vec![json!({ "args": ["approvals"], "status": 200,

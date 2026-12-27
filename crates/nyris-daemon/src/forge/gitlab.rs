@@ -92,9 +92,19 @@ fn summary_of(m: &Mr, host: &str, repo: &str) -> Option<(Pr, Option<String>)> {
         _ => return None,
     };
     let same = m.source_project_id.is_some() && m.source_project_id == m.target_project_id;
+    // Un pipeline d'une autre tête (périmé, ou nouvelle tête sans pipeline) ne dit rien de celle-ci :
+    // seuls comptent le sha de la MR et ses refs de résultat fusionné (`checks::linked` vérifie en plus
+    // les parents avant toute action).
+    let merged_ref = |r: &str| {
+        r == format!("refs/merge-requests/{}/merge", m.iid)
+            || r == format!("refs/merge-requests/{}/train", m.iid)
+    };
     let checks = m
         .head_pipeline
         .as_ref()
+        .filter(|p| {
+            !m.sha.is_empty() && (p.sha.eq_ignore_ascii_case(&m.sha) || merged_ref(&p.git_ref))
+        })
         .map(|p| checks_of(&p.status).to_owned());
     let pr = pr(
         m.iid,
@@ -464,7 +474,10 @@ pub(crate) fn writes_of(
     let merge = |auto: bool| {
         let mut put = json!({ "sha": a.expected_head, "squash": a.merge_method == "squash" });
         if auto {
+            // `merge_when_pipeline_succeeds` est déprécié depuis GitLab 17.11 (`auto_merge`) ; une
+            // ancienne instance ignore le champ qu'elle ne connaît pas.
             put["merge_when_pipeline_succeeds"] = json!(true);
+            put["auto_merge"] = json!(true);
         }
         api(format!("{mr}/merge"), "PUT", &put)
     };
@@ -738,10 +751,21 @@ mod tests {
     #[test]
     fn mr_detail_and_approvals() {
         let mut one = mr(5, "feat", 1);
-        one["head_pipeline"] = json!({ "status": "running" });
+        let sha = one["sha"].clone();
+        one["head_pipeline"] = json!({ "status": "running", "sha": sha });
         let (p, checks) =
             parse_mr(&serde_json::to_vec(&one).unwrap(), "gitlab.corp", "g/sub/p").unwrap();
         assert_eq!((p.number, checks.as_str()), (5, "pending"));
+        // Pipeline d'une autre tête (périmé) : rien de connu pour celle-ci ; ref de résultat fusionné de
+        // cette MR : compté.
+        one["head_pipeline"] = json!({ "status": "failed", "sha": "0".repeat(40) });
+        let (_, checks) =
+            parse_mr(&serde_json::to_vec(&one).unwrap(), "gitlab.corp", "g/sub/p").unwrap();
+        assert_eq!(checks, "none");
+        one["head_pipeline"] = json!({ "status": "failed", "sha": "0".repeat(40), "ref": "refs/merge-requests/5/merge" });
+        let (_, checks) =
+            parse_mr(&serde_json::to_vec(&one).unwrap(), "gitlab.corp", "g/sub/p").unwrap();
+        assert_eq!(checks, "failure");
         one["head_pipeline"] = json!(null);
         one["state"] = json!("merged");
         let (p, checks) =

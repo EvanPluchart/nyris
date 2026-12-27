@@ -115,8 +115,10 @@ mod tests {
             let at = std::time::Instant::now();
             // Seule la dernière chaîne, à moins de `STRING_MAX` de la fin, est retirée.
             assert!(strip_ansi(&text).len() + 2 * STRING_MAX >= text.len());
+            // Linéaire : une fraction de seconde ; quadratique : des heures sur 2 Mi caractères. Un seuil
+            // large ne dépend pas de la charge de la machine.
             assert!(
-                at.elapsed() < std::time::Duration::from_secs(3),
+                at.elapsed() < std::time::Duration::from_secs(60),
                 "{:?}",
                 at.elapsed()
             );

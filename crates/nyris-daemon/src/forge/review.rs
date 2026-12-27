@@ -305,9 +305,20 @@ async fn gitlab_writes(
 ) -> Result<Vec<github::Write>, v1::Error> {
     let mut ids = Vec::new();
     let mut approved = false;
+    // Pipeline de tête lié à la tête vue (même sha, ou résultat fusionné strict) : un pipeline encore en
+    // cours sur une ancienne tête ne compte pas.
+    let bound = match req.kind() {
+        v1::ReviewActionKind::AutoMerge => {
+            let head = &d.full.pr.head_sha;
+            checks::linked(ctx, bin, key, head, req.number, d.pipeline.clone())
+                .await?
+                .is_some()
+        }
+        _ => false,
+    };
     match req.kind() {
-        // Sans pipeline de tête actif, GitLab fusionnerait aussitôt (même après un échec).
-        v1::ReviewActionKind::AutoMerge if d.checks != "pending" => {
+        // Sans pipeline de tête actif pour cette tête, GitLab fusionnerait aussitôt (même après un échec).
+        v1::ReviewActionKind::AutoMerge if !bound || d.checks != "pending" => {
             return Err(err(
                 "invalid_argument",
                 "auto-merge needs a running pipeline",
@@ -1636,7 +1647,8 @@ pub(crate) mod tests {
                 "reviewers": [{ "id": 5, "username": "bob" }],
                 "diff_refs": { "base_sha": C, "start_sha": D, "head_sha": A },
                 "detailed_merge_status": "mergeable", "merge_when_pipeline_succeeds": false,
-                "user": { "can_merge": true }, "head_pipeline": { "status": "success" } })
+                "user": { "can_merge": true },
+                "head_pipeline": { "status": "success", "sha": A } })
     }
 
     /// Écritures d'abord (`write` fusionné dans la première), puis lectures de la page et de la cadence.
@@ -2067,7 +2079,7 @@ pub(crate) mod tests {
         assert_eq!(writes(before), 0, "rien d'écrit");
         // Pipeline de tête en cours, MR à rebaser.
         let mut mr = mr_json(7, "feat");
-        mr["head_pipeline"] = json!({ "status": "running" });
+        mr["head_pipeline"] = json!({ "id": 55, "status": "running", "sha": A });
         mr["detailed_merge_status"] = json!("need_rebase");
         let mut rules = gitlab_rules(json!({}));
         rules[7] = json!({ "args": ["merge_requests/7"], "status": 200, "stdout": mr.to_string() });
@@ -2079,7 +2091,8 @@ pub(crate) mod tests {
         assert_eq!(
             sent(&e, from, "PUT"),
             [
-                json!({ "sha": A, "squash": false, "merge_when_pipeline_succeeds": true }),
+                json!({ "sha": A, "squash": false, "merge_when_pipeline_succeeds": true,
+                        "auto_merge": true }),
                 json!({})
             ]
         );
@@ -2129,7 +2142,7 @@ pub(crate) mod tests {
         );
         r.insert(
             0,
-            json!({ "args": ["/status?"], "status": 200, "stdout": "{}" }),
+            json!({ "args": ["/statuses?"], "status": 200, "stdout": "[]" }),
         );
         r.insert(
             0,
@@ -2153,6 +2166,76 @@ pub(crate) mod tests {
             .filter(|a| a.iter().any(|x| x.contains("actions/jobs/")))
             .collect();
         assert_eq!(jobs.len(), 1, "job de l'autre app jamais lu : {jobs:?}");
+    }
+
+    /// GitHub : statuts lus dans `commits/<tête>/statuses` (tous, avec leur auteur) : un succès d'un autre
+    /// auteur ne cache pas l'échec du même contexte ; dans un même groupe, le plus récent (le premier)
+    /// gagne. Check-runs lus page par page ; trois pages pleines : `truncated`.
+    #[tokio::test]
+    async fn checks_statuses_by_creator_and_pages() {
+        let run = |id: u64| {
+            json!({ "id": id, "name": format!("t{id}"), "status": "completed", "conclusion": "success",
+                    "app": { "id": 1, "slug": "ci" }, "check_suite": { "id": 1 } })
+        };
+        let page = |from: u64, n: u64| json!({ "total_count": 300, "check_runs": (from..from + n).map(run).collect::<Vec<_>>() });
+        let statuses = json!([
+            { "context": "ci", "state": "success", "creator": { "id": 7, "login": "intrus" } },
+            { "context": "ci", "state": "failure", "creator": { "id": 1, "login": "vraie-ci" } },
+            { "context": "ci", "state": "success", "creator": { "id": 1, "login": "vraie-ci" } },
+        ]);
+        let with = |runs: &[Value]| {
+            let mut r = rules(json!({}));
+            let r2 = r.as_array_mut().unwrap();
+            for (i, p) in runs.iter().enumerate() {
+                r2.insert(
+                    0,
+                    json!({ "args": ["/check-runs", format!("&page={}", i + 1)],
+                                     "status": 200, "stdout": p.to_string() }),
+                );
+            }
+            r2.insert(
+                0,
+                json!({ "args": ["/statuses?"], "status": 200, "stdout": statuses.to_string() }),
+            );
+            r
+        };
+        let e = ready(Value::Null).await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        let req = || v1::ChecksGet {
+            project_id: "p0".into(),
+            number: 7,
+        };
+        e.rules(with(&[page(1, 100), page(101, 100), page(201, 100)]));
+        let got = checks::get(&ctx, req()).await.unwrap();
+        assert!(got.truncated);
+        let ci: Vec<&str> = got
+            .checks
+            .iter()
+            .filter(|c| c.name == "ci")
+            .map(|c| c.state.as_str())
+            .collect();
+        assert_eq!(
+            ci,
+            ["success", "failure"],
+            "un statut par auteur, le plus récent"
+        );
+        assert_eq!(got.checks.len(), 302);
+        e.rules(with(&[page(1, 100), page(101, 3)]));
+        let got = checks::get(&ctx, req()).await.unwrap();
+        assert!(!got.truncated);
+        assert_eq!(got.checks.len(), 105);
+        let statuses_calls: Vec<Vec<String>> = e
+            .calls()
+            .iter()
+            .map(args)
+            .filter(|a| a.iter().any(|x| x.contains("/status")))
+            .collect();
+        assert!(
+            statuses_calls
+                .iter()
+                .all(|a| a.iter().any(|x| x.contains("/statuses?"))),
+            "jamais la vue combinée : {statuses_calls:?}"
+        );
     }
 
     /// GitLab : un pipeline de tête dont le sha n'est pas la tête de la MR ne compte que si c'est un
@@ -2235,6 +2318,13 @@ pub(crate) mod tests {
             let mut rules = gitlab_rules(json!({}));
             rules[7] =
                 json!({ "args": ["merge_requests/7"], "status": 200, "stdout": mr.to_string() });
+            // Commit d'un pipeline de résultat fusionné qui n'est pas celui de la tête (second parent).
+            let commit = json!({ "parent_ids": [B, C] });
+            rules.as_array_mut().unwrap().insert(
+                0,
+                json!({ "args": [format!("repository/commits/{OTHER}")], "status": 200,
+                        "stdout": commit.to_string() }),
+            );
             e.rules(rules);
         };
         let auto = || v1::ReviewAction {
@@ -2250,9 +2340,25 @@ pub(crate) mod tests {
             expected_head: A.into(),
             ..act_req(K::LineComment)
         };
+        const OTHER: &str = "9999999999999999999999999999999999999999";
         let before = e.calls().len();
         type Change<'a> = &'a dyn Fn(&mut Value);
-        let cases: [(Change, v1::ReviewAction, &str); 4] = [
+        let cases: [(Change, v1::ReviewAction, &str); 6] = [
+            // Pipeline en cours sur une autre tête (la nouvelle n'en a pas) : GitLab fusionnerait aussitôt.
+            (
+                &|m| m["head_pipeline"] = json!({ "id": 55, "status": "running", "sha": OTHER }),
+                auto(),
+                "auto-merge needs a running pipeline",
+            ),
+            // Ref de résultat fusionné de cette MR, mais commit qui n'a pas la tête en second parent.
+            (
+                &|m| {
+                    m["head_pipeline"] = json!({ "id": 55, "status": "running", "sha": OTHER,
+                                                 "ref": "refs/merge-requests/7/merge" })
+                },
+                auto(),
+                "auto-merge needs a running pipeline",
+            ),
             (
                 &|m| m["head_pipeline"] = json!({ "status": "failed" }),
                 auto(),
