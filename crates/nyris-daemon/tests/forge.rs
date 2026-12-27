@@ -3346,38 +3346,48 @@ mod cadence {
         f.conn.request(Method::ForgeRefresh(req)).await.unwrap();
     }
 
-    /// PR 9 de `o/r` (tête `main` à `sha`, base `dev`), état GitHub `state` (`merged_at` si fusionnée).
-    fn pull9(sha: &str, state: &str, merged: bool) -> Value {
-        json!({ "number": 9, "title": "Ma PR", "state": state, "draft": false,
+    /// PR `n` de `o/r` (tête `head` à `sha`, base `dev`), état GitHub `state` (`merged_at` si fusionnée).
+    fn pull_at(n: u32, head: &str, sha: &str, state: &str, merged: bool) -> Value {
+        json!({ "number": n, "title": "Ma PR", "state": state, "draft": false,
                 "merged_at": if merged { json!("2026-12-27T10:00:00Z") } else { Value::Null },
-                "html_url": "https://github.com/o/r/pull/9", "body": "", "user": { "login": "octo" },
+                "html_url": format!("https://github.com/o/r/pull/{n}"), "body": "",
+                "user": { "login": "octo" },
                 "base": { "ref": "dev", "sha": "c".repeat(40), "repo": { "full_name": "o/r" } },
-                "head": { "ref": "main", "sha": sha, "repo": { "full_name": "o/r" } } })
+                "head": { "ref": head, "sha": sha, "repo": { "full_name": "o/r" } } })
     }
 
-    /// Règles du cycle de la PR 9 : fusion d'abord, la PR, les listes ouverte et fermée, vérifications
-    /// `checks` (GraphQL), puis la détection.
-    fn cycle_rules(sha: &str, checks: &str, merged: bool) -> Value {
+    fn pull9(sha: &str, state: &str, merged: bool) -> Value {
+        pull_at(9, "main", sha, state, merged)
+    }
+
+    /// Règles du cycle de la PR `n` (tête `head`) : fusion d'abord, la PR, les listes ouverte et fermée,
+    /// vérifications `checks` (GraphQL), puis la détection.
+    fn cycle_rules_of(n: u32, head: &str, sha: &str, checks: &str, merged: bool) -> Value {
         let state = if merged { "closed" } else { "open" };
-        let pr = pull9(sha, state, merged);
+        let pr = pull_at(n, head, sha, state, merged);
         let (open, closed) = match merged {
             true => (json!([]), json!([pr])),
             false => (json!([pr]), json!([])),
         };
-        let gql = json!({ "data": { "repository": { "p9": { "reviewDecision": "",
+        let key = format!("p{n}");
+        let gql = json!({ "data": { "repository": { key: { "reviewDecision": "",
             "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": checks } } }] } } } } });
         let auth = json!({ "hosts": { "github.com": [{
             "state": "success", "active": true, "host": "github.com", "login": "octo" }] } });
         json!([
-            { "cli": "gh", "args": ["repos/o/r/pulls/9/merge", "--method=PUT"], "status": 200,
+            { "cli": "gh", "args": [format!("repos/o/r/pulls/{n}/merge"), "--method=PUT"], "status": 200,
               "stdout": json!({ "merged": true, "sha": sha }).to_string() },
-            { "cli": "gh", "args": ["repos/o/r/pulls/9"], "status": 200, "stdout": pr.to_string() },
+            { "cli": "gh", "args": [format!("repos/o/r/pulls/{n}")], "status": 200, "stdout": pr.to_string() },
             { "cli": "gh", "args": ["auth", "status"], "stdout": auth.to_string() },
             { "cli": "gh", "args": ["--version"], "stdout": "gh version 2.83.0 (2025-01-01)\n" },
             { "cli": "gh", "args": ["graphql"], "status": 200, "stdout": gql.to_string() },
             { "cli": "gh", "args": ["pulls?state=closed"], "status": 200, "stdout": closed.to_string() },
             { "cli": "gh", "args": ["pulls?state=open"], "status": 200, "stdout": open.to_string() },
         ])
+    }
+
+    fn cycle_rules(sha: &str, checks: &str, merged: bool) -> Value {
+        cycle_rules_of(9, "main", sha, checks, merged)
     }
 
     /// Une branche jusqu'à sa PR fusionnée : espace, poussée vers le dépôt nu et PR créée, vérifications en
@@ -3564,6 +3574,80 @@ mod cadence {
         assert!(
             all.iter().any(|c| c["env"]["GH_TOKEN"] == TOKEN),
             "le jeton passe par l'environnement"
+        );
+    }
+
+    /// Ligne de l'espace `ws` dans un aperçu frais du nettoyage.
+    async fn cleanup_item(f: &Forged, ws: &str) -> v1::CleanupCandidate {
+        let plan = f.conn.cleanup_preview(true).await.unwrap();
+        let c = plan.items.into_iter().find(|c| c.workspace_id == ws);
+        c.expect("espace évalué")
+    }
+
+    /// J5d × J5e : un espace dont la PR est ouverte (résumé du cache, ré-amorcé après un redémarrage) est
+    /// gardé par le nettoyage (`open-pr`), ses preuves git le proposant pourtant ; la PR fusionnée, il est
+    /// proposé.
+    #[tokio::test]
+    async fn cleanup_keeps_open_review() {
+        let mut f = forged(gh_rules(json!([]))).await;
+        let (p, sha) = review_project(&f, None).await;
+        f.rules(cycle_rules_of(7, "feat", &sha, "SUCCESS", false));
+        let ws = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await).workspace_id;
+        select(&f.conn, &ws).await;
+        refresh(&f, &ws).await;
+        until_ws(&f, &ws, "PR ouverte", |r| r.state == "open" && !r.stale).await;
+        select(&f.conn, "").await;
+        // Base de l'espace avancée jusqu'à sa tête (avance rapide), espace vieux de deux jours : « inchangé ».
+        f.stop().await;
+        let repo = f.root.join("app").join("repo");
+        common::git(&repo, &["update-ref", "refs/remotes/origin/main", &sha]);
+        {
+            let db = nyris_daemon::db::open(&f.home.paths.db_path).unwrap();
+            let mut row = db.workspace(&ws).unwrap().unwrap();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let two_days_ago = now.unwrap().as_millis() as i64 - 2 * 24 * 3600 * 1000;
+            (row.created_at, row.last_activity_at) = (two_days_ago, two_days_ago);
+            row.base_ref = Some("origin/main".into());
+            db.workspace_upsert(&row).unwrap();
+        }
+        f.launch().await;
+        let mut policy = f.conn.cleanup_preview(false).await.unwrap().policy.unwrap();
+        policy.unchanged = Some(v1::CleanupTimeRule {
+            enabled: true,
+            after_days: 1,
+        });
+        f.conn.cleanup_policy_set(policy).await.unwrap();
+        let deadline = Instant::now() + WAIT;
+        let kept = loop {
+            let c = cleanup_item(&f, &ws).await;
+            if c.blockers.iter().any(|b| b == "open-pr") {
+                break c;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "PR du cache jamais relue : {c:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(
+            (
+                kept.action.as_str(),
+                kept.keep_cause.as_str(),
+                kept.reason.as_str()
+            ),
+            ("keep", "open-pr", "unchanged"),
+            "{kept:?}"
+        );
+        f.rules(cycle_rules_of(7, "feat", &sha, "SUCCESS", true));
+        select(&f.conn, &ws).await;
+        refresh(&f, &ws).await;
+        until_ws(&f, &ws, "PR fusionnée", |r| r.state == "merged").await;
+        select(&f.conn, "").await;
+        let c = cleanup_item(&f, &ws).await;
+        assert_eq!(
+            (c.action.as_str(), c.reason.as_str()),
+            ("delete", "unchanged"),
+            "{c:?}"
         );
     }
 }

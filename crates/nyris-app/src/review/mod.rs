@@ -64,6 +64,21 @@ pub(crate) fn number(r: &v1::ReviewSummary) -> String {
     format!("{sign}{}", r.number)
 }
 
+/// « PR #412 ouverte », « MR !45 fusionnée » : numéro et état, du démon (jamais un texte de l'hébergeur).
+pub(crate) fn summary_text(r: &v1::ReviewSummary) -> String {
+    format!(
+        "{} {} {}",
+        kind(&r.provider),
+        number(r),
+        state_word(&r.state)
+    )
+}
+
+/// Ouverte (brouillon compris).
+pub(crate) fn is_open(r: &v1::ReviewSummary) -> bool {
+    matches!(r.state.as_str(), "open" | "draft")
+}
+
 /// « GitHub » ou « GitLab » ; autre fournisseur : aucun.
 pub(crate) fn provider_name(provider: &str) -> Option<&'static str> {
     match provider {

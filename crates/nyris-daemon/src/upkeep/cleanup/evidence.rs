@@ -126,6 +126,11 @@ pub(crate) async fn collect(ctx: &OpCtx, t: &Target, s: &Scope<'_>) -> Candidate
     if s.shown.contains(&ws.id) {
         blockers.push(Blocker::ActiveWorkspace);
     }
+    // PR ou MR ouverte, du cache de l'hébergeur seul (périmée comprise, jamais relue ici) : gardé (J5d).
+    let review = ctx.projects.reviewed(&ws.id).review;
+    if review.is_some_and(|r| matches!(r.state.as_str(), "open" | "draft")) {
+        blockers.push(Blocker::OpenPr);
+    }
     let removable = mode == "worktree";
     if removable {
         blockers.extend(terminal_blockers(ctx, &ws.id).await);
@@ -575,6 +580,43 @@ mod tests {
         async fn collect(&self) -> Candidate {
             let ctx = ctx(&self.projects, self.dir.path());
             self.collect_with(&ctx, &Limits::default()).await
+        }
+    }
+
+    /// J5d : un espace dont la PR (ou MR) est ouverte en cache, périmée comprise, est gardé (`open-pr`) ;
+    /// fusionnée ou fermée, il redevient proposable.
+    #[tokio::test]
+    async fn open_review_keeps_the_workspace() {
+        let b = bench();
+        b.commit(&b.wt, "f", "un");
+        sh_git(&b.clone, &["merge", "-q", "--squash", "lie"]);
+        sh_git(&b.clone, &["commit", "-q", "--no-verify", "-m", "squash"]);
+        sh_git(&b.clone, &["push", "-q", "origin", "main"]);
+        let review = |state: &str, stale: bool| crate::projects::Reviewed {
+            review: Some(v1::ReviewSummary {
+                number: 7,
+                state: state.into(),
+                stale,
+                ..Default::default()
+            }),
+            issue: None,
+        };
+        for (state, stale) in [("open", true), ("draft", false)] {
+            b.projects.set_reviewed("w", review(state, stale));
+            let c = b.collect().await;
+            assert!(
+                c.input.blockers.contains(&Blocker::OpenPr),
+                "{state} : {c:?}"
+            );
+        }
+        for state in ["merged", "closed"] {
+            b.projects.set_reviewed("w", review(state, false));
+            let c = b.collect().await;
+            assert!(
+                !c.input.blockers.contains(&Blocker::OpenPr),
+                "{state} : {c:?}"
+            );
+            assert_eq!(c.input.reasons, [rules::Reason::Merged], "{state}");
         }
     }
 
