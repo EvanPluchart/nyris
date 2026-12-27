@@ -206,6 +206,19 @@ pub(crate) async fn run_with(
     let spool = tokio::spawn(agents.clone().spool_loop());
     // États des agents : repères des terminaux, titres, phases du shell ; `AgentChanged` regroupé.
     let agent_states = tokio::spawn(agents.clone().run());
+    // Machine éveillée pendant que des agents travaillent (J6c) : `caffeinate`, macOS seulement.
+    let awake = if cfg!(target_os = "macos") {
+        let timing = crate::agents::awake::Timing {
+            release_after: crate::agents::awake::RELEASE_AFTER,
+            retry_base: crate::agents::awake::RETRY_BASE,
+        };
+        agents
+            .awake_start(crate::agents::awake::CAFFEINATE.into(), timing)
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
     let state = Arc::new(State {
         token,
         host_id,
@@ -277,7 +290,10 @@ pub(crate) async fn run_with(
     state.terminals.wait_restored().await;
     for task in [
         supervisor, watch, git_status, history, activity, setups, ports, space, cleanup,
-    ] {
+    ]
+    .into_iter()
+    .chain(awake)
+    {
         task.abort();
         let _ = task.await;
     }
@@ -1133,9 +1149,11 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         }
         // Attention (J6c) : sous la barrière d'écriture (`mutates`).
         Some(Method::AgentSeen(r)) => ok(state.agents.seen(&r.terminal_ids)),
-        Some(Method::AttentionGet(_) | Method::AwakeSet(_)) => {
-            Error(projects::err("unsupported", "not implemented yet"))
-        }
+        Some(Method::AttentionGet(_)) => response::Result::Attention(state.agents.attention()),
+        Some(Method::AwakeSet(r)) => state
+            .agents
+            .awake_set(r.enabled)
+            .map_or_else(Error, response::Result::Attention),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -2171,6 +2189,28 @@ mod tests {
             reply(rx.recv().await.unwrap()),
             response::Result::Ok(_)
         ));
+    }
+
+    /// `AwakeSet { true }` (102) répond par `Attention` (52) et `AttentionGet` (101) relit le réglage.
+    #[tokio::test]
+    async fn attention_get_and_awake_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        for (method, want) in [
+            (Method::AttentionGet(Default::default()), false),
+            (Method::AwakeSet(v1::AwakeSet { enabled: true }), true),
+            (Method::AttentionGet(Default::default()), true),
+        ] {
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            match reply(rx.recv().await.unwrap()) {
+                response::Result::Attention(a) => {
+                    assert_eq!(a.keep_awake, want);
+                    assert!(!a.awake_held);
+                }
+                other => panic!("Attention attendu : {other:?}"),
+            }
+        }
     }
 
     /// Requêtes 85 et 86 (catalogue), 87 (états, vides) servies ; 88 refusé pour un terminal inconnu ;

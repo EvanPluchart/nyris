@@ -157,6 +157,10 @@ actions!(
     ]
 );
 
+// J6c : la machine éveillée n'existe que sous macOS (Linux et Windows → J14).
+#[cfg(target_os = "macos")]
+actions!(nyris, [ToggleKeepAwake]);
+
 /// Une action et ses libellés, source de vérité de la palette et de l'éditeur de raccourcis.
 pub struct CommandInfo {
     pub action: Box<dyn Action>,
@@ -834,6 +838,21 @@ pub fn commands() -> Vec<CommandInfo> {
     v.extend(organisation_commands());
     v.extend(git_commands());
     v.extend(space_commands());
+    v.extend(agent_commands());
+    v
+}
+
+/// Agents (J6c, spec §5.20) ; catégorie « Agents » (J6b y ajoute les siennes).
+fn agent_commands() -> Vec<CommandInfo> {
+    #[allow(unused_mut)]
+    let mut v = Vec::new();
+    #[cfg(target_os = "macos")]
+    v.push(CommandInfo {
+        action: Box::new(ToggleKeepAwake),
+        label: "Garder la machine éveillée pendant que les agents travaillent",
+        category: "Agents",
+        keywords: &["caffeinate", "veille", "éveil"],
+    });
     v
 }
 
@@ -1390,6 +1409,9 @@ mod tests {
         // J5e : « Espace disque », « Aperçu du nettoyage ».
         let espaces = list.iter().filter(|c| c.category == "Espaces").count();
         assert_eq!(espaces, 2);
+        // J6c : « Garder la machine éveillée… » (macOS seulement).
+        let agents = list.iter().filter(|c| c.category == "Agents").count();
+        assert_eq!(agents, usize::from(cfg!(target_os = "macos")));
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

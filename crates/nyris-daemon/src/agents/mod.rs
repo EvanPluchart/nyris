@@ -1,6 +1,7 @@
 //! Agents (J6a) : catalogue effectif et détection. Le catalogue lui-même vit dans
 //! `nyris_runtime::agents`.
 
+pub(crate) mod awake;
 pub(crate) mod detect;
 pub(crate) mod foreground;
 pub(crate) mod hooks;
@@ -17,7 +18,7 @@ use std::time::Duration;
 
 use nyris_protocol::v1;
 use nyris_runtime::agents::CATALOG;
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, watch};
 use tokio::time::Instant;
 
 use crate::db::Db;
@@ -37,6 +38,36 @@ const PUBLISH_EVERY: Duration = Duration::from_millis(100);
 const TICK_EVERY: Duration = Duration::from_secs(10);
 /// Âge du premier plan lu pour accepter un rapport 7501.
 const STATUS_FOREGROUND_AGE: Duration = Duration::from_secs(2);
+/// Clé de `daemon_settings` du réglage d'éveil (J6c) ; au-dessus de l'import d'Orca.
+pub(crate) const KEEP_AWAKE_KEY: &str = "agents.keep_awake";
+
+/// Réglage d'éveil effectif (J6c) : `agents.keep_awake`, sinon l'import d'Orca (`agents.orca` →
+/// `keep_awake`, rangé par J6a depuis `keepComputerAwakeWhileAgentsRun`), sinon faux. Une valeur non
+/// booléenne est ignorée.
+pub(crate) fn keep_awake(db: &Db) -> bool {
+    let read = |key: &str| db.setting_get(key).ok().flatten();
+    read(KEEP_AWAKE_KEY)
+        .and_then(|v| v.as_bool())
+        .or_else(|| read(ORCA_SETTINGS_KEY).and_then(|v| v.get("keep_awake")?.as_bool()))
+        .unwrap_or(false)
+}
+
+/// Réglages de notification importés d'Orca (`agents.orca` → `notifications`) ; une clé absente ou non
+/// booléenne reste absente.
+pub(crate) fn imported_notifications(db: &Db) -> v1::NotificationDefaults {
+    let orca = db.setting_get(ORCA_SETTINGS_KEY).ok().flatten();
+    let n = orca.as_ref().and_then(|o| o.get("notifications"));
+    let get = |key: &str| n.and_then(|n| n.get(key)?.as_bool());
+    v1::NotificationDefaults {
+        enabled: get("enabled"),
+        agent_done: get("agentTaskComplete"),
+        agent_needs_you: get("agentNeedsInput"),
+        terminal_bell: get("terminalBell"),
+        suppress_when_focused: get("suppressWhenFocused"),
+        dock_badge: get("dockUnreadBadge"),
+    }
+}
+
 /// Plus d'identifiants dans un `AgentSeen` (J6c).
 pub(crate) const SEEN_MAX: usize = 256;
 
@@ -94,6 +125,12 @@ pub(crate) struct Agents {
     detection: Mutex<Option<(Instant, Detection, bool)>>,
     /// Terminal dont l'agent vient d'entrer en `done` non vu (J6c, `finished`).
     finished: broadcast::Sender<String>,
+    /// Un agent travaille (J6c : machine éveillée).
+    working: watch::Sender<bool>,
+    /// Réglage d'éveil effectif (J6c).
+    keep_awake: watch::Sender<bool>,
+    /// `caffeinate` tient la machine éveillée (J6c) ; faux tant que l'éveil n'est pas démarré.
+    awake_held: Mutex<watch::Receiver<bool>>,
 }
 
 impl Agents {
@@ -102,6 +139,7 @@ impl Agents {
         db: Arc<Mutex<Db>>,
         data_dir: &std::path::Path,
     ) -> Arc<Agents> {
+        let keep = keep_awake(&db.lock().unwrap_or_else(|e| e.into_inner()));
         Arc::new(Agents {
             terminals,
             db,
@@ -117,6 +155,9 @@ impl Agents {
             foreground: foreground::ForegroundCache::default(),
             detection: Mutex::new(None),
             finished: broadcast::channel(64).0,
+            working: watch::channel(false).0,
+            keep_awake: watch::channel(keep).0,
+            awake_held: Mutex::new(watch::channel(false).1),
         })
     }
 
@@ -301,9 +342,70 @@ impl Agents {
     }
 
     fn mark_changed(&self, id: &str) {
-        let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
-        dirty.insert(id.to_owned());
+        {
+            let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            dirty.insert(id.to_owned());
+        }
         self.dirty_notify.notify_one();
+        let working = {
+            let trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
+            trackers.values().any(|t| {
+                t.state()
+                    .is_some_and(|s| !s.agent.is_empty() && s.status() == v1::AgentStatus::Working)
+            })
+        };
+        self.working
+            .send_if_modified(|w| std::mem::replace(w, working) != working);
+    }
+
+    /// Un agent travaille (J6c), recalculé à chaque changement d'état.
+    pub(crate) fn working(&self) -> watch::Receiver<bool> {
+        self.working.subscribe()
+    }
+
+    /// Démarre l'éveil (J6c) avec `program` : `AwakeChanged` publié à chaque changement de « tenu ».
+    /// Rend les deux tâches (l'éveil et sa publication), à arrêter avec le démon.
+    pub(crate) fn awake_start(
+        self: &Arc<Self>,
+        program: PathBuf,
+        timing: awake::Timing,
+    ) -> [tokio::task::JoinHandle<()>; 2] {
+        let (mut held, task) =
+            awake::start(program, timing, self.working(), self.keep_awake.subscribe());
+        *self.awake_held.lock().unwrap_or_else(|e| e.into_inner()) = held.clone();
+        let terminals = self.terminals.clone();
+        let publish = tokio::spawn(async move {
+            while held.changed().await.is_ok() {
+                let held = *held.borrow_and_update();
+                terminals.publish(v1::event::Kind::AwakeChanged(v1::AwakeChanged { held }));
+            }
+        });
+        [task, publish]
+    }
+
+    /// Réglages d'attention (J6c, `AttentionGet`).
+    pub(crate) fn attention(&self) -> v1::Attention {
+        let imported = imported_notifications(&self.db.lock().unwrap_or_else(|e| e.into_inner()));
+        v1::Attention {
+            keep_awake: *self.keep_awake.borrow(),
+            awake_held: *self
+                .awake_held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .borrow(),
+            imported: Some(imported),
+        }
+    }
+
+    /// `AwakeSet` (J6c) : réglage écrit (`agents.keep_awake`) puis appliqué ; rend les réglages.
+    pub(crate) fn awake_set(&self, enabled: bool) -> Result<v1::Attention, v1::Error> {
+        self.db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .setting_put(KEEP_AWAKE_KEY, &serde_json::Value::Bool(enabled))
+            .map_err(|e| crate::projects::err("db", e.to_string()))?;
+        self.keep_awake.send_replace(enabled);
+        Ok(self.attention())
     }
 
     /// État de l'agent de chaque terminal qui en a un (`AgentStatesGet`).
@@ -801,6 +903,110 @@ pub(crate) mod tests {
         agents.step("t", hook_ev("Stop"), 3);
         assert_eq!(finished.try_recv().unwrap(), "t");
         assert!(finished.try_recv().is_err());
+    }
+
+    #[test]
+    fn keep_awake_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&dir.path().join("nyris.db")).unwrap();
+        assert!(!keep_awake(&db), "rien");
+        db.setting_put(ORCA_SETTINGS_KEY, &serde_json::json!({"keep_awake": true}))
+            .unwrap();
+        assert!(keep_awake(&db), "import seul");
+        db.setting_put(KEEP_AWAKE_KEY, &serde_json::json!(false))
+            .unwrap();
+        assert!(!keep_awake(&db), "réglage Nyris au-dessus");
+        db.setting_put(KEEP_AWAKE_KEY, &serde_json::json!("oui"))
+            .unwrap();
+        assert!(keep_awake(&db), "non booléen ignoré : l'import");
+        db.setting_put(ORCA_SETTINGS_KEY, &serde_json::json!({"keep_awake": "oui"}))
+            .unwrap();
+        assert!(!keep_awake(&db));
+    }
+
+    #[test]
+    fn imported_notifications_maps_orca_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&dir.path().join("nyris.db")).unwrap();
+        assert_eq!(
+            imported_notifications(&db),
+            v1::NotificationDefaults::default()
+        );
+        db.setting_put(
+            ORCA_SETTINGS_KEY,
+            &serde_json::json!({"notifications": {
+                "enabled": true, "agentTaskComplete": false, "agentNeedsInput": true,
+                "terminalBell": "oui", "suppressWhenFocused": false, "dockUnreadBadge": true
+            }}),
+        )
+        .unwrap();
+        assert_eq!(
+            imported_notifications(&db),
+            v1::NotificationDefaults {
+                enabled: Some(true),
+                agent_done: Some(false),
+                agent_needs_you: Some(true),
+                terminal_bell: None,
+                suppress_when_focused: Some(false),
+                dock_badge: Some(true),
+            }
+        );
+    }
+
+    /// `working` suit l'existence d'un agent `working`.
+    #[test]
+    fn working_follows_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        let working = agents.working();
+        agents.step("t", hook_ev("UserPromptSubmit"), 1);
+        assert!(*working.borrow());
+        agents.step("t", hook_ev("Stop"), 2);
+        assert!(!*working.borrow());
+    }
+
+    /// `AwakeSet` écrit le réglage et le relit ; « tenu » faux sans éveil démarré.
+    #[test]
+    fn awake_set_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        assert!(!agents.attention().keep_awake);
+        let a = agents.awake_set(true).unwrap();
+        assert!(a.keep_awake && !a.awake_held);
+        assert!(keep_awake(&agents.db.lock().unwrap()));
+    }
+
+    /// Éveil démarré avec un faux programme : un agent qui travaille → `AwakeChanged { held: true }`,
+    /// lu aussi par `attention()`.
+    #[tokio::test]
+    async fn awake_changed_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        let prog = dir.path().join("caffeinate");
+        std::fs::write(&prog, "#!/bin/sh\nexec sleep 600\n").unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        agents.awake_set(true).unwrap();
+        let mut events = agents.terminals.events();
+        let timing = awake::Timing {
+            release_after: Duration::from_secs(600),
+            retry_base: Duration::from_secs(600),
+        };
+        let tasks = agents.awake_start(prog, timing);
+        agents.step("t", hook_ev("UserPromptSubmit"), 1);
+        let ev = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(v1::event::Kind::AwakeChanged(a)) = events.recv().await.unwrap().kind {
+                    return a;
+                }
+            }
+        })
+        .await
+        .expect("AwakeChanged attendu");
+        assert!(ev.held);
+        assert!(agents.attention().awake_held);
+        for t in tasks {
+            t.abort();
+        }
     }
 
     #[test]

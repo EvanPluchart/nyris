@@ -1706,6 +1706,7 @@ impl Render for Shell {
             None => v_flex().on_action(|_: &CloseTab, _, _| {}),
         };
         let root = crate::sidebar::org::actions(jump_actions(root, cx), cx);
+        let root = agent_actions(root, cx);
         root.size_full()
             .relative()
             .key_context("Workspace")
@@ -1988,6 +1989,17 @@ fn space_alive(projects: &ProjectsModel, id: &str) -> bool {
         || projects
             .snapshot()
             .is_some_and(|s| crate::jump::model::live(s, id))
+}
+
+/// Commandes des agents (J6c).
+fn agent_actions(el: Div, _cx: &mut Context<Shell>) -> Div {
+    #[cfg(target_os = "macos")]
+    let el = el.on_action(
+        _cx.listener(|_, _: &crate::commands::ToggleKeepAwake, _, cx| {
+            crate::agent_badge::toggle_keep_awake(cx)
+        }),
+    );
+    el
 }
 
 /// ⌘1–9 : `GoToWorkspace1`…`9` vers `Shell::go_to_workspace`.
