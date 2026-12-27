@@ -21,7 +21,7 @@ J5 §4, §8 ; J6 §2, §5, §8 ; J7 §2, §5, §8 ; J8 §5.2, §5.12, §8 ; J9 �
 forme et les numéros : J6a à J9d (tables « Numéros de tout J… »), en particulier `2026-12-24-j9a-socle-fichiers.md`
 (colonne « Libre après J9 ») et `2026-12-24-j8a-socle-cli.md`.
 
-**Code lu (`main`, `788e0d1`, J0 à J5 fusionnés ; J6 sur `j6a`, `j6b`, `j6c`)** :
+**Code lu (`main`, `788e0d1`, J0 à J5 fusionnés ; J6 en cours, seule `j6a` poussée)** :
 - `crates/nyris-app/src/settings.rs` (`Settings { theme, rest }`, `TerminalSettings`, `load`/`save` : « un fichier
   illisible n'est jamais écrasé et les clés inconnues survivent ») ; `settings_window/{mod.rs,appearance.rs,
   keybindings.rs}` (fenêtre ⌘, à deux sections, `Section::{Appearance, Keybindings}`, 1000 × 660) ; `keymap/` (fichier
@@ -31,7 +31,7 @@ forme et les numéros : J6a à J9d (tables « Numéros de tout J… »), en part
   contraste) ;
 - `crates/nyris-runtime/src/paths.rs` (`Paths { data_dir, runtime_dir, logs_dir, db_path }`, `NYRIS_HOME`,
   `settings_path`, `keybindings_path`, `themes_dir`, `terminal_themes_dir`) ;
-- `crates/nyris-daemon/src/{db.rs,server.rs,logging.rs,main.rs}` (`MIGRATIONS`, `meta`, `daemon_settings` de J5b,
+- `crates/nyris-daemon/src/{db.rs,server.rs,logging.rs,main.rs}` (`MIGRATIONS`, `meta`, `daemon_settings` (`0009_git.sql`),
   `CAPABILITIES`, `ClientCaps::from_hello`, journal quotidien `daemon.log.AAAA-MM-JJ`) ;
   `projects/orca_import.rs` (import d'Orca de J3 : copie instantanée de `profile-state.db`) ; `forge/` (J5d, `gh` et
   `glab`) ;
@@ -157,8 +157,9 @@ plan. Le dépôt est public : aucun identifiant d'équipe, nom de certificat, ad
 Ruling: **« premier numéro libre après J6 à J9 » se lit sur `main` plus les plans, renumérotations comprises** — `main`
 a déjà `ProjectSettings` 20 (`forge_remote`, J5d) et `ProjectSettingsSet` 9, que le plan J9b croyait libres : J9b
 renumérotera ses champs à 21–22 et 10–11 par sa règle « Step 0 » ; le premier libre est donc 23 et 12, pas 22 et 11 —
-prendre la colonne « Libre après J9 » telle quelle ferait chevaucher J13 (+39) et J14 (+40) sur un champ — coût si
-faux : un numéro de J14 décalé d'un cran, rattrapé par le Step 0 de J14a.
+prendre la colonne « Libre après J9 » telle quelle ferait tomber le bloc +0 de J10 sur les champs renumérotés de J9b
+(22 et 11) ; la même base 23 et 12 vaut pour J10 à J13 — coût si faux : un numéro décalé d'un cran, rattrapé par le
+Step 0 de J14a.
 
 Départs retenus (vérifiés dans `proto/` de `main` et les tables des plans J6a à J9a) : `TerminalInfo` 28, `WorkspaceCreate`
 23, `ProjectSettings` 23, `ProjectSettingsSet` 12, `ImportOrca` 4, `OrcaImportReport` 5, `GitStage` 6, `Check` 8,
@@ -212,7 +213,7 @@ Neufs, nommés ; licence et version vérifiées par la tâche qui les ajoute, au
   (Apache-2.0) — dictée (J14m) ;
 - `emojis` ou table emojibase (MIT) — menu `:shortcode:` (J14k), choix au plan.
 Déjà au lock et repris : `ring` 0.17 (vérification ECDSA P-256), `zeroize` 1.9, `zbus` 5.19, `rust-i18n` 4.2 (tiré par
-gpui-kit), `objc2-app-kit` 0.2, `windows` 0.57, `httparse` 1.10, `lsp-types` 0.97, `ignore` 0.4, `notify` 9, `similar`
+gpui-kit), `objc2-app-kit` et `objc2-foundation` 0.3, `objc2-core-foundation` 0.3 (les versions que tire gpui ; les 0.2 du lock ne viennent que d'accesskit), `windows` 0.62 (celle de gpui ; la 0.57 ne vient que de `sysinfo`), `system-configuration` 0.8, `httparse` 1.10, `lsp-types` 0.97, `ignore` 0.4, `notify` 9, `similar`
 2.7, `regex` 1.13, `toml` 0.8, `flate2` 1.1, `base64` 0.22, `hex` 0.4, `time` 0.3.
 
 Outils de la CI de publication, jamais dans l'app : macOS `codesign`, `ditto`, `hdiutil`, `xcrun notarytool`, `xcrun
@@ -386,7 +387,7 @@ le note), sans changer l'interface.
   enregistré » (jamais d'écriture directe). La CLI : `nyris settings get [<clé>]`, `nyris settings set <clé> <json>`
   (libre pour un humain ; depuis un agent, seules les clés marquées `agent_writable` du registre, aucune dans J14),
   `nyris settings open [<page>] [--query <texte>]` (AppCommand 41).
-- `daemon_settings` (table de J5b, réglages tenus par le démon : `forge.refresh`, nettoyage…) reste en base ; le registre
+- `daemon_settings` (table de `0009_git.sql`, réglages tenus par le démon : `forge.refresh`, nettoyage…) reste en base ; le registre
   dit pour chaque entrée sa **source** (`file` ou `daemon`) et `SettingsPatch` sur une clé `daemon:` écrit la table.
 
 **Registre des réglages.** Une entrée : `{ id, page, section, title_key, description_key, keywords_key, source, key,
@@ -1719,3 +1720,242 @@ inactive tant que le secret ou l'accord n'existe pas.
 | Q7 | Nom de domaine du site (Pages du dépôt par défaut) ? | Les Pages du dépôt d'abord ; un domaine plus tard ne change que des liens | J14o |
 | Q8 | Feu vert de la `1.0.0-rc.1` | Le donner quand J14a à J14i sont fusionnés et que l'essai macOS à la main (installation, mise à jour, retour) est passé | J14o |
 | Q9 | Accepter le chemin B (écart à la règle « mises à jour signées par l'OS ») tant que Q1 et Q2 ne sont pas tranchées ? | Oui pour les Nightly et les RC (la clé du projet vérifie tout) ; non pour la `1.0.0` si Q1 est « oui » | J14c accepte `adhoc` tant que rien de plus fort n'a été installé |
+
+## 14. Relecture de constructibilité : réponses (font foi sur le texte qui précède)
+
+Un sous-agent neuf a lu cette spec comme un constructeur, contre `main` (`788e0d1`), `j6a`, `Cargo.lock`, les plans J6a à
+J9d et les sources Apache-2.0 de gpui 0.3.0, gpui-base 1.0.0 et rust-i18n 4.2.4 (verdict : « constructible après
+corrections »). Ses quarante points sont repris ci-dessous (R1 à R40) ; **là où une réponse contredit une section
+précédente, la réponse fait foi** et les plans sont écrits contre elle.
+
+**R1. Copie stable et service utilisateur (point le plus grave).** Rien n'existe sur `main` : `client::daemon_binary()` et
+`pty_host::default_binary()` lancent le binaire voisin de l'exécutable courant ; J8a reconnaît l'app par « `nyris-app` à
+côté du démon » et J6a pose `hook_binary()` = « `nyris` à côté du démon ». Décisions :
+- J14c porte la **copie stable** : `Paths::bin_dir()` (R2) ; copiés : démon, pty-host, `nyris` ; l'app, à chaque
+  lancement, compare `bin/current` à sa propre version et, si `bin/current` est plus ancien ou absent, copie ses
+  binaires puis bascule (même code que la pose) — c'est ce qui rattrape `apt upgrade`, `brew upgrade` et un glisser à la
+  main ; `daemon_binary()` et `pty_host::default_binary()` lancent `bin/current/…` quand il existe, sinon le voisin
+  (binaire nu, développement).
+- **Identité de l'app** (J8a) : Ruling: **le démon reconnaît comme app toute connexion dont l'exécutable est dans la liste
+  des racines d'installation admises, écrite par la pose et par l'app au lancement dans `bin/apps.json` (chemins
+  absolus canoniques), en plus de la règle « à côté du démon » de J8a** — pourquoi : un démon de `bin/current` n'est plus
+  à côté de l'app — coût si faux : une connexion d'app vue comme CLI (gestes humains refusés), visible tout de suite.
+  `hook_binary()` vise `bin/current/nyris`.
+- Ruling: **le service utilisateur (agent launchd, unité systemd `--user`, tâche planifiée à l'ouverture de session) est
+  dans J14h, désactivable, désactivé par défaut tant que la `1.0.0` n'est pas publiée, activé par défaut ensuite**
+  (architecture §5) — pourquoi : sans lui la pose sur macOS dépend de l'app pour relancer le démon — coût si faux : un
+  démon qui ne tourne pas app fermée.
+- launchd n'a pas d'« au troisième échec » : le service lance toujours `nyris-daemon --boot` de `bin/boot/` (un petit
+  binaire copié une fois, jamais remplacé par une pose ordinaire), qui lit une **sentinelle** `bin/boot.json` (nombre de
+  démarrages ratés de `current`) et lance `bin/current` ou, au troisième échec dans la fenêtre de 15 min, `bin/previous`
+  (forme du correctif de l'ancien J14b). Sans service, l'app joue le même rôle en lançant `--boot`. La phrase du §5.7
+  « launchd, systemd ou la tâche planifiée relancent par `bin/previous` » se lit ainsi.
+
+**R2. Emplacement.** `NYRIS_HOME` vient de `ProjectDirs::data_dir()` (Windows : profil itinérant). Ruling: **`bin/` vit
+dans `ProjectDirs::data_local_dir()` (Windows `%LOCALAPPDATA%\nyris\Nyris\bin`, macOS et Linux : même dossier que
+`NYRIS_HOME` hors `NYRIS_HOME` explicite), partagé par tous les profils** ; `Paths::bin_dir()` ; avec `NYRIS_HOME`
+explicite (tests, profils de J14k), `bin/` est `$NYRIS_HOME/bin`. Partout où la spec écrit `<NYRIS_HOME>/bin`, lire
+`bin_dir()`.
+
+**R3. Numéros face aux anciens plans J10–J13.** Les plans J10 à J13 du 2026-12-24 sont, comme ceux de J14, remplacés par
+la piste du coordinateur (leurs nouvelles specs du 2026-12-28 prennent d'autres blocs) ; leurs numéros (J12a `Request`
+370–513…) ne font plus foi. La table du coordinateur n'étant pas dans le dépôt, J14a recopie la part de J14 (§10.2) et
+son Step 0 vérifie sur `main` qu'aucun numéro n'est pris.
+
+**R4. Base de J10 à J13.** Voir le Ruling corrigé au §3.1 : 23 et 12 pour tous.
+
+**R5. Date des migrations et schéma plus récent.** `0019` ajoute `ALTER TABLE schema_migrations ADD COLUMN applied_at
+INTEGER` (nul pour les anciennes) ; `db::open` la remplit. Chaque binaire compile `READS_NEWER: &[i64]`, les migrations
+plus récentes qu'il sait tolérer (vide par défaut) ; c'est la seule source de « `reads_newer_schema` » à l'ouverture (le
+champ du manifeste n'en est que le reflet pour le dialogue du retour).
+
+**R6. Garde contre le rejeu hors de la base.** Ruling: **plus haut `seq` de `keys.json`, plus haut `published_at` par
+canal, versions écartées et niveau de signature installé vivent dans `bin_dir()/../update/trust.json` (écriture
+atomique), jamais en base** — pourquoi : une restauration de la base ferait redescendre la garde — coût si faux : aucun.
+`update_channels` et `update_skipped` ne gardent que l'affichage.
+
+**R7. Protocole de la pose entre app et démon.** `UpdateOp` gagne `AppIdle { int64 idle_since_ms; repeated string
+blocking }` (l'app l'envoie chaque minute ; `blocking` : `composer_draft`, `dirty_editor`, …) ; la pose demandée met
+`UpdateState.phase = apply_requested` ; l'app répond `ApplyAck { bool accept; string reason }` (refus : `update_blocked`)
+puis ferme ses fenêtres et quitte. `MarkOk` est retiré : le démon tient seul les compteurs (poignée de main de l'app =
+succès).
+
+**R8. Formes de `SettingsPatch`.** (1) `nyris_runtime::json_patch::diff(before, after)` garde la forme fermeture de
+`menus::save_settings` ; (2) `KEYBINDINGS` (tableau racine) n'accepte qu'une opération `ReplaceDocument { json }` avec
+`expected_revision` ; (3) **une seule syntaxe de clé : le nom pointé** (`terminal.font_size`) dans le registre, la
+politique, la CLI et `locked_keys`, traduit en pointeur par le démon ; (4) `RegistryEntry.store` (`FILE` | `DAEMON`)
+remplace tout préfixe `daemon:` ; (5) la révision monte aussi sur une écriture à la main vue par la surveillance.
+L'écriture reste asynchrone : l'app applique la valeur en mémoire tout de suite et la retire si le démon refuse (toast).
+
+**R9. Registre partagé.** Entrées, types et bornes dans `nyris_runtime::settings_registry` (le démon valide tout) ; l'app
+n'y ajoute que les clés de catalogue des libellés.
+
+**R10. Code à déplacer.** `preserve_order` est activé par `nyris-app/Cargo.toml` : `nyris-daemon` et `nyris-runtime`
+déclarent `serde_json = { features = ["preserve_order"] }`. `write_atomic` et `load` (BOM toléré, liens suivis, droits
+repris) passent de `nyris-app/src/settings.rs` à `nyris_runtime::settings_file`, tests compris.
+
+**R11. Pas d'import circulaire.** Règle : un type porté par un champ ajouté à un message existant est défini **dans le
+fichier de ce message**, section `// J14x` : `EnvVar` et `EnvVars` dans `worktree.proto`, `OrcaDomainReport` dans
+`project.proto`, `LineSelection` dans `git.proto`, `ForgeAccount` dans `forge.proto`, `SparsePreset(s)` dans
+`worktree.proto`. Les fichiers neufs importent les anciens, jamais l'inverse.
+
+**R12. Champs de `ProjectSettingsSet`.** `optional EnvVars env = 52`, `optional SparsePresets sparse_presets = 53`
+(absent = inchangé, vide = effacer).
+
+**R13. ConPTY livré.** `pty_host.proto` : `Spawn` 48 `bool bundled_conpty` (premier libre après J6–J9 : 8 ; bloc +40 de
+J14j) ; un pty-host qui ne le connaît pas l'ignore : le choix ne prend effet qu'avec un pty-host de J14j ou plus récent,
+et la page Terminal le dit (« au prochain redémarrage des terminaux »).
+
+**R14. Squelette de la fenêtre dans J14a.** L'AppCommand 41 `settings_open`, l'énumération `Page`, la navigation,
+`open_settings(page)` et `register_block` passent à **J14a** ; J14e garde la recherche, les lignes générées, l'apparence,
+les thèmes, les statuts et les commandes rapides. Les plans qui ont une page (J14c, J14d, J14g, J14h) ne dépendent alors
+que de J14a.
+
+**R15. Point de départ.** J14a démarre après la fusion de J9 ; J10 à J13 peuvent être en cours ; `0019` suppose `0015`
+à `0018` réservés à J10–J13. La phrase du §4.7 « J14 s'exécute après elles » se lit « peut s'exécuter avant ou après ».
+
+**R16. `nyris open`, « Ouvrir dans ».** J14h **étend** `nyris open` de J8a (argument positionnel facultatif) ; les
+fichiers passent par l'AppCommand 23 `open_file` de J9 ; `OpenTarget` (40) ne sert qu'aux URL `nyris://` et aux
+dossiers. « Ouvrir dans » étend `external_editor_list` / `external_editor_open` de J9a (`LifecycleOp` perd `OpenInApps`
+et `OpenInSet` ; la liste réglable est un réglage `open_in.apps`).
+
+**R17. Cartes de secret.** `VaultOp` gagne `Request { var_name, reason, owner }` et `Answer { request_id, value |
+op_ref | refused }` ; la carte arrive par la carte de chat de J7 ou la notification de J6c ; `nyris secret request`
+attend 10 min au plus (`--wait`), sort 0 avec le nom posé, 1 refusé, 124 délai (plan J14d).
+
+**R18. LSP.** `LspOp` gagne `Change { file, version, edits[] }` (synchronisation incrémentale ; l'app numérote les
+versions, le démon refuse une version qui recule) ; `Open` et `Close` décrits dans le plan. Rebase : `GIT_EDITOR` est
+aussi `nyris` (sous-commande cachée) pour « reformuler » et « fusionner les messages ».
+
+**R19. Versions de crates.** `windows` 0.62, `objc2-app-kit` / `objc2-foundation` 0.3, `objc2-core-foundation` 0.3
+(`CFPreferencesCopyAppValue`) (corrigé au §3.4).
+
+**R20. Crates admis en plus.** Les crates `objc2-*` 0.3 de la même famille (MIT ; dont `objc2-avf-audio` pour
+`AVSpeechSynthesizer`) ; appels C écrits à la main pour IOKit (`IOPSCopyPowerSourcesInfo`) et CFNetwork ; `cpal` tire
+`alsa-sys` : `libasound2-dev` en CI et `libasound2` en dépendance du `.deb` (`alsa-lib` pour le `.rpm`). Pluriels :
+rust-i18n 4.2.4 n'en a pas ; Ruling: **clés `_one` / `_few` / `_many` / `_other` choisies par une fonction maison
+`plural_category(lang, n)` écrite d'après les règles CLDR des onze langues (table dans le code, testée)** — pourquoi :
+onze langues, règles stables, pas de crate de plus — coût si faux : une forme fautive dans une langue, corrigée par sa
+table. Dates : format par langue tenu dans le catalogue.
+
+**R21. « Aucun crate HTTP ».** Se lit : **aucune dépendance directe** à un client HTTP et **aucun appel réseau hors
+`net`** (test `no_http_client_calls` qui cherche `reqwest::`, `ureq::`, `hyper::` dans `crates/`). `reqwest` est au lock
+par gpui-kit, sans usage par Nyris. `sherpa-onnx-sys` télécharge au build : Ruling: **build hors ligne par
+`SHERPA_ONNX_LIB_DIR` vers une archive épinglée par SHA-256 en CI** (CRT statique sous Windows, deux architectures pour
+`lipo`) — pourquoi : un build qui télécharge sans somme est une entrée de chaîne d'approvisionnement — coût si faux : une
+étape de CI de plus.
+
+**R22. `keyring`.** Fonctions : `apple-native`, `windows-native`, `zbus-secret-service` (zbus ^5.14) ; `db-keystore` et
+`keyutils` désactivés ; test `keyring_features_locked` qui lit `Cargo.lock` et la sortie de `cargo tree -e features`.
+
+**R23. `curl`.** Chemin absolu fixe (`/usr/bin/curl` ; macOS `/usr/bin/curl` ; Windows `%SystemRoot%\System32\curl.exe`),
+jamais par le `PATH` ; `curl --version` au démarrage, **minimum 7.76** (pour `--fail-with-body`), sinon `net_unavailable`
+dit (« curl trop ancien : mettez Windows à jour ») ; résolution par Nyris et `--resolve hôte:port:ip` à chaque saut
+(contre le rebond DNS) ; derrière un proxy, le refus des adresses privées s'applique à l'hôte demandé seulement ; les
+usages `forge` et `usage` admettent une **exception « réseau privé » déclarée par l'humain** par hôte (forges
+auto-hébergées).
+
+**R24. Versions des Nightly.** Une Nightly porte `<prochaine mineure>.0-nightly.AAAAMMJJ.N` (exemple : sur `1.2.x`,
+`1.3.0-nightly.20270104.1`) ; la comparaison se fait **dans un canal** ; changer de canal (Nightly → RC ou Stable) attend
+que le canal visé dépasse l'installée en semver, ou se fait par geste humain avec retour à la version du canal. La CI
+réécrit `version` du `Cargo.toml` du workspace par `sed` avant le build et vérifie l'égalité avec l'étiquette.
+
+**R25. Format cryptographique.** `ECDSA_P256_SHA256_ASN1` (DER, sortie d'`openssl dgst -sha256 -sign`) ; clés publiques
+en point non compressé de 65 octets, écrites en hexadécimal dans `nyris_runtime::release::keys` ; `Trust` passé en
+paramètre (les tests construisent le leur) ; ordre de `signing` **par OS** : macOS `developer-id > adhoc > none`, Windows
+`authenticode > none`, Linux `gpg > none` (l'AppImage n'a que sa somme : `none`, couverte par le manifeste).
+
+**R26. TCC et App Management.** J14c commence par un **essai jetable** sur macOS 14 et 15 : le démon ad hoc peut-il
+renommer `/Applications/Nyris.app` (protection « App Management » depuis macOS 13) ? Refus → mode `notify` et ouverture
+du `.dmg` au chemin B, et le dire. Le démon et le pty-host embarquent un `Info.plist` (section `__TEXT,__info_plist`,
+`CFBundleIdentifier` `dev.nyris.daemon` et `dev.nyris.pty-host`, descriptions d'usage) : un outil lancé dans un terminal
+demande l'accès au nom de Nyris, et la page Autorisations l'explique.
+
+**R27. Capacités et verrous.** Une capacité ne porte pas d'état : l'état du coffre passe par `VaultState.store_state`
+(`available` | `unavailable` | `locked`). Grammaire de `lock` : nom pointé exact, ou préfixe terminé par `.*` (test
+`lock_grammar`).
+
+**R28. Densité et police.** Police appliquée = `ui_font_size × zoom` (même base `rem` que le zoom) ; la densité est un
+facteur appliqué aux seules hauteurs de ligne et marges passées par `zoom::scaled` (liste des composants au plan) ; les
+espacements en `rem` de gpui-kit n'en dépendent pas.
+
+**R29. Icônes et zone de notification.** Icône de fenêtre : X11 par `WindowOptions.icon`, Windows par `WM_SETICON` sur le
+`HWND`, macOS par le Dock ; **Wayland : sans objet** (le compositeur prend l'icône du `.desktop`), ajouté au §11.3. La
+barre des menus est du code natif par OS : sous-plan propre (J14k2).
+
+**R30. Ouvrir depuis l'OS.** Par `App::on_open_urls` et `on_reopen` de gpui 0.3 (URL `nyris://`, fichiers et dossiers
+déposés), jamais un second délégué `NSApplication` ; `objc2-app-kit` seulement pour l'icône du Dock.
+
+**R31. Journaux, piles, captures.** Plafond de taille par un `MakeWriter` maison (tracing-appender ne borne que le
+nombre) ; `app.log` et `pty-host.log` existent déjà (phrase corrigée : J14g n'ajoute que le plafond) ; piles : les
+symboles de débogage (dSYM, PDB, `.debug`) sont publiés à côté des paquets, le rapport garde des adresses et le
+module, et `nyris diagnostics symbolize` les résout localement si les symboles sont présents ; **pas de capture d'écran
+par Nyris** (elle déclencherait « Enregistrement de l'écran ») : l'avis joint des images choisies par l'humain.
+
+**R32. Un seul nettoyeur.** J14a déplace `crates/nyris-daemon/src/projects/redact.rs` (URL, jetons, en-têtes ; utilisé
+par `clone`, `scm/exec`, `forge/exec`, `forge/checks`) dans `nyris_runtime::scrub`, règles réunies, tests repris, ancien
+module supprimé.
+
+**R33. Sous-plans trop gros : découpés.** J14k → **J14k1** (organisation, projets, éditeur : sources de worktrees,
+visibilité, détecteurs, emoji, sparse, `.editorconfig`, sélection multiple), **J14k2** (présence : barre des menus,
+sons, badge Linux, animal, avis de performance, ressources, balayage à deux doigts, thème de Claude, règles d'état),
+**J14k3** (registre des reports et reports de J10–J13, état de profil, catalogues d'entreprise, historique de Codex,
+index de recherche) ; J14l → **J14l1** (serveurs de langage), **J14l2** (Vim, minimap, Markdown riche), **J14l3**
+(remplacer partout, rebase interactif, indexation par ligne) ; J14m → **J14m1** (socle : usages, comptes, quotas, mises
+à jour des CLI, statistiques, magasins étrangers), **J14m2** (agents, lots 1 à 3), **J14m3** (agents, lots 4 à 6),
+**J14m4** (voix : dictée, transcription en ligne, lecture à voix haute). Répartition des numéros au §14.1.
+
+**R34. « Nyris fait foi » au premier import.** Une clé **déjà présente** dans `settings.json` n'est jamais écrasée, au
+premier import comme aux suivants (l'aperçu la montre « gardée ») ; la provenance est écrite après le fichier ; un écart
+(fichier écrit, provenance absente) se rattrape au démarrage suivant par comparaison des empreintes.
+
+**R35. Budget de `SettingsPatch`.** < 10 ms hors `fsync` ; macOS (`F_FULLFSYNC`) < 50 ms au total.
+
+**R36. Cadence des Nightly.** Une Nightly par nuit si `main` a changé (le §4.6 « chaque fusion » se lit ainsi).
+
+**R37. Flux.** `release.yml` construit par `-p` explicites (`nyris-app`, `nyris-daemon`, `nyris-pty-host`, `nyris-cli`,
+`nyris-launcher`) et un test vérifie qu'aucun binaire de `nyris-fake-forge` n'entre dans un paquet ; J14b épingle aussi
+les actions de `ci.yml` par SHA.
+
+**R38. Faits corrigés.** `nyris doctor` n'existe pas : **J14g le crée** (`{ versions, install, path_cli, vault, update,
+policy, curl, checks[] }` en `--json`) ; branches : seule `j6a` poussée ; `daemon_settings` vient de `0009_git.sql` ;
+`quote::for_shell` n'existe pas : J14j l'ajoute à côté de `quote_word(word, windows)` ; pour `pwsh`, les apostrophes
+typographiques U+2018 à U+201B sont doublées comme `'`.
+
+**R39. Pages d'Orca (l. 793).** Placement : Floating Workspace → page `Terminal` (espace flottant de J4) ; Integrations →
+`Git` (hébergeurs) et pages des jalons J10/J13 ; Artifacts, Mobile, Remote Servers, VMs → pages des jalons J11 à J13
+(J14k3 les ajoute si elles manquent) ; Repository → `Project` ; SSH → page des machines de J11 (J14k3 sinon) ; WSL →
+`Windows` ; Developer permissions → `Permissions`.
+
+**R40. Réponses aux questions du constructeur.** Q1 service utilisateur : dans J14h (R1). Q2 démon injoignable : la
+valeur s'applique en mémoire pour la session, rien n'est écrit, toast (R8). Q3 J14a avant J10–J13 : oui (R15). Q4 sept
+agents par lot ; **un agent sans fixture publique est livré avec une fixture écrite d'après sa documentation et marqué
+« non vérifié en réel »**, pas mis en « Reste après v1 » (règle « aucune fonction en moins »). Q5 : le retour **à la
+main** est permis tant que la copie de la base existe (7 jours) ; seul le retour **automatique** est borné à 15 min.
+
+### 14.1 Découpage et numéros après R14 et R33
+
+Plans (22) : J14a, J14b, J14c, J14d, J14e, J14f, J14g, J14h, J14i, J14j, J14k1, J14k2, J14k3, J14l1, J14l2, J14l3,
+J14m1, J14m2, J14m3, J14m4, J14n, J14o. Dépendances : comme au §10.1, avec J14c, J14d, J14g, J14h qui ne dépendent plus
+que de J14a (R14) ; J14k1 et J14k2 dépendent de J14a ; J14k3 de J14a et part dès que J10–J13 ont écrit leurs reports ;
+J14l2 et J14l3 de J14a ; J14m2, J14m3 de J14m1 ; J14m4 de J14a et J14d.
+
+| Ressource | Changement par rapport au §10.2 |
+|---|---|
+| `AppCommand` 41 | J14a (R14) |
+| `Request` 403 | J14k3 (`profile_state_op`) ; 404 : J14k1 (réserve) ; 411–419 : J14k3 (reports de J10–J13) |
+| `Response` 188 variante `profile` | J14k3 |
+| `Request` 405, `Event` 68, `ExtrasResult` 1–3 | J14l1 |
+| `Request` 406, 407, `GitStage` 46, `ExtrasResult` 4–9 | J14l3 |
+| `Request` 408, `ExtrasResult` 10–14, `ExtrasChanged` 10–14 | J14m1 (J14m2, J14m3 ajoutent des variantes à `AgentsExtraOp`, numérotées dans le message : m2 20–39, m3 40–59) |
+| `Request` 409, `ExtrasResult` 15–19 | J14m4 |
+| `Spawn` 48 (`pty_host.proto`) | J14j (R13) |
+| `0019` | gagne `schema_migrations.applied_at` (R5) |
+| `ProjectSettingsSet` 52, 53 | `optional EnvVars`, `optional SparsePresets` (R12) |
+
+### 14.2 Rulings ajoutés
+
+44. Ruling: identité de l'app par la liste `bin/apps.json` (R1). 45. Ruling: service utilisateur dans J14h, activé par
+défaut après la `1.0.0` (R1). 46. Ruling: `bin/` dans `data_local_dir`, partagé (R2). 47. Ruling: garde contre le
+rejeu dans `trust.json` (R6). 48. Ruling: pluriels par une table CLDR maison (R20). 49. Ruling: sherpa-onnx construit
+hors ligne (R21). Les autres réponses corrigent des faits ou précisent une forme, sans décision nouvelle.
