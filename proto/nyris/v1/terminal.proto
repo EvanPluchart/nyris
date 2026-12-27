@@ -128,7 +128,8 @@ message TerminalCreate {
   string tab_title = 8;
   string tab_color = 9;
   // J6b (`agent.v1`) : terminal d'agent. Un shell est créé et la commande de l'agent (construite par le
-  // démon depuis le catalogue) y est écrite au premier OSC 133 A (sinon après 2 s).
+  // démon depuis le catalogue) y est écrite au premier OSC 133 A (sinon après 2 s). Avec `agent`, `argv`
+  // doit être vide (sinon `invalid_argument`).
   AgentLaunch agent = 10;
 }
 message TerminalCreated { string terminal_id = 1; }

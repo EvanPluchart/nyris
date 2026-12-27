@@ -1216,7 +1216,7 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
                 Err(e) => Error(e),
             }
         }
-        // J6b : remplacés par les intégrations, la reprise et le lancement.
+        // J6b : bras remplacés aux tâches 3 (intégrations), 7 (reprise, bandeaux) et 8 (lancement).
         Some(
             Method::AgentIntegrationGet(_)
             | Method::AgentIntegrationSet(_)

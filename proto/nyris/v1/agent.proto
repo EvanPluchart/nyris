@@ -2,7 +2,7 @@ syntax = "proto3";
 package nyris.v1;
 
 // Agents (capacité `agent.v1`, J6a) : catalogue, détection, états par terminal, événements de hooks.
-// Feuille sans import : `daemon.proto` et `terminal.proto` l'importent. Chaînes vides : absent.
+// Feuille sans import : `daemon.proto`, `terminal.proto` et `worktree.proto` l'importent. Chaînes vides : absent.
 // Codes d'erreur stables de J6a : `bad_agent_token`, `not_an_agent_terminal`, `invalid_argument`,
 // `unsupported`.
 //
@@ -164,7 +164,8 @@ enum IntegrationState {
 }
 // Intégration d'un agent (Claude, Codex) pour un compte (`account_id` vide : celui du système). `path` :
 // fichier de réglages concerné ; `detail` : texte français prêt à afficher (chemin illisible, « Ouvrez
-// Codex… », « Hooks sous Windows : J14 »…).
+// Codex… », « Hooks sous Windows : J14 »…). `statusline` : Claude seulement ; `shell_function` : Codex
+// seulement ; sans objet : `UNSPECIFIED`.
 message AgentIntegration {
   string agent = 1;
   string account_id = 2;

@@ -67,7 +67,7 @@ Ordre : **1 → voie D (2 → 3 → 4 → 5 → 6 → 7 → 8) → voie A (9 →
 | `Event` (oneof) | 15–16 | 15 `agent_integrations_changed` | 16 |
 | `Workspace` | 41–44 | aucun | 41–44 |
 | `WorkspaceUpdate` | 14–16 | aucun | 14–16 |
-| `WorkspaceCreate` (`worktree.proto`) | 13–15 | 13 `agent` (`AgentLaunch`) | 14–15 |
+| `WorkspaceCreate` (`worktree.proto`) | 13–15 | 14 `agent` (`AgentLaunch`) ; 13 pris par J5d (`approved_issue_hash`) | 15 |
 | `TerminalCreate` | 10–12 | 10 `agent` (`AgentLaunch`) | 11–12 |
 | `TerminalInfo` | 13–15 | 13 `pending_launch`, 14 `banner` (`AgentBanner`) | 15 |
 | Migration | aucune | — (`agent_sessions` et `daemon_settings` existent : `0011` de J6a, `0009` de J5a) | — |
@@ -191,7 +191,7 @@ En plus :
       afficher). Événement `AgentIntegrationsChanged {}`.
   - `terminal.proto` : `TerminalCreate.agent = 10` (`AgentLaunch`), `TerminalInfo.pending_launch = 13` (`bool` :
     commande d'agent en attente, de l'invite du shell ou du setup), `TerminalInfo.banner = 14` (`AgentBanner`).
-    `worktree.proto` : `import "nyris/v1/agent.proto";`, `WorkspaceCreate.agent = 13`. `daemon.proto` : oneofs 89–93,
+    `worktree.proto` : `import "nyris/v1/agent.proto";`, `WorkspaceCreate.agent = 14` (13 pris par J5d). `daemon.proto` : oneofs 89–93,
     46, 15.
   - `client.rs` : `agent_integrations(&self) -> Result<Vec<v1::AgentIntegration>, ClientError>`,
     `agent_integration_set(&self, agent: &str, account_id: &str, enabled: bool) -> Result<Vec<v1::AgentIntegration>,

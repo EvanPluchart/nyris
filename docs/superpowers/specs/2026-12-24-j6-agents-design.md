@@ -489,7 +489,7 @@ installé, comme `agentStatusHooksEnabled` d'Orca. Le démon pose, vérifie et r
   suivie d'Entrée au premier OSC 133 A (sinon après 2 s), comme `defaultTabs` (J4 §5.13) — pourquoi : c'est ce que
   fait Orca, l'utilisateur retrouve son shell quand l'agent quitte, la commande reste dans l'historique, et la reprise
   emprunte le même chemin. La commande est citée pour le shell du terminal (règle de J2c1).
-- **`AgentLaunch`** (`TerminalCreate.agent`, champ 10 ; `WorkspaceCreate.agent`, champ 13) : agent, invite, modèle,
+- **`AgentLaunch`** (`TerminalCreate.agent`, champ 10 ; `WorkspaceCreate.agent`, champ 14 : 13 pris par J5d) : agent, invite, modèle,
   effort, permission, compte (J6d). Le démon construit `argv` depuis le catalogue ; jamais depuis un texte libre
   sauf la surcharge `agents.<id>.command` de l'utilisateur. Modèle, effort et permission choisis sont gardés dans
   `agent_sessions` pour la reprise (§5.7).
@@ -797,7 +797,7 @@ Noms indicatifs ; numéros arrêtés par plan.
 | Plan | `Request` | `Response` | `Event` | Champs |
 |---|---|---|---|---|
 | J6a (`agent.v1`) | 85 `AgentCatalogGet`, 86 `AgentDetect { force }`, 87 `AgentStatesGet`, 88 `AgentHookEvent { terminal_id, token, agent, event, fields, stamp_ms }` | 45 `AgentReply { oneof catalog, states }`, réponse unique (44 est pris par J5e, `cleanup_started`) | 14 `AgentChanged` | `TerminalInfo.agent` 12 (`AgentState`), `Probe.command` 2, `InspectOk.name` 3 |
-| J6b (`agent.v1`) | 89 `AgentIntegrationGet`, 90 `AgentIntegrationSet { agent, account_id, enabled }` | 46 `AgentIntegrations` | — | `TerminalCreate.agent` 10, `WorkspaceCreate.agent` 13 (`AgentLaunch`) |
+| J6b (`agent.v1`) | 89 `AgentIntegrationGet`, 90 `AgentIntegrationSet { agent, account_id, enabled }` | 46 `AgentIntegrations` | — | `TerminalCreate.agent` 10, `WorkspaceCreate.agent` 14 (`AgentLaunch` ; 13 pris par J5d) |
 | J6c (`agent.v1`) | 91 `AgentSeen { terminal_ids }` | — | — | `Workspace.muted` 41, `WorkspaceUpdate.muted` 14 |
 | J6d (`agent.usage.v1`) | 92 `UsageGet`, 93 `UsageRefresh`, 94 `AccountList`, 95 `AccountAction { kind, … }` (ajouter, retirer, défaut, pause, renommer, ordre, utiliser une remise à zéro), 96 `StatsGet { from, to }` | 47 `Usage`, 48 `Accounts`, 49 `Stats` | 15 `UsageChanged` | — |
 | J6e (`agent.assist.v1`) | 97 `TextGenerate`, 98 `AgentSend`, 99 `AgentSessionList`, 100 `AttributionGet` | 50 `AgentSessions`, 51 `Attribution` | — | `OperationResult.generated` 8 |
