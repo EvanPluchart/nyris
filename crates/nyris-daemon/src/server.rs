@@ -1477,6 +1477,7 @@ impl State {
             terminals: self.terminals.clone(),
             writes: self.writes.clone(),
             settings: self.terminals.settings_path().to_path_buf(),
+            agents: Some(self.agents.clone()),
         }
     }
 }

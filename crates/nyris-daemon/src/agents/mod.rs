@@ -256,6 +256,18 @@ impl Agents {
         }
     }
 
+    /// Événement de hook `event` de l'agent `claude` appliqué à `id`, sans jeton (tests d'autres modules).
+    #[cfg(test)]
+    pub(crate) fn test_hook(&self, id: &str, event: &str) {
+        let ev = v1::AgentHookEvent {
+            terminal_id: id.into(),
+            agent: "claude".into(),
+            event: event.into(),
+            ..Default::default()
+        };
+        self.step(id, state::Input::Hook(Box::new(ev)), crate::db::now_ms());
+    }
+
     /// Terminaux dont l'agent entre en `done` non vu (J6c : non-lu de l'espace, `activity::run`).
     pub(crate) fn finished(&self) -> broadcast::Receiver<String> {
         self.finished.subscribe()
@@ -308,6 +320,24 @@ impl Agents {
             .collect();
         items.sort_by(|a, b| a.terminal_id.cmp(&b.terminal_id));
         items
+    }
+
+    /// Un agent travaille ou attend l'utilisateur dans l'un de ces terminaux (J6c : bloquant `live-agent`
+    /// du nettoyage).
+    pub(crate) fn live_agent(&self, terminal_ids: &[String]) -> bool {
+        let trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
+        terminal_ids.iter().any(|id| {
+            trackers
+                .get(id)
+                .and_then(state::Tracker::state)
+                .is_some_and(|s| {
+                    !s.agent.is_empty()
+                        && matches!(
+                            s.status(),
+                            v1::AgentStatus::Working | v1::AgentStatus::Blocked
+                        )
+                })
+        })
     }
 
     /// État de l'agent du terminal `id` (`TerminalInfo.agent`).
@@ -771,6 +801,24 @@ pub(crate) mod tests {
         agents.step("t", hook_ev("Stop"), 3);
         assert_eq!(finished.try_recv().unwrap(), "t");
         assert!(finished.try_recv().is_err());
+    }
+
+    #[test]
+    fn live_agent_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        let ids = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(!agents.live_agent(&ids(&["aucun"])), "aucun état");
+        for (event, live) in [
+            ("UserPromptSubmit", true),
+            ("PermissionRequest", true),
+            ("Stop", false),
+            ("SessionStart", false),
+            ("StopFailure", false),
+        ] {
+            agents.step("t", hook_ev(event), 1);
+            assert_eq!(agents.live_agent(&ids(&["x", "t"])), live, "{event}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

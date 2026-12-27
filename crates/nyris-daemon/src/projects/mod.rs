@@ -215,7 +215,7 @@ impl Projects {
                     git: self.scm.summary(&w.id),
                     ports: self.upkeep.ports.ports_of(&w.id),
                     disk_bytes: disk.get(&w.id).copied(),
-                    muted: false,
+                    muted: w.muted,
                 }
             })
             .collect();

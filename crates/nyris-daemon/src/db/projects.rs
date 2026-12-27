@@ -155,6 +155,8 @@ pub struct WorkspaceRow {
     /// `""`, `running`, `succeeded` ou `failed`.
     pub setup_state: String,
     pub setup_terminal_id: Option<String>,
+    /// Notifications coupées (J6c) ; seule l'app s'en sert.
+    pub muted: bool,
 }
 
 /// Valeurs par défaut de la table : les colonnes JSON portent du JSON valide.
@@ -189,6 +191,7 @@ impl Default for WorkspaceRow {
             imported_at: None,
             setup_state: String::new(),
             setup_terminal_id: None,
+            muted: false,
         }
     }
 }
@@ -271,6 +274,7 @@ const WORKSPACE_COLS: &[&str] = &[
     "imported_at",
     "setup_state",
     "setup_terminal_id",
+    "muted",
 ];
 
 fn select_sql(table: &str, cols: &[&str]) -> String {
@@ -377,6 +381,7 @@ fn workspace_from_row(r: &Row<'_>) -> rusqlite::Result<WorkspaceRow> {
         imported_at: r.get(25)?,
         setup_state: r.get(26)?,
         setup_terminal_id: r.get(27)?,
+        muted: r.get(28)?,
     })
 }
 
@@ -665,6 +670,7 @@ impl Db {
                 w.imported_at,
                 w.setup_state,
                 w.setup_terminal_id,
+                w.muted,
             ],
         )
     }
@@ -740,6 +746,35 @@ mod tests {
         co.always_trusted_at = Some(5);
         db.checkout_upsert(&co).unwrap();
         assert_eq!(db.checkouts().unwrap()[0], co);
+    }
+
+    /// J6c : sourdine écrite et relue ; défaut faux (colonne de la migration `0011`).
+    #[test]
+    fn muted_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&dir.path().join("nyris.db")).unwrap();
+        db.group_upsert(&super::GroupRow {
+            id: "g".into(),
+            name: "G".into(),
+            created_from: "manual".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut w = super::WorkspaceRow {
+            id: "w".into(),
+            group_id: Some("g".into()),
+            path: "/x".into(),
+            kind: "folder".into(),
+            instance_id: "i".into(),
+            origin: "nyris".into(),
+            ..Default::default()
+        };
+        db.workspace_upsert(&w).unwrap();
+        assert!(!db.workspace("w").unwrap().unwrap().muted);
+        w.muted = true;
+        db.workspace_upsert(&w).unwrap();
+        assert!(db.workspace("w").unwrap().unwrap().muted);
+        assert!(db.workspaces().unwrap()[0].muted);
     }
 
     #[test]

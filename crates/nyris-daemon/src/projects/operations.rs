@@ -27,6 +27,9 @@ pub(crate) struct OpCtx {
     pub writes: WriteGate,
     /// `settings.json` du démon.
     pub settings: PathBuf,
+    /// Agents du démon (J6c : un agent vivant bloque le nettoyage) ; `None` dans les tests qui n'en ont
+    /// pas.
+    pub agents: Option<Arc<crate::agents::Agents>>,
 }
 
 /// Phase d'une opération annulée dont le git réseau finit seul (`OpHandle::abandon`) : l'app affiche

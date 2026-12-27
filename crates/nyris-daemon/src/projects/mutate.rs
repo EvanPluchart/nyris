@@ -342,6 +342,9 @@ pub(crate) fn workspace_update(
         if let Some(v) = req.display_name_pinned {
             w.display_name_pinned = v;
         }
+        if let Some(v) = req.muted {
+            w.muted = v;
+        }
         if let Some(v) = req.pinned {
             w.pinned = v;
         }
@@ -934,14 +937,17 @@ mod tests {
                     items: vec!["https://exemple.test".into()],
                 }),
                 base_ref: None,
-                muted: None,
+                muted: Some(true),
             },
         )
         .unwrap();
         assert_eq!(changes(&mut events), 1);
         let w = ws(&p, &id).unwrap();
         assert_eq!(w.display_name.as_deref(), Some("Nom"));
-        assert!(w.display_name_pinned && w.pinned && w.unread);
+        assert!(w.display_name_pinned && w.pinned && w.unread && w.muted);
+        let shown = p.snapshot(&std::collections::HashMap::new()).unwrap();
+        let shown = shown.workspaces.iter().find(|s| s.id == id).unwrap();
+        assert!(shown.muted, "instantané");
         assert_eq!(
             (w.comment.as_str(), w.status.as_deref()),
             ("note", Some("in-review"))
@@ -964,6 +970,7 @@ mod tests {
         assert_eq!((w.display_name, w.status), (None, None));
         assert_eq!((w.comment.as_str(), w.links_json.as_str()), ("", "[]"));
         assert!(w.pinned, "champ absent : inchangé");
+        assert!(w.muted, "sourdine absente : inchangée");
         let unknown = v1::WorkspaceUpdate {
             workspace_id: "nope".into(),
             ..Default::default()

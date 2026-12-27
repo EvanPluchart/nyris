@@ -1098,6 +1098,7 @@ pub(crate) mod tests {
             terminals: Arc::new(crate::terminals::tests::bare().0),
             writes: Default::default(),
             settings: dir.join("settings.json"),
+            agents: None,
         }
     }
 
