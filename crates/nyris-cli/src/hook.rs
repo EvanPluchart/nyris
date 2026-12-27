@@ -102,7 +102,7 @@ pub(crate) fn run(args: Vec<OsString>) {
 }
 
 /// Délai de lecture de stdin : un agent qui laisserait stdin ouvert ne retient pas le hook.
-const STDIN_WAIT: Duration = Duration::from_secs(1);
+const STDIN_WAIT: Duration = Duration::from_millis(200);
 
 /// L'événement sur stdin, `STDIN_MAX` au plus, en `STDIN_WAIT` au plus ; `None` : stdin est un terminal
 /// (le hook volerait des frappes), trop long, en erreur ou en retard (le fil de lecture meurt avec le
@@ -292,8 +292,9 @@ pub(crate) fn reduce(
     Some(ev)
 }
 
-/// Empreintes gardées par événement, au plus : au-delà, l'événement dépasserait son plafond et elles
-/// seraient jetées ; le calcul s'arrête là (une écriture de 5 Mio ne coûte pas 400 000 SHA-256).
+/// Empreintes gardées par événement, tous fichiers confondus, au plus : au-delà, l'événement dépasserait
+/// son plafond et elles seraient jetées ; le calcul s'arrête là (une écriture de 5 Mio ne coûte pas
+/// 400 000 SHA-256).
 const HASHES_MAX: usize = 6000;
 
 fn hashes_of(text: &str) -> Vec<u64> {
@@ -328,6 +329,7 @@ pub(crate) fn line_hashes(tool: &str, input: &Value) -> Vec<(String, Vec<u64>)> 
                 .flatten()
                 .filter_map(|e| s(e, "new_string"))
                 .flat_map(|c| hashes_of(&c))
+                .take(HASHES_MAX)
                 .collect();
             (p, hashes)
         }),
@@ -356,6 +358,8 @@ fn patch_text(v: &Value) -> Option<String> {
 /// renommé par `*** Move to:`).
 fn patch_hashes(patch: &str) -> Vec<(String, Vec<u64>)> {
     let mut out: Vec<(String, Vec<u64>)> = Vec::new();
+    // `HASHES_MAX` pour tout le patch.
+    let mut total = 0;
     for line in patch.lines() {
         let header = ["*** Add File: ", "*** Update File: ", "*** Move to: "]
             .iter()
@@ -375,6 +379,10 @@ fn patch_hashes(patch: &str) -> Vec<(String, Vec<u64>)> {
             && let Some(h) = line_hash(added)
         {
             last.1.push(h);
+            total += 1;
+            if total == HASHES_MAX {
+                break;
+            }
         }
     }
     out.retain(|(_, h)| !h.is_empty());
@@ -620,6 +628,39 @@ mod tests {
             assert!(encoded.len() <= EVENT_MAX, "{}", encoded.len());
             assert!(!encoded.windows(6).any(|w| w == b"ligne "));
         }
+    }
+
+    /// Plafond par événement, tous fichiers ou morceaux confondus : `MultiEdit` à trois morceaux de
+    /// 3 000 lignes, patch de deux fichiers de 4 000 lignes.
+    #[test]
+    fn line_hashes_capped_per_event() {
+        let block = |n: usize, tag: &str| {
+            (0..n)
+                .map(|i| format!("ligne {tag} {i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let edits: Vec<Value> = ["a", "b", "c"]
+            .iter()
+            .map(|t| json!({"new_string": block(3000, t)}))
+            .collect();
+        let multi = line_hashes("MultiEdit", &json!({"file_path": "/p/a.rs", "edits": edits}));
+        assert_eq!(multi[0].1.len(), HASHES_MAX);
+        let plus = |t: &str| {
+            block(4000, t)
+                .lines()
+                .map(|l| format!("+{l}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let patch = format!(
+            "*** Begin Patch\n*** Add File: a.rs\n{}\n*** Add File: b.rs\n{}\n*** End Patch",
+            plus("a"),
+            plus("b")
+        );
+        let codex = line_hashes("apply_patch", &json!({"input": patch}));
+        let total: usize = codex.iter().map(|(_, h)| h.len()).sum();
+        assert_eq!(total, HASHES_MAX);
     }
 
     #[test]
