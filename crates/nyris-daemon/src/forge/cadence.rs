@@ -704,17 +704,23 @@ pub(crate) fn upstream_of(
         })
         .max_by_key(|(n, _)| n.len());
     Upstream::Known(found.and_then(|(n, url)| {
-        let (mut at, repo) = parse_remote(url)?;
-        if is_ssh(url) && public_provider(&at).is_none() {
-            let known = forge
-                .hosts()
-                .alias(&at, true, std::time::Instant::now())
-                .map(str::to_owned);
-            at = known.unwrap_or(at);
-        }
+        let (at, repo) = repo_at(url, forge)?;
         at.eq_ignore_ascii_case(host)
             .then(|| (repo, s.upstream[n.len() + 1..].to_owned()))
     }))
+}
+
+/// (hôte, dépôt) de l'URL `url` ; un alias SSH lu seulement dans la table déjà connue, jamais par `ssh`.
+pub(crate) fn repo_at(url: &str, forge: &Forge) -> Option<(String, String)> {
+    let (mut at, repo) = parse_remote(url)?;
+    if is_ssh(url) && public_provider(&at).is_none() {
+        let known = forge
+            .hosts()
+            .alias(&at, true, std::time::Instant::now())
+            .map(str::to_owned);
+        at = known.unwrap_or(at);
+    }
+    Some((at, repo))
 }
 
 async fn run_jobs(ctx: &Ctx, host: &Mutex<Host>, jobs: Vec<Job>) {

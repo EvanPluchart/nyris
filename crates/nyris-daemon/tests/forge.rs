@@ -532,11 +532,13 @@ mod cadence {
 
     impl Forged {
         async fn launch(&mut self) {
+            let ssh = self.root.join("fake-ssh.sh");
             self.conn = self
                 .home
                 .desktop_git_with(&[
                     ("PATH", self.path.as_os_str()),
                     ("FAKE_FORGE_DIR", self.state.as_os_str()),
+                    ("GIT_SSH", ssh.as_os_str()),
                 ])
                 .await;
         }
@@ -616,11 +618,30 @@ mod cadence {
         std::fs::create_dir(&gitbin).unwrap();
         std::os::unix::fs::symlink(git.trim(), gitbin.join("git")).unwrap();
         let path = std::env::join_paths([bin, gitbin, "/usr/bin".into(), "/bin".into()]).unwrap();
+        // Faux `ssh` (`GIT_SSH`, que git lit faute de `GIT_SSH_COMMAND`) : sert le dépôt nu nommé dans
+        // `ssh-target` (`ssh_push`), jamais le réseau ; sans cible, échoue.
+        let ssh = root.join("fake-ssh.sh");
+        let target = root.join("ssh-target");
+        let before = root.join("ssh-before");
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\n[ -f '{b}' ] && sh '{b}'\n[ -f '{t}' ] || exit 1\nexec git receive-pack \"$(cat '{t}')\"\n",
+                b = before.display(),
+                t = target.display()
+            ),
+        )
+        .unwrap();
+        Command::new("chmod")
+            .args(["+x", ssh.to_str().unwrap()])
+            .status()
+            .unwrap();
         let mut home = home;
         let conn = home
             .desktop_git_with(&[
                 ("PATH", path.as_os_str()),
                 ("FAKE_FORGE_DIR", state.as_os_str()),
+                ("GIT_SSH", ssh.as_os_str()),
             ])
             .await;
         Forged {
@@ -807,12 +828,53 @@ mod cadence {
 
     // Tâche 10 : créer la PR ou la MR.
 
-    /// PR créée par le faux `gh` (`POST …/pulls`) : n° 9 de `o/r`, tête `head_repo`.
-    fn created(head_repo: &str) -> Value {
+    /// PR créée par le faux `gh` (`POST …/pulls`) : n° 9 de `o/r`, tête `head_repo` au commit `sha`.
+    fn created(head_repo: &str, sha: &str) -> Value {
         json!({ "number": 9, "title": "Ma PR", "state": "open", "draft": true,
                 "html_url": "https://github.com/o/r/pull/9",
-                "head": { "ref": "main", "sha": "a".repeat(40), "repo": { "full_name": head_repo } },
+                "head": { "ref": "main", "sha": sha, "repo": { "full_name": head_repo } },
                 "base": { "ref": "dev", "repo": { "full_name": "o/r" } } })
+    }
+
+    /// Dépôt nu `<root>/<name>`, servi par le faux `ssh` du démon, et la configuration qui y envoie tout en
+    /// disant `ssh://git@<host>/<repo>` (`pushurl`, la seule URL d'envoi, celle que Nyris lie) ; `before`
+    /// (shell) lancé à chaque connexion s'il n'est pas vide. Rend (dossier du dépôt nu, configuration).
+    fn ssh_push(
+        f: &Forged,
+        name: &str,
+        host_repo: &str,
+        before: &str,
+    ) -> (PathBuf, Vec<(String, String)>) {
+        let bare = f.root.join(name);
+        common::git(&f.root, &["init", "-q", "--bare", "-b", "main", name]);
+        std::fs::write(f.root.join("ssh-target"), bare.display().to_string()).unwrap();
+        if !before.is_empty() {
+            std::fs::write(f.root.join("ssh-before"), before).unwrap();
+        }
+        let config = vec![(
+            "remote.origin.pushurl".to_owned(),
+            format!("ssh://git@{host_repo}"),
+        )];
+        (bare, config)
+    }
+
+    fn pairs(config: &[(String, String)]) -> Vec<(&str, &str)> {
+        config
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
+    }
+
+    /// HEAD du dépôt du projet.
+    fn head_sha(f: &Forged) -> String {
+        common::git_out(&f.root.join("app").join("repo"), &["rev-parse", "HEAD"])
+    }
+
+    fn outcome_code(done: Option<v1::operation_done::Outcome>) -> String {
+        match done {
+            Some(v1::operation_done::Outcome::Error(e)) => e.code,
+            other => panic!("échec attendu : {other:?}"),
+        }
     }
 
     /// `gh_rules` et la création (`--method=POST` sur `repos/o/r/pulls`) répondue par `post`.
@@ -851,6 +913,7 @@ mod cadence {
             expected_head_sha: draft.head_sha.clone(),
             expected_repo: draft.repo.clone(),
             expected_base: "dev".into(),
+            expected_head_repo: draft.head_repo.clone(),
         }
     }
 
@@ -903,22 +966,21 @@ mod cadence {
     #[tokio::test]
     async fn create_pushes_then_creates() {
         let f = forged(gh_rules(json!([]))).await;
-        let f0 = f.root.join("distant.git");
-        common::git(
-            &f.root,
-            &["init", "-q", "--bare", "-b", "main", "distant.git"],
-        );
-        let bare = format!("file://{}", f0.display());
-        f.rules(create_rules(json!({ "status": 201, "stdout": created("o/r").to_string(),
+        let (f0, config) = ssh_push(&f, "distant.git", "github.com/o/r", "");
+        let (_, ws) = project_with(&f, &pairs(&config)).await;
+        f.rules(create_rules(json!({ "status": 201, "stdout": created("o/r", &head_sha(&f)).to_string(),
             "git": ["--git-dir", f0.to_str().unwrap(), "rev-parse", "--verify", "-q", "refs/heads/main"] })));
-        let (_, ws) = project(&f, Some(&bare)).await;
         let draft = draft_of(&f, &ws).await;
         assert!(draft.needs_push, "{draft:?}");
         assert_eq!(draft.title, "main");
         let repo = f.root.join("app").join("repo");
         assert_eq!(
-            (draft.head.as_str(), draft.repo.as_str()),
-            ("main", "github.com/o/r")
+            (
+                draft.head.as_str(),
+                draft.repo.as_str(),
+                draft.head_repo.as_str()
+            ),
+            ("main", "github.com/o/r", "github.com/o/r")
         );
         assert_eq!(
             draft.head_sha,
@@ -1006,28 +1068,24 @@ mod cadence {
     #[tokio::test]
     async fn create_bound_to_confirmed_state() {
         let f = forged(gh_rules(json!([]))).await;
-        let f0 = f.root.join("distant.git");
-        common::git(
-            &f.root,
-            &["init", "-q", "--bare", "-b", "main", "distant.git"],
-        );
-        let bare = format!("file://{}", f0.display());
+        let (f0, config) = ssh_push(&f, "distant.git", "github.com/o/r", "");
+        let (_, ws) = project_with(&f, &pairs(&config)).await;
         f.rules(create_rules(
-            json!({ "status": 201, "stdout": created("o/r").to_string() }),
+            json!({ "status": 201, "stdout": created("o/r", &head_sha(&f)).to_string() }),
         ));
-        let (_, ws) = project(&f, Some(&bare)).await;
         let repo = f.root.join("app").join("repo");
         let draft = draft_of(&f, &ws).await;
         let refused = |r: Result<nyris_runtime::client::ReviewCreated, _>| match r {
             Err(nyris_runtime::client::ClientError::Daemon(e)) => e.code,
             other => panic!("refus attendu : {other:?}"),
         };
-        for clear in 0..4 {
+        for clear in 0..5 {
             let mut req = create_req(&ws, &draft);
             match clear {
                 0 => req.expected_head.clear(),
                 1 => req.expected_head_sha.clear(),
                 2 => req.expected_repo.clear(),
+                3 => req.expected_head_repo.clear(),
                 _ => req.expected_base.clear(),
             }
             let code = refused(f.conn.review_create(req).await);
@@ -1043,10 +1101,16 @@ mod cadence {
         let code = refused(f.conn.review_create(create_req(&ws, &fresh)).await);
         assert_eq!(code, "forge_moved");
         common::git(&repo, &["checkout", "-q", "main"]);
-        // Autre dépôt (`remote set-url`).
+        // Autre dépôt d'envoi (`remote set-url --push`).
         common::git(
             &repo,
-            &["remote", "set-url", "origin", "https://github.com/x/y"],
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                "ssh://git@github.com/x/y",
+            ],
         );
         let code = refused(f.conn.review_create(create_req(&ws, &fresh)).await);
         assert_eq!(code, "forge_moved");
@@ -1071,10 +1135,7 @@ mod cadence {
     /// git le ferait ; la création, jamais).
     #[tokio::test]
     async fn create_review_neutral() {
-        let f = forged(create_rules(
-            json!({ "status": 201, "stdout": created("o/r").to_string() }),
-        ))
-        .await;
+        let f = forged(gh_rules(json!([]))).await;
         let witness = f.root.join("temoin");
         let script = f.root.join("temoin.sh");
         std::fs::write(
@@ -1096,6 +1157,15 @@ mod cadence {
         )
         .await;
         tracked(&f);
+        let sha = head_sha(&f);
+        let mut rules =
+            create_rules(json!({ "status": 201, "stdout": created("o/r", &sha).to_string() }));
+        rules.as_array_mut().unwrap().insert(
+            0,
+            json!({ "cli": "gh", "args": ["repos/o/r/branches/main"],
+            "status": 200, "stdout": json!({ "commit": { "sha": sha } }).to_string() }),
+        );
+        f.rules(rules);
         let (done, _) = create_until_done(&f, create_req(&ws, &draft_of(&f, &ws).await)).await;
         assert!(
             matches!(done, Some(v1::operation_done::Outcome::Result(_))),
@@ -1130,13 +1200,8 @@ mod cadence {
     async fn create_does_not_conflict_with_its_own_push() {
         let rules = create_rules(json!({ "exit": 1, "stderr": "HTTP 422: Validation Failed" }));
         let f = forged(rules).await;
-        let f0 = f.root.join("distant.git");
-        common::git(
-            &f.root,
-            &["init", "-q", "--bare", "-b", "main", "distant.git"],
-        );
-        let bare = format!("file://{}", f0.display());
-        let (_, ws) = project(&f, Some(&bare)).await;
+        let (f0, config) = ssh_push(&f, "distant.git", "github.com/o/r", "");
+        let (_, ws) = project_with(&f, &pairs(&config)).await;
         let (done, seen) = create_until_done(&f, create_req(&ws, &draft_of(&f, &ws).await)).await;
         match done {
             Some(v1::operation_done::Outcome::Error(e)) => {
@@ -1152,22 +1217,23 @@ mod cadence {
     }
 
     /// Fork : l'hébergeur du projet est `upstream` (réglage `forge.remote`), la branche part vers `origin`
-    /// (`me/r`) : tête `me:main`, PR créée dans `o/r`.
+    /// (`me/r`, sa seule URL d'envoi) : `me/r` vérifié fork de `o/r` avant l'envoi, tête `me:main`, PR créée
+    /// dans `o/r`, dépôt de tête de la réponse vérifié.
     #[tokio::test]
     async fn create_from_fork_sends_owner_head() {
-        let rules = create_rules(json!({ "status": 201, "stdout": created("me/r").to_string() }));
-        let f = forged(rules).await;
-        let f0 = f.root.join("distant.git");
-        common::git(
-            &f.root,
-            &["init", "-q", "--bare", "-b", "main", "distant.git"],
+        let f = forged(gh_rules(json!([]))).await;
+        let (_, mut config) = ssh_push(&f, "distant.git", "github.com/me/r", "");
+        config.push((
+            "remote.upstream.url".into(),
+            "https://github.com/o/r".into(),
+        ));
+        let (p, ws) = project_at(&f, "https://github.com/me/r", &pairs(&config)).await;
+        let mut rules = create_rules(
+            json!({ "status": 201, "stdout": created("me/r", &head_sha(&f)).to_string() }),
         );
-        let bare = format!("file://{}", f0.display());
-        let config = [
-            ("remote.upstream.url", "https://github.com/o/r"),
-            ("remote.origin.pushurl", bare.as_str()),
-        ];
-        let (p, ws) = project_at(&f, "https://github.com/me/r", &config).await;
+        rules.as_array_mut().unwrap().insert(0, json!({ "cli": "gh", "args": ["repos/me/r"],
+            "status": 200, "stdout": json!({ "fork": true, "parent": { "full_name": "o/r" } }).to_string() }));
+        f.rules(rules);
         let set = v1::ProjectSettingsSet {
             project_id: p.clone(),
             forge_remote: Some("upstream".into()),
@@ -1188,7 +1254,12 @@ mod cadence {
             assert!(Instant::now() < deadline, "forge.remote jamais suivi");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let (done, _) = create_until_done(&f, create_req(&ws, &draft_of(&f, &ws).await)).await;
+        let draft = draft_of(&f, &ws).await;
+        assert_eq!(
+            (draft.head.as_str(), draft.head_repo.as_str()),
+            ("me:main", "github.com/me/r")
+        );
+        let (done, _) = create_until_done(&f, create_req(&ws, &draft)).await;
         assert!(
             matches!(done, Some(v1::operation_done::Outcome::Result(_))),
             "{done:?}"
@@ -1199,6 +1270,13 @@ mod cadence {
                 .any(|c| c["args"].to_string().contains("head=me%3Amain")),
             "{all:?}"
         );
+        let fork_read = all
+            .iter()
+            .position(|c| c["args"].to_string().contains("\"repos/me/r\""));
+        let post_at = all
+            .iter()
+            .position(|c| c["args"].to_string().contains("--method=POST"));
+        assert!(fork_read.is_some() && fork_read < post_at, "{all:?}");
         let post = all
             .iter()
             .find(|c| c["args"].to_string().contains("--method=POST"))
@@ -1207,20 +1285,238 @@ mod cadence {
         assert_eq!(body["head"], "me:main");
     }
 
+    /// Branche suivie à jour, rien à pousser : la branche chez l'hébergeur est lue juste avant la création ;
+    /// un autre commit (suivi périmé, branche forcée ailleurs) : `forge_moved`, rien créé.
+    #[tokio::test]
+    async fn create_no_push_checks_remote_head() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (_, ws) = project(&f, None).await;
+        tracked(&f);
+        let draft = draft_of(&f, &ws).await;
+        assert!(!draft.needs_push, "{draft:?}");
+        let mut rules = create_rules(
+            json!({ "status": 201, "stdout": created("o/r", &head_sha(&f)).to_string() }),
+        );
+        rules.as_array_mut().unwrap().insert(
+            0,
+            json!({ "cli": "gh", "args": ["repos/o/r/branches/main"],
+            "status": 200, "stdout": json!({ "commit": { "sha": "b".repeat(40) } }).to_string() }),
+        );
+        f.rules(rules);
+        let (done, _) = create_until_done(&f, create_req(&ws, &draft)).await;
+        assert_eq!(outcome_code(done), "forge_moved");
+        assert_eq!(f.forge_calls("--method=POST"), 0, "rien créé");
+    }
+
+    /// HEAD en retard sur sa branche suivie : jamais « rien à pousser » (le suivi n'est pas le commit
+    /// confirmé).
+    #[tokio::test]
+    async fn create_behind_tracking_needs_push() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (_, ws) = project(&f, None).await;
+        tracked(&f);
+        let repo = f.root.join("app").join("repo");
+        common::git(&repo, &["commit", "-q", "--allow-empty", "-m", "distant"]);
+        common::git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        common::git(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
+        assert!(draft_of(&f, &ws).await.needs_push);
+    }
+
+    /// La réponse de création ne porte pas le commit confirmé : jamais un succès (`forge_uncertain`, lien de
+    /// la PR dans le message), l'espace n'est pas lié.
+    #[tokio::test]
+    async fn create_response_head_checked() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (_, config) = ssh_push(&f, "distant.git", "github.com/o/r", "");
+        let (_, ws) = project_with(&f, &pairs(&config)).await;
+        f.rules(create_rules(
+            json!({ "status": 201, "stdout": created("o/r", &"a".repeat(40)).to_string() }),
+        ));
+        let (done, _) = create_until_done(&f, create_req(&ws, &draft_of(&f, &ws).await)).await;
+        match done {
+            Some(v1::operation_done::Outcome::Error(e)) => {
+                assert_eq!(e.code, "forge_uncertain");
+                assert!(e.message.contains("https://github.com/o/r/pull/9"), "{e:?}");
+            }
+            other => panic!("échec attendu : {other:?}"),
+        }
+        assert_eq!(linked_review(&snapshot(&f.conn).await, &ws), "");
+    }
+
+    /// Destination d'envoi : plusieurs URL d'envoi, ou un dépôt du même propriétaire sous un autre nom
+    /// (`o:main` désignerait `o/r`) : `forge_head_elsewhere` dès le brouillon. Un dépôt qui n'est pas un
+    /// fork de la cible : refusé avant tout envoi.
+    #[tokio::test]
+    async fn push_destination_bound() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (bare, config) = ssh_push(&f, "distant.git", "github.com/o/r", "");
+        let (_, ws) = project_with(&f, &pairs(&config)).await;
+        let repo = f.root.join("app").join("repo");
+        let dry = |ws: String| v1::ReviewCreate {
+            workspace_id: ws,
+            dry_run: true,
+            ..Default::default()
+        };
+        let code = |r: Result<nyris_runtime::client::ReviewCreated, _>| match r {
+            Err(nyris_runtime::client::ClientError::Daemon(e)) => e.code,
+            other => panic!("refus attendu : {other:?}"),
+        };
+        common::git(
+            &repo,
+            &[
+                "config",
+                "--add",
+                "remote.origin.pushurl",
+                "ssh://git@github.com/me/r",
+            ],
+        );
+        assert_eq!(
+            code(f.conn.review_create(dry(ws.clone())).await),
+            "forge_head_elsewhere"
+        );
+        common::git(&repo, &["config", "--unset-all", "remote.origin.pushurl"]);
+        common::git(
+            &repo,
+            &[
+                "config",
+                "remote.origin.pushurl",
+                "ssh://git@github.com/o/autre",
+            ],
+        );
+        assert_eq!(
+            code(f.conn.review_create(dry(ws.clone())).await),
+            "forge_head_elsewhere"
+        );
+        // Un dépôt d'un autre propriétaire qui n'est pas un fork de `o/r`.
+        common::git(
+            &repo,
+            &[
+                "config",
+                "remote.origin.pushurl",
+                "ssh://git@github.com/x/r",
+            ],
+        );
+        let mut rules = create_rules(
+            json!({ "status": 201, "stdout": created("x/r", &head_sha(&f)).to_string() }),
+        );
+        rules.as_array_mut().unwrap().insert(
+            0,
+            json!({ "cli": "gh", "args": ["repos/x/r"],
+            "status": 200, "stdout": json!({ "fork": false }).to_string() }),
+        );
+        f.rules(rules);
+        let (done, _) = create_until_done(&f, create_req(&ws, &draft_of(&f, &ws).await)).await;
+        assert_eq!(outcome_code(done), "forge_head_elsewhere");
+        assert_eq!(f.forge_calls("--method=POST"), 0, "rien créé");
+        let pushed = Command::new("git")
+            .args([
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "rev-parse",
+                "--verify",
+                "-q",
+                "refs/heads/main",
+            ])
+            .output()
+            .unwrap();
+        assert!(!pushed.status.success(), "rien poussé");
+    }
+
+    /// URL d'envoi changée après la confirmation, pendant la recherche d'une PR ouverte : relue sous le
+    /// verrou juste avant l'envoi, `forge_moved`, rien poussé ni créé.
+    #[tokio::test]
+    async fn push_url_rechecked_under_lock() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (bare, config) = ssh_push(&f, "distant.git", "github.com/o/r", "");
+        let (_, ws) = project_with(&f, &pairs(&config)).await;
+        let mut rules = create_rules(
+            json!({ "status": 201, "stdout": created("o/r", &head_sha(&f)).to_string() }),
+        );
+        rules.as_array_mut().unwrap().insert(
+            0,
+            json!({ "cli": "gh", "args": ["state=open&head="],
+            "wait_for": "suite", "status": 200, "stdout": "[]" }),
+        );
+        f.rules(rules);
+        let draft = draft_of(&f, &ws).await;
+        let waiting = tokio::spawn({
+            let req = create_req(&ws, &draft);
+            let conn = connect(&f.home.paths, v1::ClientKind::Desktop)
+                .await
+                .unwrap();
+            async move { conn.review_create(req).await }
+        });
+        f.until_call("state=open&head=").await;
+        // Configuration globale du démon (`GIT_CONFIG_GLOBAL`) : l'approbation de l'emplacement ne la couvre pas.
+        let global = f.root.join("gitconfig");
+        let mut text = std::fs::read_to_string(&global).unwrap();
+        text.push_str("[url \"ssh://git@github.com/x/\"]\n\tinsteadOf = ssh://git@github.com/o/\n");
+        std::fs::write(&global, text).unwrap();
+        std::fs::write(f.state.join("suite"), "").unwrap();
+        let _ = waiting.await.unwrap();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let ops = snapshot(&f.conn).await.operations;
+            if ops.iter().all(|o| o.kind != "git-forge-create") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "création jamais finie");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(f.forge_calls("--method=POST"), 0, "rien créé");
+        let pushed = Command::new("git")
+            .args([
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "rev-parse",
+                "--verify",
+                "-q",
+                "refs/heads/main",
+            ])
+            .output()
+            .unwrap();
+        assert!(!pushed.status.success(), "rien poussé");
+    }
+
+    /// Envoi fait, amont impossible à écrire (`.git/config.lock` posé pendant l'envoi) : la création suit
+    /// quand même (l'envoi a eu lieu), jamais une erreur brute de git.
+    #[tokio::test]
+    async fn upstream_write_failure_after_push_still_creates() {
+        let f = forged(gh_rules(json!([]))).await;
+        let lock = f
+            .root
+            .join("app")
+            .join("repo")
+            .join(".git")
+            .join("config.lock");
+        let (_, config) = ssh_push(
+            &f,
+            "distant.git",
+            "github.com/o/r",
+            &format!("touch '{}'", lock.display()),
+        );
+        let (_, ws) = project_with(&f, &pairs(&config)).await;
+        f.rules(create_rules(
+            json!({ "status": 201, "stdout": created("o/r", &head_sha(&f)).to_string() }),
+        ));
+        let (done, _) = create_until_done(&f, create_req(&ws, &draft_of(&f, &ws).await)).await;
+        let _ = std::fs::remove_file(&lock);
+        assert!(
+            matches!(done, Some(v1::operation_done::Outcome::Result(_))),
+            "{done:?}"
+        );
+        assert_eq!(linked_review(&snapshot(&f.conn).await, &ws), "github:9");
+    }
+
     /// `Shutdown` pendant la création (`gh` bloqué sur le `POST`, après la poussée) : le démon sort dans le
     /// budget ; le faux `gh` finit seul (jamais signalé).
     #[tokio::test]
     async fn shutdown_during_forge_create_returns_within_budget() {
-        let rules = create_rules(json!({ "wait_for": "suite", "status": 201,
-            "stdout": created("o/r").to_string() }));
-        let mut f = forged(rules).await;
-        let f0 = f.root.join("distant.git");
-        common::git(
-            &f.root,
-            &["init", "-q", "--bare", "-b", "main", "distant.git"],
-        );
-        let bare = format!("file://{}", f0.display());
-        let (_, ws) = project(&f, Some(&bare)).await;
+        let mut f = forged(gh_rules(json!([]))).await;
+        let (_, config) = ssh_push(&f, "distant.git", "github.com/o/r", "");
+        let (_, ws) = project_with(&f, &pairs(&config)).await;
+        f.rules(create_rules(json!({ "wait_for": "suite", "status": 201,
+            "stdout": created("o/r", &head_sha(&f)).to_string() })));
         match f
             .conn
             .review_create(create_req(&ws, &draft_of(&f, &ws).await))
@@ -1449,6 +1745,109 @@ mod cadence {
               "stdout": json!([mr]).to_string() },
             { "cli": "glab", "args": ["merge_requests?state=all"], "status": 200, "stdout": "[]" },
         ])
+    }
+
+    /// Règles de `glab` pour créer une MR : aucune MR ouverte de la branche, création répondue par `created`.
+    fn glab_create_rules(created: &Value) -> Value {
+        let auth = json!([{ "host": "gitlab.com", "state": "success", "user": "moi" }]);
+        json!([
+            { "cli": "glab", "args": ["auth", "status"], "stdout": auth.to_string() },
+            { "cli": "glab", "args": ["--version"], "stdout": "glab 1.140.0 (abc)\n" },
+            { "cli": "glab", "args": ["projects/g%2Fp/merge_requests", "--method=POST"], "status": 201,
+              "stdout": created.to_string() },
+            { "cli": "glab", "args": ["merge_requests?state=opened"], "status": 200, "stdout": "[]" },
+            { "cli": "glab", "args": ["merge_requests?state=all"], "status": 200, "stdout": "[]" },
+        ])
+    }
+
+    /// GitLab, même projet : branche envoyée, puis une seule `glab api --method=POST
+    /// projects/g%2Fp/merge_requests`, JSON sur stdin (« Draft: » devant le titre d'un brouillon, une fois,
+    /// `target_branch`, jamais `target_project_id`) ; réponse au commit confirmé : espace lié à `gitlab:3`.
+    #[tokio::test]
+    async fn gitlab_create_same_project_draft() {
+        let f = forged_with(&["glab"], json!([])).await;
+        let (bare, config) = ssh_push(&f, "distant.git", "gitlab.com/g/p", "");
+        let (_, ws) = project_at(&f, "https://gitlab.com/g/p", &pairs(&config)).await;
+        let mr = json!({ "iid": 3, "title": "Draft: Ma PR", "state": "opened", "draft": true,
+            "web_url": "https://gitlab.com/g/p/-/merge_requests/3", "source_branch": "main",
+            "source_project_id": 1, "target_project_id": 1, "sha": head_sha(&f) });
+        f.rules(glab_create_rules(&mr));
+        let draft = draft_of(&f, &ws).await;
+        assert_eq!(
+            (draft.repo.as_str(), draft.head_repo.as_str()),
+            ("gitlab.com/g/p", "gitlab.com/g/p")
+        );
+        let refused = |r: Result<nyris_runtime::client::ReviewCreated, _>| match r {
+            Err(nyris_runtime::client::ClientError::Daemon(e)) => e.code,
+            other => panic!("refus attendu : {other:?}"),
+        };
+        // Base = branche de tête : refusé avant tout envoi.
+        let mut req = create_req(&ws, &draft);
+        req.base = "main".into();
+        req.expected_base = "main".into();
+        assert_eq!(refused(f.conn.review_create(req).await), "invalid_argument");
+        // Titre de plus de 255 caractères une fois « Draft: » ajouté : refusé avant tout envoi.
+        let mut req = create_req(&ws, &draft);
+        req.title = "t".repeat(252);
+        assert_eq!(refused(f.conn.review_create(req).await), "invalid_argument");
+        assert!(glab_args(&f, "--method=POST").is_empty());
+        let mut req = create_req(&ws, &draft);
+        req.title = "Draft: Ma PR".into();
+        let (done, _) = create_until_done(&f, req).await;
+        assert!(
+            matches!(done, Some(v1::operation_done::Outcome::Result(_))),
+            "{done:?}"
+        );
+        assert_eq!(
+            common::git_out(&bare, &["rev-parse", "refs/heads/main"]),
+            draft.head_sha
+        );
+        let posts = glab_args(&f, "--method=POST");
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        let post = calls(&f.state)
+            .into_iter()
+            .find(|c| c["args"].to_string().contains("--method=POST"))
+            .unwrap();
+        let body: Value = serde_json::from_str(post["stdin"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            json!({ "source_branch": "main", "target_branch": "dev", "title": "Draft: Ma PR",
+                    "description": "Corps\nligne 2" })
+        );
+        assert_eq!(linked_review(&snapshot(&f.conn).await, &ws), "gitlab:3");
+    }
+
+    /// GitLab : une branche qui part vers un autre projet (fork) est refusée dès le brouillon
+    /// (`forge_head_elsewhere`) : aucun envoi, aucune écriture.
+    #[tokio::test]
+    async fn gitlab_fork_refused_before_push() {
+        let f = forged_with(&["glab"], glab_create_rules(&json!({}))).await;
+        let (bare, config) = ssh_push(&f, "distant.git", "gitlab.com/me/p", "");
+        let (_, ws) = project_at(&f, "https://gitlab.com/g/p", &pairs(&config)).await;
+        let req = v1::ReviewCreate {
+            workspace_id: ws,
+            dry_run: true,
+            ..Default::default()
+        };
+        match f.conn.review_create(req).await {
+            Err(nyris_runtime::client::ClientError::Daemon(e)) => {
+                assert_eq!(e.code, "forge_head_elsewhere")
+            }
+            other => panic!("refus attendu : {other:?}"),
+        }
+        assert_eq!(glab_args(&f, "--method=POST").len(), 0);
+        let pushed = Command::new("git")
+            .args([
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "rev-parse",
+                "--verify",
+                "-q",
+                "refs/heads/main",
+            ])
+            .output()
+            .unwrap();
+        assert!(!pushed.status.success(), "rien poussé");
     }
 
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

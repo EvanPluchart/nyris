@@ -14,6 +14,7 @@
 //! pousse ce sha (`<sha>:refs/heads/<branche>`), jamais la branche telle qu'elle serait devenue.
 
 use std::future::Future;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 
@@ -21,7 +22,7 @@ use nyris_protocol::v1;
 use serde_json::{Value, json};
 
 use super::budget::Bucket;
-use super::cadence::{Upstream, encode, link_number, net_allowed, upstream_of};
+use super::cadence::{encode, link_number, net_allowed, repo_at};
 use super::exec::{Cli, ForgeCall, Intent};
 use super::poll::RepoKey;
 use super::review::{
@@ -72,7 +73,12 @@ pub(crate) fn find_template(root: &Path) -> Option<(PathBuf, String)> {
         if !meta.is_file() || meta.len() > TEMPLATE_MAX {
             return None;
         }
-        Some((PathBuf::from(rel), std::fs::read_to_string(&at).ok()?))
+        // Borné même si le fichier grandit après le contrôle de taille.
+        let mut text = String::new();
+        std::io::Read::take(std::fs::File::open(&at).ok()?, TEMPLATE_MAX)
+            .read_to_string(&mut text)
+            .ok()?;
+        Some((PathBuf::from(rel), text))
     })
 }
 
@@ -103,6 +109,10 @@ struct Plan {
     branch: String,
     /// Tête pour l'hébergeur : `branche`, ou `propriétaire:branche` (fork GitHub).
     head: String,
+    /// Dépôt (`propriétaire/nom`, chemin GitLab) de la seule URL d'envoi : `key.repo`, ou le fork.
+    head_repo: String,
+    /// Cette URL, relue sous le verrou avant l'envoi.
+    push_url: String,
     /// Commit de tête (HEAD), sha complet en minuscules.
     sha: String,
     /// Envoi à faire d'abord : publier (sans amont) ou pousser (commits d'avance).
@@ -139,12 +149,14 @@ pub(crate) async fn create(
             &req.expected_head_sha,
             &req.expected_repo,
             &req.expected_base,
+            &req.expected_head_repo,
         ]
         .iter()
         .any(|v| v.is_empty())
     {
         return Err(invalid(
-            "base, expected_head, expected_head_sha, expected_repo and expected_base required",
+            "base, expected_head, expected_head_sha, expected_repo, expected_base and \
+             expected_head_repo required",
         ));
     }
     if !req.dry_run && req.expected_base != req.base {
@@ -161,10 +173,21 @@ pub(crate) async fn create(
     if plan.head != req.expected_head
         || !plan.sha.eq_ignore_ascii_case(&req.expected_head_sha)
         || !repo_name(&plan.key).eq_ignore_ascii_case(&req.expected_repo)
+        || !head_repo_name(&plan).eq_ignore_ascii_case(&req.expected_head_repo)
     {
         return Err(err(
             "forge_moved",
             "branch, commit or repository changed since the preview",
+        ));
+    }
+    // Refus que l'hébergeur ferait après l'envoi (la branche serait poussée pour rien).
+    if req.base == plan.branch && plan.head_repo == plan.key.repo {
+        return Err(invalid("base is the head branch"));
+    }
+    if cli_of(&plan.key) == Cli::Glab && mr_title(req.title.trim(), req.draft).chars().count() > 255
+    {
+        return Err(invalid(
+            "title: 255 characters at most on GitLab, « Draft: » included",
         ));
     }
     if !net_allowed(&ctx.projects, locations(&ctx.projects, &plan.project_id)).await {
@@ -224,49 +247,59 @@ async fn plan(
     let branch = remote::branch_of(&t)?.to_owned();
     // Suivie sous un autre nom : la PR viserait une autre branche que celle de l'espace.
     remote::same_name(&t, &branch)?;
-    let tracking = format!("refs/remotes/{}/{branch}", t.remote);
-    let push = match &t.upstream {
-        None => Some(v1::GitRemoteKind::Publish),
-        Some(_) => {
-            let ahead = remote::read(
-                &g.path,
-                &["rev-list", "--count", &format!("{tracking}..HEAD")],
-                &n,
-            )
-            .await;
-            match ahead.ok().and_then(|c| c.parse::<u64>().ok()) {
-                Some(0) => None,
-                _ => Some(v1::GitRemoteKind::Push),
-            }
-        }
-    };
     let sha = remote::read(&g.path, &["rev-parse", "--verify", "HEAD^{commit}"], &n)
         .await?
         .to_ascii_lowercase();
     if !review::sha_ok(&sha) {
         return Err(err("invalid_argument", "HEAD without a commit"));
     }
-    let remotes = crate::projects::git::remote_urls(&g.path)
-        .await
-        .unwrap_or_default();
-    let summary = v1::GitSummary {
-        upstream: format!("{}/{branch}", t.remote),
-        ..Default::default()
-    };
-    let head = match upstream_of(Some(summary), &remotes, rc.forge, &key.host) {
-        Upstream::Known(Some((repo, _))) if repo.eq_ignore_ascii_case(&key.repo) => branch.clone(),
-        Upstream::Known(Some((repo, _))) if cli_of(&key) == Cli::Gh => {
-            let owner = repo.split_once('/').map_or("", |(o, _)| o);
-            if !owner_ok(owner) {
-                return Err(err("forge_head_elsewhere", "fork owner refused"));
+    // Rien à envoyer seulement si la branche suivie est exactement HEAD : en retard, en avance ou
+    // divergente, l'envoi du sha confirmé tranche (refusé s'il n'est pas en avance rapide).
+    let tracking = format!("refs/remotes/{}/{branch}", t.remote);
+    let push = match &t.upstream {
+        None => Some(v1::GitRemoteKind::Publish),
+        Some(_) => {
+            let at = remote::read(&g.path, &["rev-parse", "--verify", "-q", &tracking], &n).await;
+            match at.is_ok_and(|at| at.eq_ignore_ascii_case(&sha)) {
+                true => None,
+                false => Some(v1::GitRemoteKind::Push),
             }
-            format!("{owner}:{branch}")
         }
+    };
+    // Là où git enverrait vraiment (`pushurl`, `insteadOf`…) : une seule URL, du même hôte.
+    let elsewhere = |why: String| err("forge_head_elsewhere", why);
+    let push_url = match remote::push_urls(&g.path, &n, &t.remote).await?.as_slice() {
+        [one] => one.clone(),
+        _ => return Err(elsewhere(format!("{} has several push urls", t.remote))),
+    };
+    let head_repo = match repo_at(&push_url, rc.forge) {
+        Some((host, repo)) if host.eq_ignore_ascii_case(&key.host) => repo,
         _ => {
-            return Err(err(
-                "forge_head_elsewhere",
-                format!("{} is not {} on {}", t.remote, key.repo, key.host),
-            ));
+            return Err(elsewhere(format!(
+                "{} does not push to {}",
+                t.remote, key.host
+            )));
+        }
+    };
+    let head = if head_repo.eq_ignore_ascii_case(&key.repo) {
+        branch.clone()
+    } else {
+        let target_owner = key.repo.split_once('/').map_or("", |(o, _)| o);
+        match (cli_of(&key), head_repo.split_once('/')) {
+            // Même propriétaire, autre nom : `propriétaire:branche` désignerait le dépôt cible.
+            (Cli::Gh, Some((owner, name)))
+                if owner_ok(owner)
+                    && !owner.eq_ignore_ascii_case(target_owner)
+                    && !name.is_empty() =>
+            {
+                format!("{owner}:{branch}")
+            }
+            _ => {
+                return Err(elsewhere(format!(
+                    "{} pushes to {head_repo}, not {} or a fork of it",
+                    t.remote, key.repo
+                )));
+            }
         }
     };
     let plan = Plan {
@@ -278,6 +311,8 @@ async fn plan(
         remote: t.remote,
         branch,
         head,
+        head_repo,
+        push_url,
         sha,
         push,
     };
@@ -350,12 +385,27 @@ async fn draft(
         head: plan.head.clone(),
         head_sha: plan.sha.clone(),
         repo: repo_name(&plan.key),
+        head_repo: head_repo_name(plan),
     })
 }
 
 /// Dépôt cible montré et renvoyé par la confirmation : `<hôte>/<chemin>`.
 fn repo_name(key: &RepoKey) -> String {
     format!("{}/{}", key.host, key.repo)
+}
+
+/// Dépôt de tête montré et renvoyé : `<hôte>/<chemin>`.
+fn head_repo_name(plan: &Plan) -> String {
+    format!("{}/{}", plan.key.host, plan.head_repo)
+}
+
+/// Titre d'une MR : « Draft: » devant un brouillon, jamais deux fois.
+fn mr_title(title: &str, draft: bool) -> String {
+    let bare = gitlab::undraft(title);
+    match draft {
+        true => format!("Draft: {bare}"),
+        false => title.to_owned(),
+    }
 }
 
 /// Branche de la base telle que l'hébergeur la voit : `refs/remotes/<distant>/<base>` si connue, sinon
@@ -443,6 +493,10 @@ async fn run(
         ));
     }
     op.check()?;
+    if plan.head_repo != plan.key.repo {
+        guarded(op, fork_of_target(rc, bin, &plan)).await?;
+        op.check()?;
+    }
     let pushed = match plan.push {
         Some(kind) => {
             let pin = remote::Pinned {
@@ -450,12 +504,24 @@ async fn run(
                 remote: &plan.remote,
                 branch: &plan.branch,
                 sha: &plan.sha,
+                push_url: &plan.push_url,
                 set_upstream: kind == v1::GitRemoteKind::Publish,
             };
             remote::push_pinned(ctx, op, &pin, first).await?;
             true
         }
-        None => false,
+        None => {
+            // Rien poussé : la branche de l'hébergeur doit être le commit confirmé (suivi périmé,
+            // branche forcée ailleurs).
+            let at = guarded(op, remote_head(rc, bin, &plan)).await?;
+            if !at.eq_ignore_ascii_case(&plan.sha) {
+                return Err(err(
+                    "forge_moved",
+                    "the remote branch is not the confirmed commit",
+                ));
+            }
+            false
+        }
     };
     let not_created = |why: &str| {
         err(
@@ -533,24 +599,13 @@ async fn existing(rc: &Ctx, bin: &Path, plan: &Plan) -> Result<Option<u32>, v1::
         Cli::Glab => gitlab::parse_list(&out.body, &key.host, &key.repo),
     }
     .ok_or_else(|| err("forge_failed", "unreadable review list"))?;
-    let head_repo = match plan.head.split_once(':') {
-        Some((owner, _)) => {
-            let name = key
-                .repo
-                .split_once('/')
-                .map_or(key.repo.as_str(), |(_, r)| r);
-            format!("{owner}/{name}")
-        }
-        None => key.repo.clone(),
-    };
+    let head_repo = &plan.head_repo;
     Ok(prs
         .iter()
         .find(|p| {
             matches!(p.state.as_str(), "open" | "draft")
                 && p.head_branch == plan.branch
-                // Un fork peut porter un autre nom de dépôt : la tête `propriétaire:branche` filtrée par
-                // l'hébergeur suffit alors.
-                && (plan.head.contains(':') || !p.fork(&head_repo))
+                && !p.fork(head_repo)
         })
         .map(|p| p.number))
 }
@@ -568,10 +623,7 @@ async fn post(rc: &Ctx, bin: &Path, plan: &Plan, req: &v1::ReviewCreate) -> Resu
                      "draft": req.draft }),
         ),
         Cli::Glab => {
-            let title = match req.draft {
-                true => format!("Draft: {title}"),
-                false => title.to_owned(),
-            };
+            let title = mr_title(title, req.draft);
             github::api(
                 format!("projects/{}/merge_requests", encode(&key.repo)),
                 "POST",
@@ -587,33 +639,87 @@ async fn post(rc: &Ctx, bin: &Path, plan: &Plan, req: &v1::ReviewCreate) -> Resu
         ..forge_call(bin, key, w.args, Bucket::Core)
     };
     let out = rc.forge.run(call).await?;
-    let unexpected = || {
+    let unexpected = |url: &str| {
         err(
             "forge_uncertain",
-            "created, but the answer was not the expected review",
+            format!("created, but the answer was not the expected review {url}"),
         )
     };
-    let v: Value = serde_json::from_slice(&out.body).map_err(|_| unexpected())?;
+    let v: Value = serde_json::from_slice(&out.body).map_err(|_| unexpected(""))?;
+    let same = |a: &Value, b: &str| a.as_str().is_some_and(|a| a.eq_ignore_ascii_case(b));
     match cli_of(key) {
         Cli::Gh => {
-            let base_repo = v["base"]["repo"]["full_name"].as_str().unwrap_or_default();
-            let pr = github::parse_pull(&out.body, &key.host).ok_or_else(unexpected)?;
-            match base_repo.eq_ignore_ascii_case(&key.repo) {
+            let pr = github::parse_pull(&out.body, &key.host).ok_or_else(|| unexpected(""))?;
+            // Base, dépôt de tête et commit de tête : ceux confirmés, sinon jamais un succès.
+            let ok = same(&v["base"]["repo"]["full_name"], &key.repo)
+                && same(&v["head"]["repo"]["full_name"], &plan.head_repo)
+                && same(&v["head"]["sha"], &plan.sha);
+            match ok {
                 true => Ok(pr.number),
-                false => Err(unexpected()),
+                false => Err(unexpected(&pr.url)),
             }
         }
         Cli::Glab => {
             let (pr, _) =
-                gitlab::parse_mr(&out.body, &key.host, &key.repo).ok_or_else(unexpected)?;
+                gitlab::parse_mr(&out.body, &key.host, &key.repo).ok_or_else(|| unexpected(""))?;
             let (source, target) = (&v["source_project_id"], &v["target_project_id"]);
-            match source.is_u64() && source == target && v["source_branch"] == plan.branch.as_str()
-            {
+            let ok = source.is_u64()
+                && source == target
+                && v["source_branch"] == plan.branch.as_str()
+                && same(&v["sha"], &plan.sha);
+            match ok {
                 true => Ok(pr.number),
-                false => Err(unexpected()),
+                false => Err(unexpected(&pr.url)),
             }
         }
     }
+}
+
+/// Le dépôt de tête est un fork du dépôt cible (GitHub `repos/<tête>` : `fork`, `parent` ou `source`) ;
+/// sinon `forge_head_elsewhere`, rien poussé.
+async fn fork_of_target(rc: &Ctx, bin: &Path, plan: &Plan) -> Result<(), v1::Error> {
+    let key = &plan.key;
+    let path = format!("repos/{}", plan.head_repo);
+    let out = review::read(rc, bin, key, vec!["api".into(), path], Bucket::Core).await?;
+    let v: Value = serde_json::from_slice(&out.body).unwrap_or_default();
+    let of = |k: &str| {
+        v[k]["full_name"]
+            .as_str()
+            .is_some_and(|r| r.eq_ignore_ascii_case(&key.repo))
+    };
+    match v["fork"] == true && (of("parent") || of("source")) {
+        true => Ok(()),
+        false => Err(err(
+            "forge_head_elsewhere",
+            format!("{} is not a fork of {}", plan.head_repo, key.repo),
+        )),
+    }
+}
+
+/// Commit de la branche de tête chez l'hébergeur (GitHub `branches/<b>`, GitLab
+/// `repository/branches/<b>`) ; illisible : vide.
+async fn remote_head(rc: &Ctx, bin: &Path, plan: &Plan) -> Result<String, v1::Error> {
+    let key = &plan.key;
+    let (path, sha) = match cli_of(key) {
+        Cli::Gh => (
+            format!("repos/{}/branches/{}", plan.head_repo, encode(&plan.branch)),
+            "/commit/sha",
+        ),
+        Cli::Glab => (
+            format!(
+                "projects/{}/repository/branches/{}",
+                encode(&key.repo),
+                encode(&plan.branch)
+            ),
+            "/commit/id",
+        ),
+    };
+    let out = review::read(rc, bin, key, vec!["api".into(), path], Bucket::Core).await?;
+    let v: Value = serde_json::from_slice(&out.body).unwrap_or_default();
+    Ok(v.pointer(sha)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned())
 }
 
 #[cfg(test)]
@@ -679,6 +785,14 @@ mod tests {
         assert_eq!(default_base(None, Some("dev"), "main"), "dev");
         assert_eq!(default_base(Some(""), None, "main"), "main");
         assert_eq!(default_base(None, None, "main"), "main");
+    }
+
+    /// « Draft: » une seule fois devant un brouillon ; le titre tel quel sinon.
+    #[test]
+    fn mr_title_drafts_once() {
+        assert_eq!(mr_title("Ma PR", true), "Draft: Ma PR");
+        assert_eq!(mr_title("Draft: Ma PR", true), "Draft: Ma PR");
+        assert_eq!(mr_title("Ma PR", false), "Ma PR");
     }
 
     #[test]

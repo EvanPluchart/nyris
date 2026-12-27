@@ -116,6 +116,8 @@ message ReviewCreate {
   string expected_head_sha = 8;
   string expected_repo = 9;
   string expected_base = 10;
+  // T10 tour 1 : dépôt de tête confirmé (`ReviewDraft.head_repo`), exigé hors `dry_run`.
+  string expected_head_repo = 11;
 }
 message ChecksGet { string project_id = 1; uint32 number = 2; }
 message CheckLogGet { string project_id = 1; string check_id = 2; uint32 tail_lines = 3; }
@@ -200,6 +202,9 @@ message ReviewDraft {
   // T10 : commit de tête (sha complet) et dépôt cible (`<hôte>/<chemin>`), à renvoyer en `expected_*`.
   string head_sha = 8;
   string repo = 9;
+  // T10 tour 1 : dépôt où la branche est poussée (`<hôte>/<chemin>`, seule URL d'envoi du distant) ; égal
+  // à `repo` hors fork. À renvoyer en `expected_head_repo`.
+  string head_repo = 10;
 }
 // `state` : `queued`, `running`, `success`, `failure`, `cancelled`, `timed_out` ou `skipped`. `id` : job
 // GitHub Actions ou GitLab (journal, relance) ; vide pour un statut de commit GitHub (sans journal). Dates

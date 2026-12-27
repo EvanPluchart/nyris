@@ -309,7 +309,9 @@ fn refusal_text(e: &ClientError) -> String {
         "forge_moved" => {
             "L'état a changé depuis l'aperçu (branche, commit ou dépôt) : revoyez avant de créer".into()
         }
-        "forge_pushed_not_created" => "Branche poussée, PR ou MR non créée : réessayez".into(),
+        "forge_pushed_not_created" => {
+            "Branche poussée sur l'hébergeur, mais PR ou MR non créée : relancez la création".into()
+        }
         "forge_head_elsewhere" => {
             "La branche part vers un autre dépôt que celui de l'hébergeur du projet : rien créé".into()
         }

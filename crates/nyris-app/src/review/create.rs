@@ -35,7 +35,7 @@ const DEBOUNCE: Duration = Duration::from_millis(150);
 const REFS: usize = 8;
 
 /// « PR » (GitHub) ou « MR » (GitLab).
-fn noun(provider: &str) -> &'static str {
+pub(crate) fn noun(provider: &str) -> &'static str {
     match provider {
         "gitlab" => "MR",
         _ => "PR",
@@ -229,6 +229,7 @@ impl CreateReview {
             expected_head: self.draft.head.clone(),
             expected_head_sha: self.draft.head_sha.clone(),
             expected_repo: self.draft.repo.clone(),
+            expected_head_repo: self.draft.head_repo.clone(),
         })
     }
 }
@@ -262,6 +263,11 @@ impl FormView for CreateReview {
             false => "prête pour la revue",
         };
         let mut description = format!("Dépôt {repo} · commit {short} · {state}");
+        // Fork : la branche part ailleurs que dans le dépôt cible, dit avant la confirmation.
+        if !self.draft.head_repo.is_empty() && self.draft.head_repo != self.draft.repo {
+            let (fork, _) = escape_hidden(&self.draft.head_repo);
+            description.push_str(&format!(" · branche poussée vers {fork}"));
+        }
         if self.draft.needs_push {
             description.push_str(" · la branche sera poussée d'abord");
         }
@@ -369,7 +375,8 @@ impl Render for CreateReview {
         });
         let refs = self.refs.clone();
         let results = refs.into_iter().enumerate().map(|(n, r)| {
-            let shown = r.name.clone();
+            // Nom choisi par le dépôt ou l'hébergeur : une ligne, caractères cachés échappés.
+            let shown = crate::terminal::hyperlink::display(&r.name);
             Button::new(("review-create-ref", n))
                 .label(shown)
                 .ghost()
@@ -437,6 +444,7 @@ pub(crate) mod tests {
             head: "feat".into(),
             head_sha: "c".repeat(40),
             repo: "github.com/o/r".into(),
+            head_repo: "github.com/me/r".into(),
         }
     }
 
@@ -484,6 +492,10 @@ pub(crate) mod tests {
         assert!(description.contains("github.com/o/r"), "{description}");
         assert!(description.contains("cccccccccccc"), "{description}");
         assert!(description.contains("prête pour la revue"), "{description}");
+        assert!(
+            description.contains("branche poussée vers github.com/me/r"),
+            "fork dit avant la confirmation : {description}"
+        );
         assert_eq!(
             creates(&fake).len(),
             1,
@@ -500,6 +512,7 @@ pub(crate) mod tests {
                 r.expected_head_sha.clone(),
                 r.expected_repo.clone(),
                 r.expected_base.clone(),
+                r.expected_head_repo.clone(),
             )),
             _ => None,
         });
@@ -509,7 +522,8 @@ pub(crate) mod tests {
                 "feat".into(),
                 "c".repeat(40),
                 "github.com/o/r".into(),
-                "dev".into()
+                "dev".into(),
+                "github.com/me/r".into()
             )]
         );
     }
