@@ -211,7 +211,10 @@ async fn selected_polled_every_60s() {
     );
     let mut kinds = Vec::new();
     while let Ok(ev) = events.try_recv() {
-        if let Some(v1::event::Kind::GitChanged(g)) = ev.kind {
+        // Ceux de l'espace ; celui du dépôt (liste des PR ouvertes) : `open_list_change_published`.
+        if let Some(v1::event::Kind::GitChanged(g)) = ev.kind
+            && g.workspace_id == "w0"
+        {
             assert_eq!(g.kinds.len(), 1, "un genre par événement");
             kinds.extend(g.kinds);
         }
@@ -911,4 +914,102 @@ async fn cli_missing_marks_stale() {
     e.step().await;
     let r = e.review("w0").unwrap();
     assert_eq!((r.number, r.stale), (7, true));
+}
+
+/// Événements `GitChanged{review}` à l'échelle du dépôt (sans espace), pris depuis `events`.
+fn repo_review_events(events: &mut broadcast::Receiver<v1::Event>) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        if let Some(v1::event::Kind::GitChanged(g)) = ev.kind
+            && g.workspace_id.is_empty()
+            && g.kinds.iter().any(|k| k == "review")
+        {
+            out.push(g.checkout_id);
+        }
+    }
+    out
+}
+
+/// J5d T12 tour 1 : la liste des PR ouvertes du dépôt change (PR d'une branche sans espace : nouvelle,
+/// puis fermée) → `GitChanged{review}` pour chaque emplacement du dépôt, que le graphe ouvert relit ; une
+/// liste inchangée (304) n'en publie aucun.
+#[tokio::test]
+async fn open_list_change_published() {
+    let list = |pulls: Value, etag: &str| {
+        json!([
+            { "args": [format!("If-None-Match: \"{etag}\"")], "exit": 1, "status": 304,
+              "headers": [["Etag", format!("\"{etag}\"")]] },
+            { "args": ["graphql"], "status": 200, "stdout": gql(7, "SUCCESS") },
+            { "args": ["pulls?state=closed"], "status": 200, "stdout": "[]" },
+            { "args": ["pulls?state=open"], "status": 200,
+              "headers": [["Etag", format!("\"{etag}\"")]], "stdout": pulls.to_string() },
+        ])
+    };
+    let mut e = env(
+        "github",
+        1,
+        list(json!([gh_pull(7, "feat"), gh_pull(9, "topic")]), "e1"),
+    );
+    select(&e, "w0");
+    let mut events = e.projects.events();
+    e.step().await;
+    assert_eq!(repo_review_events(&mut events), ["c0"], "#9 apparue");
+
+    e.fake.forge.advance(60_000);
+    e.step().await;
+    assert_eq!(e.calls_with("If-None-Match: \"e1\""), 1);
+    assert!(
+        repo_review_events(&mut events).is_empty(),
+        "inchangée : rien"
+    );
+
+    e.rules(list(json!([gh_pull(7, "feat")]), "e2"));
+    e.fake.forge.advance(60_000);
+    e.step().await;
+    assert_eq!(repo_review_events(&mut events), ["c0"], "#9 fermée");
+    let open = e.projects.db().cache_open("github", "github.com", "o/r");
+    assert_eq!(open.unwrap().len(), 1);
+
+    // Plus aucune PR ouverte : la dernière quitte aussi le cache, et le graphe le sait.
+    e.rules(list(json!([]), "e3"));
+    e.fake.forge.advance(60_000);
+    e.step().await;
+    assert_eq!(repo_review_events(&mut events), ["c0"], "liste vide");
+    let open = e.projects.db().cache_open("github", "github.com", "o/r");
+    assert!(open.unwrap().is_empty());
+}
+
+/// J5d T12 tour 1 : `ForgeStatus { cached }` (étiquettes du graphe) d'un emplacement à approuver
+/// (`git_trust_required`) ou d'un projet dossier : aucune PR, même en cache.
+#[tokio::test]
+async fn cached_status_empty_when_untrusted_or_folder() {
+    let mut e = env("github", 1, github_rules());
+    select(&e, "w0");
+    e.step().await;
+    let terminals = crate::terminals::tests::bare().0;
+    let req = || v1::ForgeStatus {
+        project_id: "p0".into(),
+        cached: true,
+    };
+    let open = |s: v1::ForgeState| s.open_reviews.len();
+    let got = crate::forge::status(&e.projects, &terminals, req()).await;
+    assert_eq!(open(got.unwrap()), 2, "approuvé : le cache");
+    let ok = e.projects.forge_of("p0").unwrap();
+    let untrusted = v1::ForgeRef {
+        state: "git_trust_required".into(),
+        ..ok.clone()
+    };
+    e.projects.set_forge("p0", Some(untrusted));
+    let got = crate::forge::status(&e.projects, &terminals, req()).await;
+    assert_eq!(open(got.unwrap()), 0, "à approuver");
+    e.projects.set_forge("p0", Some(ok));
+    let folder = ProjectRow {
+        id: "p0".into(),
+        name: "p0".into(),
+        kind: "folder".into(),
+        ..Default::default()
+    };
+    e.projects.db().project_upsert(&folder).unwrap();
+    let got = crate::forge::status(&e.projects, &terminals, req()).await;
+    assert_eq!(open(got.unwrap()), 0, "dossier");
 }

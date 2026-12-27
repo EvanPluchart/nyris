@@ -1796,7 +1796,12 @@ impl Render for Shell {
                     bar.update(cx, |b, cx| b.show(right_bar::Panel::Changes, w, cx));
                 }
             }))
-            .on_action(cx.listener(|s, _: &ShowReview, w, cx| s.show_review(w, cx)))
+            .on_action(cx.listener(|s, a: &ShowReview, w, cx| {
+                // Fenêtre d'onglets (sans barre de droite) : la complète de l'espace l'ouvre.
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    s.show_review(w, cx)
+                }
+            }))
             .map(|root| forge_actions(root, cx))
             .on_action(cx.listener(|s, a: &NewWorkspaceFromItem, w, cx| {
                 if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {

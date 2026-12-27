@@ -1388,7 +1388,8 @@ async fn apply(ctx: &Ctx, repo: &Repo, m: &Memo, fresh: Fresh, ups: &[Upstream],
             .iter()
             .map(|p| cache_row(key, p, &summary(key, p, m, now))),
     );
-    if !rows.is_empty() {
+    // Liste relue vide : ses PR ouvertes en cache passent quand même à « inconnu ».
+    if !rows.is_empty() || fresh.write_list {
         // Écriture de fond : sous la barrière, refusée dès l'arrêt.
         let Ok(_entered) = ctx.writes.enter().await else {
             return;
@@ -1399,6 +1400,7 @@ async fn apply(ctx: &Ctx, repo: &Repo, m: &Memo, fresh: Fresh, ups: &[Upstream],
         let open = db
             .cache_open(&key.provider, &key.host, &key.repo)
             .unwrap_or_default();
+        let before = open_view(&open);
         let gone = open
             .into_iter()
             .filter(|row| fresh.write_list && !rows.iter().any(|r| r.number == row.number));
@@ -1415,6 +1417,23 @@ async fn apply(ctx: &Ctx, repo: &Repo, m: &Memo, fresh: Fresh, ups: &[Upstream],
             if let Err(e) = db.cache_put(row).map_err(db_err) {
                 tracing::warn!(code = %e.code, "review_cache non écrit");
                 break;
+            }
+        }
+        // PR ouvertes du dépôt changées (une branche sans espace comprise) : chaque emplacement le dit,
+        // le graphe ouvert relit le cache (J5d T12 tour 1) ; inchangées, rien.
+        let after = db.cache_open(&key.provider, &key.host, &key.repo);
+        drop(db);
+        if after.is_ok_and(|after| open_view(&after) != before) {
+            let mut seen = HashSet::new();
+            for (_, checkout) in &repo.checkouts {
+                if seen.insert(checkout) {
+                    ctx.projects
+                        .publish(v1::event::Kind::GitChanged(v1::GitChanged {
+                            checkout_id: checkout.clone(),
+                            kinds: vec!["review".into()],
+                            ..Default::default()
+                        }));
+                }
             }
         }
     }
@@ -1435,6 +1454,17 @@ async fn apply(ctx: &Ctx, repo: &Repo, m: &Memo, fresh: Fresh, ups: &[Upstream],
         };
         set_reviewed(&ctx.projects, &s.id, &s.checkout_id, cur);
     }
+}
+
+/// Ce que le graphe montre des PR ouvertes en cache (numéro, branche, état, titre, fork) : `fetched_at`
+/// change à chaque tour sans rien changer à l'écran.
+fn open_view(rows: &[CacheRow]) -> Vec<(u32, String, String, String, bool)> {
+    rows.iter()
+        .map(|row| {
+            let s = summary_of(&row.summary_json).unwrap_or_default();
+            (row.number, s.head_branch, s.state, s.title, s.fork)
+        })
+        .collect()
 }
 
 /// Retient la PR et l'issue de l'espace ; un genre par événement (un client `git.v1` seul ne perd jamais

@@ -76,10 +76,11 @@ pub(crate) fn run(shell: &Shell, cmd: Cmd, window: &mut Window, cx: &mut Context
         Cmd::Open => super::page::open_page(&space, &project, &forge, pr.number, &pr.title, cx),
         Cmd::Browser => {
             if !open_url(&pr.url, &forge.host, cx) {
-                info(
-                    "Adresse de la PR hors de l'hébergeur du projet : non ouverte",
-                    cx,
+                let text = format!(
+                    "Adresse de la {} hors de l'hébergeur du projet : non ouverte",
+                    kind(&pr.provider)
                 );
+                info(&text, cx);
             }
         }
         Cmd::Rerun | Cmd::SendFailures => failures(cmd, space, project, pr, window, cx),
@@ -256,6 +257,147 @@ mod tests {
         dispatch(cx, &win, Box::new(crate::commands::CreateReview));
         assert_eq!(toasts(), ["PR #412 déjà ouverte pour cette branche"]);
         assert_eq!(fake.asked("ReviewCreate"), 0);
+    }
+
+    use crate::review::panel::tests::{painted, summary};
+    use crate::source_control::tests::set_snapshot;
+
+    /// PR de `lab` posée à `review`.
+    fn lab_review(fake: &crate::daemon_link::tests::Fake, review: v1::ReviewSummary) {
+        set_snapshot(fake, |snap| {
+            let lab = snap.workspaces.iter_mut().find(|w| w.id == "lab").unwrap();
+            lab.review = Some(review);
+        });
+    }
+
+    /// « Ouvrir la PR dans le navigateur » : l'adresse de la PR, sur l'hôte du projet.
+    #[gpui::test]
+    fn browser_opens_the_pr(cx: &mut TestAppContext) {
+        let fake = review_fake(cx, false);
+        let win = opened(cx, &fake);
+        dispatch(cx, &win, Box::new(crate::commands::OpenReviewInBrowser));
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://github.com/o/r/pull/412")
+        );
+    }
+
+    /// Une adresse hors de l'hôte du projet est refusée et le dit, « MR » pour une MR GitLab.
+    #[gpui::test]
+    fn browser_refuses_a_foreign_host(cx: &mut TestAppContext) {
+        let fake = review_fake(cx, false);
+        lab_review(
+            &fake,
+            v1::ReviewSummary {
+                provider: "gitlab".into(),
+                url: "https://evil.example/o/r/-/merge_requests/412".into(),
+                ..summary(false)
+            },
+        );
+        let win = opened(cx, &fake);
+        clear_toasts();
+        dispatch(cx, &win, Box::new(crate::commands::OpenReviewInBrowser));
+        assert_eq!(
+            toasts(),
+            ["Adresse de la MR hors de l'hébergeur du projet : non ouverte"]
+        );
+        assert_eq!(cx.opened_url(), None);
+    }
+
+    /// « Envoyer les échecs au terminal » (palette) sur la PR d'un fork : l'aperçu d'abord, rien de tapé.
+    #[gpui::test]
+    fn send_failures_from_palette_previews_a_fork(cx: &mut TestAppContext) {
+        let fake = review_fake(cx, true);
+        let log = v1::CheckLog {
+            check_id: "11".into(),
+            text: "assertion échouée".into(),
+            truncated: false,
+        };
+        fake.reply("CheckLogGet", response::Result::CheckLog(log));
+        let win = opened(cx, &fake);
+        let checks = v1::Checks {
+            checks: vec![check("11", "test", "failure", "")],
+            head_sha: HEAD.into(),
+            truncated: false,
+        };
+        fake.reply("ChecksGet", response::Result::Checks(checks));
+        dispatch(cx, &win, Box::new(crate::commands::SendFailuresToTerminal));
+        clear_toasts();
+        crate::daemon_link::tests::until(cx, "aperçu", |cx| {
+            painted(cx, &win, "review-preview-send") || !toasts().is_empty()
+        });
+        assert!(toasts().is_empty(), "{:?}", toasts());
+        assert_eq!(fake.asked("TerminalInput"), 0, "rien avant « Envoyer »");
+    }
+
+    /// « Rafraîchir la revue » : un `ForgeRefresh` de l'espace ; « État des hébergeurs » : le dialogue,
+    /// qui lit `ForgeStatus` du projet.
+    #[gpui::test]
+    fn refresh_and_hosts_commands(cx: &mut TestAppContext) {
+        let fake = review_fake(cx, false);
+        let win = opened(cx, &fake);
+        dispatch(cx, &win, Box::new(crate::commands::ForgeRefresh));
+        let refreshes = || {
+            fake.sent(|m| match m {
+                Method::ForgeRefresh(r) => Some(r.workspace_id.clone()),
+                _ => None,
+            })
+        };
+        crate::daemon_link::tests::until(cx, "ForgeRefresh", |_| !refreshes().is_empty());
+        assert_eq!(refreshes(), ["lab"]);
+        let before = fake.asked("ForgeStatus");
+        dispatch(cx, &win, Box::new(crate::commands::ShowForgeStatus));
+        assert!(fake.asked("ForgeStatus") > before);
+        use gpui_kit::component::WindowExt as _;
+        let dialog = cx.update(|cx| win.1.update(cx, |_, w, cx| w.has_active_dialog(cx)));
+        assert!(dialog.unwrap(), "dialogue « Hébergeurs »");
+    }
+
+    /// « Ouvrir Revue » sur une bande qui masquait « Revue » : remise dans la bande, ouverte.
+    #[gpui::test]
+    fn show_review_unhides_the_panel(cx: &mut TestAppContext) {
+        use crate::right_bar::{BandPrefs, Panel, shown_panels};
+        let fake = review_fake(cx, false);
+        let win = opened(cx, &fake);
+        cx.update(|cx| {
+            let state = cx.global_mut::<crate::menus::AppSettings>();
+            let hidden = serde_json::json!({"order": [], "hidden": ["review"]});
+            state.settings.set_root_value("right_bar", hidden);
+        });
+        assert!(!cx.update(|cx| shown_panels(cx)).contains(&Panel::Review));
+        dispatch(cx, &win, Box::new(crate::commands::ShowReview));
+        let prefs =
+            cx.update(|cx| BandPrefs::read(&cx.global::<crate::menus::AppSettings>().settings));
+        assert!(prefs.hidden.is_empty(), "{prefs:?}");
+        let bar = win.2.read_with(cx, |s, _| s.right_bar.clone()).unwrap();
+        let shown = bar.read_with(cx, |b, cx| (b.open, b.current(cx)));
+        assert_eq!(shown, (true, Panel::Review));
+    }
+
+    /// Menus : « Affichage › Revue » ouvre le panneau, « Git › Créer la PR » (macOS) passe par la commande.
+    #[gpui::test]
+    fn forge_menu_items_dispatch(cx: &mut TestAppContext) {
+        use gpui::OwnedMenuItem;
+        let fake = review_fake(cx, false);
+        let win = opened(cx, &fake);
+        let menus = cx.update(|cx| cx.get_menus()).expect("barre de menus");
+        let item = |menu: &str, label: &str| {
+            let m = menus.iter().find(|m| m.name == menu)?;
+            m.items.iter().find_map(|i| match i {
+                OwnedMenuItem::Action { name, action, .. } if name == label => {
+                    Some(action.boxed_clone())
+                }
+                _ => None,
+            })
+        };
+        let review = item("Affichage", "Revue").expect("Affichage › Revue");
+        assert_eq!(review.name(), "nyris::ShowReview");
+        if cfg!(target_os = "macos") {
+            let create = item("Git", "Créer la PR").expect("Git › Créer la PR");
+            clear_toasts();
+            dispatch(cx, &win, create);
+            assert_eq!(toasts(), ["PR #412 déjà ouverte pour cette branche"]);
+        }
     }
 
     /// Espace sans PR : « Ouvrir la PR » et « Relancer… » le disent, rien d'envoyé.

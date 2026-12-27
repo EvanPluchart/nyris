@@ -3598,6 +3598,23 @@ pub(crate) mod tests {
         (a, b, sidebar)
     }
 
+    /// J5d T12 tour 1 : « Ouvrir Revue » (palette, « Affichage › Revue ») depuis la fenêtre d'onglets ouvre
+    /// « Revue » dans la fenêtre complète de l'espace, jamais « Démon déconnecté ».
+    #[gpui::test]
+    fn show_review_from_tab_window_opens_full(cx: &mut TestAppContext) {
+        let mut caps = crate::daemon_link::tests::J5.to_vec();
+        caps.push(nyris_protocol::CAP_FORGE);
+        let fake = tabs_fake_with(cx, &caps, "", None);
+        let (a, b, _) = row_on_api(cx, &fake);
+        in_win(cx, &b, |_, w, cx| {
+            w.dispatch_action(Box::new(crate::commands::ShowReview), cx)
+        });
+        cx.run_until_parked();
+        let bar = a.2.read_with(cx, |s, _| s.right_bar.clone()).unwrap();
+        let shown = bar.read_with(cx, |b, cx| (b.open, b.current(cx)));
+        assert_eq!(shown, (true, crate::right_bar::Panel::Review));
+    }
+
     /// M2 : une action transmise depuis la fenêtre d'onglets vise l'espace de B, mais la ligne
     /// choisie dans la barre de la complète reste `api` après coup.
     #[gpui::test]
