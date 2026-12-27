@@ -808,6 +808,10 @@ async fn delete_branch(ctx: &OpCtx, b: &v1::KeptBranch) -> Result<v1::CleanupDon
     };
     let path = PathBuf::from(&checkout.path);
     let _gate = ctx.writes.enter().await?;
+    #[cfg(test)]
+    if let Some(reached) = ctx.projects.operations.before_lock.lock().unwrap().take() {
+        reached.notify_one();
+    }
     let lock = tokio::select! {
         biased;
         () = ctx.writes.closing() => return Err(shutting_down()),

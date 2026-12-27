@@ -1843,6 +1843,115 @@ mod tests {
         drop(held);
     }
 
+    /// Lot de branches arrêté sur le `write_lock` de l'emplacement (signal `before_lock`) : la barrière se
+    /// ferme, le lot finit dans le budget, aucune branche supprimée. Pendant, avec signal, de
+    /// `shutdown_during_cleanup_run_returns_within_budget` (démon à part).
+    #[tokio::test]
+    async fn cleanup_branches_end_on_shutdown_while_waiting() {
+        use crate::projects::test_git::{isolated_env, repo, sh_git};
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(dir.path()).unwrap();
+        crate::projects::git::set_env(isolated_env(&dir));
+        let repo = repo(&dir);
+        sh_git(&repo, &["branch", "b1"]);
+        sh_git(&repo, &["branch", "b2"]);
+        let after = [
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--no-verify",
+            "-m",
+            "après",
+        ];
+        sh_git(&repo, &after);
+        let sha = |b: &str| {
+            let out = std::process::Command::new("git")
+                .envs(isolated_env(&dir))
+                .args(["rev-parse", "--verify", "-q", &format!("refs/heads/{b}")])
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let state = bare_state(&dir);
+        {
+            let db = state.projects.db();
+            db.project_upsert(&crate::db::ProjectRow {
+                id: "p".into(),
+                name: "P".into(),
+                kind: "git".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            db.checkout_upsert(&crate::db::CheckoutRow {
+                id: "c".into(),
+                project_id: "p".into(),
+                host_id: "local".into(),
+                path: repo.display().to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            db.workspace_upsert(&crate::db::WorkspaceRow {
+                id: "m".into(),
+                checkout_id: Some("c".into()),
+                path: repo.display().to_string(),
+                kind: "main".into(),
+                instance_id: "m".into(),
+                origin: "nyris".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let branches = ["b1", "b2"]
+            .map(|b| v1::KeptBranch {
+                project_id: "p".into(),
+                branch: b.into(),
+                sha: sha(b),
+                proof: "base".into(),
+                ..Default::default()
+            })
+            .to_vec();
+        let held = crate::projects::git::write_lock(&repo).await;
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        *state.projects.operations.before_lock.lock().unwrap() = Some(waiting.clone());
+        let mut events = state.projects.events();
+        let run = Method::CleanupRun(v1::CleanupRun {
+            branches,
+            ..Default::default()
+        });
+        let (request, mut rx) = request_of(&state, run).await;
+        timeout(Duration::from_secs(5), request)
+            .await
+            .expect("réponse avant le lot");
+        let batch = match reply(rx.recv().await.unwrap()) {
+            response::Result::CleanupStarted(s) => s.batch_id,
+            other => panic!("CleanupStarted attendu : {other:?}"),
+        };
+        timeout(Duration::from_secs(20), waiting.notified())
+            .await
+            .expect("verrou de l'emplacement attendu");
+        timeout(Duration::from_secs(4), state.writes.close())
+            .await
+            .expect("barrière fermée dans le budget");
+        let ended = async {
+            loop {
+                if let Some(v1::event::Kind::UpkeepChanged(u)) = events.recv().await.unwrap().kind
+                    && u.batch_id == batch
+                {
+                    return;
+                }
+            }
+        };
+        timeout(Duration::from_secs(4), ended)
+            .await
+            .expect("lot fini dans le budget");
+        assert!(
+            !sha("b1").is_empty() && !sha("b2").is_empty(),
+            "aucune branche supprimée"
+        );
+        drop(held);
+    }
+
     /// `RankUpdate` dans `mutates()` (C11) : arrêt commencé, refusé en `db`, aucun rang posé.
     #[tokio::test]
     async fn rank_update_refused_during_shutdown() {
