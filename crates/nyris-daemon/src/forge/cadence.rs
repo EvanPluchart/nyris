@@ -23,13 +23,15 @@ use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinSet;
 
 use super::budget::Bucket;
-use super::detect::{cli_of, parse_remote};
+use super::detect::{cli_of, is_ssh, parse_remote, public_provider};
 use super::exec::{Cli, Forge, ForgeCall, Intent, Requests, host_ok, locate, repo_ok};
 use super::poll::{Pacer, Priority, RepoKey, RepoState, interval};
 use super::{github, gitlab, summary_of};
 use crate::db::forge::CacheRow;
 use crate::projects::discovery::db_err;
 use crate::projects::{Projects, err, git};
+use crate::scm::admission::Queue;
+use crate::scm::read_location;
 use crate::server::WriteGate;
 use crate::terminals::Terminals;
 
@@ -215,6 +217,8 @@ struct Repo {
     spaces: Vec<Space>,
     /// Un emplacement non approuvé à clé de transport : aucun appel.
     no_net: bool,
+    /// `(dossier, checkout)` de chaque emplacement, relevés avant tout appel (`net_allowed`).
+    checkouts: Vec<(PathBuf, String)>,
 }
 
 impl Repo {
@@ -541,17 +545,20 @@ fn gather(projects: &Projects, live: &HashMap<String, u32>) -> Vec<Repo> {
                 })
             });
         let spaces: Vec<Space> = spaces.collect();
+        let located = mine.iter().map(|c| (PathBuf::from(&c.path), c.id.clone()));
         match repos.iter_mut().find(|r| r.key == key) {
             Some(r) => {
                 r.projects.push(p.id.clone());
                 r.spaces.extend(spaces);
                 r.no_net |= no_net;
+                r.checkouts.extend(located);
             }
             None => repos.push(Repo {
                 key,
                 projects: vec![p.id.clone()],
                 spaces,
                 no_net,
+                checkouts: located.collect(),
             }),
         }
     }
@@ -559,8 +566,15 @@ fn gather(projects: &Projects, live: &HashMap<String, u32>) -> Vec<Repo> {
 }
 
 /// Amont de l'espace d'après son résumé git (`<distant>/<branche>`, le plus long nom de distant qui
-/// préfixe) et les distants de son emplacement.
-fn upstream_of(summary: Option<v1::GitSummary>, remotes: &[(String, String)]) -> Upstream {
+/// préfixe) et les distants de son emplacement. Un amont sur un autre hôte que `host` (même
+/// `owner/repo` sur un GHES) : sans PR. Un alias SSH ne se lit que dans la table déjà connue, jamais par
+/// `ssh`.
+fn upstream_of(
+    summary: Option<v1::GitSummary>,
+    remotes: &[(String, String)],
+    forge: &Forge,
+    host: &str,
+) -> Upstream {
     let Some(s) = summary else {
         return Upstream::Unknown;
     };
@@ -573,8 +587,16 @@ fn upstream_of(summary: Option<v1::GitSummary>, remotes: &[(String, String)]) ->
         })
         .max_by_key(|(n, _)| n.len());
     Upstream::Known(found.and_then(|(n, url)| {
-        let (_, repo) = parse_remote(url)?;
-        Some((repo, s.upstream[n.len() + 1..].to_owned()))
+        let (mut at, repo) = parse_remote(url)?;
+        if is_ssh(url) && public_provider(&at).is_none() {
+            let known = forge
+                .hosts()
+                .alias(&at, true, std::time::Instant::now())
+                .map(str::to_owned);
+            at = known.unwrap_or(at);
+        }
+        at.eq_ignore_ascii_case(host)
+            .then(|| (repo, s.upstream[n.len() + 1..].to_owned()))
     }))
 }
 
@@ -956,6 +978,9 @@ async fn round(ctx: &Ctx, st: &mut Host, job: Job) {
     let Some(bin) = ctx.bins[at(cli)].clone() else {
         return;
     };
+    if !net_allowed(ctx, &repo).await {
+        return;
+    }
     let mut remotes: HashMap<PathBuf, Vec<(String, String)>> = HashMap::new();
     for s in &repo.spaces {
         if !remotes.contains_key(&s.root) {
@@ -966,7 +991,10 @@ async fn round(ctx: &Ctx, st: &mut Host, job: Job) {
     let ups: Vec<Upstream> = repo
         .spaces
         .iter()
-        .map(|s| upstream_of(ctx.projects.scm.summary(&s.id), &remotes[&s.root]))
+        .map(|s| {
+            let summary = ctx.projects.scm.summary(&s.id);
+            upstream_of(summary, &remotes[&s.root], ctx.forge, &repo.key.host)
+        })
         .collect();
     let Host { pacer, repos } = st;
     let memo = repos.entry(repo.key.clone()).or_default();
@@ -999,6 +1027,27 @@ async fn round(ctx: &Ctx, st: &mut Host, job: Job) {
         }
     }
     overlay_state(ctx, &repo, now);
+}
+
+/// Chaque emplacement du dépôt relevé avant tout appel (SPEC BOUNDARY) : un relevé en échec, ou une clé
+/// de transport locale non approuvée (`no_net`), et le tour ne fait aucun appel. Un emplacement jamais
+/// relevé n'est donc jamais tenu pour approuvé.
+async fn net_allowed(ctx: &Ctx, repo: &Repo) -> bool {
+    let spaces = repo
+        .spaces
+        .iter()
+        .map(|s| (s.root.clone(), s.checkout_id.clone()));
+    let mut seen = HashSet::new();
+    for (root, checkout) in repo.checkouts.iter().cloned().chain(spaces) {
+        if !seen.insert(root.clone()) {
+            continue;
+        }
+        match read_location(&ctx.projects, root, checkout, Queue::Background).await {
+            Ok(r) if !r.neutral.no_net => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// `Project.forge.state` des projets du dépôt d'après l'hôte : `rate_limited` (disjoncteur), `offline`

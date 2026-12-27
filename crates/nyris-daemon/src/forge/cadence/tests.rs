@@ -22,6 +22,8 @@ struct Env {
 /// `feat` suivie de `origin/feat`.
 fn env(provider: &str, n: usize, rules: Value) -> Env {
     let dir = tempfile::tempdir().unwrap();
+    // Relevés de configuration (`read_location`) sans la configuration du propriétaire.
+    crate::projects::git::set_env(test_git::isolated_env(dir.path()));
     let fake: &'static Fake = Box::leak(Box::new(Fake::new(rules)));
     let db = crate::db::open(&dir.path().join("nyris.db")).unwrap();
     let projects = Projects::new(Arc::new(StdMutex::new(db)), broadcast::channel(256).0);
@@ -499,4 +501,43 @@ async fn closed_lookup_keyed_by_repo_and_branch() {
     let r = e.review("w0").expect("PR fusionnée de o:feat");
     assert_eq!((r.number, r.state.as_str()), (3, "merged"));
     assert_eq!(e.review("w1"), None, "moi:feat n'a pas de PR");
+}
+
+/// Un emplacement à clé de transport locale jamais relevé (aucun `trust_of`) : aucun appel réseau, pas
+/// même au geste ; le relevé du tour le rend connu.
+#[tokio::test]
+async fn unread_trust_blocks_network() {
+    let mut e = env("github", 1, github_rules());
+    let root = e.dir.path().join("p0").join("repo");
+    test_git::sh_git(&root, &["config", "http.proxy", "http://127.0.0.1:9"]);
+    assert!(e.projects.scm.trust_of("c0").is_none(), "jamais relevé");
+    select(&e, "w0");
+    e.step().await;
+    e.fake.forge.refresh_project("p0");
+    e.step().await;
+    assert!(
+        e.calls().is_empty(),
+        "clé de transport non approuvée : {:?}",
+        e.calls()
+    );
+    assert_eq!(e.review("w0"), None);
+}
+
+/// Même `owner/repo` sur deux hôtes : l'amont sur un GHES n'est jamais lié à la PR de github.com ; un
+/// alias SSH déjà résolu vers github.com l'est.
+#[tokio::test]
+async fn upstream_on_other_host_not_linked() {
+    let mut e = env("github", 1, github_rules());
+    select(&e, "w0");
+    e.origin(0, "https://ghe.example.com/o/r");
+    e.step().await;
+    assert_eq!(e.review("w0"), None, "amont sur un autre hôte");
+    e.fake
+        .forge
+        .hosts()
+        .resolved("gh-perso", "github.com".into(), std::time::Instant::now());
+    e.origin(0, "git@gh-perso:o/r.git");
+    e.fake.forge.advance(60_000);
+    e.step().await;
+    assert_eq!(e.review("w0").map(|r| r.number), Some(7), "alias connu");
 }
