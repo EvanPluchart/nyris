@@ -46,8 +46,11 @@ pub(crate) fn parse_remote(url: &str) -> Option<(String, String)> {
                 _ => return None,
             };
             let (authority, path) = rest.split_once('/')?;
-            // git et curl coupent l'autorité à `?`, `#` ou `\` : `evil.com#@github.com` vise evil.com.
-            if authority.contains(['?', '#', '\\']) {
+            // git et curl coupent l'autorité à `?`, `#` ou `\\` : `evil.com#@github.com` vise evil.com. Git
+            // la décode avant de se connecter : `%2F` (ou `%40`) y cacherait un autre hôte que celui lu ici.
+            if authority.contains(['?', '#', '\\', '%'])
+                || (ssh && authority.matches('@').count() > 1)
+            {
                 return None;
             }
             let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
@@ -59,7 +62,11 @@ pub(crate) fn parse_remote(url: &str) -> Option<(String, String)> {
             // Forme scp : `hôte:chemin`, sans `/` avant le premier `:`.
             let (authority, path) = url.split_once(':')?;
             // Une lettre seule est un lecteur Windows (`C:/…`), un chemin local pour git.
-            if authority.contains(['/', '\\']) || authority.len() == 1 {
+            // Un seul `@` : ssh couperait ailleurs que `rsplit_once` (`a@evil@github.com`).
+            if authority.contains(['/', '\\', '%'])
+                || authority.len() == 1
+                || authority.matches('@').count() > 1
+            {
                 return None;
             }
             let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
@@ -495,6 +502,11 @@ mod tests {
             "/tmp/repo",
             "./o/r",
             "ext::sh -c touch% /tmp/x",
+            // git décode l'autorité avant de se connecter : `%2F` y cache un autre hôte.
+            "ssh://git@evil.example%2Fx@github.com/o/r",
+            "git@evil.example@github.com:o/r",
+            "https://git%68ub.com/o/r",
+            "https://evil.example%2F@github.com/o/r",
             &long,
         ] {
             assert_eq!(parse_remote(url), None, "{url:?}");
