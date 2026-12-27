@@ -14,6 +14,9 @@ const TERMINAL: &str = "01890a5d-ac96-774b-bcce-b302099a8057";
 const TOKEN: &str = "000102030405060708090a0b0c0d0e0f";
 const EVENT: &str = r#"{"session_id":"s","hook_event_name":"Stop","cwd":"/r"}"#;
 
+/// Un appel : arguments, environnement, stdin.
+type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)], &'a str);
+
 fn nyris() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nyris"))
 }
@@ -96,7 +99,7 @@ fn hook_never_fails() {
         ("NYRIS_TERMINAL_ID", TERMINAL),
         ("NYRIS_AGENT_TOKEN", TOKEN),
     ];
-    let cases: [(&[&str], &[(&str, &str)], &str); 8] = [
+    let cases: [Case; 8] = [
         (&["hook"], &[], ""),
         (&["hook", "claude", "--inconnu", "x"], &[], EVENT),
         (&["hook", "inconnu"], &ours, EVENT),
