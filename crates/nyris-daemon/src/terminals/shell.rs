@@ -417,10 +417,9 @@ fn system_pty_limit() -> Option<usize> {
     static LIMIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         let text = if cfg!(target_os = "macos") {
-            let out = std::process::Command::new("/usr/sbin/sysctl")
-                .args(["-n", "kern.tty.ptmx_max"])
-                .output()
-                .ok()?;
+            let mut sysctl = std::process::Command::new("/usr/sbin/sysctl");
+            crate::agents::token::scrub_nyris_env(&mut sysctl);
+            let out = sysctl.args(["-n", "kern.tty.ptmx_max"]).output().ok()?;
             String::from_utf8(out.stdout).ok()?
         } else if cfg!(target_os = "linux") {
             std::fs::read_to_string("/proc/sys/kernel/pty/max").ok()?

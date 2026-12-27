@@ -803,13 +803,19 @@ impl Terminals {
         // Shell neuf, jeton neuf : son empreinte est rangée avant le `Spawn`.
         let (identity, hash) =
             crate::agents::token::terminal_env(&term.id, workspace_id.as_deref());
-        if let Some(p) = &self.persist {
+        // L'empreinte d'avant, remise si ce `Spawn` est refusé alors qu'un shell d'avant vit (réponse d'un
+        // `Spawn` précédent perdue, `exists`) : ce shell porte encore l'ancien jeton.
+        let token_db = self.persist.as_ref().map(|p| p.db.clone());
+        let previous_hash = self.persist.as_ref().and_then(|p| {
+            let db = p.db();
+            let previous = db.agent_token_hash(&term.id).ok().flatten();
             logged(
                 "jeton d'agent",
                 &term.id,
-                p.db().agent_token_set(&term.id, &hash),
+                db.agent_token_set(&term.id, &hash),
             );
-        }
+            previous
+        });
         let command = self.command(Vec::new(), Vec::new(), workspace_id, identity);
         let host = self.host.clone();
         let reap = self.out.reap.clone();
@@ -906,6 +912,17 @@ impl Terminals {
                     // entre-temps (`List` : un `Spawn` d'avant a abouti, celui-ci est refusé, `exists`) :
                     // le shell vit, une relance le remettrait à zéro.
                     meta.spawn_deferred = meta.pid == 0;
+                    if meta.pid != 0
+                        && let (Some(db), Some(previous)) = (&token_db, previous_hash)
+                    {
+                        drop(meta);
+                        let db = db.lock().unwrap_or_else(|e| e.into_inner());
+                        logged(
+                            "jeton d'agent",
+                            &term.id,
+                            db.agent_token_set(&term.id, &previous),
+                        );
+                    }
                 }
             }
         });

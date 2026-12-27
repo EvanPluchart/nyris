@@ -1379,12 +1379,7 @@ pub fn spawn_detached(paths: &Paths, bin: &Path) -> io::Result<Arc<OnceLock<Exit
     let mut command = Command::new(bin);
     // Lancé depuis un terminal Nyris (démon par la CLI, pty-host par le démon) : son identité de
     // terminal ne suit pas, sinon les hooks de ses enfants parleraient au nom de ce terminal (J6a).
-    for var in [
-        "NYRIS_TERMINAL_ID",
-        "NYRIS_AGENT_TOKEN",
-        "NYRIS_HOOK",
-        "NYRIS_WORKSPACE_ID",
-    ] {
+    for var in crate::agents::IDENTITY_VARS {
         command.env_remove(var);
     }
     command

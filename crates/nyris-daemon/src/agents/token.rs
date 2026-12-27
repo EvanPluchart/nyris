@@ -7,13 +7,17 @@ use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 
-/// Variables d'identité d'un terminal : posées par [`terminal_env`], retirées partout ailleurs.
-pub(crate) const IDENTITY_VARS: [&str; 4] = [
-    "NYRIS_TERMINAL_ID",
-    "NYRIS_AGENT_TOKEN",
-    "NYRIS_HOOK",
-    "NYRIS_WORKSPACE_ID",
-];
+use nyris_runtime::agents::IDENTITY_VARS;
+
+/// `key` nomme une variable de Nyris (`NYRIS_*`) ; sans casse sous Windows, où l'environnement l'ignore.
+fn is_nyris(key: &str) -> bool {
+    let prefix = key.get(..6).unwrap_or_default();
+    if cfg!(windows) {
+        prefix.eq_ignore_ascii_case("NYRIS_")
+    } else {
+        prefix == "NYRIS_"
+    }
+}
 
 /// Nouveau jeton : 16 octets aléatoires et leur forme hexadécimale (minuscules).
 pub(crate) fn new_token() -> ([u8; 16], String) {
@@ -81,15 +85,18 @@ pub(crate) fn terminal_env(
 
 /// `kv` (`K=V`) est une variable d'identité : retirée de l'environnement hérité d'un terminal.
 pub(crate) fn is_identity(kv: &str) -> bool {
-    kv.split_once('=')
-        .is_some_and(|(k, _)| IDENTITY_VARS.contains(&k))
+    kv.split_once('=').is_some_and(|(k, _)| {
+        IDENTITY_VARS
+            .iter()
+            .any(|v| *v == k || (cfg!(windows) && v.eq_ignore_ascii_case(k)))
+    })
 }
 
 /// Retire de `cmd` chaque variable `NYRIS_*` de l'environnement du démon : un démon lancé depuis un
 /// terminal Nyris les transmettrait, et les hooks de ses enfants parleraient au nom de ce terminal.
 pub(crate) fn scrub_nyris_env(cmd: &mut std::process::Command) {
     for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("NYRIS_") {
+        if is_nyris(&key.to_string_lossy()) {
             cmd.env_remove(key);
         }
     }
@@ -98,7 +105,7 @@ pub(crate) fn scrub_nyris_env(cmd: &mut std::process::Command) {
 /// [`scrub_nyris_env`] pour une commande de tokio.
 pub(crate) fn scrub_nyris_env_tokio(cmd: &mut tokio::process::Command) {
     for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("NYRIS_") {
+        if is_nyris(&key.to_string_lossy()) {
             cmd.env_remove(key);
         }
     }

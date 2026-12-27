@@ -9,6 +9,7 @@ pub mod hidden;
 pub mod layout;
 mod mux;
 mod paths;
+pub mod proc;
 pub mod review;
 pub mod tabs;
 pub mod token;

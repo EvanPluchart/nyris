@@ -64,12 +64,13 @@ impl ForegroundCache {
     {
         let generation = self.generation(id);
         let found = read(id.to_owned()).await.filter(|(_, n)| !n.is_empty());
+        // Vérifiée sous le verrou des entrées, que `forget` prend aussi : aucun `forget` entre les deux.
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if self.generation(id) == generation {
             let entry = Entry {
                 found: found.clone(),
                 at: Instant::now(),
             };
-            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             entries.insert(id.to_owned(), entry);
         }
         found
@@ -83,10 +84,9 @@ impl ForegroundCache {
     /// Oublie `id` (OSC 133 A, sortie du terminal) : la prochaine question relit.
     pub(crate) fn forget(&self, id: &str) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.remove(id);
-        drop(entries);
         let mut forgotten = self.forgotten.lock().unwrap_or_else(|e| e.into_inner());
         *forgotten.entry(id.to_owned()).or_default() += 1;
+        entries.remove(id);
     }
 
     /// Terminal oublié pour de bon (sorti) : plus rien de lui n'est gardé.

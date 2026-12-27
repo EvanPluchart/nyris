@@ -957,6 +957,135 @@ pub fn new_session_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+/// Variables d'identité d'un terminal Nyris (J6a, spec §5.3) : posées dans chaque terminal, retirées de
+/// tout processus lancé hors d'un terminal.
+pub const IDENTITY_VARS: [&str; 4] = [
+    "NYRIS_TERMINAL_ID",
+    "NYRIS_AGENT_TOKEN",
+    "NYRIS_HOOK",
+    "NYRIS_WORKSPACE_ID",
+];
+
+/// Hexadécimal en minuscules.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Octets d'un texte hexadécimal ; `None` s'il est mal formé.
+pub fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok())
+        .collect()
+}
+
+/// Une ligne du dossier d'attente (`$NYRIS_HOME/agents/spool/<terminal>.jsonl`) : l'événement en JSON,
+/// octets en hexadécimal, empreintes de lignes en hexadécimal (un `u64` ne tient pas dans un nombre
+/// JSON sûr).
+pub fn spool_line(ev: &nyris_protocol::v1::AgentHookEvent) -> String {
+    use serde_json::{Value, json};
+    let lines: Vec<Value> = ev
+        .lines
+        .iter()
+        .map(|l| {
+            let hashes: Vec<String> = l.hashes.iter().map(|h| format!("{h:016x}")).collect();
+            json!({"path": l.path, "hashes": hashes})
+        })
+        .collect();
+    json!({
+        "terminal_id": ev.terminal_id,
+        "token": hex(&ev.token),
+        "agent": ev.agent,
+        "event": ev.event,
+        "stamp_ms": ev.stamp_ms,
+        "agent_pid": ev.agent_pid,
+        "session_id": ev.session_id,
+        "transcript_path": ev.transcript_path,
+        "cwd": ev.cwd,
+        "permission_mode": ev.permission_mode,
+        "model": ev.model,
+        "source": ev.source,
+        "reason": ev.reason,
+        "notification_type": ev.notification_type,
+        "message": ev.message,
+        "session_title": ev.session_title,
+        "tool_name": ev.tool_name,
+        "agent_id": ev.agent_id,
+        "prompt_hash": hex(&ev.prompt_hash),
+        "prompt_title": ev.prompt_title,
+        "effort": ev.effort,
+        "config_dir": ev.config_dir,
+        "version": ev.version,
+        "lines": lines,
+    })
+    .to_string()
+}
+
+/// L'événement d'une ligne du dossier d'attente ; `None` si elle est illisible.
+pub fn parse_spool_line(line: &str) -> Option<nyris_protocol::v1::AgentHookEvent> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let o = v.as_object()?;
+    let text = |k: &str| {
+        o.get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let bytes = |k: &str| unhex(o.get(k).and_then(|v| v.as_str()).unwrap_or_default());
+    let lines = o
+        .get("lines")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|l| {
+                    let hashes = l
+                        .get("hashes")?
+                        .as_array()?
+                        .iter()
+                        .filter_map(|h| u64::from_str_radix(h.as_str()?, 16).ok())
+                        .collect();
+                    Some(nyris_protocol::v1::LineHashes {
+                        path: l.get("path")?.as_str()?.to_owned(),
+                        hashes,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(nyris_protocol::v1::AgentHookEvent {
+        terminal_id: text("terminal_id"),
+        token: bytes("token")?,
+        agent: text("agent"),
+        event: text("event"),
+        stamp_ms: o.get("stamp_ms")?.as_i64()?,
+        agent_pid: o
+            .get("agent_pid")
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u32::try_from(p).ok())
+            .unwrap_or_default(),
+        session_id: text("session_id"),
+        transcript_path: text("transcript_path"),
+        cwd: text("cwd"),
+        permission_mode: text("permission_mode"),
+        model: text("model"),
+        source: text("source"),
+        reason: text("reason"),
+        notification_type: text("notification_type"),
+        message: text("message"),
+        session_title: text("session_title"),
+        tool_name: text("tool_name"),
+        agent_id: text("agent_id"),
+        prompt_hash: bytes("prompt_hash").unwrap_or_default(),
+        prompt_title: text("prompt_title"),
+        effort: text("effort"),
+        config_dir: text("config_dir"),
+        version: text("version"),
+        lines,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1141,6 +1270,29 @@ mod tests {
             s(&["/opt/claude", "--resume", "id"])
         );
         assert_eq!(resume_argv(find("aider").unwrap(), &with(None)), None);
+    }
+
+    #[test]
+    fn spool_line_roundtrip() {
+        let ev = nyris_protocol::v1::AgentHookEvent {
+            terminal_id: "t".into(),
+            token: vec![0xab; 16],
+            event: "Stop".into(),
+            stamp_ms: 12,
+            agent_pid: 7,
+            message: "« ligne »\n".into(),
+            prompt_hash: vec![1, 2],
+            lines: vec![nyris_protocol::v1::LineHashes {
+                path: "/a.rs".into(),
+                hashes: vec![u64::MAX, 3],
+            }],
+            ..Default::default()
+        };
+        let line = spool_line(&ev);
+        assert!(!line.contains('\n'));
+        assert_eq!(parse_spool_line(&line).unwrap(), ev);
+        assert_eq!(parse_spool_line("{pas du json"), None);
+        assert_eq!(parse_spool_line(r#"{"token":"zz","stamp_ms":1}"#), None);
     }
 
     #[test]

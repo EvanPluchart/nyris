@@ -176,7 +176,10 @@ async fn terminal_env_has_identity() {
     let token = &env["NYRIS_AGENT_TOKEN"];
     assert_eq!(token.len(), 32, "{token}");
     let hook = Path::new(&env["NYRIS_HOOK"]);
-    assert!(hook.is_absolute() && hook.is_file(), "{hook:?}");
+    assert!(
+        hook.is_absolute() && hook.is_file(),
+        "{hook:?} : nyris absent à côté du démon (cargo build -p nyris-cli)"
+    );
     assert!(!env.contains_key("NYRIS_WORKSPACE_ID"));
     let stored = home.token_hash(&id).expect("empreinte en base");
     assert_eq!(stored, Sha256::digest(unhex(token)).to_vec());
