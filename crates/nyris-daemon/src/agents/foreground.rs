@@ -82,27 +82,6 @@ impl ForegroundCache {
         Some((pid, by_process(&name)))
     }
 
-    /// Groupe au premier plan de `id`, quel qu'il soit, relu par `read` si la dernière lecture a plus de
-    /// `max_age` ; `None` : inconnu.
-    pub(crate) async fn pid<F, Fut>(&self, read: F, id: &str, max_age: Duration) -> Option<u32>
-    where
-        F: FnOnce(String) -> Fut,
-        Fut: Future<Output = Option<(u32, String)>>,
-    {
-        let cached = {
-            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            entries
-                .get(id)
-                .filter(|e| !max_age.is_zero() && e.at.elapsed() <= max_age)
-                .map(|e| e.found.clone())
-        };
-        let found = match cached {
-            Some(found) => found,
-            None => self.refresh(read, id).await,
-        };
-        found.map(|(pid, _)| pid)
-    }
-
     /// Relit `id` par `read` et range la lecture.
     pub(crate) async fn refresh<F, Fut>(&self, read: F, id: &str) -> Option<(u32, String)>
     where

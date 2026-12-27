@@ -148,12 +148,13 @@ impl Agents {
             return Ok(Accepted::NotForeground);
         }
         if session_change && ev.agent_pid != 0 {
-            let foreground = self.foreground_pid(&id, SESSION_FOREGROUND_AGE).await;
+            let foreground = self.foreground_lookup(&id, SESSION_FOREGROUND_AGE).await;
             // Premier plan inconnu (pty-host sans inspection, Windows) : rien à comparer, accepté. Un
-            // agent lancé par un enveloppeur (script `node` d'npm) est l'enfant direct du premier plan ;
-            // un agent imbriqué (outil Bash) en est séparé par son shell.
-            let ours = foreground.is_none_or(|fg| {
-                fg == ev.agent_pid || nyris_runtime::proc::parent_pid(ev.agent_pid) == Some(fg)
+            // agent lancé par un enveloppeur (`node` d'un paquet npm, hors catalogue) est l'enfant direct
+            // du premier plan ; l'enfant direct d'un agent du catalogue est un agent imbriqué.
+            let ours = foreground.is_none_or(|(fg, def)| {
+                fg == ev.agent_pid
+                    || (def.is_none() && nyris_runtime::proc::parent_pid(ev.agent_pid) == Some(fg))
             });
             if !ours {
                 self.mark_nested(&id, ev.agent_pid);
@@ -360,6 +361,28 @@ mod tests {
             Accepted::NotForeground
         );
         assert_eq!(last(&agents).as_deref(), Some("SessionStart"));
+    }
+
+    /// Agent enfant direct du premier plan (ici : le test, enfant de son parent) : accepté sous un
+    /// enveloppeur hors catalogue (`node` d'npm), imbriqué sous un agent du catalogue (`claude`).
+    #[tokio::test]
+    async fn direct_child_accepted_only_under_a_wrapper() {
+        let me = std::process::id();
+        let Some(parent) = nyris_runtime::proc::parent_pid(me) else {
+            return;
+        };
+        for (name, want) in [
+            ("node", Accepted::Applied),
+            ("claude", Accepted::NotForeground),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let agents = agents(dir.path());
+            let fg = move |_: String| async move { Some((parent, name.to_owned())) };
+            agents.foreground.refresh(fg, T).await;
+            let mut start = ev("SessionStart", NOW);
+            start.agent_pid = me;
+            assert_eq!(agents.accept(start, NOW).await.unwrap(), want, "{name}");
+        }
     }
 
     #[tokio::test]

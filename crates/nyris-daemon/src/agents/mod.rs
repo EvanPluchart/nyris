@@ -180,11 +180,16 @@ impl Agents {
         }
     }
 
-    /// Groupe au premier plan de `id`, quel qu'il soit, lu au plus `max_age` plus tôt.
-    pub(crate) async fn foreground_pid(&self, id: &str, max_age: Duration) -> Option<u32> {
+    /// Groupe au premier plan de `id` et l'agent du catalogue qu'il est, lu au plus `max_age` plus tôt ;
+    /// `None` : inconnu.
+    pub(crate) async fn foreground_lookup(
+        &self,
+        id: &str,
+        max_age: Duration,
+    ) -> Option<(u32, Option<&'static nyris_runtime::agents::AgentDef>)> {
         let terminals = self.terminals.clone();
         let read = |id: String| async move { terminals.foreground_name(&id).await };
-        self.foreground.pid(read, id, max_age).await
+        self.foreground.lookup(read, id, max_age).await
     }
 
     /// Un événement de hook appliqué passe à l'état du terminal.
