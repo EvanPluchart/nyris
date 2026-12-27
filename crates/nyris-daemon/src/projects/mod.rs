@@ -295,6 +295,7 @@ impl Projects {
                     issue: reviews.get(&w.id).and_then(|r| r.issue.clone()),
                     linked_review: linked_review.unwrap_or_default(),
                     linked_issue: linked_issue.unwrap_or_default(),
+                    review_hooks: create::ReviewMark::shown(create::review_mark(&w.extra_json)),
                 }
             })
             .collect();

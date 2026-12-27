@@ -135,6 +135,7 @@ message Request {
     CheckLogGet check_log_get = 75;
     WorkItemSearch work_item_search = 76;
     ForgeRefresh forge_refresh = 77;
+    WorkspaceHooks workspace_hooks = 78;
   }
   reserved 55, 56, 57;
 }
@@ -204,6 +205,7 @@ message Response {
     Checks checks = 38;
     CheckLog check_log = 39;
     WorkItems work_items = 40;
+    WorkspaceHooksInfo workspace_hooks_info = 41;
   }
 }
 message Empty {}

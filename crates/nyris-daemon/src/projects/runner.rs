@@ -468,6 +468,15 @@ pub(crate) async fn setup_run(
     let (ws, checkout) = target(ctx, &req.workspace_id)?;
     let hooks = LocalHooks::from_json(&checkout.hook_settings_json);
     let setup = Setup::load(Path::new(&ws.path), hooks).await?;
+    // Espace créé depuis une PR : son contenu exact approuvé ici, jamais « toujours » ni une approbation
+    // passée (le fichier vient de la branche de la PR).
+    let review = super::create::review_mark(&ws.extra_json).is_some();
+    if review && setup.needs_trust() && req.approved_hash != setup.content_hash() {
+        return Err(err(
+            "setup_trust_mismatch",
+            "a review workspace needs this exact content approved",
+        ));
+    }
     let script = setup.approve(&ctx.projects.db(), &checkout.id, &req.approved_hash, false)?;
     // Script local seul : `approve` passe sans les onglets ; « Revoir » doit les avoir approuvés.
     if req.trust_only && setup.needs_trust() && !setup.trusted(&ctx.projects.db(), &checkout.id) {

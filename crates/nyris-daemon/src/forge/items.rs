@@ -330,6 +330,9 @@ pub(crate) struct ReviewStart {
     pub remote: String,
     /// La tête vit dans un autre dépôt.
     pub fork: bool,
+    /// https de la PR chez l'hôte du projet (`{{artifact_url}}`), sinon vide.
+    pub url: String,
+    pub host: String,
 }
 
 /// Issue d'où part un espace (`WorkspaceCreate.from_issue`).
@@ -418,6 +421,8 @@ pub(crate) async fn review_start(
         },
         remote,
         fork,
+        url: pr.url.clone(),
+        host: key.host.clone(),
     };
     Ok((start, fetched))
 }

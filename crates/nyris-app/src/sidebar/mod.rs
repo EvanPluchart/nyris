@@ -197,6 +197,10 @@ fn refusal_text(e: &ClientError) -> String {
         // J3c (C22).
         "setup_decision_required" => "Script de setup non approuvé".into(),
         "branch_exists" => "Cette branche existe déjà ou est extraite ailleurs".into(),
+        "branch_diverged" => {
+            "Une branche locale de ce nom existe et diffère de la PR : renommez-la ou supprimez-la".into()
+        }
+        "hooks_changed" => "Les crochets git ont changé depuis leur affichage : revoyez-les".into(),
         "dirty_worktree" => "L'espace a des changements non commités".into(),
         "archive_hook_failed" => format!("Le script d'archive a échoué : {message}"),
         "cancelled" => "Annulé".into(),

@@ -1541,21 +1541,46 @@ mod cadence {
     /// même commit) : (projet, commit de la PR).
     /// `yaml` : (`orca.yaml` de `main`, celui de la PR), suivis.
     async fn review_project(f: &Forged, yaml: Option<(&str, &str)>) -> (String, String) {
+        review_project_with(f, yaml, "+refs/heads/*:refs/remotes/origin/*", &[], &[]).await
+    }
+
+    /// `review_project`, la règle `fetch` d'`origin` donnée, d'autres réglages (approuvés avec le dépôt)
+    /// et des fichiers exécutables de plus dans le commit de la PR.
+    async fn review_project_with(
+        f: &Forged,
+        yaml: Option<(&str, &str)>,
+        fetch: &str,
+        config: &[(&str, &str)],
+        pr_files: &[(&str, &str)],
+    ) -> (String, String) {
+        use std::os::unix::fs::PermissionsExt as _;
         let (bare, _) = ssh_push(f, "distant.git", "github.com/o/r", "");
-        let fetch = ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
-        let (p, _) = project_at(f, "ssh://git@github.com/o/r", &[fetch]).await;
+        let mut all = vec![("remote.origin.fetch", fetch)];
+        all.extend_from_slice(config);
+        let (p, _) = project_at(f, "ssh://git@github.com/o/r", &all).await;
         let repo = f.root.join("app").join("repo");
-        let commit = |file: Option<&str>| {
+        let commit = |file: Option<&str>, files: &[(&str, &str)]| {
             if let Some(text) = file {
                 std::fs::write(repo.join("orca.yaml"), text).unwrap();
                 common::git(&repo, &["add", "orca.yaml"]);
             }
-            common::git(&repo, &["commit", "-q", "--allow-empty", "-m", "c"]);
+            for (name, text) in files {
+                let path = repo.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, text).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                common::git(&repo, &["add", name]);
+            }
+            // Les crochets de la PR ne sont pas ceux du test.
+            common::git(
+                &repo,
+                &["commit", "-q", "--no-verify", "--allow-empty", "-m", "c"],
+            );
         };
         if let Some((main, _)) = yaml {
-            commit(Some(main));
+            commit(Some(main), &[]);
         }
-        commit(yaml.map(|(_, pr)| pr));
+        commit(yaml.map(|(_, pr)| pr), pr_files);
         let sha = head_sha(f);
         let to = bare.to_str().unwrap();
         let refs = [
@@ -1714,8 +1739,302 @@ mod cadence {
         ws_result(ws_until_done(&f, always).await);
         let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
         assert_eq!(r.setup_skipped, "setup_trust_mismatch", "{r:?}");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(!marker.exists(), "setup de la PR lancé");
+        // Lancé, il serait `running` avant la fin de l'opération.
+        let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
+        assert_eq!(w.setup_state, "", "setup de la PR lancé");
+        // « Revoir » : « toujours » ne vaut pas pour un espace créé depuis une PR, ni dans l'aperçu ni au
+        // lancement ; seule l'empreinte exacte de son contenu le lance.
+        let shown = f
+            .conn
+            .workspace_create_preview(v1::WorkspaceCreatePreview {
+                workspace_id: r.workspace_id.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .setup
+            .unwrap();
+        assert!(!shown.trusted, "{shown:?}");
+        match f.conn.setup_run(&r.workspace_id, "").await {
+            Err(nyris_runtime::client::ClientError::Daemon(e)) => {
+                assert_eq!(e.code, "setup_trust_mismatch")
+            }
+            other => panic!("refus attendu : {other:?}"),
+        }
+        assert_eq!(
+            workspace(&snapshot(&f.conn).await, &r.workspace_id).setup_state,
+            ""
+        );
+        f.conn
+            .setup_run(&r.workspace_id, &shown.hash)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + WAIT;
+        while !marker.exists() {
+            assert!(Instant::now() < deadline, "setup approuvé jamais lancé");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Espace d'une PR : un setup local seul (écrit dans Nyris) attend lui aussi une approbation
+    /// explicite, il tournerait sur le contenu de la PR : `setup_trust_mismatch`, rien lancé.
+    #[tokio::test]
+    async fn review_workspace_local_setup_waits() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (p, sha) = review_project(&f, None).await;
+        let marker = f.root.join("lance");
+        let set = v1::ProjectSettingsSet {
+            project_id: p.clone(),
+            local_setup: Some(format!("touch '{}'", marker.display())),
+            ..Default::default()
+        };
+        f.conn.project_settings_set(set).await.unwrap();
+        f.rules(with_first(pull7("o/r", &sha)));
+        let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
+        assert_eq!(r.setup_skipped, "setup_trust_mismatch", "{r:?}");
+        let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
+        assert_eq!(w.setup_state, "", "setup local lancé");
+        assert!(!marker.exists());
+    }
+
+    /// La tête vérifiée est le commit de l'espace : aucune seconde récupération ne la remplace (le
+    /// distant avance `feat` après la première, celle de la vérification).
+    #[tokio::test]
+    async fn review_workspace_starts_at_verified_head() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (p, sha) = review_project(&f, None).await;
+        let bare = f.root.join("distant.git");
+        let repo = f.root.join("app").join("repo");
+        common::git(&repo, &["commit", "-q", "--allow-empty", "-m", "autre"]);
+        let to = bare.to_str().unwrap();
+        common::git(&repo, &["push", "-q", to, "HEAD:refs/heads/autre"]);
+        common::git(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
+        // Le distant avance `feat` dès que le dépôt local a récupéré la tête vérifiée : toute
+        // récupération d'après la verrait.
+        let hook = format!(
+            "[ \"$(git --git-dir='{r}/.git' rev-parse -q --verify refs/remotes/origin/feat)\" = '{sha}' ] && git --git-dir='{b}' update-ref refs/heads/feat refs/heads/autre\n",
+            r = repo.display(),
+            b = bare.display()
+        );
+        std::fs::write(f.root.join("ssh-before"), hook).unwrap();
+        f.rules(with_first(pull7("o/r", &sha)));
+        match ws_until_done(&f, from(&p, "github:7", "")).await {
+            v1::operation_done::Outcome::Result(r) => {
+                let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
+                assert_eq!(
+                    in_ws(&w, &["rev-parse", "HEAD"]).as_deref(),
+                    Some(sha.as_str())
+                );
+            }
+            v1::operation_done::Outcome::Error(e) => assert_eq!(e.code, "forge_moved"),
+        }
+    }
+
+    /// Clone à branche unique (`fetch` d'`origin` sur `main` seule) : l'espace part quand même de la
+    /// tête vérifiée, sur `feat` qui suit `origin/feat`.
+    #[tokio::test]
+    async fn review_workspace_in_single_branch_clone() {
+        let f = forged(gh_rules(json!([]))).await;
+        let fetch = "+refs/heads/main:refs/remotes/origin/main";
+        let (p, sha) = review_project_with(&f, None, fetch, &[], &[]).await;
+        f.rules(with_first(pull7("o/r", &sha)));
+        let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
+        let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
+        assert_eq!(
+            in_ws(&w, &["rev-parse", "HEAD"]).as_deref(),
+            Some(sha.as_str())
+        );
+        assert_eq!(
+            in_ws(&w, &["branch", "--show-current"]).as_deref(),
+            Some("feat")
+        );
+        assert_eq!(
+            in_ws(&w, &["rev-parse", "--abbrev-ref", "@{u}"]).as_deref(),
+            Some("origin/feat")
+        );
+    }
+
+    /// Une branche locale `feat` déjà là : reprise à la tête vérifiée (amont posé), avancée si elle est
+    /// en retard ; divergente, refus `branch_diverged`, aucun espace, la branche intacte.
+    #[tokio::test]
+    async fn review_workspace_reuses_local_branch_only_on_the_head() {
+        for case in ["same", "behind", "diverged"] {
+            let f = forged(gh_rules(json!([]))).await;
+            let (p, sha) = review_project(&f, None).await;
+            let repo = f.root.join("app").join("repo");
+            let start = match case {
+                "same" => sha.clone(),
+                "behind" => head_sha(&f),
+                _ => {
+                    common::git(&repo, &["commit", "-q", "--allow-empty", "-m", "à part"]);
+                    let d = head_sha(&f);
+                    common::git(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
+                    d
+                }
+            };
+            common::git(&repo, &["branch", "feat", &start]);
+            f.rules(with_first(pull7("o/r", &sha)));
+            let done = ws_until_done(&f, from(&p, "github:7", "")).await;
+            let feat = common::git_out(&repo, &["rev-parse", "refs/heads/feat"]);
+            if case == "diverged" {
+                match done {
+                    v1::operation_done::Outcome::Error(e) => assert_eq!(e.code, "branch_diverged"),
+                    other => panic!("refus attendu : {other:?}"),
+                }
+                assert_eq!(feat, start, "branche touchée");
+                let s = snapshot(&f.conn).await;
+                assert_eq!(s.workspaces.iter().filter(|w| w.kind != "main").count(), 0);
+                continue;
+            }
+            let w = workspace(&snapshot(&f.conn).await, &ws_result(done).workspace_id);
+            assert_eq!(feat, sha, "{case}");
+            assert_eq!(
+                in_ws(&w, &["rev-parse", "HEAD"]).as_deref(),
+                Some(sha.as_str()),
+                "{case}"
+            );
+            assert_eq!(
+                in_ws(&w, &["rev-parse", "--abbrev-ref", "@{u}"]).as_deref(),
+                Some("origin/feat"),
+                "{case}"
+            );
+        }
+    }
+
+    /// `issueCommand` part aussi à la création depuis une PR : URL de la PR et son numéro, dans
+    /// l'onglet `#7`, approuvée dans le dialogue.
+    #[tokio::test]
+    async fn issue_command_runs_for_a_review() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (p, sha) = review_project(&f, None).await;
+        let repo = f.root.join("app").join("repo");
+        std::fs::create_dir(repo.join(".orca")).unwrap();
+        std::fs::write(
+            repo.join(".orca/issue-command"),
+            "printf 'nyris-%s\\n' {{issue}} {{artifact_url}}\n",
+        )
+        .unwrap();
+        f.rules(with_first(pull7("o/r", &sha)));
+        let preview = f
+            .conn
+            .workspace_create_preview(v1::WorkspaceCreatePreview {
+                project_id: p.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut req = from(&p, "github:7", "");
+        req.approved_issue_hash = preview.issue_command.expect("issueCommand").hash;
+        let r = ws_result(ws_until_done(&f, req).await);
+        let id = issue_terminal(&f.conn, &r.workspace_id).await;
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let text = screen(&f.conn, &id).await;
+            if text.contains("nyris-https://github.com/o/r/pull/7") && text.contains("nyris-7") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "commande jamais écrite : {text}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Commit de Nyris dans l'espace `w` (un fichier de plus, indexé) : son issue.
+    async fn nyris_commit(
+        f: &Forged,
+        w: &v1::Workspace,
+        name: &str,
+    ) -> v1::operation_done::Outcome {
+        std::fs::write(Path::new(&w.path).join(name), name).unwrap();
+        in_ws(w, &["add", name]).expect("indexé");
+        let mut events = f.conn.events();
+        let req = v1::GitCommit {
+            workspace_id: w.id.clone(),
+            message: name.into(),
+            ..Default::default()
+        };
+        let op = f.conn.git_commit(req).await.unwrap();
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(v1::event::Kind::OperationDone(d)) = events.recv().await.unwrap().kind
+                    && d.op_id == op
+                {
+                    return d.outcome.expect("issue");
+                }
+            }
+        })
+        .await
+        .expect("commit jamais fini")
+    }
+
+    /// Espace créé depuis la PR d'un fork, dépôt approuvé dont `core.hooksPath` vise l'arbre (husky) :
+    /// les crochets de la PR ne tournent sur aucun git de Nyris qui écrit.
+    #[tokio::test]
+    async fn fork_review_workspace_runs_no_hooks() {
+        let f = forged(gh_rules(json!([]))).await;
+        let marker = f.root.join("crochet");
+        let hook = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+        let hooks = [(".hooks/pre-commit", hook.as_str())];
+        let fetch = "+refs/heads/*:refs/remotes/origin/*";
+        let config = [("core.hooksPath", ".hooks")];
+        let (p, sha) = review_project_with(&f, None, fetch, &config, &hooks).await;
+        f.rules(with_first(pull7("pirate/r", &sha)));
+        let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
+        let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
+        assert!(Path::new(&w.path).join(".hooks/pre-commit").exists());
+        assert_eq!(w.review_hooks, "off");
+        let done = nyris_commit(&f, &w, "un").await;
+        assert!(
+            matches!(done, v1::operation_done::Outcome::Result(_)),
+            "{done:?}"
+        );
+        assert!(!marker.exists(), "crochet du fork lancé");
+        // « Activer les hooks git de cet espace » : la liste montrée, puis son empreinte exacte.
+        let ask = |enable: bool, hash: &str| v1::WorkspaceHooks {
+            workspace_id: w.id.clone(),
+            enable,
+            hash: hash.into(),
+        };
+        let shown = f.conn.workspace_hooks(ask(false, "")).await.unwrap();
+        assert_eq!(shown.files, [".hooks/pre-commit"], "{shown:?}");
+        match f.conn.workspace_hooks(ask(true, "autre")).await {
+            Err(nyris_runtime::client::ClientError::Daemon(e)) => {
+                assert_eq!(e.code, "hooks_changed")
+            }
+            other => panic!("refus attendu : {other:?}"),
+        }
+        f.conn
+            .workspace_hooks(ask(true, &shown.hash))
+            .await
+            .unwrap();
+        let w = workspace(&snapshot(&f.conn).await, &w.id);
+        assert_eq!(w.review_hooks, "on");
+        let done = nyris_commit(&f, &w, "deux").await;
+        assert!(
+            matches!(done, v1::operation_done::Outcome::Result(_)),
+            "{done:?}"
+        );
+        assert!(marker.exists(), "crochets réactivés : lancés");
+    }
+
+    /// PR du même dépôt : l'espace garde les crochets du dépôt approuvé (collaborateurs) ; rien à activer.
+    #[tokio::test]
+    async fn same_repo_review_workspace_keeps_repo_hooks() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (p, sha) = review_project(&f, None).await;
+        f.rules(with_first(pull7("o/r", &sha)));
+        let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
+        let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
+        assert_eq!(w.review_hooks, "");
+        let ask = v1::WorkspaceHooks {
+            workspace_id: w.id.clone(),
+            ..Default::default()
+        };
+        match f.conn.workspace_hooks(ask).await {
+            Err(nyris_runtime::client::ClientError::Daemon(e)) => {
+                assert_eq!(e.code, "invalid_argument")
+            }
+            other => panic!("refus attendu : {other:?}"),
+        }
     }
 
     fn issue_rule(n: u32, url: &str) -> Value {
@@ -2403,6 +2722,96 @@ mod cadence {
         assert_eq!(mine(), before, "branches de l'utilisateur touchées");
         let again = f.conn.review_get(req).await.unwrap();
         assert_eq!(again.head_ref, "refs/nyris/merge-requests/origin/7/head");
+    }
+
+    /// Projet GitLab `g/sub/p` servi (`insteadOf`) par un dépôt nu qui porte `main`, et la MR 7 (un commit
+    /// de plus) en branche `feat` et en `refs/merge-requests/7/head` : (projet, tête, base).
+    async fn gitlab_review_project(f: &Forged) -> (String, String, String) {
+        let bare = f.root.join("distant.git");
+        common::git(
+            &f.root,
+            &["init", "-q", "--bare", "-b", "main", "distant.git"],
+        );
+        let work = f.root.join("travail");
+        std::fs::create_dir(&work).unwrap();
+        let src = common::git_repo(&work);
+        let url = format!("file://{}", bare.display());
+        common::git(&src, &["push", "-q", &url, "HEAD:refs/heads/main"]);
+        common::git(&src, &["commit", "-q", "--allow-empty", "-m", "mr"]);
+        let refs = ["HEAD:refs/heads/feat", "HEAD:refs/merge-requests/7/head"];
+        common::git(&src, &[&["push", "-q", &url][..], &refs[..]].concat());
+        let head = common::git_out(&src, &["rev-parse", "HEAD"]);
+        let base = common::git_out(&src, &["rev-parse", "HEAD~1"]);
+        let insteadof = format!("url.{url}.insteadOf");
+        let config = [
+            (insteadof.as_str(), "https://gitlab.com/g/sub/p"),
+            ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+        ];
+        let (p, _) = project_at(f, "https://gitlab.com/g/sub/p", &config).await;
+        (p, head, base)
+    }
+
+    /// MR du même projet (`source_project_id` = `target_project_id`) : espace sur `feat` à la tête vérifiée,
+    /// qui suit `origin/feat`, lié à `gitlab:7`, crochets du dépôt.
+    #[tokio::test]
+    async fn workspace_from_gitlab_same_project_mr() {
+        let f = forged_with(&["glab"], json!([])).await;
+        let (p, head, base) = gitlab_review_project(&f).await;
+        f.rules(glab_rules(&mr("feat", &head, &base)));
+        let r = ws_result(ws_until_done(&f, from(&p, "gitlab:7", "")).await);
+        let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
+        assert_eq!(
+            (w.linked_review.as_str(), w.review_hooks.as_str()),
+            ("gitlab:7", "")
+        );
+        assert_eq!(
+            in_ws(&w, &["rev-parse", "HEAD"]).as_deref(),
+            Some(head.as_str())
+        );
+        assert_eq!(
+            in_ws(&w, &["branch", "--show-current"]).as_deref(),
+            Some("feat")
+        );
+        assert_eq!(
+            in_ws(&w, &["rev-parse", "--abbrev-ref", "@{u}"]).as_deref(),
+            Some("origin/feat")
+        );
+    }
+
+    /// MR d'un fork : `refs/merge-requests/7/head` récupérée sous
+    /// `refs/nyris/merge-requests/origin/7/head`, branche `pr-7` à la tête vérifiée, sans amont, crochets
+    /// coupés ; jamais de distant ajouté.
+    #[tokio::test]
+    async fn workspace_from_gitlab_fork_mr() {
+        let f = forged_with(&["glab"], json!([])).await;
+        let (p, head, base) = gitlab_review_project(&f).await;
+        let mut fork = mr("feat", &head, &base);
+        fork["source_project_id"] = json!(2);
+        f.rules(glab_rules(&fork));
+        let r = ws_result(ws_until_done(&f, from(&p, "gitlab:7", "")).await);
+        let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
+        assert_eq!(
+            (w.linked_review.as_str(), w.review_hooks.as_str()),
+            ("gitlab:7", "off")
+        );
+        assert_eq!(
+            in_ws(&w, &["rev-parse", "HEAD"]).as_deref(),
+            Some(head.as_str())
+        );
+        assert_eq!(
+            in_ws(&w, &["branch", "--show-current"]).as_deref(),
+            Some("pr-7")
+        );
+        assert_eq!(in_ws(&w, &["rev-parse", "--abbrev-ref", "@{u}"]), None);
+        assert_eq!(
+            in_ws(
+                &w,
+                &["rev-parse", "refs/nyris/merge-requests/origin/7/head"]
+            )
+            .as_deref(),
+            Some(head.as_str())
+        );
+        assert_eq!(in_ws(&w, &["remote"]).as_deref(), Some("origin"));
     }
 
     /// Jeton semé dans le journal de CI.

@@ -117,6 +117,9 @@ message Workspace {
   // `jira:<site>/<CLÉ-n>`. Vide : aucun.
   string linked_review = 37;
   string linked_issue = 38;
+  // `forge.v1` (T11 tour 1) : espace créé depuis la PR d'un fork. `off` : crochets git coupés pour tout git
+  // de Nyris qui écrit ; `on` : réactivés par l'utilisateur (`WorkspaceHooks`). Vide : ceux du dépôt.
+  string review_hooks = 39;
 }
 message StringList { repeated string items = 1; }
 

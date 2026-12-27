@@ -575,17 +575,122 @@ pub(crate) struct Gesture {
     pub approved: bool,
     /// `background_args` : vide si approuvé.
     pub neutral: Neutral,
+    /// Espace créé depuis la PR d'un fork, crochets pas réactivés (`create::ReviewMark::hooks_off`).
+    pub hooks_off: bool,
 }
 
 impl Gesture {
     /// Neutralisation d'un git qui écrit pour ce geste : approuvé, aucune ; sinon `neutral` plus `hooks_off`.
+    /// Espace de la PR d'un fork : crochets coupés même approuvé (ruling J5d T11 I4 : le code du fork n'est
+    /// pas plus sûr que celui d'un dépôt inconnu).
     pub(crate) fn writes(&self) -> Neutral {
-        if self.approved {
+        if self.approved && !self.hooks_off {
             return Neutral::default();
         }
-        let mut n = self.neutral.clone();
+        let mut n = match self.approved {
+            true => Neutral::default(),
+            false => self.neutral.clone(),
+        };
         n.config.extend(config::hooks_off(&self.classified));
         n
+    }
+}
+
+/// Fichiers de crochets montrés par `WorkspaceHooks`, au plus.
+const HOOKS_MAX: usize = 64;
+
+/// `WorkspaceHooks` (J5d T11 tour 1) : crochets de l'espace créé depuis la PR d'un fork (fichiers du dossier
+/// que git lancerait, `core.hooksPath` compris, et commandes `hook.<n>.command`) et leur empreinte, contenus
+/// compris ; `enable` avec cette empreinte : réactivés pour cet espace. Crochets changés depuis :
+/// `hooks_changed`. Emplacement non approuvé : `git_trust_required` (rien ne tournerait). Tenu par la
+/// barrière d'écriture.
+pub(crate) async fn workspace_hooks(
+    ctx: &OpCtx,
+    req: v1::WorkspaceHooks,
+) -> Result<v1::WorkspaceHooksInfo, v1::Error> {
+    use crate::projects::create::{ReviewMark, review_mark, with_review_mark};
+    let fork = |row: &crate::db::WorkspaceRow| review_mark(&row.extra_json).filter(|m| m.fork);
+    let row = ctx.projects.db().workspace(&req.workspace_id);
+    let row = row.map_err(db_err)?.filter(|r| r.gone_at.is_none());
+    if row.as_ref().and_then(fork).is_none() {
+        return Err(err(
+            "invalid_argument",
+            "hooks are only switched on a fork review workspace",
+        ));
+    }
+    let g = gesture_guard(ctx, &req.workspace_id).await?;
+    let (files, hash) = hook_files(&g).await?;
+    if !req.enable {
+        return Ok(v1::WorkspaceHooksInfo { files, hash });
+    }
+    if req.hash != hash {
+        return Err(err("hooks_changed", "hooks changed since they were shown"));
+    }
+    let saved = ctx.projects.db().in_transaction(|db| {
+        let Some(mut row) = db.workspace(&req.workspace_id)? else {
+            return Ok(());
+        };
+        let mark = ReviewMark {
+            fork: true,
+            hooks: true,
+        };
+        row.extra_json = with_review_mark(&row.extra_json, mark);
+        db.workspace_upsert(&row)
+    });
+    saved.map_err(db_err)?;
+    ctx.projects.changed();
+    Ok(v1::WorkspaceHooksInfo { files, hash })
+}
+
+/// Crochets que git lancerait dans l'espace de `g` : fichiers du dossier `--git-path hooks` (qui suit
+/// `core.hooksPath`) hors `*.sample`, relatifs à l'espace s'ils y sont, puis `hook.<n>.command = <v>` ; et
+/// l'empreinte de la liste et des contenus.
+async fn hook_files(g: &Gesture) -> Result<(Vec<String>, String), v1::Error> {
+    let args = ["rev-parse", "--git-path", "hooks"];
+    let dir = git::git(&g.path, &args, &[], git::Mode::Read).await?;
+    let dir = g.path.join(dir.trim_end_matches(['\r', '\n']));
+    let root = g.path.clone();
+    let listed = tokio::task::spawn_blocking(move || {
+        let mut found: Vec<(String, String)> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_none_or(|x| x != "sample"))
+            .map(|p| {
+                let shown = p.strip_prefix(&root).unwrap_or(&p).display().to_string();
+                let content = std::fs::read(&p).unwrap_or_default();
+                (shown, trust::hash(&String::from_utf8_lossy(&content)))
+            })
+            .collect();
+        found.sort();
+        found
+    });
+    let mut listed = listed
+        .await
+        .map_err(|e| err("io", format!("hooks listing interrupted: {e}")))?;
+    for e in g.classified.keys.iter().chain(&g.classified.global) {
+        if e.key.starts_with("hook.") && e.key.ends_with(".command") {
+            listed.push((format!("{} = {}", e.key, e.value), String::new()));
+        }
+    }
+    let text: Vec<String> = listed.iter().map(|(f, h)| format!("{f}\0{h}")).collect();
+    let hash = trust::hash(&text.join("\n"));
+    let files = listed.into_iter().map(|(f, _)| f).take(HOOKS_MAX).collect();
+    Ok((files, hash))
+}
+
+/// L'espace `workspace_id` vient de la PR d'un fork, crochets pas réactivés. Base illisible : oui.
+fn review_hooks_off(ctx: &OpCtx, workspace_id: &str) -> bool {
+    let row = ctx.projects.db().workspace(workspace_id);
+    match row {
+        Ok(Some(w)) => crate::projects::create::review_mark(&w.extra_json)
+            .is_some_and(crate::projects::create::ReviewMark::hooks_off),
+        Ok(None) => false,
+        Err(e) => {
+            tracing::error!(workspace_id, error = %e, "base : marque de l'espace illisible");
+            true
+        }
     }
 }
 
@@ -606,6 +711,7 @@ pub(crate) async fn gesture_guard(ctx: &OpCtx, workspace_id: &str) -> Result<Ges
         classified: r.classified,
         approved: r.approved,
         neutral: r.neutral,
+        hooks_off: review_hooks_off(ctx, workspace_id),
     })
 }
 

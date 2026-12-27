@@ -803,6 +803,17 @@ impl Connection {
         }
     }
 
+    /// Crochets git d'un espace créé depuis la PR d'un fork ; `enable` avec l'empreinte montrée : réactivés.
+    pub async fn workspace_hooks(
+        &self,
+        req: v1::WorkspaceHooks,
+    ) -> Result<v1::WorkspaceHooksInfo, ClientError> {
+        match self.forge_request(Method::WorkspaceHooks(req)).await? {
+            Reply::WorkspaceHooksInfo(info) => Ok(info),
+            other => Err(unexpected("WorkspaceHooksInfo", other)),
+        }
+    }
+
     /// Relecture demandée hors cadence ; rend aussitôt.
     pub async fn forge_refresh(&self, req: v1::ForgeRefresh) -> Result<(), ClientError> {
         self.forge_ok(Method::ForgeRefresh(req)).await

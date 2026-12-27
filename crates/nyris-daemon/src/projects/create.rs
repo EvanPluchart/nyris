@@ -36,7 +36,11 @@ pub(crate) async fn preview(
 ) -> Result<v1::response::Result, v1::Error> {
     if !req.workspace_id.is_empty() {
         let (ws, checkout) = target(ctx, &req.workspace_id)?;
-        let (setup, _) = setup_info(ctx, &checkout, Path::new(&ws.path)).await?;
+        let (mut setup, _) = setup_info(ctx, &checkout, Path::new(&ws.path)).await?;
+        // Espace créé depuis une PR : ni « toujours » ni une approbation d'un autre contenu ne valent.
+        if review_mark(&ws.extra_json).is_some() && !setup.hash.is_empty() {
+            setup.trusted = false;
+        }
         return Ok(v1::response::Result::CreatePreview(v1::CreatePreview {
             setup: Some(setup),
             ..Default::default()
@@ -368,6 +372,56 @@ async fn create(
     outcome
 }
 
+/// Clé d'`extra_json` d'un espace créé depuis une PR (T11 tour 1) : `{"fork": …, "hooks": …}`. Son setup ne
+/// part que sur l'empreinte exacte de son contenu, jamais « toujours » (`runner::setup_run`, l'aperçu) ; fork,
+/// tout git de Nyris qui y écrit coupe ses crochets tant que `hooks` n'est pas vrai (`scm::Gesture`). Seule
+/// la création la pose (l'import d'Orca ne la connaît pas ; posée à la main, elle ne fait que restreindre).
+const REVIEW_KEY: &str = "nyrisReview";
+
+/// Marque d'un espace créé depuis une PR.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ReviewMark {
+    pub fork: bool,
+    /// Crochets réactivés par l'utilisateur (`WorkspaceHooks`).
+    pub hooks: bool,
+}
+
+impl ReviewMark {
+    /// Fork aux crochets pas réactivés : tout git de Nyris qui écrit les coupe.
+    pub(crate) fn hooks_off(self) -> bool {
+        self.fork && !self.hooks
+    }
+
+    /// `Workspace.review_hooks` : `off`, `on`, ou vide (même dépôt).
+    pub(crate) fn shown(mark: Option<ReviewMark>) -> String {
+        match mark {
+            Some(m) if m.fork && m.hooks => "on".into(),
+            Some(m) if m.fork => "off".into(),
+            _ => String::new(),
+        }
+    }
+}
+
+/// Marque lue dans `extra_json` ; un champ illisible vaut le plus strict.
+pub(crate) fn review_mark(extra_json: &str) -> Option<ReviewMark> {
+    let extra: serde_json::Value = serde_json::from_str(extra_json).ok()?;
+    let mark = extra.get(REVIEW_KEY)?;
+    Some(ReviewMark {
+        fork: mark.get("fork").and_then(serde_json::Value::as_bool) != Some(false),
+        hooks: mark.get("hooks").and_then(serde_json::Value::as_bool) == Some(true),
+    })
+}
+
+/// `extra_json` avec la marque `mark`, ses autres clés gardées.
+pub(crate) fn with_review_mark(extra_json: &str, mark: ReviewMark) -> String {
+    let mut extra: serde_json::Value = serde_json::from_str(extra_json).unwrap_or_default();
+    if !extra.is_object() {
+        extra = serde_json::json!({});
+    }
+    extra[REVIEW_KEY] = serde_json::json!({ "fork": mark.fork, "hooks": mark.hooks });
+    extra.to_string()
+}
+
 /// PR (tête récupérée et vérifiée, et sa référence locale) ou issue d'où part l'espace.
 enum Item {
     Review(ReviewStart, String),
@@ -481,9 +535,11 @@ async fn item_request(
     Ok(r)
 }
 
-/// Départ d'un espace sur une PR : même dépôt, la branche locale de tête si elle existe (libre), sinon
-/// la tête récupérée, suivie ; fork, une branche neuve au commit vérifié, sans amont. Base : celle de la
-/// PR chez le distant, si connue.
+/// Départ d'un espace sur une PR, toujours au commit vérifié par `review_start` (jamais relu chez le
+/// distant : il a pu bouger depuis). Fork : une branche neuve, sans amont. Même dépôt : la branche de tête,
+/// créée à ce commit, ou la locale de ce nom si elle y est (ou en retard : avancée, `advance`), sinon refus
+/// `branch_diverged` ; amont `<distant>/<tête>` posé ensuite (`upstream`). Base : celle de la PR chez le
+/// distant, si connue.
 async fn review_origin(repo: &Path, s: &ReviewStart, fetched: &str) -> Result<Origin, v1::Error> {
     let base = match s.base.is_empty() {
         true => None,
@@ -492,16 +548,18 @@ async fn review_origin(repo: &Path, s: &ReviewStart, fetched: &str) -> Result<Or
             bases::pin(repo, &at).await.ok()
         }
     };
+    let at = |name: &str| Base {
+        name: name.to_owned(),
+        rev: s.sha.clone(),
+        remote: None,
+    };
     if s.fork {
-        let at = Base {
-            name: s.sha.clone(),
-            rev: s.sha.clone(),
-            remote: None,
-        };
         return Ok(Origin {
             base,
             existing: None,
-            from: Some(at),
+            from: Some(at(&s.sha)),
+            upstream: None,
+            advance: None,
         });
     }
     let local = format!("refs/heads/{}", s.head);
@@ -510,24 +568,110 @@ async fn review_origin(repo: &Path, s: &ReviewStart, fetched: &str) -> Result<Or
         let message = format!("{} is checked out at {}", s.head, w.path.display());
         return Err(err("branch_exists", message));
     }
-    if bases::commit(repo, &local).await?.is_some() {
+    let existing = Some(ExistingBranch {
+        branch: s.head.clone(),
+        track: None,
+    });
+    let upstream = Some((s.remote.clone(), s.head.clone()));
+    let Some(tip) = bases::commit(repo, &local).await? else {
         return Ok(Origin {
             base,
-            existing: Some(ExistingBranch {
-                branch: s.head.clone(),
-                track: None,
-            }),
-            from: None,
+            existing,
+            from: Some(at(fetched)),
+            upstream,
+            advance: None,
         });
-    }
+    };
+    let advance = if tip.eq_ignore_ascii_case(&s.sha) {
+        None
+    } else if ancestor(repo, &tip, &s.sha).await {
+        Some((tip, s.sha.clone()))
+    } else {
+        let message = format!("local branch {} differs from the review head", s.head);
+        return Err(err("branch_diverged", message));
+    };
     Ok(Origin {
         base,
-        existing: Some(ExistingBranch {
-            branch: s.head.clone(),
-            track: Some(fetched.to_owned()),
-        }),
-        from: Some(bases::pin(repo, fetched).await?),
+        existing,
+        from: None,
+        upstream,
+        advance,
     })
+}
+
+/// `old` est un ancêtre de `new` (deux SHA lus ou vérifiés).
+async fn ancestor(repo: &Path, old: &str, new: &str) -> bool {
+    let args = ["merge-base", "--is-ancestor", old, new];
+    git::git(repo, &args, &[], Mode::Read).await.is_ok()
+}
+
+/// Avance la branche `branch` de `old` à `new`, si elle est toujours à `old` (sinon `branch_diverged`).
+async fn advance(
+    op: &OpHandle,
+    repo: &Path,
+    branch: &str,
+    (old, new): &(String, String),
+    env: &[(String, String)],
+) -> Result<(), v1::Error> {
+    let lock = op.or_cancelled(git::write_lock(repo)).await?;
+    let _common = op.or_cancelled(git::common_lock(repo, env)).await??;
+    let full = format!("refs/heads/{branch}");
+    let operands = [OsStr::new(&full), OsStr::new(new), OsStr::new(old)];
+    let moved = git::git_locked(
+        Some(lock),
+        repo,
+        &["update-ref"],
+        &operands,
+        Mode::Write,
+        env,
+    );
+    match moved.await {
+        Ok(_) => Ok(()),
+        Err(e) if e.code == "git_failed" => {
+            let message = format!("local branch {branch} moved: {}", e.message);
+            Err(err("branch_diverged", message))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Amont `<remote>/<head>` de la branche `branch`, écrit à la main : `git branch -u` refuse quand aucune
+/// règle `fetch` du distant ne range la tête (clone à branche unique). `@{u}` toujours introuvable : une
+/// règle `fetch` explicite pour cette branche, là où `review_start` l'a récupérée (ruling J5d T11).
+async fn track(
+    repo: &Path,
+    branch: &str,
+    (remote, head): &(String, String),
+    env: &[(String, String)],
+) -> Result<(), v1::Error> {
+    let set = async |args: &[&str]| git::git_with(repo, args, &[], Mode::Write, env).await;
+    set(&[
+        "config",
+        "--local",
+        &format!("branch.{branch}.remote"),
+        remote,
+    ])
+    .await?;
+    let merge = format!("refs/heads/{head}");
+    set(&[
+        "config",
+        "--local",
+        &format!("branch.{branch}.merge"),
+        &merge,
+    ])
+    .await?;
+    let tracking = format!("refs/remotes/{remote}/{head}");
+    let upstream = format!("{branch}@{{u}}");
+    let args = ["rev-parse", "--symbolic-full-name", &upstream];
+    let found = git::git_with(repo, &args, &[], Mode::Read, env).await;
+    if found.is_ok_and(|f| f.trim() == tracking) {
+        return Ok(());
+    }
+    let spec = format!("+{merge}:{tracking}");
+    let key = format!("remote.{remote}.fetch");
+    set(&["config", "--local", "--add", &key, &spec])
+        .await
+        .map(drop)
 }
 
 fn asked(req: &v1::WorkspaceCreate) -> v1::WorkspaceCreatePreview {
@@ -727,7 +871,15 @@ async fn create_worktree(
     });
     op.set_label(&p.display);
     if let Some(from) = &origin.from {
-        create_branch(op, repo, from, existing.is_some(), made, &env).await?;
+        let track = existing.is_some_and(|e| e.track.is_some());
+        create_branch(op, repo, from, track, made, &env).await?;
+    }
+    if let Some(moved) = &origin.advance {
+        advance(op, repo, &made.branch, moved, &env).await?;
+    }
+    if let Some(upstream) = &origin.upstream {
+        op.or_cancelled(track(repo, &made.branch, upstream, &env))
+            .await??;
     }
     let env = tree_env(ctx, op, repo, checkout, env, strict).await?;
     let entry = add(op, repo, made, &mut warnings, &env).await?;
@@ -755,8 +907,18 @@ async fn create_worktree(
         display_name: (p.display != p.dir).then_some(p.display),
         base_ref: origin.base.as_ref().map(|b| b.name.clone()),
         preserve_branch: existing.is_some(),
-        // Retenus pour la suppression : le fichier du checkout principal peut changer d'ici là.
-        extra_json: shared_files::links_json(&made.shared),
+        // Retenus pour la suppression : le fichier du checkout principal peut changer d'ici là. Espace
+        // d'une PR : sa marque (`review_mark`).
+        extra_json: match item {
+            Some(Item::Review(s, _)) => {
+                let mark = ReviewMark {
+                    fork: s.fork,
+                    hooks: false,
+                };
+                with_review_mark(&shared_files::links_json(&made.shared), mark)
+            }
+            _ => shared_files::links_json(&made.shared),
+        },
         ..new_row(req, checkout)
     };
     let ws = {
@@ -787,10 +949,29 @@ async fn create_worktree(
         let tabs = default_tabs::open(ctx, &ws, &setup.tabs, setup.approved).await;
         warnings.extend(tabs);
     }
-    if let Some(Item::Issue(issue)) = item
+    // PR ou issue : `issueCommand` (spec §5.15), URL et numéro de l'élément.
+    let linked = match item {
+        Some(Item::Issue(i)) => Some((format!("#{}", i.number), &i.url, &i.host, i.number)),
+        Some(Item::Review(s, _)) => {
+            let sign = if s.link.starts_with("gitlab:") {
+                '!'
+            } else {
+                '#'
+            };
+            Some((format!("{sign}{}", s.number), &s.url, &s.host, s.number))
+        }
+        None => None,
+    };
+    if let Some((title, url, host, number)) = linked
         && op.check().is_ok()
     {
-        warnings.extend(issue_tab(ctx, req, checkout, &ws, issue).await);
+        let linked = Linked {
+            title,
+            url,
+            host,
+            number,
+        };
+        warnings.extend(issue_tab(ctx, req, checkout, &ws, &linked).await);
     }
     Ok(v1::OperationResult {
         project_id: req.project_id.clone(),
@@ -801,7 +982,15 @@ async fn create_worktree(
     })
 }
 
-/// Onglet `#<n>` d'un espace créé depuis une issue : `issueCommand` du checkout principal, développé
+/// PR ou issue d'où part un espace, pour `issue_tab` : titre de l'onglet (`#5`, `!45`), URL, hôte, numéro.
+struct Linked<'a> {
+    title: String,
+    url: &'a str,
+    host: &'a str,
+    number: u32,
+}
+
+/// Onglet `#<n>` d'un espace créé depuis une PR ou une issue : `issueCommand` du checkout principal, développé
 /// (`quote::issue_command` : URL validée et numéro, cités) et écrit à la première invite, si cette
 /// commande exacte est approuvée (dans le dialogue : `approved_issue_hash`, alors retenue) ; sinon
 /// l'onglet s'ouvre sans commande (`issue_command_not_run`, `issue_command_refused`).
@@ -810,7 +999,7 @@ async fn issue_tab(
     req: &v1::WorkspaceCreate,
     checkout: &CheckoutRow,
     ws: &WorkspaceRow,
-    issue: &IssueStart,
+    issue: &Linked<'_>,
 ) -> Vec<String> {
     let root = PathBuf::from(&checkout.path);
     let found = tokio::task::spawn_blocking(move || super::config::issue_command(&root)).await;
@@ -833,13 +1022,8 @@ async fn issue_tab(
         trusted = added.is_ok();
     }
     let windows = cfg!(windows);
-    let expanded = nyris_runtime::quote::issue_command(
-        &command,
-        &issue.url,
-        &issue.host,
-        issue.number,
-        windows,
-    );
+    let expanded =
+        nyris_runtime::quote::issue_command(&command, issue.url, issue.host, issue.number, windows);
     let mut warnings = Vec::new();
     let command = match (trusted, expanded) {
         (_, None) => {
@@ -853,7 +1037,7 @@ async fn issue_tab(
         (true, Some(c)) => Some(c),
     };
     let tab = super::config::Tab {
-        title: Some(format!("#{}", issue.number)),
+        title: Some(issue.title.clone()),
         command,
         color: None,
     };
@@ -867,9 +1051,13 @@ struct Origin {
     /// introuvable, elle est absente.
     base: Option<Base>,
     existing: Option<ExistingBranch>,
-    /// Départ de la branche à créer : la base, ou la branche distante à suivre. Absent : la branche locale
-    /// existe déjà.
+    /// Départ de la branche à créer : la base, ou la branche distante à suivre (`existing.track`), ou le
+    /// commit vérifié d'une PR. Absent : la branche locale existe déjà.
     from: Option<Base>,
+    /// PR du même dépôt : `(distant, tête)`, amont posé après coup (`track`).
+    upstream: Option<(String, String)>,
+    /// PR du même dépôt, branche locale en retard : `(son commit, la tête vérifiée)`.
+    advance: Option<(String, String)>,
 }
 
 async fn origin(
@@ -887,6 +1075,8 @@ async fn origin(
             from: base.clone(),
             base,
             existing: None,
+            upstream: None,
+            advance: None,
         });
     }
     let existing = bases::existing_branch(repo, &req.branch).await?;
@@ -904,6 +1094,8 @@ async fn origin(
         base: base.await.ok(),
         existing: Some(existing),
         from,
+        upstream: None,
+        advance: None,
     })
 }
 
@@ -1155,9 +1347,10 @@ async fn run_setup(
         warnings.push("setup_file_invalid".into());
     }
     // Espace d'une PR : seul le contenu exact approuvé dans le dialogue part, jamais « toujours » ni une
-    // approbation passée (le fichier vient de la branche de la PR).
+    // approbation passée (le fichier vient de la branche de la PR). Un setup local seul non plus : il
+    // tournerait sur le contenu de la PR (`npm install`) ; « Revoir » le lance à la main.
     let exact = setup.needs_trust() && setup.content_hash() == req.approved_setup_hash;
-    if strict && setup.needs_trust() && !exact {
+    if strict && (setup.needs_trust() || !setup.is_empty()) && !exact {
         let skipped = match skip || setup.is_empty() {
             true => String::new(),
             false => "setup_trust_mismatch".to_owned(),
