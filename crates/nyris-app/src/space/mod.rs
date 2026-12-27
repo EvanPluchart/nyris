@@ -19,7 +19,7 @@ use gpui::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Root, Sizable as _, WindowExt as _};
 use gpui_kit::component::{h_flex, v_flex};
 use nyris_protocol::v1;
 use nyris_runtime::client::Connection;
@@ -271,6 +271,9 @@ pub(crate) struct SpaceView {
     pub(crate) checked: HashSet<String>,
     /// « Supprimer… » : espaces qui attendent leur dialogue de J3c, un à la fois.
     queue: Vec<String>,
+    /// Tant que la file n'est pas vide : la racine de la fenêtre, notifiée à chaque dialogue fermé, avance
+    /// la file (vue cachée comprise).
+    _queue: Option<Subscription>,
     scroll: UniformListScrollHandle,
     _subs: Vec<Subscription>,
     _read: Task<()>,
@@ -298,6 +301,7 @@ impl SpaceView {
             needs: true,
             checked: HashSet::new(),
             queue: Vec::new(),
+            _queue: None,
             scroll: UniformListScrollHandle::new(),
             _subs: subs,
             _read: Task::ready(()),
@@ -357,8 +361,9 @@ impl SpaceView {
         call(cx, async move { conn.operation_cancel(&op_id).await }).detach();
     }
 
-    /// « Supprimer… » : chaque espace coché, dans l'ordre de la table, par le dialogue de J3c.
-    fn delete_checked(&mut self, rows: &[Row], cx: &mut Context<Self>) {
+    /// « Supprimer… » : chaque espace coché, dans l'ordre de la table, par le dialogue de J3c ; le suivant
+    /// s'ouvre à la fermeture du précédent (racine de la fenêtre observée).
+    fn delete_checked(&mut self, rows: &[Row], window: &mut Window, cx: &mut Context<Self>) {
         self.queue = rows
             .iter()
             .filter(|r| r.deletable && self.checked.contains(&r.id))
@@ -366,13 +371,22 @@ impl SpaceView {
             .rev()
             .collect();
         self.checked.clear();
+        if let Some(root) = window.root::<Root>().flatten() {
+            self._queue =
+                Some(cx.observe_in(&root, window, |v, _, window, cx| v.next_delete(window, cx)));
+        }
+        self.next_delete(window, cx);
         cx.notify();
     }
 
-    /// Le prochain espace de la file, une fois aucun dialogue ouvert (celui du précédent fermé) ; appelé
-    /// hors du rendu (le dialogue s'ouvre dans la racine de la fenêtre).
+    /// Le prochain espace de la file, une fois aucun dialogue ouvert (celui du précédent fermé) ; la file
+    /// vide, la racine n'est plus observée.
     fn next_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.queue.is_empty() || window.has_active_dialog(cx) {
+        if self.queue.is_empty() {
+            self._queue = None;
+            return;
+        }
+        if window.has_active_dialog(cx) {
             return;
         }
         let Some(shell) = shell_of(window.window_handle(), cx) else {
@@ -482,17 +496,9 @@ fn note(id: &'static str, text: impl Into<SharedString>, cx: &App) -> gpui::Stat
 }
 
 impl Render for SpaceView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.needs) {
             self.reload(cx);
-        }
-        if !self.queue.is_empty() {
-            // ponytail: la file avance au rendu qui suit la fermeture du dialogue ; une vue cachée
-            // l'attend jusqu'à sa prochaine image.
-            let this = cx.entity().downgrade();
-            window.defer(cx, move |window, cx| {
-                this.update(cx, |v, cx| v.next_delete(window, cx)).ok();
-            });
         }
         let ring = cx.theme().ring;
         let root = v_flex()
@@ -553,7 +559,9 @@ impl Render for SpaceView {
                     .danger()
                     .disabled(picked == 0)
                     .debug_selector(|| "space-delete".into())
-                    .on_click(cx.listener(move |v, _, _, cx| v.delete_checked(&all, cx))),
+                    .on_click(
+                        cx.listener(move |v, _, window, cx| v.delete_checked(&all, window, cx)),
+                    ),
             )
             .child(
                 Button::new("space-preview")
@@ -962,5 +970,39 @@ pub(crate) mod tests {
         vcx.simulate_click(ok.center(), Modifiers::none());
         until(cx, "suppression envoyée", |_| !deletes(&fake).is_empty());
         assert_eq!(deletes(&fake), ["api-y"]);
+    }
+
+    /// Deux espaces cochés, puis l'onglet de la vue caché (celui du terminal activé) : le premier dialogue
+    /// fermé, le second s'ouvre quand même, sans rendu de la vue (T7 m8).
+    #[gpui::test]
+    fn delete_queue_advances_without_a_frame(cx: &mut TestAppContext) {
+        let items = vec![
+            entry("api-y", 1 << 30, false, 1),
+            entry("w2", 1 << 20, false, 1),
+        ];
+        let fake = fake(cx, items);
+        let (win, view) = opened(cx, &fake);
+        view.update(cx, |v, _| v.checked.extend(["api-y".into(), "w2".into()]));
+        let mut vcx = frame(cx, win.1);
+        let b = vcx.debug_bounds("space-delete").unwrap();
+        vcx.simulate_click(b.center(), Modifiers::none());
+        until(cx, "premier dialogue", |cx| {
+            frame(cx, win.1);
+            fake.asked("WorkspaceDeleteCheck") == 1
+        });
+        let area = win.2.read_with(cx, |s, _| s.workspace.clone()).unwrap();
+        cx.update_window(win.1, |_, window, cx| {
+            area.update(cx, |a, cx| a.activate("t-l1".into(), window, cx));
+        })
+        .unwrap();
+        frame(cx, win.1);
+        cx.update_window(win.1, |_, window, cx| window.close_dialog(cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            fake.asked("WorkspaceDeleteCheck"),
+            2,
+            "second dialogue ouvert"
+        );
     }
 }
