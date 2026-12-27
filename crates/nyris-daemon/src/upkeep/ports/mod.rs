@@ -406,15 +406,23 @@ mod tests {
             })
             .unwrap();
         }
+        // Preuve que le scanner de la plateforme rend : sous Windows l'image seule, jamais le dossier
+        // courant. Chemins réels : un chemin absent ne se résout pas (8.3 `RUNNER~1` gardé).
+        let src = space.join("src");
+        std::fs::create_dir(&src).unwrap();
+        let image = src.join("server.exe");
+        std::fs::write(&image, b"").unwrap();
         let me = Listener {
             pid: std::process::id(),
             port: 4321,
             address: "127.0.0.1".into(),
             process: "test".into(),
-            cwd: Some(space.join("src")),
+            cwd: (!cfg!(windows)).then_some(src),
+            image: cfg!(windows).then_some(image),
             start: identity::start_of(std::process::id()),
             ..Listener::default()
         };
+        let evidence = if cfg!(windows) { "image" } else { "cwd" };
         let mut events = projects.events();
         let service = &projects.upkeep.ports;
         let kinds = |events: &mut broadcast::Receiver<v1::Event>| {
@@ -440,7 +448,10 @@ mod tests {
         let listed = service.ports("");
         assert_eq!(listed.items.len(), 1);
         let p = &listed.items[0];
-        assert_eq!((p.matched_by.as_str(), p.pid), ("cwd", std::process::id()));
+        assert_eq!(
+            (p.matched_by.as_str(), p.pid),
+            (evidence, std::process::id())
+        );
         assert_eq!(Some(p.start), identity::start_of(std::process::id()));
         service.refresh(&projects, &found).await;
         assert!(kinds(&mut events).is_empty());
