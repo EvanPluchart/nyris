@@ -510,7 +510,8 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
   permissions LNA refusées sans question** — LNA ne bride que les requêtes vers un espace plus privé que la page, et
   une page `localhost` ouverte par un agent atteindrait sinon `192.168.x` — si faux : une page locale qui appelle
   légitimement une adresse privée échoue ; l'humain l'accorde par hôte:port. WebSocket et WebTransport, que `Fetch`
-  n'intercepte pas : `Network.setBlockedURLs` avec les mêmes motifs, posé sur chaque cible attachée. Le rebond DNS des
+  n'intercepte pas : `Network.setBlockedURLs` avec les seuls **littéraux refusés** (pas le préfiltre large, qui
+  couperait le WebSocket de rechargement à chaud d'un `localhost` permis), posé sur chaque cible attachée. Le rebond DNS des
   sous-ressources est couvert par LNA refusée sans question (Chrome 142, R14), pas par R19. Limite écrite : un **nom** qui se résout
   en privé, demandé en sous-ressource par une page locale, n'est pas vu. Test `browser_loopback_pivot` (avec `ws://127.0.0.1` et un service worker).
 - **Permissions de site** (caméra, micro, position, notifications, presse-papiers en lecture, LNA, USB, série, HID,
@@ -1462,7 +1463,7 @@ plan par dépôt mobile comme J11d et J11e — si faux : un plan de plus à reli
 
 | Plan | Sujet | Tâches | Dépend de | Capacité |
 |---|---|---|---|---|
-| J12a | Moteur Chrome, profils, règles d'accès, cartes d'accord (démon), CLI de base, `snapshot` et `screenshot` | 14 | J6a, J8a, J9a, J5e | `browser.v1` |
+| J12a | Moteur Chrome, profils, règles d'accès, cartes d'accord (démon), CLI de base, `snapshot` et `screenshot` | 14 | J6a, J6b (`agent_sessions`), J8a, J9a, J10a (`human_gesture`), J5e | `browser.v1` |
 | J12b | Onglet navigateur dans l'app, routage des liens, guide (squelette) | 15 | J12a, J4, J9b | `browser.view.v1` |
 | J12c | Agents dans le navigateur (`nyris browser …`) | 12 | J12a ; J12b pour la tâche du curseur | `browser.agent.v1` |
 | J12d | Design Mode, annotations, enregistrements | 7 | J12b, J12c, J7d | `browser.design.v1` |
@@ -1521,6 +1522,8 @@ Noms : `Request` 320 `browser_profile_list`, 321 `browser_profile_upsert`, 322 `
 | `BrowserAct.verb` | J12a 1–9, J12c 10–119, J12d 120–129, J12m 140–149 |
 | `BrowserActResult.result` | J12a 1–9, J12c 10–29, J12d 30–39 |
 | `BrowserData.op` | J12e 1–29 (import), 30–59 (coffre) |
+| Champs hors `oneof` de `BrowserAct` / `BrowserActResult` | 150–159 / 40–49 (J12a ; ils partagent l'espace des variantes) |
+| `BrowserProfileUpsert.op` | J12a, dont `settings` (réglages du navigateur : `chromium_path`, `open_links`, moteur de recherche, Memory Saver), humain seulement |
 | `ConsentKind` (valeurs) | J12a 1–9, J12c 10–19 (dont `workspace_access`), J12g 20–29, J12j 30–39, J12l 40–49, J12m 50–59 |
 | `ComputerAct.verb` | J12j 1–49, J12k 50–59 |
 | `ComputerCapabilities` (champs) | J12j 1–19, J12k 20–29 |
