@@ -1908,7 +1908,6 @@ mod tests {
                 branch: b.into(),
                 sha: sha(b),
                 proof: "base".into(),
-                ..Default::default()
             })
             .to_vec();
         let held = crate::projects::git::write_lock(&repo).await;
