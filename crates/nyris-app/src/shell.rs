@@ -21,7 +21,8 @@ use nyris_ui::zoom::scaled;
 use crate::commands::{
     AccelerateGitGraph, GitAbort, GitAmend, GitCommit, GitCommitAndPush, GitContinue, GitFetch,
     GitForcePush, GitPublish, GitPull, GitPush, GitSkip, GitStash, GitStashPop, GitSync, GitUndo,
-    OpenGitGraph, ShowSourceControl, TogglePortsPanel, ToggleRightSidebar,
+    OpenCleanupPreview, OpenDiskSpace, OpenGitGraph, ShowSourceControl, TogglePortsPanel,
+    ToggleRightSidebar,
 };
 use crate::commands::{
     AddProject, ChooseTabColor, ClearPaneTitle, ClearTabTitle, CloneRepository, CloseOtherTabs,
@@ -1764,6 +1765,12 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|s, _: &TogglePortsPanel, w, cx| s.toggle_ports(w, cx)))
             .on_action(cx.listener(|s, _: &OpenGitGraph, w, cx| crate::graph::open_graph(s, w, cx)))
+            .on_action(
+                cx.listener(|s, _: &OpenDiskSpace, w, cx| crate::space::open_space(s, w, cx)),
+            )
+            .on_action(cx.listener(|_, _: &OpenCleanupPreview, w, cx| {
+                crate::space::cleanup_dialog::preview_now(w, cx)
+            }))
             .on_action(cx.listener(|s, _: &AccelerateGitGraph, _, cx| {
                 crate::graph::toolbar::accelerate(&s.current_space(cx), cx)
             }))

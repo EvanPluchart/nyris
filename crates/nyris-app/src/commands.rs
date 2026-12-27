@@ -151,7 +151,9 @@ actions!(
         GitAbort,
         GitSkip,
         OpenGitGraph,
-        AccelerateGitGraph
+        AccelerateGitGraph,
+        OpenDiskSpace,
+        OpenCleanupPreview
     ]
 );
 
@@ -831,7 +833,30 @@ pub fn commands() -> Vec<CommandInfo> {
     ];
     v.extend(organisation_commands());
     v.extend(git_commands());
+    v.extend(space_commands());
     v
+}
+
+/// Espaces (J5e, spec J5 §5.18) : la vue « Espace disque » et l'aperçu du nettoyage.
+fn space_commands() -> Vec<CommandInfo> {
+    let command = |action: Box<dyn Action>, label, keywords: &'static [&'static str]| CommandInfo {
+        action,
+        label,
+        category: "Espaces",
+        keywords,
+    };
+    vec![
+        command(
+            Box::new(OpenDiskSpace),
+            "Espace disque",
+            &["disque", "taille", "espace", "mesurer", "place"],
+        ),
+        command(
+            Box::new(OpenCleanupPreview),
+            "Aperçu du nettoyage",
+            &["nettoyage", "supprimer", "espaces", "règles", "disque"],
+        ),
+    ]
 }
 
 /// Git (J5a, spec J5 §5.19) : sur l'espace de la fenêtre ; sans espace git, le panneau
@@ -1362,6 +1387,9 @@ mod tests {
         // Ports (1).
         let git = list.iter().filter(|c| c.category == "Git").count();
         assert_eq!(git, 31);
+        // J5e : « Espace disque », « Aperçu du nettoyage ».
+        let espaces = list.iter().filter(|c| c.category == "Espaces").count();
+        assert_eq!(espaces, 2);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

@@ -262,6 +262,7 @@ impl Link {
             }
         });
         cx.set_global(LinkHandle(link.clone()));
+        crate::space::cleanup_dialog::watch(&link, cx);
         link
     }
 

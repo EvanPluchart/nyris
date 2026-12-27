@@ -16,7 +16,7 @@ use nyris_ui::ThemeChoice;
 
 use crate::commands::{
     BringAllToFront, CloseTab, CloseWindow, GitCommit, GitFetch, GitPull, GitPush, MinimizeWindow,
-    MoveSpaceToNewWindow, MoveTabToNewWindow, NewTerminal, NewWindow, OpenGitGraph,
+    MoveSpaceToNewWindow, MoveTabToNewWindow, NewTerminal, NewWindow, OpenDiskSpace, OpenGitGraph,
     OpenJumpPalette, OpenKeybindings, OpenKeybindingsFile, OpenSettings, Quit,
     ReturnTabToMainWindow, ShowSourceControl, ThemeDark, ThemeLight, ThemeSystem, ToggleFullScreen,
     TogglePortsPanel, ToggleRightSidebar, ToggleStatusBar, ZoomIn, ZoomOut, ZoomReset, ZoomWindow,
@@ -222,6 +222,7 @@ fn build_menus(cx: &mut App) {
             MenuItem::action("Modifications", ShowSourceControl),
             MenuItem::action("Ports", TogglePortsPanel),
             MenuItem::action("Graphe", OpenGitGraph),
+            MenuItem::action("Espace disque", OpenDiskSpace),
             MenuItem::action("Palette de saut", OpenJumpPalette),
             MenuItem::separator(),
             MenuItem::submenu(Menu::new("Thème").items([
@@ -564,6 +565,7 @@ mod tests {
                         "Modifications",
                         "Ports",
                         "Graphe",
+                        "Espace disque",
                         "Palette de saut",
                         "—",
                         "Thème ›",

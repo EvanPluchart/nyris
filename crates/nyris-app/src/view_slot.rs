@@ -20,6 +20,7 @@ use crate::commands::ClosePane;
 use crate::conflict::ConflictTab;
 use crate::diff::DiffTab;
 use crate::graph::GraphView;
+use crate::space::SpaceView;
 use crate::space_doc::SpaceDoc;
 use crate::tab_area::TabArea;
 use crate::tab_drag::{DraggedPane, Pressed, Preview, press_pane};
@@ -33,6 +34,7 @@ pub(crate) fn kind_label(kind: &str) -> String {
         "diff" => "Diff",
         "graph" => "Graphe",
         "conflict" => "Conflit",
+        crate::space::KIND => crate::space::TITLE,
         "pr" => "PR",
         "browser" => "Navigateur",
         "plugin" => "Plugin",
@@ -85,6 +87,7 @@ pub(crate) fn make_view(
                     .into(),
             )
         }
+        crate::space::KIND => Some(cx.new(SpaceView::new).into()),
         _ => None,
     }
 }
@@ -94,6 +97,9 @@ pub(crate) fn make_view(
 pub(crate) fn view_focus(view: &AnyView, cx: &App) -> Option<FocusHandle> {
     if let Ok(conflict) = view.clone().downcast::<ConflictTab>() {
         return Some(conflict.read(cx).focus_target(cx));
+    }
+    if let Ok(space) = view.clone().downcast::<SpaceView>() {
+        return Some(space.read(cx).focus.clone());
     }
     let diff = view.clone().downcast::<DiffTab>().ok()?;
     Some(diff.read(cx).focus_target(cx))
@@ -252,6 +258,12 @@ mod tests {
         );
         assert_eq!(view_title("conflict", &Map::new()), None);
         assert_eq!(kind_label("conflict"), "Conflit");
+    }
+
+    /// L'onglet de la vue `space` s'appelle « Espace disque » (sans le bras, le repli dirait « Space »).
+    #[test]
+    fn space_tab_titled() {
+        assert_eq!(kind_label("space"), "Espace disque");
     }
 
     #[test]
@@ -471,6 +483,27 @@ pub(crate) mod daemon_tests {
         assert_eq!(
             f.area.read_with(f.cx, |a, cx| a.tab_title("G", cx)),
             "Graphe"
+        );
+    }
+
+    /// A{a}, S{v-s (space)} : la fabrique bâtit la vue « Espace disque », titre de l'onglet compris.
+    const SPACE_DOC: &str = r#"{"v":2,"tabs":[
+        {"id":"A","tree":{"terminal":"a","active":true}},
+        {"id":"S","tree":{"view":"space","id":"v-s","active":true}}
+    ],"active":"S","mru":["S","A"]}"#;
+
+    #[gpui::test]
+    fn factory_builds_space(cx: &mut TestAppContext) {
+        let mut f = fake(cx, SPACE_DOC, &["a"]);
+        f.wait("vue bâtie", |f| {
+            f.area
+                .read_with(f.cx, |a, _| a.leaf_views.contains_key("v-s"))
+        });
+        let view = f.area.read_with(f.cx, |a, _| a.leaf_views["v-s"].clone());
+        assert!(view.downcast::<crate::space::SpaceView>().is_ok());
+        assert_eq!(
+            f.area.read_with(f.cx, |a, cx| a.tab_title("S", cx)),
+            "Espace disque"
         );
     }
 

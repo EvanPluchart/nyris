@@ -39,12 +39,13 @@ pub(crate) enum Item {
     Daemon,
     Resources,
     Branch,
+    Disk,
 }
 
 impl Item {
     /// Ordre du menu ; la place dans la barre vient de `render` (J5d et J5e ajoutent `Forge` puis
     /// `Disk` derrière).
-    pub(crate) const ALL: [Item; 3] = [Item::Daemon, Item::Resources, Item::Branch];
+    pub(crate) const ALL: [Item; 4] = [Item::Daemon, Item::Resources, Item::Branch, Item::Disk];
 
     /// Identifiant écrit dans `status_bar.hidden`.
     pub(crate) fn id(self) -> &'static str {
@@ -52,6 +53,7 @@ impl Item {
             Item::Daemon => "daemon",
             Item::Resources => "resources",
             Item::Branch => "branch",
+            Item::Disk => "disk",
         }
     }
 
@@ -60,6 +62,7 @@ impl Item {
             Item::Daemon => "État du démon",
             Item::Resources => "Ressources",
             Item::Branch => "Branche",
+            Item::Disk => "Espace disque",
         }
     }
 }
@@ -358,6 +361,13 @@ pub(crate) fn branch(shell: &Shell, cx: &App) -> Option<(String, String)> {
     branch_text(ws, model.as_ref().and_then(|m| m.read(cx).status.as_ref()))
 }
 
+/// « Espaces : 12,4 Go », somme des tailles mesurées des espaces ; rien de mesuré : `None`.
+pub(crate) fn disk(cx: &App) -> Option<String> {
+    let link = crate::daemon_link::Link::global(cx)?;
+    let projects = link.read(cx).projects.read(cx);
+    crate::space::disk_text(projects.snapshot()?)
+}
+
 /// Une entrée du menu.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Entry {
@@ -398,6 +408,7 @@ fn available(entry: Entry, shell: &Shell, cx: &App) -> bool {
     match entry {
         Entry::Toggle(Item::Resources) => resources(shell, cx).is_some(),
         Entry::Toggle(Item::Branch) => branch(shell, cx).is_some(),
+        Entry::Toggle(Item::Disk) => disk(cx).is_some(),
         _ => true,
     }
 }
@@ -443,6 +454,22 @@ pub(crate) fn render(
                         });
                     }
                 })),
+        );
+    }
+    if prefs.shows(Item::Disk)
+        && let Some(label) = disk(cx)
+    {
+        bar = bar.right(
+            Button::new("status-disk")
+                .label(label.clone())
+                .accessibility_label(format!("{label}, ouvrir Espace disque"))
+                .ghost()
+                .xsmall()
+                .flex_shrink_0()
+                .debug_selector(|| "status-disk".into())
+                .on_click(
+                    cx.listener(|shell, _, window, cx| crate::space::open_space(shell, window, cx)),
+                ),
         );
     }
     if prefs.shows(Item::Resources)
@@ -884,6 +911,50 @@ mod tests {
     }
 
     /// Menu de la barre : « Branche » décoché, l'élément disparaît.
+    /// « Espaces : 2 Go », somme des tailles connues ; aucune mesurée : masqué ; un clic ouvre la vue.
+    #[gpui::test]
+    fn disk_item_sums_and_hides(cx: &mut TestAppContext) {
+        let fake = Fake::with(
+            cx,
+            &crate::space::tests::CAPS,
+            &[],
+            vec![crate::daemon_link::tests::in_space("l1", "lab")],
+        );
+        let link = launched(cx, &fake);
+        let win = first(cx, &link);
+        show(cx, &win, "lab");
+        assert_eq!(cx.update(|cx| disk(cx)), None);
+        assert!(frame(cx, win.1).debug_bounds("status-disk").is_none());
+        let projects = link.read_with(cx, |l, _| l.projects.clone());
+        projects.update(cx, |m, cx| {
+            let mut snap = m.snapshot().cloned().unwrap();
+            for w in &mut snap.workspaces {
+                if w.id == "lab" || w.id == "w2" {
+                    w.disk_bytes = Some(1 << 30);
+                }
+            }
+            m.set_snapshot(snap, cx)
+        });
+        assert_eq!(cx.update(|cx| disk(cx)).unwrap(), "Espaces : ≥ 2 Go");
+        let mut vcx = frame(cx, win.1);
+        let b = vcx.debug_bounds("status-disk").unwrap();
+        vcx.simulate_click(b.center(), Modifiers::none());
+        until(cx, "vue ouverte", |cx| {
+            frame(cx, win.1);
+            win.2.read_with(cx, |s, cx| {
+                let doc = s.workspace.as_ref().unwrap().read(cx).doc.read(cx);
+                doc.doc.as_ref().is_some_and(|d| {
+                    d.tabs.iter().any(|t| {
+                        t.tree
+                            .leaf_ids()
+                            .iter()
+                            .any(|l| t.tree.view_kind(l) == Some("space"))
+                    })
+                })
+            })
+        });
+    }
+
     #[gpui::test]
     fn branch_item_hideable(cx: &mut TestAppContext) {
         let fake = git_fake(cx);

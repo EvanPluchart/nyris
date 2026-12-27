@@ -172,7 +172,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 }
 
 /// « il y a 3 h » de l'instant `t` (secondes Unix) vu à `now`.
-fn relative(now: i64, t: i64) -> String {
+pub(crate) fn relative(now: i64, t: i64) -> String {
     match now.saturating_sub(t).max(0) {
         s if s < 60 => "à l'instant".into(),
         s if s < 3_600 => format!("il y a {} min", s / 60),
