@@ -1,5 +1,8 @@
 # J12e — Vue d'aperçu et visionneuses : plan d'implémentation
 
+> **Remplacé** le 2026-12-28 par les plans `2026-12-28-j12*.md` et la spec
+> `2026-12-28-j12-navigateur-emulateur-computer-use-design.md` (lettres décalées à partir de J12e). Ne se construit plus.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Découpage :** J12e (12 tâches) part de J12a fusionné (J12b fusionné pour les liens et la page « Mise en place » ;

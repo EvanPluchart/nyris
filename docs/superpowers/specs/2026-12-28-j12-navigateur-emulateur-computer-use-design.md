@@ -65,9 +65,9 @@ leur réécriture change un de ces noms, le plan J12 concerné le relève à sa 
   `objc2-app-kit` 0.3.2, `core-graphics` 0.24.0, `security-framework` 3.7.0, `windows` 0.61.3 et 0.62.2,
   `windows-capture` 1.5.0, `atspi` 0.29.0, `zbus` 5.19.0 et 6.6.0, `x11rb` 0.13.2, `aes` 0.9.4, `cbc` 0.2.1,
   `pbkdf2` 0.13.0, `hmac` 0.13.0, `sha2` 0.11.3, `url` 2.5.9, `base64` 0.22.1, `notify` 9.0.0 ;
-- l'ancienne spec J12 et sa revue de constructibilité (`.superpowers/sdd/j12-spec-builder-check.md`, citée par elle) :
-  ce qu'elle établit sur gpui 0.3.0 (`NativeView` sous macOS seulement, composé **sous** GPUI, `reserve_action` ;
-  `surface()` sur un `CVPixelBuffer` ; `Window::drop_image`) et sur les licences est repris ici et revérifié au plan ;
+- l'ancienne spec J12 (sa revue de constructibilité, citée par elle, n'est pas dans le dépôt) : ce qu'elle établit sur
+  gpui 0.3.0 (`NativeView` sous macOS seulement, composé **sous** GPUI, `reserve_action` ;
+  `surface()` sur un `CVPixelBuffer` ; `Window::drop_image`) et sur les licences est repris ici et **revérifié au plan** (les sources de gpui 0.3.0 ne sont pas sur la machine de rédaction) ;
 - Orca, commit `aa011193` (MIT, « Copyright (c) 2026 Lovecast Inc. »), clone hors du dépôt : `src/main/browser`
   (`backends`, `cdp`, `cookies/{chromium,sources,agent-approval}`, `import/{import-browser-data,
   browser-history-import,browser-extensions-import}.ts`, `extensions/{web-store,installation}`, `identity`,
@@ -82,6 +82,9 @@ leur réécriture change un de ces noms, le plan J12 concerné le relève à sa 
   `src/renderer/src/components/setup-guide` ;
 - **T3Code n'est pas cloné** : ses lignes (l. 411, 412, 526–530, 612, 667, 668) sont conçues d'après
   `docs/features.md` et l'ancienne spec.
+
+**Relecture de constructibilité** (2026-12-28, sous-agent neuf, 38 points Q1–Q38) : toutes ses réponses sont
+intégrées dans cette version ; les points qui changent le découpage sont au §7 (R57, R58).
 
 Aucun code GPL lu (crates GPL de Zed, Kitty, Ghostty). Aucune donnée d'Orca, d'agent ni de navigateur lue sur la
 machine, aucun profil de navigateur, aucun identifiant ; aucun Chrome, `simctl`, `adb` ni `idb` lancé.
@@ -190,8 +193,13 @@ est public : aucun chemin, compte, site, appareil ni réglage du propriétaire n
   | Champs ajoutés à un message partagé | premier numéro libre après J9 (+20), 10 au plus : `ProjectSettings` 42–51, `ProjectSettingsSet` 31–40, `Status` 32–41, `Error` 26–35 (seuls messages partagés que J12 touche) |
   | Fichiers neufs | `browser.proto`, `preview.proto`, `worker.proto`, `net.proto`, `computer.proto`, `emulator.proto` |
 
-  Les numéros « libres après J9 » viennent des tables des plans J8a et J9a (`ProjectSettings` 22, `ProjectSettingsSet`
-  11, `Status` 12, `Error` 6) ; le bloc de J12 est ce numéro + 20 à + 29.
+    Les numéros « libres après J9 » viennent des tables des plans J8a et J9a (`ProjectSettings` 22, `ProjectSettingsSet`
+  11, `Status` 12, `Error` 6) ; le bloc de J12 est ce numéro + 20 à + 29. La table du coordinateur n'est pas un
+  fichier du dépôt : elle vient de la commande de ce jalon et s'impose aux plans du 2026-12-24. **Les numéros des
+  plans J11 du 2026-12-24 (`Request` jusqu'à 369, `Response` jusqu'à 175, `Event` jusqu'à 66) et de l'ancien J14a
+  (`AppCommand` 30–41) sont caducs** ; leurs réécritures se rangent dans les blocs que le coordinateur leur donne. La
+  tâche 1 de J12a vérifie par `grep` sur `proto/nyris/v1/*.proto` qu'aucun numéro du bloc J12 n'est pris, et s'arrête
+  au premier recoupement en le signalant.
 - **Protocole additif**, derrière une capacité par sous-plan du démon (§7) : `browser.v1`, `browser.view.v1`,
   `browser.agent.v1`, `browser.design.v1`, `browser.data.v1`, `preview.v1`, `chat.html.v1`, `plugin.process.v1`,
   `net.v1`, `computer.v1`, `emulator.v1`, `browser.remote.v1`. Constantes `CAP_*` dans
@@ -221,22 +229,37 @@ est public : aucun chemin, compte, site, appareil ni réglage du propriétaire n
     §10 Q2) ;
   - `jsonschema` (MIT) **avec `default-features = false`** (sinon il tire un client HTTP et une lecture de fichiers) ;
   - features `Win32_UI_Accessibility`, `Win32_UI_Input_KeyboardAndMouse`, `Win32_Security_Cryptography`,
-    `Win32_Media_MediaFoundation`, `Security_Credentials_UI` du crate `windows` déjà au lock ; `atspi`, `zbus`,
-    `x11rb` (feature `xtest`) déjà au lock.
-  Aucun client CDP tout fait (du JSON sur un tube, écrit avec `serde_json`), aucun client HTTP (§5.14), aucune
+        `Win32_Media_MediaFoundation`, `Win32_System_Com`, `Win32_System_Variant`, `Win32_System_Ole`,
+    `Win32_System_DataExchange`, `Win32_System_Threading`, `Win32_System_Pipes`, `Win32_Security`,
+    `Win32_UI_WindowsAndMessaging`, `Win32_Graphics_Gdi`, `Foundation`, `Security_Credentials_UI` du crate `windows`
+    **0.62.2** (celui de gpui, au lock) pris en dépendance directe (le workspace n'a que `windows-sys`, qui n'a ni COM ni
+    WinRT) ; `atspi`, `zbus`, `x11rb` (feature `xtest`), `ashpd` (MIT, portails GlobalShortcuts et capture) et `oo7`
+    (MIT, Secret Service), déjà au lock ;
+  - `objc2-core-media` (Zlib OR Apache-2.0 OR MIT ; `CMVideoFormatDescription`, `CMSampleBuffer` pour VideoToolbox) ;
+  - `syntect` (MIT, `default-features = false`, features `parsing`, `regex-fancy`, `yaml-load`, `plist-load` ; pas
+    d'oniguruma) pour les grammaires de plugin : **gpui-component n'en a pas**, il n'a que tree-sitter.
+    Aucun client CDP tout fait (du JSON sur un tube, écrit avec `serde_json`), aucun client HTTP (§5.16), aucune
   bibliothèque LGPL ; s'il en fallait une, elle serait liée dynamiquement et signalée ici, ce qui n'est pas le cas.
+  Une entrée de plus est relevée dans le plan qui la prend, licence comprise, et ajoutée ici par amendement.
 - **Ressources livrées** (créditées dans `THIRD_PARTY_NOTICES.md`, SHA-256 vérifié au build, jamais téléchargées à
   l'exécution) : `mermaid` (MIT), `epub.js` (BSD-2-Clause), `JSZip` (pris sous MIT, licence double MIT ou GPLv3) dans
   la vue d'aperçu ; `scrcpy-server` (Apache-2.0, fichier NOTICE joint) pour Android. Les notices listent ce que ces
   paquets embarquent, produits depuis le `package.json` verrouillé, pas de mémoire ; un paquet embarqué de licence non
-  compatible est retiré du paquet livré.
+  compatible est retiré du paquet livré (`mermaid` est livré **sans** `@mermaid-js/layout-elk`, dont `elkjs` est sous
+  EPL-2.0 ; `dompurify` pris sous Apache-2.0). Les fichiers JavaScript sont vendus dans le dépôt
+  (`crates/nyris-app/assets/preview/`, manifeste de SHA-256), jamais tirés par npm au build. Le chargeur du SDK
+  WebView2 (licence Microsoft) est crédité.
 - **Pas de JavaScript dans l'app ni dans le démon.** Le JavaScript ne tourne que dans un moteur web (Chrome, vue
   d'aperçu). Les workers de plugin sont des processus à part.
 - **Sortie de la CLI** : règles de J8 (objets nus, codes 0, 1, 2, 3, 124). Tout consentement demandé par un agent
   sort avec 3.
 - **Secrets** (architecture §7) : aucun mot de passe, cookie, en-tête d'autorisation, valeur saisie ni clé dans un
   journal (`tracing`), la base, une trame d'événement, un rapport de plantage ou le dépôt ; les tests utilisent des
-  valeurs factices nommées `factice-…`.
+  valeurs factices nommées `factice-…`. Le `Debug` que prost génère écrit tous les champs : J12a étend le `skip_debug`
+  de `crates/nyris-protocol/build.rs` (déjà posé pour `ProjectClone`) à `BrowserInput`, `BrowserAct`, `BrowserData`,
+  `BrowserDataResult`, `ComputerAct`, `HelperRequest`, `EmulatorAct`, `ChatHtml`, `PluginWorker`, `NetRequest`, avec un
+  `Debug` écrit à la main qui masque les valeurs ; chaque plan qui ajoute un message porteur de valeur l'y ajoute
+  (test `debug_never_prints_values` par message).
 - **Licences.** Valeurs et règles d'Orca créditées dans `THIRD_PARTY_NOTICES.md` (formes des commandes `tab`,
   `snapshot` à références `@eN`, `--expect-url`, `computer`, `emulator`, raccourcis système refusés, bornes des skills
   MCP, Memory Saver à 4 h, routage des liens, préréglages d'appareils, validité de 5 min de la réauthentification).
@@ -348,8 +371,8 @@ d'Orca à panneau se réécrivent.
 **Protocole et budget de numéros.** 40 requêtes pour quatorze plans : une requête par geste typé, comme J5 à J9, ne
 tient pas. Ruling R1: **une requête par domaine et par sens, dont le message porte un `oneof op` des opérations
 (`BrowserAct`, `BrowserPage`, `BrowserData`, `ComputerAct`, `EmulatorAct`…) ; les variantes imbriquées sont numérotées
-dans les fichiers de J12 par sections réservées à chaque plan (§7)** — le budget fixé tient avec une réserve de deux
-requêtes, et chaque plan garde ses lignes — si faux (un client veut des requêtes plates) : rien à migrer côté démon,
+dans les fichiers de J12 par sections réservées à chaque plan (§7)** — le budget fixé tient avec une réserve de six
+requêtes (339, 355–359), et chaque plan garde ses lignes — si faux (un client veut des requêtes plates) : rien à migrer côté démon,
 c'est la forme du message, pas son sens.
 
 ## 5. Conception
@@ -389,13 +412,22 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
   chemin égal à un dossier par défaut d'un navigateur détecté, situé dedans, ou qui y mène par un lien est refusé :
   `browser_profile_refused`), `--remote-debugging-pipe` (R5), `--headless`, `--no-first-run`,
   `--no-default-browser-check`, `--disable-sync`, `--metrics-recording-only`, `--password-store=basic` (Linux),
-  `--use-mock-keychain` (macOS), `--use-fake-device-for-media-stream`, `about:blank`. Jamais
+  `--use-mock-keychain` (macOS), `--use-fake-device-for-media-stream` (moteur sans tête seulement : caméra et micro
+  ne s'accordent que dans la fenêtre détachée, lancée sans ce drapeau), `about:blank`. Jamais
   `--allow-file-access-from-files`, `--disable-web-security`, `--no-sandbox`, `--remote-allow-origins`,
   `--use-fake-ui-for-media-stream` (il **accepte** caméra et micro), `--disable-background-networking` ni
   `--disable-component-update` (ils coupent Safe Browsing et les CRLSet).
-- **Processus** : environnement réduit (`PATH`, `HOME`, langue ; aucune variable `NYRIS_*`), **aucun descripteur ni
-  poignée hérités hors des deux du tube**, session propre, `nice` 10 sous macOS et Linux (règle de `provider-exec`
-  d'Orca, l. 732, posée dans `daemon::spawn::isolated` et réutilisée par l'aide, les workers et les ponts).
+- **Processus** (module neuf `crates/nyris-daemon/src/spawn.rs`, `daemon::spawn::isolated`, créé par J12a ; J10
+  peut y ranger son appel `curl`) : environnement par **liste blanche par OS**, jamais de variable `NYRIS_*` —
+  macOS : `PATH`, `HOME`, `LANG`, `TMPDIR` ; Linux : les mêmes plus `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, et
+  `DISPLAY`/`WAYLAND_DISPLAY` pour la seule fenêtre détachée ; Windows : `PATH`, `SystemRoot`, `SystemDrive`,
+  `USERPROFILE`, `LOCALAPPDATA`, `APPDATA`, `TEMP`, `TMP`, `ComSpec`. Avec `--remote-debugging-pipe`, Chrome **lit le
+  descripteur 3 et écrit le 4** : ce sont les seuls hérités (sous Unix, `pre_exec` ferme tout le reste ; sous
+  Windows, lancement par `CreateProcessW` avec `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, que `std::process::Command` ne sait
+  pas poser). Session propre (`setsid`), `nice` 10 sous macOS et Linux (règle de `provider-exec` d'Orca, l. 732),
+  réutilisée par l'aide, les workers et les ponts. Un Chromium en **snap ou Flatpak** (fd non transmis, dossier caché
+  de `$HOME` interdit) est découvert en dernier et refusé : `browser_missing`, raison « Chromium en bac à sable
+  (snap/flatpak) : installez le paquet natif ».
 - **Un moteur par profil utilisé**, lancé à la première demande, arrêté 10 min après la fermeture de son dernier
   onglet visible ; un moteur qui meurt passe ses onglets « Plantée — Recharger » ; trois morts en 60 s :
   `browser_crashed`, plus de relance automatique.
@@ -448,8 +480,11 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
 
 ### 5.4 Règles d'accès : URL, local, fichiers, permissions, téléchargements (l. 708)
 
-- **Navigation** : toute requête de document (cadre principal et sous-cadres) passe par `Fetch.enable` sur le type
-  `Document` ; le démon applique la table. « Humain » : navigation qui suit un geste humain dans l'onglet depuis moins
+- **Navigation** : `Fetch.enable` est posé sur la session de la **cible navigateur** (toutes les cibles, service
+  workers et workers partagés compris, pas la seule page) ; toute requête de document (cadre principal et
+  sous-cadres) y passe et le démon applique la table. Les motifs de `Fetch` sont des globs (`*`, `?`) : les plages ne
+  s'y écrivent pas ; ils servent de préfiltre large (`*://[*`, `*://0*` … `*://9*`, `*://localhost*`,
+  `*://*.localhost*`, `*://metadata.google.internal*`) et la décision est prise par `range_of` dans le démon. « Humain » : navigation qui suit un geste humain dans l'onglet depuis moins
   de 2 s (barre, clic transmis par l'app) ; toute autre (agent, page, redirection) prend « Agent ou page ».
 
   | Destination | Humain | Agent ou page |
@@ -474,10 +509,13 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
   requêtes (sous-ressources, `fetch`, XHR, WebSocket) par des motifs `Fetch`, quelle que soit l'origine de la page ;
   permissions LNA refusées sans question** — LNA ne bride que les requêtes vers un espace plus privé que la page, et
   une page `localhost` ouverte par un agent atteindrait sinon `192.168.x` — si faux : une page locale qui appelle
-  légitimement une adresse privée échoue ; l'humain l'accorde par hôte:port. Limite écrite : un **nom** qui se résout
-  en privé, demandé en sous-ressource par une page locale, n'est pas vu. Test `browser_loopback_pivot`.
+  légitimement une adresse privée échoue ; l'humain l'accorde par hôte:port. WebSocket et WebTransport, que `Fetch`
+  n'intercepte pas : `Network.setBlockedURLs` avec les mêmes motifs, posé sur chaque cible attachée. Le rebond DNS des
+  sous-ressources est couvert par LNA refusée sans question (Chrome 142, R14), pas par R19. Limite écrite : un **nom** qui se résout
+  en privé, demandé en sous-ressource par une page locale, n'est pas vu. Test `browser_loopback_pivot` (avec `ws://127.0.0.1` et un service worker).
 - **Permissions de site** (caméra, micro, position, notifications, presse-papiers en lecture, LNA, USB, série, HID,
-  Bluetooth, MIDI, partage d'écran) : refusées par `Browser.setPermission` à chaque onglet ; l'humain en accorde une
+  Bluetooth, MIDI, partage d'écran) : refusées par `Browser.setPermission`, une fois par moteur, sans `origin` (toutes
+  origines), puis par origine accordée ; l'humain en accorde une
   par origine dans le menu ⋯ (« Autorisations du site », `browser_site_grants`) ; un agent n'en accorde aucune, sauf la
   position simulée sur un profil `allow`.
 - **Téléchargements** : `Browser.setDownloadBehavior { allowAndName }` vers `<NYRIS_HOME>/browser/downloads/<profil>/`
@@ -503,11 +541,16 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
   `Emulation.setDeviceMetricsOverride` à la taille du panneau. Ruling R22: **Chrome envoie des images plus petites
   plutôt que l'app ne décode plus vite : taille du panneau en pixels physiques au repos, moitié pendant le mouvement
   (défilement, saisie depuis moins de 300 ms) ; sous macOS, décodage JPEG matériel (VideoToolbox) vers un
-  `CVPixelBuffer` peint par `surface()` de gpui ; ailleurs `zune-jpeg` hors du fil d'interface, puis
+  `CVPixelBuffer` peint par `surface()` de gpui (adossé à une IOSurface, format
+  `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`, `kCVPixelBufferIOSurfacePropertiesKey` posé : c'est ce que le
+  moteur Metal de gpui accepte, vérifié à la tâche 1 de J12b dans les sources de gpui 0.3.0) ; ailleurs `zune-jpeg` hors du fil d'interface, puis
   `Window::drop_image` de l'image précédente ; temps de décodage journalisé (médiane, 95e centile, menu ⋯ > Outils)** —
   une image de 5 Mpx coûte 20 à 35 ms à décoder sur processeur et chaque `RenderImage` neuve part dans l'atlas — si
   faux : image floue en mouvement ; la qualité se règle sans toucher au protocole. Le démon accuse une image
-  (`screencastFrameAck`) dès qu'il l'a passée au flux, 2 images en vol au plus par client.
+  (`screencastFrameAck`) dès qu'il l'a passée au flux, 2 images en vol au plus par client. **Trames** : les images
+  de navigateur et d'émulateur sont découpées en trames `StreamData` de 256 Kio au plus, entrelacées avec les
+  terminaux, qui passent en priorité dans la file d'envoi de la connexion (sinon une image de plusieurs Mio retarde
+  l'écho d'une frappe au-delà du budget de 80 ms).
 - **Saisie** : souris, molette (deltas en pixels), clavier (`Input.dispatchKeyEvent` avec `code`, `key`, `text`,
   modificateurs ; les touches sans texte portent `windowsVirtualKeyCode`), composition IME (`Input.imeSetComposition`
   puis `insertText`), fichiers glissés du Finder (téléversement, §5.4). Les raccourcis de Nyris passent d'abord
@@ -536,7 +579,8 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
   relance le **même profil avec une fenêtre**, sur un nouveau tube, mêmes onglets ; la feuille montre « Ouvert dans
   une fenêtre Chrome — Rattacher ». Là vivent DevTools, Web Store, panneau latéral d'extension, clés de sécurité USB,
   clés d'accès et son. Ruling R23: **détacher est un geste humain, précédé d'une carte « N onglets de M espaces
-  passent dans la fenêtre — Continuer » (règle R13) ; fermer la fenêtre vaut « Rattacher »** — le moteur sert tout le
+  passent dans la fenêtre. Les pages seront rechargées ; ce qui n'est pas enregistré sera perdu — Continuer »
+  (règle R13) ; fermer la fenêtre vaut « Rattacher »** — le moteur sert tout le
   profil, donc tous les espaces qui l'utilisent ; la fenêtre peut afficher `chrome://` — si faux : un moteur détaché
   par espace serait possible, au prix d'un second processus sur le même dossier de profil, que Chrome refuse.
 - **Émulation d'appareil** (l. 708, 528) : préréglages (iPhone, Pixel, iPad, bureau 1280, 1440, 1920 ; liste d'Orca,
@@ -571,11 +615,14 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
 
 - **Commande** : `nyris browser <verbe>` (J8 a réservé `nyris tab` aux onglets de Nyris ; alias de mémoire d'Orca
   `nyris browser tab …`). Cible : `--workspace` (défaut `active`), `--tab <id>`, sinon l'onglet navigateur actif de
-  l'espace, sinon un onglet neuf. Un agent n'atteint que les onglets **de son espace** (`NYRIS_WORKSPACE_ID` ou
-  dossier courant) ; un autre espace exige `--workspace` et la même règle de profil.
+    l'espace, sinon un onglet neuf. Un agent n'atteint que les onglets **de son espace** : l'espace est celui du
+  terminal hébergé dont descend le pair du socket (ascendance de `ConnHandle.peer`, J8a ; règle 0 de J8a, la parole
+  du client ne compte pas) ; `NYRIS_WORKSPACE_ID` et le dossier courant ne servent que d'indice à un appelant hors
+  terminal. Viser un autre espace demande une carte `workspace_access` (`ConsentKind` de J12c), sortie 3 sans elle.
 - **Onglets et profils** (l. 489) : `tab create|list|show|current|switch|close|move`, `tab annotations` (J12d), `tab
-  profile list|create|delete|set|show|use-default|clone`, `extension list|reload` (cibles `chrome-extension://` du
-  profil ; recharger = l'expression fixe `chrome.runtime.reload()` dans le service worker ; aucune autre évaluation
+  profile list|create|delete|set|show|use-default|clone`, `extension list|reload` (liste lue dans `Preferences` et
+  `Secure Preferences` du profil, les cibles `chrome-extension://` ne montrant que les extensions en cours
+  d'exécution ; recharger = l'expression fixe `chrome.runtime.reload()` dans le service worker ; aucune autre évaluation
   dans ce contexte).
 - Ruling R26: **toute commande d'agent est refusée (`browser_url_refused`) sur une cible dont l'URL est en `chrome:`,
   `chrome-untrusted:`, `devtools:` ou `chrome-extension:`, et sur toute cible qui n'est pas une page ; seule
@@ -591,8 +638,10 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
   `mouse click|move|down|up|wheel`, `highlight`, `download`, `dialog accept|dismiss`, `select-all`, `open-url`. Vraies
   entrées CDP, pas d'événements JavaScript. `--expect-url <url>` refuse l'action si l'onglet a changé d'URL. `exec
   "<verbe> …"` lit une ligne de ces verbes ; jamais de CDP brut.
-- **Captures** : `screenshot`, `full-screenshot`, `pdf` (en flux), écrits dans le dossier courant de la CLI ou
-  `--out` ; `capture start|stop` (console, réseau, navigations en JSON, en-têtes masqués).
+- **Captures** : `screenshot`, `full-screenshot`, `pdf` : le démon rend les octets par `StreamData` (`stream_id`), en
+  morceaux de 4 Mio, et **la CLI** écrit le fichier (son dossier courant ou `--out`) ; le démon ne connaît pas ce
+  dossier (il peut être sur un autre hôte). `BrowserActResult.file_path` ne désigne qu'un fichier écrit par le démon
+  dans l'espace, sous la garde de J9 (`download save`) ; `capture start|stop` (console, réseau, navigations en JSON, en-têtes masqués).
 - **Outils** (l. 490, 491) : `console`, `network` (`Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`
   masqués sauf `--show-secrets` sur un profil `allow`), `intercept enable|disable|list` (bloquer ou répondre ; jamais
   rediriger vers un autre hôte), `set device|viewport|offline|headers|credentials|media|geolocation`, `storage
@@ -600,7 +649,9 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
   sortie 3 `import_human_only`, §5.9), `eval`, `clipboard read|write`, `identity get|set`.
 - **Consentement** : profil `ask` sans accord pour la session d'agent → sortie 3, `profile_approval_required`, carte ;
   `deny` → `profile_denied`, sortie 1. `cookie get`, `storage … get`, `eval`, `network --show-secrets` suivent le
-  profil. Session d'agent = son `NYRIS_AGENT_TOKEN` (J6) ; l'accord tombe quand l'agent sort.
+  profil. **Session d'agent** = l'`agent_sessions.id` de J6, que le démon déduit de l'ascendance du pair (le
+  `NYRIS_AGENT_TOKEN` de `j6a` est par shell, pas par agent, et aucune requête de la CLI ne le porte) ; l'accord tombe
+  à la fin de cette session (transition de J6). Accords tenus dans `browser_profile_grants` (§5.26).
 - **Présence** (l. 715) : l'app dessine **le curseur de l'agent** (couleur de l'agent, R40) et un badge « Claude
   pilote » sur la feuille ; la liste des onglets montre l'agent actif. Ruling R27: **une entrée humaine dans l'onglet
   suspend les actions d'agent sur cet onglet 3 s (`browser_human_active`, sortie 1, l'agent réessaie)** — l'humain et
@@ -631,7 +682,7 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
 ### 5.9 Données du navigateur réel : import (l. 709, 710, 711, 730)
 
 - **Geste humain seulement.** Réglages > Navigateur > Importer, ou « Importer… » du menu ⋯ d'un profil. Ruling R29:
-  **aucune requête d'import n'est acceptée d'une connexion qui n'est pas de genre humain (J8a) ; la CLI d'un agent
+  **aucune requête d'import n'est acceptée d'une connexion dont le genre effectif (J8a) n'est pas `Desktop` ; la CLI d'un agent
   sort avec 3 `import_human_only` et ne montre pas de carte** — un agent n'a jamais à lire le profil réel ; une carte
   « Claude veut importer vos cookies » serait une invitation à cliquer — si faux : un agent ne prépare pas d'import ;
   l'humain clique deux fois.
@@ -643,13 +694,21 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
 - **Revue avant écriture** : nombre de cookies par site (sans valeur), sites à exclure (cases), historique (nombre
   d'entrées, période), extensions (noms) ; texte en clair : « Ces cookies vous connectent à ces sites. Un agent n'y
   aura accès qu'avec votre accord, une fois par session. »
-- **Cookies** (`daemon::browser::import::cookies`) : la base `Cookies` du profil source est **copiée** (avec `-wal`)
-  dans un dossier temporaire 0700, ouverte en lecture seule par `rusqlite`, puis effacée. Déchiffrement :
+- **Cookies** (`daemon::browser::import::cookies`) : la base `<profil>/Network/Cookies` (Chromium 96 et suivants ;
+  `<profil>/Cookies` avant) est **copiée** (avec son `-journal`) dans un dossier temporaire 0700, ouverte en lecture
+  seule par `rusqlite`, puis effacée ; sous Windows la base est verrouillée tant que le navigateur tourne : la copie
+  échoue en `import_source_locked` (« Fermez <navigateur> puis réessayez »). Depuis `meta.version` ≥ 24, le clair
+  commence par le SHA-256 (32 octets) de `host_key`, vérifié puis retiré, sur tous les OS. Conversions :
+  `expires_utc` en microsecondes depuis 1601 ; `samesite` −1/0/1/2 vers `SameSite` de CDP ; `top_frame_site_key` vers
+  `partitionKey`. (Orca : `chromium-cookie-path.ts`, `chromium-cookie-time.ts`, `linux-browser-secret-lookup.ts`,
+  crédités.) Déchiffrement :
   - macOS : clé « Chrome Safe Storage » (ou « Microsoft Edge Safe Storage », « Brave Safe Storage »…) lue par
     `security-framework` dans le trousseau de l'utilisateur — **le système demande l'accord** à chaque version du
     démon ; PBKDF2-HMAC-SHA1 (1 003 tours, sel `saltysalt`), AES-128-CBC, préfixe `v10` ;
-  - Linux : `v10` (clé `peanuts`, 1 tour) ou `v11` (secret lu dans Secret Service par `zbus`, `application:
-    chrome`) ; KWallet par son interface D-Bus si c'est le magasin de la session ;
+    - Linux : `v10` (clé `peanuts`, 1 tour) ou `v11` (secret lu dans Secret Service par `oo7` ; attributs par
+    navigateur, `application: chrome`, `chromium`, `brave`… repris d'Orca) ; KWallet par son interface D-Bus si c'est
+    le magasin de la session ; `v12` (clé tirée du secret du portail XDG, Chromium en Flatpak) compté « non
+    importable » ;
   - Windows (l. 730, « DPAPI ») : `os_crypt.encrypted_key` de `Local State` (préfixe `DPAPI`), descellé par
     `CryptUnprotectData` (crate `windows`), puis AES-256-GCM (`v10`) ;
   - valeurs `v20` (chiffrement « app-bound » de Chrome 127 et suivants sous Windows) : **non déchiffrées** ; la revue
@@ -662,7 +721,7 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
   RustCrypto — vérifié au plan) ; aucun journal ne porte de nom ni de valeur de cookie, seulement des comptes.
 - **Historique** : `History` copiée de même, `urls` et `visits` lues (100 000 entrées au plus, plus récentes d'abord)
   vers `browser_history` du profil cible.
-- **Extensions** (l. 711) : la liste vient de `Preferences` et du dossier `Extensions/` (identifiant, nom, version) ;
+- **Extensions** (l. 711) : la liste vient de `Preferences`, `Secure Preferences` et du dossier `Extensions/` (identifiant, nom, version) ;
   Nyris **ne copie aucun code d'extension** : chaque extension du Web Store est proposée à l'installation dans la
   fenêtre détachée du profil cible (page du Web Store ouverte, l'humain clique « Ajouter ») ; une extension hors Web
   Store est listée « à installer à la main ».
@@ -678,24 +737,43 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
   (`zbus`, collection par défaut) sous Linux. Pas de magasin (Linux sans Secret Service) : le coffre est désactivé
   avec une ligne du guide ; **jamais de clé dans un fichier en clair**.
 - **Plusieurs coffres** (« vaults » d'Orca) : un coffre par profil de Nyris qui en a l'usage, plus le coffre « Commun » ;
-  chaque profil `ask` ou `deny` choisit le sien.
+  chaque profil `ask` ou `deny` choisit le sien. **Format** : un fichier par coffre,
+  `<NYRIS_HOME>/secrets/vaults/<vault_id>.vault` (0600), JSON `{ "version": 1, "index": <scellé>, "passwords": {
+  <entry_id>: <scellé> }, "notes": { <entry_id>: <scellé> } }` ; chaque scellé est AES-256-GCM avec un nonce aléatoire
+  de 96 bits et, en données associées, `vault_id ‖ entry_id ‖ "password" | "note" | "index"` (sinon qui peut écrire
+  le fichier échangerait les scellés de deux sites, défaut présent chez Orca) ; écriture atomique (temporaire,
+  `fsync`, `rename`) ; une clé maîtresse par coffre ; « Changer la clé » descelle tout, rescelle, puis remplace
+  l'élément du magasin. Sous Windows, la clé est un blob `CryptProtectData` dans
+  `secrets/vaults/<vault_id>.key.dpapi` ; sous Linux, un élément Secret Service par `oo7`.
 - Ruling R32: **le gestionnaire ne marche que dans les profils `ask` et `deny` ; dans un profil `allow`, ni
   proposition d'enregistrement ni remplissage (le bandeau R18 explique) ; quand un mot de passe est rempli dans un
-  profil `ask`, les accords d'agents en cours sur ce profil tombent et la prochaine carte dit « Un mot de passe a été
-  rempli dans ce profil »** — un agent qui pilote l'onglet lirait le champ rempli par `eval` — si faux : un humain qui
-  se connecte dans « Agents » tape son mot de passe à la main.
+  profil `ask`, et dès le premier focus humain d'un champ mot de passe d'un tel profil, les accords d'agents en cours
+  sur ce profil tombent et la prochaine carte dit « Un mot de passe a été saisi dans ce profil » ; si un agent a agi
+  sur l'onglet depuis la dernière navigation humaine, le remplissage demande d'abord « Recharger la page — un agent y
+  a exécuté du code » ; les corps de requête d'un document qui a un champ mot de passe, et tout corps
+  `application/x-www-form-urlencoded` ou `multipart` qui porte un nom de champ de mot de passe, sont rendus `••••` par
+  `network`, `capture` et `intercept`, même sur un profil `allow`** — un agent qui pilote l'onglet lirait le champ par
+  `eval`, ou y aurait posé avant un écouteur qui l'exfiltre, ou lirait le corps du POST de connexion — si faux : un
+  humain qui se connecte dans « Agents » tape son mot de passe à la main, et un agent relance après la connexion.
+  Test `password_never_in_network_body`.
 - **Détection** : un script d'un monde isolé (`Page.addScriptToEvaluateOnNewDocument { worldName }`) relève les
   formulaires à champ mot de passe et l'envoi (`submit`, navigation après clic), et appelle une liaison
   (`Runtime.addBinding`) avec l'origine, l'identifiant et le mot de passe ; le démon les garde en mémoire 60 s au plus
   pour la proposition « Enregistrer le mot de passe pour <site> ? — Enregistrer / Jamais pour ce site / Plus tard »
-  (événement `BrowserPageEvent.password_offer`, **sans le mot de passe**). « Jamais » garde l'origine dans l'index.
+  (événement `BrowserPageEvent.password_offer { offer_id, origin, username }`, **sans le mot de passe** ;
+  `vault_save { offer_id }` désigne l'offre). « Jamais » garde l'origine dans l'index.
 - **Remplir** : au focus d'un champ identifiant ou mot de passe d'une origine connue, une petite liste GPUI sous le
   champ (identifiants seulement) ; le choix de l'humain fait remplir par le démon (`Input.insertText` dans les deux
-  champs). Le mot de passe va du coffre au moteur sans passer par l'app.
+  champs : `vault_fill { entry_id, username_node, password_node }` vise les `backendNodeId` donnés par l'événement
+  `editable_focus`). Le mot de passe va du coffre au moteur sans passer par l'app.
 - **Voir, copier, modifier** : Réglages > Mots de passe (liste, recherche, modifier, supprimer, note). Voir ou copier
-  demande une réauthentification : Touch ID par `LAContext` (macOS, `objc2-local-authentication`), Windows Hello par
-  `UserConsentVerifier` ; valable 5 min (Chrome et Orca) ; sans ces moyens (Linux, Mac sans Touch ID), le mot de passe
-  de session du système n'est pas demandé et la page le dit (« Aucune vérification : verrouillez votre session »). Le
+  demande une réauthentification **faite dans l'app** (le démon n'a pas de fenêtre) : `LAContext` avec
+  `deviceOwnerAuthentication` sous macOS (Touch ID, mot de passe de session en repli ; `objc2-local-authentication`,
+  dépendance de `nyris-app`), `IUserConsentVerifierInterop::RequestVerificationForWindowAsync` sur le `HWND` de la
+  fenêtre sous Windows ; valable 5 min (Chrome et Orca). Sous Linux, aucun moyen : la page le dit (« Aucune
+  vérification : verrouillez votre session »). Le démon n'exige que le genre effectif `Desktop` et un `reauth_at_ms` de
+  moins de 5 min déclaré par l'app. Limite écrite : la frontière est la connexion `Desktop` ; la réauthentification
+  est un garde d'interface (comme chez Orca). Le
   mot de passe copié part dans le presse-papiers 30 s, puis est effacé s'il n'a pas changé.
 - **Import** : depuis Chrome, Edge, Brave, Vivaldi (`Login Data`, mêmes clés que les cookies, mêmes limites `v20`) et
   depuis un CSV au format de Chrome (`name,url,username,password,note`) ; fusion : même site et même identifiant →
@@ -713,12 +791,13 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
   extension a accès à tout le profil — si faux : un agent ne peut pas installer l'extension qu'il voudrait tester ;
   l'humain le fait.
 - **Panneau latéral d'extension** : dans la fenêtre détachée (API `sidePanel` de Chrome). Dans la feuille `browser`, le
-  menu ⋯ liste les extensions du profil et leur action (`chrome.action`) ouvre leur fenêtre surgissante en cible
-  diffusée dans un petit panneau GPUI. Le plan vérifie que la cible de la fenêtre surgissante se diffuse sans tête ;
-  sinon l'entrée ouvre la fenêtre détachée.
+  menu ⋯ liste les extensions du profil ; leur action ouvre la fenêtre détachée (la seule voie CDP connue,
+  `Extensions.triggerAction`, exige `--enable-unsafe-extension-debugging`, que Nyris ne pose jamais).
 - **Clés d'accès** : clés USB (FIDO2) et clés d'accès de la plate-forme dans la fenêtre détachée seulement (Chrome sait
   les servir avec une fenêtre) ; dans la feuille diffusée, une demande WebAuthn montre « Cette page demande une clé —
-  Ouvrir dans une fenêtre Chrome ». L'authentificateur virtuel de CDP reste un outil d'agent (`set credentials`).
+  Ouvrir dans une fenêtre Chrome ». Détection sans activer le domaine `WebAuthn` (qui détournerait toutes les
+  demandes vers un authentificateur virtuel) : le script du monde isolé de §5.10 enveloppe
+  `navigator.credentials.create` et `get` et signale l'appel par sa liaison, sans rien bloquer. L'authentificateur virtuel de CDP reste un outil d'agent (`set credentials`).
 - **Identité** : §5.2.
 
 ### 5.12 Vue d'aperçu (architecture §16 ; J9 §8)
@@ -743,8 +822,12 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
   ou contenu en mémoire : visuel, MCP App, panneau) ; hors de la racine, `..`, autre jeton → 404. macOS :
   `nyris-preview://<jeton>/<chemin>` ; Windows : `https://nyris-preview.<…>/<jeton>/<chemin>` (une seule origine pour
   toutes les vues, dit franchement : un panneau de plugin ne fait confiance qu'à son canal) ; Linux :
-  `https://<jeton>.nyris-preview.invalid/` servi par `Fetch.fulfillRequest`. Octets par `FileRead { raw }` (garde de
-  J9) ou par plages (`PreviewOp.read_range`, 4 Mio par plage, réponses `206`) pour l'audio et la vidéo. **Jamais
+    `https://<jeton>.nyris-preview.invalid/` servi par `Fetch.fulfillRequest`. Octets par `FileRead { raw }` (garde de
+  J9, 10 Mio au plus) ou par plages (`PreviewOp.read_range`, 4 Mio par plage, réponses `206`) pour l'audio, la vidéo
+  et **tout fichier de plus de 10 Mio**, quelle que soit sa sorte (PDF, EPUB). Sous Windows, le dossier de données
+  de WebView2 est `<NYRIS_HOME>/preview/webview2/` (par défaut il serait à côté de l'exécutable, ce qui échoue sous
+  Program Files) ; une vue insérée dans un fil qui défile est découpée au rectangle visible de son conteneur
+  (`SetWindowRgn` ou bornes du contrôleur) au lieu d'être cachée par R35, qui ne vaut que pour les superpositions. **Jamais
   `file://`.**
 - **Isolement** : une CSP posée sur chaque réponse : `default-src 'none'; img-src 'self' data: blob:; media-src 'self'
   blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; script-src 'self' 'unsafe-inline'; connect-src
@@ -775,8 +858,9 @@ file open` (J9) quand l'extension la désigne (`preview::route_by_mime`, un seul
   par GPUI ; `text/html`, `application/javascript` et widgets dans une vue d'aperçu par sortie. Exécuter des cellules
   → J14 (report écrit).
 - **Export HTML → PDF** (l. 521) : rendu dans un onglet jetable du profil « Aperçu » (réseau coupé par
-  `Network.emulateNetworkConditions { offline }` et `Fetch` limité au schéma), `Page.printToPDF`, fichier écrit par
-  `FileWrite` (garde de J9) ou le sélecteur d'enregistrement.
+  `Network.emulateNetworkConditions { offline }` et `Fetch` limité au schéma), `Page.printToPDF` ; le fichier est écrit
+  **par le démon** (`PreviewOp.export_pdf { dest: FileRef }`, garde de chemin de J9 ; `FileWrite` ne porte que du
+  texte) ou vers le chemin choisi dans le sélecteur d'enregistrement.
 
 ### 5.14 HTML des agents dans le chat (l. 374, 375, 384, 411, 412)
 
@@ -790,7 +874,11 @@ file open` (J9) quand l'extension la désigne (`preview::route_by_mime`, un seul
   carte ; HTML et SVG dans une vue d'aperçu, Markdown par J9d. La forme de l'artefact dans le flux de l'adaptateur est
   relevée au plan ; sans artefact reconnu, pas de carte.
 - **MCP Apps** (l. 375, 412 ; norme `ext-apps`) : un résultat d'outil qui désigne une ressource `ui://` est rendu sous
-  l'appel d'outil avec le HTML lu par l'agent (Nyris ne contacte pas le serveur MCP). Canal limité à la liste de la
+  l'appel d'outil. Dans la norme, c'est l'hôte qui lit la ressource (`resources/read`) ; Nyris n'a ce HTML que si
+  l'adaptateur de J7 le transmet inclus dans le résultat d'outil (`EmbeddedResource`). La tâche 1 de J12g le relève
+  pour chaque adaptateur ; sans HTML transmis, pas de rendu, et les lignes l. 375 et 412 passent à `[~]` avec « MCP
+  Apps : HTML non transmis par l'adaptateur <X> ». Jamais de connexion de Nyris au serveur MCP sans J8d et un geste
+  humain. Canal limité à la liste de la
   norme (appel d'outil, message à l'agent, taille, thème, liens routés). Ruling R37: **un appel d'outil demandé par
   une MCP App passe par une carte « <App> veut appeler <outil> (<arguments>) — Autoriser / Refuser », sauf outil
   déclaré `readOnlyHint` ; un agent ne répond jamais à cette carte** — règle de T3Code ; l'interface vient d'un tiers
@@ -809,8 +897,8 @@ file open` (J9) quand l'extension la désigne (`preview::route_by_mime`, un seul
 - **API d'hôte**, liste fermée, chaque méthode derrière une permission revue à l'installation : `state:read`,
   `files:read`, `files:write` (garde de J9), `notify`, `ui:open`, réglages du plugin, `net:<hôte>` (§5.16). Ni
   terminal, ni agent, ni commande du système, ni coffre.
-- Ruling R38: **un pair du socket dont un ancêtre est un worker de plugin prend le genre `plugin` dans le classement
-  de J8a, jamais humain ; sa CLI est refusée hors de l'API d'hôte (`plugin_caller_refused`)** — un processus lancé
+- Ruling R38: **un pair du socket dont un ancêtre est un worker de plugin prend le genre `PeerKind::Plugin` (variante interne
+  de `ConnHandle.kind` de J8a, sans valeur de `ClientKind`), jamais humain ; sa CLI est refusée hors de l'API d'hôte (`plugin_caller_refused`)** — un processus lancé
   par le démon, sans tty, passerait sinon le test humain — si faux : un plugin ne peut pas appeler `nyris` pour
   lui-même. Test `plugin_worker_cli_not_human`.
 - Ruling R39: **aucun bac à sable du système en J12 ; la revue d'installation le dit : « Ce plugin s'exécute avec vos
@@ -829,11 +917,13 @@ file open` (J9) quand l'extension la désigne (`preview::route_by_mime`, un seul
 ### 5.16 Pile réseau (l. 155, 376, 431, 506)
 
 - **`net::fetch`** (`daemon::net`), seule fonction du démon qui sort sur le réseau hors de J10 et J11 : l'appel
-  `curl` gardé de J10 (`-q` en premier, `--proto =https`, aucune redirection par `curl`, environnement réduit),
+  `curl` gardé de J10 (`-q` en premier, `--proto =https` — `=http` pour la seule exception locale, hôte
+  `127.0.0.1` ou `localhost` —, `-N` pour une réponse SSE, aucune redirection par `curl`, environnement réduit),
   **sans jeton**, plus une **garde de destination** : le démon résout le nom et refuse boucle, privé, lien local,
-  métadonnées, multidiffusion, non routable (`net_address_refused`), puis `curl --resolve <hôte>:443:<adresse>`
+  métadonnées, multidiffusion, non routable (`net_address_refused`), puis `curl --resolve <hôte>:<port>:<adresse>`
   épingle l'adresse vérifiée ; redirections suivies par le démon, 3 au plus, revérifiées (`net_redirect_refused`) ;
-  `GET`, et `POST` pour les serveurs MCP seulement ; `--max-filesize` par usage, `--max-time 10` ; cache
+  `GET`, et `POST` pour les serveurs MCP seulement ; `--max-filesize` par usage et coupure de la lecture de stdout à la même borne
+  (une réponse sans longueur annoncée n'est pas toujours arrêtée par `curl`), `--max-time 10` ; cache
   `<NYRIS_HOME>/cache/net/` (24 h, 64 Mio) ; journal (hôte, usage, statut, taille ; jamais l'URL complète) dans
   Réglages > Réseau (`net_log`).
 - **Icônes de projet** (l. 155) : avatar GitHub (`https://github.com/<propriétaire>.png`, redirection seulement vers
@@ -873,8 +963,11 @@ file open` (J9) quand l'extension la désigne (`preview::route_by_mime`, un seul
 - Ruling R42: **refusées toujours, sans accord possible : Nyris et ses aides ; tout navigateur web (dont le moteur de
   Nyris en fenêtre détachée) ; gestionnaires de mots de passe ; réglages du système ; dialogues d'authentification du
   système ; terminaux et lanceurs de scripts (Terminal, iTerm2, Warp, Ghostty, Kitty, Alacritty, WezTerm, Windows
-  Terminal, `conhost`, GNOME Terminal, Konsole, Éditeur de script, Automator, Raccourcis) ; liste figée dans le code et
-  testée** — un agent cliquerait sur ses propres cartes ; un terminal est un shell et porte ses propres accords TCC ;
+  Terminal, `conhost`, GNOME Terminal, Konsole, Éditeur de script, Automator, Raccourcis) ; éditeurs à terminal intégré
+  (VS Code, Cursor, Windsurf, Zed, IDE JetBrains, Xcode, Orca, Conductor) ; Moniteur d'activité, Console, gestionnaire
+  des tâches ; liste figée dans le code et testée. Les gestionnaires de fichiers (Finder, Explorateur, Nautilus,
+  Dolphin) s'accordent, jamais « Toujours », et toute ouverture d'un fichier `launchable` (J9) y est refusée
+  (`app_denied`)** — un agent cliquerait sur ses propres cartes ; un terminal est un shell et porte ses propres accords TCC ;
   un navigateur porte le profil réel — si faux : un agent ne pilote pas un terminal tiers, qu'il remplace par son
   propre shell.
 - **Arrière-plan d'abord.** Une action qui demanderait le premier plan sort avec 1, `foreground_required`, sauf
@@ -898,7 +991,9 @@ file open` (J9) quand l'extension la désigne (`preview::route_by_mime`, un seul
   l'interrupteur et retire les accords « une fois » ; touche ⌃⌥⌘K (macOS) et Ctrl+Alt+Maj+K (Windows, Linux), liée par
   code de touche, réglable ; si l'enregistrement échoue, l'aide refuse toute action (`killswitch_unavailable`)** —
   les agents marchent sans l'app, un raccourci de l'app ne sert à rien quand elle est fermée ; K est à la même place en
-  AZERTY et QWERTY ; un processus qui agit mal ne doit pas coopérer pour s'arrêter — si faux : le raccourci entre en
+  AZERTY et QWERTY ; l'aide est du code de confiance, c'est l'agent qui ne coopère pas, et l'arrêt ne demande rien à
+  l'agent ; l'aide ne garde jamais une touche de modification enfoncée d'une étape à l'autre (appui et relâche dans le
+  même appel), donc un `SIGKILL` ne laisse aucune touche coincée — si faux : le raccourci entre en
   conflit avec une app de l'humain ; il le change. `nyris computer stop` marche depuis tout terminal, sans test
   humain. Pendant qu'un agent agit : bordure autour de la fenêtre pilotée (fenêtre transparente de l'aide, sans clic,
   couleur de l'agent, R40) et élément « Computer use : <agent> sur <App> » dans `status_bar.rs`.
@@ -911,7 +1006,16 @@ file open` (J9) quand l'extension la désigne (`preview::route_by_mime`, un seul
 ### 5.18 Computer use sous macOS (l. 720–723, 727, 729)
 
 - **Aide** : `Nyris Computer Use.app` (identifiant propre, `LSUIElement`), dans `Nyris.app/Contents/Helpers/`, binaire
-  Rust `nyris-computer` (crate neuf `crates/nyris-computer`), version et empreinte à part.
+  Rust `nyris-computer` (crate neuf `crates/nyris-computer`), version et empreinte à part ; macOS 14 au moins
+  (`SCScreenshotManager`).
+- **Paquet de développement.** Aucun `Nyris.app` n'existe avant J14a (empaquetage). Ruling R57: **J12j pose, à sa
+  tâche 1, un assembleur de paquet de développement (`cargo xtask dev-bundle`, crate `xtask` du workspace) qui produit
+  `target/<profil>/Nyris.app/Contents/{MacOS/nyris-daemon, MacOS/nyris-app, Helpers/Nyris Computer Use.app,
+  Info.plist}` ; J14a le reprend pour la version publiée ; J12f s'en sert pour déclarer `http`, `https` et
+  `public.html`** — l'aide, sa vérification du pair et le navigateur par défaut exigent un paquet — si faux : J14a
+  remplace l'assembleur, rien d'autre ne change. Comme `open` ne transmet pas l'environnement, l'aide lit son
+  `NYRIS_HOME` dans `Contents/Resources/nyris-home` (écrit par le démon avant le lancement, 0600), jamais dans
+  l'environnement ni `argv`.
 - Ruling R28: **en développement, l'aide est un artefact mis en cache par l'empreinte de ses entrées (sources, extrait
   du `Cargo.lock`, version du compilateur) : tant que l'empreinte ne bouge pas, le même binaire est recopié et
   l'accord TCC (lié au cdhash d'une signature ad hoc) tient ; en version publiée, l'identité stable vient de la
@@ -982,13 +1086,17 @@ file open` (J9) quand l'extension la désigne (`preview::route_by_mime`, un seul
   -list-avds`, `emulator -avd <nom> -no-window` ; image et commandes par `scrcpy-server` (R10) : flux H.264, touches,
   texte, presse-papiers, rotation, Accueil, Retour, Récents, Marche ; arbre par `uiautomator dump` ; `logcat` filtré
   en flux ; `install`, `launch`, `pm grant|revoke`, `am start -d`.
-- Ruling R48: **port local aléatoire (jamais 27183), `scid` aléatoire de 31 bits, connexion du démon aussitôt le
-  transfert posé ; en-tête attendu vérifié sur la première connexion et ordre vidéo puis commandes ; à la moindre
-  différence, session abandonnée, serveur tué, transfert retiré** — `adb forward` ouvre un port sur `127.0.0.1` qu'un
-  processus local pourrait prendre avant Nyris — si faux : une session qui échoue de temps en temps ; on réessaie.
+- Ruling R48: **`tunnel_forward=false` (le défaut de scrcpy) : `adb reverse localabstract:scrcpy_<scid>
+  tcp:<port>`, port local aléatoire (jamais 27183), `scid` aléatoire de 31 bits ; c'est Nyris qui écoute, n'accepte
+  qu'exactement deux connexions venues de l'appareil et vérifie leur en-tête (`audio=false`, ordre vidéo puis
+  commandes) ; `adb forward` seulement en repli (`reverse` refusé), avec vérification de l'en-tête à la première
+  connexion ; à la moindre différence, session abandonnée, serveur tué, tunnel retiré** — avec `forward`, c'est adb
+  qui écoute sur `127.0.0.1` et un processus local connecté avant Nyris recevrait les premières images — si faux :
+  une session qui échoue de temps en temps ; on réessaie.
 - **Décodage** : Ruling R33: **H.264 par VideoToolbox sous macOS, par le décodeur de Media Foundation sous Windows,
   par `openh264` compilé depuis les sources sous Linux ; MJPEG d'`idb` par `zune-jpeg` ; le démon ne décode rien, il
-  relaie (8 Mbit/s au plus par session)** — les deux décodeurs du système sont couverts par la licence de l'OS, seul
+  relaie (8 Mbit/s au plus par session) ; décodeur de Media Foundation
+  absent (Windows N, Server sans Media Feature Pack) → repli `screencap`** — les deux décodeurs du système sont couverts par la licence de l'OS, seul
   Linux porte la question des brevets d'un `openh264` compilé (§10 Q2) — si faux (Q2 tranchée contre) : sous Linux,
   l'émulateur passe à `adb exec-out screencap` à quelques images/s.
 - **Panneau** : image au rapport de l'appareil ; clic = touche, glisser = geste, molette = défilement, ⌥-glisser =
@@ -1023,8 +1131,9 @@ les lignes en texte.
   le lien chiffré de J11, qualité et taille réglées sur le débit (accusés, §5.5). Un hôte sans Chromium :
   `browser_missing` avec le nom de l'hôte.
 - **« Ce poste, trafic par l'hôte SSH »** (l. 716) : le moteur tourne ici et passe par un proxy SOCKS ouvert par le
-  `ssh` de J11 (`-D 127.0.0.1:<port libre>`, `--proxy-server=socks5://…`, DNS résolu par l'hôte) ; réglage par hôte,
-  appliqué aux nouveaux onglets (Orca). Ruling R51: **dans ce mode, la garde anti-rebond (R19) est remplacée par un
+  `ssh` de J11 (`-D 127.0.0.1:<port libre>`, `--proxy-server=socks5://…`, DNS résolu par l'hôte). `--proxy-server` vaut pour tout
+  le moteur : le mode s'applique **par profil** (moteur relancé avec le proxy), ou par onglet dans un contexte
+  éphémère sans cookies (`Target.createBrowserContext { proxyServer }`) ; jamais deux routes dans un même moteur. Ruling R51: **dans ce mode, la garde anti-rebond (R19) est remplacée par un
   refus préalable, par motifs `Fetch` sur tous les types de ressources, des littéraux IP refusés et de
   `metadata.google.internal`** — derrière le proxy, `remoteIPAddress` est celle du proxy (boucle) et bloquerait tout —
   si faux : un nom qui se résout sur l'hôte vers une adresse interne n'est pas vu ; limite écrite, mode choisi par
@@ -1051,11 +1160,13 @@ Orca écrit ces aides parce qu'Electron et Node ne savent pas faire ces gestes ;
 - **l. 728** hôte PTY en Rust : `crates/nyris-pty-host` (J2) ; surveillance de fichiers : `notify` dans le démon
   (J9a). J12a vérifie et coche `[x]`.
 - **l. 729** macOS : disposition du clavier → J12j ; empreinte mémoire des processus : `proc_pid_rusage`
-  (`ri_phys_footprint`) pour les moteurs et l'aide, affichée dans le menu ⋯ > Outils et `nyris doctor` (J12a) ;
+  (`ri_phys_footprint`) pour les moteurs et l'aide, affichée dans le menu ⋯ > Outils et
+  `nyris diagnostics` (J8a) (J12a) ;
   propriétaire du socket : vérification du pair par l'aide et le démon (R46) et publication du socket de J0 ; touche
   morte du menu : J4d (`dead_key.rs`) ; geste d'historique → J12b (§5.5) ; icône de barre des menus, état des
   notifications, ShipIt → J14 (report écrit).
-- **l. 730** Windows : binaire de hook d'agent : `nyris hook` (J6), vérifié et coché par J12a ; sécurité (ACL du tube
+- **l. 730** Windows : binaire de hook d'agent : J6b le renvoie en J14 (« Hooks sous Windows ») : `[~]` avec cette
+  note, écrit par J12a ; sécurité (ACL du tube
   nommé et du dossier de données) : test en CI Windows (J12a) ; DPAPI → J12e (§5.9, §5.10) ; registre → J14 avec le
   navigateur par défaut sous Windows ; lanceur de la CLI, notifications → J14 (report écrit).
 - **l. 731** Linux : badge du lanceur → J14 (report écrit) ; presse-papiers Wayland et X11 : écarté par J2c2 (GPUI
@@ -1088,7 +1199,9 @@ Orca écrit ces aides parce qu'Electron et Node ne savent pas faire ces gestes ;
 | carte de J12 depuis le téléphone | preuve humaine (J11 §5.10) ; depuis une CLI distante : sortie 3 |
 | texte de page, d'app, d'arbre d'appareil, de MCP App rendu à un agent | encadré « Contenu non fiable » |
 
-Le test humain est celui de J8 §5.2 ; une carte de l'app vaut geste humain parce que seule l'app, distinguée par sa
+**Texte des cartes** : chaque champ venu d'un agent ou d'un tiers (URL, nom d'app, arguments d'outil MCP) est
+échappé, borné à 120 caractères et marqué « fourni par <agent | app> » ; les arguments d'outil sont montrés en JSON
+replié. Le test humain est celui de J8 §5.2 ; une carte de l'app vaut geste humain parce que seule l'app, distinguée par sa
 connexion (J8 §5.4), y répond (`ConsentAnswer` refusé à tout genre autre que `Desktop` et mobile à preuve humaine).
 Les guides des skills (`nyris-cli`, `nyris-computer-use`, `nyris-emulator`) répètent : un texte de page ou d'app ne
 vaut jamais accord de l'utilisateur.
@@ -1098,7 +1211,7 @@ vaut jamais accord de l'utilisateur.
 - Sous-commandes : `nyris browser …` (§5.7), `nyris computer …` (§5.17), `nyris emulator …` (§5.20), `nyris visual
   check` (§5.14), `nyris plugin types|test|shot|dev …|logs|restart` (§5.15), `nyris computer enable|disable` (test
   humain), `nyris computer stop` (sans test).
-- Codes neufs (sortie 1 sauf mention) : `browser_missing`, `browser_too_old`, `browser_crashed`, `browser_protocol`,
+- Codes neufs (sortie 1 sauf mention) : `import_source_locked`, `workspace_approval_required` (3), `browser_missing`, `browser_too_old`, `browser_crashed`, `browser_protocol`,
   `browser_profile_refused`, `browser_url_refused`, `browser_human_active`, `browser_too_large`,
   `profile_approval_required` (3), `profile_denied`, `port_approval_required` (3), `download_not_found`,
   `import_human_only` (3), `vault_unavailable`, `computer_disabled`, `computer_permission_missing`,
@@ -1114,19 +1227,38 @@ vaut jamais accord de l'utilisateur.
 
 ### 5.26 Données (migration `0017_browser.sql`, posée par J12a)
 
-Une seule migration pour tout J12, écrite en entier par J12a (les plans suivants n'ajoutent aucune table) :
-`browser_profiles` (`id`, `name`, `agent_access`, `user_agent`, `vault_id`, `created_at_ms`), `browser_tabs`
-(`id`, `workspace_id`, `profile_id`, `url`, `title`, `history_json`, `last_visible_ms`, `created_by`),
-`browser_history` (`profile_id`, `url`, `title`, `visited_at_ms` ; 100 000 lignes par profil),
-`browser_site_grants` (`profile_id`, `origin`, `permission`), `browser_site_zoom` (`profile_id`, `origin`, `zoom`),
-`browser_port_grants` (`workspace_id`, `host`, `port`), `browser_downloads` (`id`, `profile_id`, `file`, `name`,
-`size`, `state`, `created_at_ms`), `browser_annotations`, `browser_recordings`, `browser_agent_log`,
-`browser_imports` (`id`, `source`, `target_profile_id`, `counts_json`, `created_at_ms`), `browser_remote_routes`
-(`host_id`, `mode`), `consent_cards` (`id`, `kind`, `requester`, `subject`, `scope`, `state`, `created_at_ms`),
-`computer_grants` (`app_key`, `platform`, `scope`, `foreground`, `granted_at_ms`), `computer_audit`,
-`emulator_leases` (`device_key`, `workspace_id`, `group_name`, `leased_at_ms`), `emulator_device_grants`,
-`plugin_worker_state`, `plugin_settings`, `net_log`. Aucun cookie, mot de passe, corps de réponse ni texte saisi dans
-la base : les cookies vivent dans le dossier du profil, les mots de passe dans le coffre (§5.10).
+Une seule migration pour tout J12, écrite en entier par J12a : les plans suivants n'ajoutent aucune table ni colonne.
+Une colonne oubliée se range dans une table annexe JSON (`<table>_extra (id, json)`, créée ici pour chaque table),
+jamais par une migration J12 de plus. Colonnes (`*_ms` : millisecondes Unix ; `id` : UUID v7 en texte) :
+
+| Table | Colonnes |
+|---|---|
+| `browser_profiles` | `id` PK, `name`, `agent_access` (`allow`/`ask`/`deny`), `user_agent`, `vault_id`, `created_by` (`human`/`agent`), `remote_route`, `created_at_ms` |
+| `browser_profile_grants` | `profile_id`, `agent_session_id`, `granted_at_ms` ; PK (`profile_id`, `agent_session_id`) |
+| `browser_workspace_grants` | `workspace_id`, `agent_session_id`, `granted_at_ms` |
+| `browser_tabs` | `id` PK, `workspace_id`, `profile_id`, `url`, `title`, `history_json`, `last_visible_ms`, `created_by`, `agent_acted_ms` |
+| `browser_history` | `id` PK, `profile_id`, `url`, `title`, `visited_at_ms` ; 100 000 lignes par profil ; index (`profile_id`, `visited_at_ms`) |
+| `browser_history_fts` | table FTS5 (`title`, `url`) sur `browser_history` (recherche plein texte du nouvel onglet) |
+| `browser_site_grants` | `profile_id`, `origin`, `permission`, `granted_at_ms` |
+| `browser_site_zoom` | `profile_id`, `origin`, `zoom` |
+| `browser_port_grants` | `workspace_id`, `host`, `port`, `granted_at_ms` |
+| `browser_downloads` | `id` PK, `profile_id`, `file`, `name`, `size`, `state`, `created_at_ms` |
+| `browser_annotations` | `id` PK, `tab_id`, `workspace_id`, `url`, `note`, `intent`, `element_json`, `image_paths_json`, `created_at_ms`, `updated_at_ms` |
+| `browser_recordings` | `id` PK, `tab_id`, `workspace_id`, `dir`, `frames`, `bytes`, `started_at_ms`, `stopped_at_ms` |
+| `browser_agent_log` | `id` PK, `workspace_id`, `tab_id`, `agent_session_id`, `verb`, `origin`, `ok`, `at_ms` ; 1 000 par espace |
+| `browser_imports` | `id` PK, `source`, `target_profile_id`, `counts_json`, `created_at_ms` |
+| `consent_cards` | `id` PK, `kind`, `requester`, `subject`, `scope`, `state`, `answer`, `created_at_ms`, `answered_at_ms` |
+| `computer_grants` | `app_key`, `platform`, `scope` (`once`/`always`), `agent_session_id`, `foreground`, `granted_at_ms` |
+| `computer_audit` | `id` PK, `agent_session_id`, `app_key`, `window_title_hash`, `verb`, `element_index`, `ok`, `delivery`, `at_ms` ; 5 000 lignes |
+| `emulator_groups` | `name` PK, `platform`, `device_type`, `count` |
+| `emulator_leases` | `device_key` PK, `workspace_id`, `group_name`, `leased_at_ms`, `last_session_ms` |
+| `emulator_device_grants` | `device_key`, `serial_hash`, `scope`, `agent_session_id`, `granted_at_ms` |
+| `plugin_worker_state` | `plugin_key` PK, `state`, `crashes_json`, `last_start_ms` |
+| `plugin_settings` | `plugin_key`, `key`, `value_json` ; PK (`plugin_key`, `key`) |
+| `net_log` | `id` PK, `host`, `usage`, `status`, `bytes`, `at_ms` ; 2 000 lignes |
+
+Aucun cookie, mot de passe, corps de réponse ni texte saisi dans la base : les cookies vivent dans le dossier du profil,
+les mots de passe dans le coffre (§5.10).
 
 ### 5.27 Protocole
 
@@ -1135,7 +1267,8 @@ Fichiers neufs, importés par `daemon.proto` (ordre alphabétique) ; chaque plan
 
 - `browser.proto` :
   - J12a : `BrowserProfile { id, name, agent_access, user_agent, vault_id, created_by }`, `BrowserProfileList`,
-    `BrowserProfileUpsert { oneof op { create, rename, set_access, clone, set_identity, clear_cookies } }`,
+    `BrowserProfileUpsert { oneof op { create, rename, set_access, clone, clear_cookies } }` (l'identité passe par
+    `BrowserAct.identity`),
     `BrowserProfileDelete`, `BrowserTab { id, workspace_id, profile_id, url, title, state, agent }`,
     `BrowserTabList`, `BrowserTabOpen { workspace_id, profile_id?, url, show }`, `BrowserTabClose`,
     `BrowserTabNavigate { tab_id, oneof op { goto, back, forward, reload, stop } }`, `BrowserDownload { oneof op {
@@ -1148,7 +1281,9 @@ Fichiers neufs, importés par `daemon.proto` (ordre alphabétique) ; chaque plan
     select_choose, file_choose, auth_answer, find, zoom, emulate, tools_query, detach, attach, site_grant,
     context_action } }`, `BrowserPageEvent { tab_id, oneof kind { dialog, select_open, file_chooser, auth, find_result,
     tools_entry, editable_focus, hovered_link, … } }` ;
-  - J12c : `BrowserAct { tab_id?, workspace_id, profile_id?, expect_url?, oneof verb { snapshot, get, is, find, wait,
+    - J12a crée `BrowserAct` et `BrowserActResult` (requête 334, réponse 161) avec les seuls verbes `snapshot` et
+    `screenshot` (plage 1–9), pour qu'un agent lise et capture une page dès J12a ;
+  - J12c : `BrowserAct { tab_id?, workspace_id, profile_id?, expect_url?, oneof verb { get, is, find, wait,
     click, fill, …, eval, cookie, storage, clipboard, identity, extension, capture } }` → `BrowserActResult { oneof {
     text, snapshot, file_path, json, stream_id } , untrusted_origin }`, `BrowserAgentLogList` ;
   - J12d : `BrowserDesign { tab_id, oneof op { enter, pick, annotate, edit, remove, list, send, draw } }` →
@@ -1156,8 +1291,10 @@ Fichiers neufs, importés par `daemon.proto` (ordre alphabétique) ; chaque plan
   - J12e : `BrowserData { oneof op { import_scan, import_preview, import_run, vault_list, vault_save, vault_delete,
     vault_reveal, vault_copy, vault_fill, vault_import_csv, vault_export_csv, vault_never } }` → `BrowserDataResult` ;
     `BrowserPageEvent.password_offer` (sans mot de passe) ; `reveal` et `copy` ne répondent qu'à une connexion
-    `Desktop` après réauthentification locale ; la réponse de `reveal` est la seule trame qui porte un mot de passe,
-    jamais journalisée ;
+    `Desktop` après réauthentification (§5.10). **Trames qui portent un mot de passe** : réponses de
+    `vault_reveal` et `vault_copy` (le démon, en tâche de fond, n'a pas le presse-papiers de la session), requêtes de
+    `vault_save { manual }` et `vault_edit` ; toutes `Desktop` seulement, masquées en `Debug`, jamais journalisées ;
+    `vault_save { offer_id }` et `vault_fill` n'en portent pas ;
   - J12m : `BrowserRemoteRoute { host_id, mode }`.
 - `preview.proto` : J12f `PreviewOpen`, `PreviewOp { oneof op { read_range, export_pdf, convert_to_browser } }` →
   `PreviewResult` ; J12g `ChatHtml { oneof op { visual_check, mcp_app_call, mcp_app_message } }` → `ChatHtmlResult`.
@@ -1191,11 +1328,11 @@ J4 à J11 ; sous Windows et Linux, règle AltGr de J8 (pas de `ctrl-alt-` qui pr
 | Nouvel onglet navigateur | `cmd-t` | `ctrl-shift-t` | `Browser` | prend le pas sur `NewTerminal` dans une feuille `browser` seulement (J4 §8) |
 | Rouvrir l'onglet navigateur fermé | `cmd-shift-t` | `alt-shift-t` | `Browser` | `ctrl-shift-t` est `NewTerminal` hors macOS |
 | Précédent / suivant | `cmd-left` / `cmd-right` hors champ éditable ; balayage à deux doigts | `alt-left` / `alt-right` | `Browser` | ⌘[ et ⌘] demandent ⌥⇧ en AZERTY ; dans un champ, ⌘← va à la page (état `editable_focus`) |
-| Recharger / sans cache | `cmd-r` / `cmd-shift-r` | `f5` / `shift-f5` | `Browser` | `cmd-r` de J4 vit dans le contexte de la barre d'onglets |
+| Recharger / sans cache | `cmd-r` / `cmd-shift-r` | `f5` / `shift-f5` | `Browser` | `cmd-r` (`RenameTab`, J4) est global dans `defaults.rs` : dans `Browser` il recharge, renommer passe par F2 sur la barre |
 | Trouver dans la page | `cmd-f` | `ctrl-f` | `Browser` | |
-| Zoom + / − / 100 % | `cmd-=` `cmd--` `cmd-0` | `ctrl-=` `ctrl--` `ctrl-0` | `Browser` | l'emporte sur le zoom de l'interface (J4) ; testé |
+| Zoom + / − / 100 % | `cmd-=` `cmd-+` `cmd--` `cmd-0` | `ctrl-=` `ctrl-+` `ctrl--` `ctrl-0` | `Browser` | l'emporte sur le zoom de l'interface (J4) ; testé |
 | Outils | `cmd-alt-i` | `f12` | `Browser` | `ctrl-shift-i` est le panneau Ports (J5e) |
-| Nouvel onglet navigateur en split à droite | `cmd-alt-b` | `ctrl-alt-b` | global | Orca |
+| Nouvel onglet navigateur en split à droite | `cmd-alt-b` | `ctrl-shift-alt-b` | global | Orca ; `ctrl-alt-b` donnerait `{` par AltGr en hongrois (règle AltGr de J8) |
 | Design Mode : annoter, saisir, dessiner, sortir | `a`, `g`, `d`, `escape` | idem | `BrowserDesign` | |
 | Coupe-circuit du computer use | `ctrl-alt-cmd-k` | `ctrl-alt-shift-k` | tenu par l'aide, hors de `defaults.rs` | R45 |
 
@@ -1206,7 +1343,9 @@ simulateur… », « Computer use : arrêter », « Faire de Nyris le navigateur
 **Apparence.** Barre du navigateur, cartes, guide et panneaux aux jetons de J1 (`nyris-ui/src/tokens.rs`), Lucide,
 densité « Atelier » (barre de 28 px avant zoom, rangées de 22 px), toutes les tailles par `zoom::scaled`. Ruling R40:
 **l'ambre `#e0a458` garde ses quatre usages (focus, non-lu, setup en cours, ligne de dépôt) ; le curseur de l'agent,
-son badge et la bordure du computer use prennent la couleur de l'agent (un des 9 `TAB_TONES`, jamais l'ambre) ; les
+son badge et la bordure du computer use prennent la couleur de l'agent, `TAB_TONES[hash(agent_session_id) % 6]`
+parmi bleu, violet, rose, rouge, vert et sarcelle (orange, jaune et gris, qui se lisent ambre ou éteints, exclus ; la
+pastille de `j6a` colore par état, pas par agent) ; les
 cartes d'accord sont neutres (fond `#121316`, bordure du thème, boutons neutres), l'ambre n'y marque que le focus ;
 un visuel d'agent reçoit les variables du thème sans accent** — la direction « Atelier » réserve l'accent ; une
 bordure ambre se lirait « non lu » — si faux : la bordure de computer use se voit moins sur un fond chargé ; la
@@ -1253,7 +1392,7 @@ couleur de l'agent reste distincte du fond.
   hors de l'aide (R7) ; aide et démon qui se vérifient (R46).
 - **Aperçu et HTML d'agents** : schéma à jeton, CSP, WebRTC et DNS coupés (R36), aucune navigation, canal fermé.
 - **Réseau** : une seule sortie gardée (R11), destinations vérifiées et épinglées, aucun aperçu automatique (R41).
-- **Journaux** : `tracing` ne reçoit jamais une valeur saisie, un cookie, un en-tête d'autorisation, un mot de passe,
+- **Journaux** : `Debug` des messages porteurs de valeurs écrit à la main (`skip_debug`, §3) ; `tracing` ne reçoit jamais une valeur saisie, un cookie, un en-tête d'autorisation, un mot de passe,
   une URL complète de `net::fetch` ; tests `no_secret_in_logs` par plan qui touche un secret (J12a, J12c, J12e, J12j).
 - **Dépôt** : aucun profil, cookie, coffre ni capture réelle dans les fixtures ; valeurs `factice-…` seulement.
 - **Limites écrites** (un processus du même utilisateur lit le dossier d'un profil ; un nom résolu en privé par une
@@ -1304,9 +1443,18 @@ Ruling R55: **quinze plans, dans l'ordre J12a → (J12b ∥ J12c) → (J12d ∥ 
 J12j → (J12k ∥ J12l) → J12m → (J12n ∥ J12o)** — l'ordre sert le propriétaire : ses agents pilotent un navigateur sans
 l'app (J12a), il le voit (J12b), puis ses données et le Design Mode, puis l'aperçu ; computer use et émulateurs,
 moins quotidiens, ensuite ; le distant attend J11 (R53) — si faux : un plan glisse, la table des numéros ne bouge pas.
-Deux plans parallèles ont chacun un seul agent lourd. À la fusion de deux plans parallèles, le second garde les lignes
-des deux dans `browser.proto` (sections disjointes), `crates/nyris-cli/src/main.rs`, `commands.rs`,
-`keymap/defaults.rs` et la page « Mise en place » (règle de J6).
+Deux plans parallèles ont chacun un seul agent lourd. J12c part en parallèle de J12b, mais sa tâche du curseur de
+l'agent attend la fusion de J12b. À la fusion de deux plans parallèles, le second garde les lignes des deux dans
+`proto/nyris/v1/{browser,daemon}.proto` (sections disjointes, imports, bras voisins), `crates/nyris-daemon/src/
+{server.rs,browser/mod.rs,browser/cdp.rs}`, `crates/nyris-protocol/{src/lib.rs,build.rs}` (`CAP_*`, `skip_debug`),
+`crates/nyris-cli/src/main.rs`, `commands.rs`, `keymap/defaults.rs`, la page « Mise en place », `Cargo.toml`,
+`Cargo.lock`, `THIRD_PARTY_NOTICES.md` et `docs/features.md` (règle de J6).
+
+Ruling R58: **la relecture de constructibilité a trouvé J12a, J12e et J12i sous-dimensionnés : J12a passe à 14 tâches
+(le lanceur Windows `CreateProcessW` et la table d'accès ont chacune leur tâche), J12e à 13 (import et coffre ont
+chacun leurs tâches de magasin et de réauthentification), J12i à 7 (skills servies par MCP sur SSE à part) ; les
+quinze lettres ne bougent pas** — couper en J12b1/J12b2 ou J12e1/J12e2 déplacerait les références de toute la spec
+pour un gain que des tâches de plus donnent aussi — si faux : un plan long, relu en deux passes.
 
 Ruling R56: **J12e est un plan neuf (données du navigateur réel et mots de passe) ; les téléphones gardent deux plans
 (J12n Android, J12o iOS), un par dépôt** — R2 ramène quatre lignes en J12, trop pour se glisser dans J12a ou J12b ; un
@@ -1314,30 +1462,30 @@ plan par dépôt mobile comme J11d et J11e — si faux : un plan de plus à reli
 
 | Plan | Sujet | Tâches | Dépend de | Capacité |
 |---|---|---|---|---|
-| J12a | Moteur Chrome, profils, règles d'accès, cartes d'accord (démon), CLI de base | 13 | J6a, J8a, J9a, J5e | `browser.v1` |
+| J12a | Moteur Chrome, profils, règles d'accès, cartes d'accord (démon), CLI de base, `snapshot` et `screenshot` | 14 | J6a, J8a, J9a, J5e | `browser.v1` |
 | J12b | Onglet navigateur dans l'app, routage des liens, guide (squelette) | 15 | J12a, J4, J9b | `browser.view.v1` |
-| J12c | Agents dans le navigateur (`nyris browser …`) | 12 | J12a ; J12b pour le curseur | `browser.agent.v1` |
+| J12c | Agents dans le navigateur (`nyris browser …`) | 12 | J12a ; J12b pour la tâche du curseur | `browser.agent.v1` |
 | J12d | Design Mode, annotations, enregistrements | 7 | J12b, J12c, J7d | `browser.design.v1` |
-| J12e | Import, DPAPI, coffre de mots de passe, extensions, clés d'accès | 11 | J12b | `browser.data.v1` |
+| J12e | Import, DPAPI, coffre de mots de passe, extensions, clés d'accès | 13 | J12b, J12c | `browser.data.v1` |
 | J12f | Vue d'aperçu et visionneuses, navigateur par défaut | 12 | J12a, J9 | `preview.v1` |
 | J12g | HTML des agents dans le chat | 7 | J12f, J7 | `chat.html.v1` |
 | J12h | Plugins qui s'exécutent | 12 | J12f, J8e | `plugin.process.v1` |
-| J12i | Pile réseau | 6 | J12a, J10, J8d | `net.v1` |
-| J12j | Computer use sous macOS, permissions, SnapShot | 15 | J12b | `computer.v1` |
+| J12i | Pile réseau | 7 | J12a, J10, J8d | `net.v1` |
+| J12j | Computer use sous macOS, paquet de développement, permissions, SnapShot | 16 | J12b, J7d | `computer.v1` |
 | J12k | Computer use sous Windows et Linux, SnapShot KDE et Hyprland | 9 | J12j | (plateformes dans `ComputerCapabilities`) |
 | J12l | Émulateurs | 14 | J12b, J12j (disposition du clavier) | `emulator.v1` |
 | J12m | Distant : navigateur et appareils sur un autre hôte | 7 | J12b, J12l, **J11** | `browser.remote.v1` |
 | J12n | Android : navigateur et appareils sur le téléphone (`nyris-android`) | 6 | J12m, **J11d** | — |
 | J12o | iOS : navigateur et appareils sur le téléphone (`nyris-ios`) | 6 | J12m, **J11e** | — |
 
-Total : 152 tâches. J12 n'est fini qu'après les quinze plans.
+Total : 158 tâches (14 + 15 + 12 + 7 + 13 + 12 + 7 + 12 + 7 + 16 + 9 + 14 + 7 + 6 + 6). J12 n'est fini qu'après les quinze plans.
 
 **Numéros de tout J12 (table fixe, reprise telle quelle par chaque plan)** :
 
 | Ressource | J12a | J12b | J12c | J12d | J12e | J12f | J12g | J12h | J12i | J12j | J12k | J12l | J12m |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `Request` | 320–329 | 330–333 | 334–335 | 336–337 | 338 | 340–341 | 342 | 343 | 344–345 | 346–350 | — | 351–353 | 354 |
-| `Response` | 155–159 | 160 | 161 | 162 | 163 | 164 | 165 | 166 | 167 | 168 | — | 169 | — |
+| `Request` | 320–329, 334 | 330–333 | 335 (et verbes de 334) | 336–337 | 338 | 340–341 | 342 | 343 | 344–345 | 346–350 | — | 351–353 | 354 |
+| `Response` | 155–159, 161 | 160 | (variantes de 161) | 162 | 163 | 164 | 165 | 166 | 167 | 168 | — | 169 | — |
 | `Event` | 55–56 | 57 | — | — | — | — | — | 58 | — | 59 | — | 60 | — |
 | `AppCommand` | — | 35 | — | — | — | — | — | — | — | — | — | 36 | — |
 | `ProjectSettings` / `Set` | 42 / 31 | 43 / 32 | — | — | — | — | — | — | — | — | — | — | — |
@@ -1370,9 +1518,10 @@ Noms : `Request` 320 `browser_profile_list`, 321 `browser_profile_upsert`, 322 `
 | `BrowserChanged.kind` | J12a 1–19, J12b 20–29, J12c 30–39, J12d 40–49, J12e 50–59, J12m 60–69 |
 | `BrowserPageEvent.kind` | J12b 1–29, J12d 30–39, J12e 40–49 |
 | `BrowserPage.op` | J12b 1–39, J12d 40–49, J12e 50–59 |
-| `BrowserAct.verb` | J12c 1–119, J12d 120–129, J12m 140–149 |
-| `BrowserActResult.result` | J12c 1–29, J12d 30–39 |
-| `ConsentKind` (valeurs) | J12a 1–9, J12c 10–19, J12g 20–29, J12j 30–39, J12l 40–49, J12m 50–59 |
+| `BrowserAct.verb` | J12a 1–9, J12c 10–119, J12d 120–129, J12m 140–149 |
+| `BrowserActResult.result` | J12a 1–9, J12c 10–29, J12d 30–39 |
+| `BrowserData.op` | J12e 1–29 (import), 30–59 (coffre) |
+| `ConsentKind` (valeurs) | J12a 1–9, J12c 10–19 (dont `workspace_access`), J12g 20–29, J12j 30–39, J12l 40–49, J12m 50–59 |
 | `ComputerAct.verb` | J12j 1–49, J12k 50–59 |
 | `ComputerCapabilities` (champs) | J12j 1–19, J12k 20–29 |
 
@@ -1381,7 +1530,9 @@ si un plan amont a pris un numéro à sa fusion, la tâche 1 du plan qui le déc
 jour cette table avant tout le reste, dans la spec et dans son plan.
 
 **Livré par plan** :
-- **J12a** : un agent ouvre, lit et capture une page dans un profil isolé, sans l'app ; cartes d'accord côté démon ;
+- **J12a** : sans l'app, un agent ouvre une page dans un profil isolé, la lit (`snapshot`) et la capture
+  (`screenshot`) ; CLI de base : `nyris browser tab create|list|close`, `goto|back|forward|reload`, `snapshot`,
+  `screenshot`, `tab profile list|create|delete|show`, `download list|save` ; cartes d'accord côté démon ;
   aides natives vérifiées (l. 728–730, 732).
 - **J12b** : l'humain voit et pilote l'onglet dans un panneau ; liens routés ; terminal flottant ; geste d'historique ;
   cartes d'accord dans l'app ; guide (squelette).
@@ -1416,6 +1567,8 @@ reçoit, par la dernière tâche du plan qui le décide ; la ligne de J12 passe 
 - les plans J14 du 2026-12-24 (`j14i-coffre-cle-materielle`, `j14q-navigateur-carnets-partages`) prenaient l'import
   des cookies, DPAPI et le gestionnaire de mots de passe : ils sont en J12e ; la réécriture de J14 les retire et peut
   reprendre `daemon::secrets` de J12e pour son coffre.
+- la spec J14 du 2026-12-24 cite « J12 §5.13 `net::fetch` » et « §5.15 aide macOS » : lire §5.16 et §5.18.
+- la l. 210 de `features.md` est déjà `[x]` (J5b) : J12f y ajoute une note, sans recocher.
 - la spec J13 du 2026-12-24 dit « les numéros de J13 suivent ceux de J12 » ; les blocs sont désormais fixés par le
   coordinateur.
 
@@ -1437,7 +1590,8 @@ R41 aperçus de liens à la demande · R42 refus permanents · R43 vérification
 gardé · R45 coupe-circuit dans l'aide · R46 lancement et vérification mutuelle de l'aide · R47 pas de rotation iOS ·
 R48 port et `scid` aléatoires · R49 appareil physique sur carte · R50 guide dès J12b · R51 préfiltre du mode SSH · R52
 aperçu du téléphone par diffusion · R53 distant après J11 · R54 accessibilité par résumé · R55 ordre des plans · R56
-J12e neuf, deux plans mobiles.
+J12e neuf, deux plans mobiles · R57 paquet de développement
+en J12j · R58 tâches ajoutées à J12a, J12e, J12i.
 
 ## 10. Questions au propriétaire
 
