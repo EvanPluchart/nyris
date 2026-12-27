@@ -149,7 +149,15 @@ impl Projects {
                 db.space_all()?,
             )
         };
-        let disk: HashMap<String, u64> = space.into_iter().map(|(ws, b, _, _)| (ws, b)).collect();
+        // Mesure incomplète ou en échec : jamais une taille montrée comme vraie (`SpaceReport` la marque).
+        let disk: HashMap<String, u64> = {
+            let incomplete = self.upkeep.space.incomplete();
+            space
+                .into_iter()
+                .filter(|(ws, ..)| !incomplete.contains(ws))
+                .map(|(ws, b, _, _)| (ws, b))
+                .collect()
+        };
         // Hors du verrou de la base : `path_key` et `is_dir` touchent le disque.
         let git = lock(&self.git).clone();
         let project_of: HashMap<&str, &ProjectRow> =

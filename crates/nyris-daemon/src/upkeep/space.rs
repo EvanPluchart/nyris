@@ -3,7 +3,8 @@
 //! suivis, autre système de fichiers jamais traversé, entrées, profondeur et durée plafonnées (au-delà :
 //! `incomplete`, `bytes` est alors un minimum), sur un fil à part en basse priorité, arrêté dès que
 //! l'espace disparaît, l'opération est annulée ou le démon s'arrête. Aucun chemin parcouru n'est
-//! journalisé ni rendu : rien à échapper.
+//! journalisé ni rendu : rien à échapper. « Jamais suivis » suppose qu'aucun processus ne remplace un
+//! dossier par un lien entre son `lstat` et son ouverture (lecture seule ; chiffres faux au pire).
 //!
 //! Mesure reprise d'Orca (commit aa011193), Copyright (c) 2026 Lovecast Inc., licence MIT (voir
 //! `THIRD_PARTY_NOTICES.md` et `LICENSES/Orca-MIT.txt`) : `src/main/workspaces/space-analysis/
@@ -39,6 +40,8 @@ pub(crate) const MAX_DEPTH: usize = 64;
 const CHECK_EVERY: u64 = 1024;
 /// Passage quotidien : espaces mesurés il y a plus longtemps.
 const DAILY: Duration = Duration::from_secs(24 * 3600);
+/// Message du refus `db` de `WriteGate` à l'arrêt.
+const SHUTTING_DOWN: &str = "daemon shutting down";
 /// Sortie de `git worktree list` gardée au plus.
 const WORKTREES_MAX: usize = 1 << 20;
 
@@ -121,9 +124,14 @@ fn walk(
             t.incomplete = true;
             continue;
         };
-        let Ok(meta) = entry.metadata() else {
-            t.incomplete = true;
-            continue;
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            // Effacé depuis `readdir` (build, `npm install`) : rien à compter.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                t.incomplete = true;
+                continue;
+            }
         };
         if meta.file_type().is_symlink() || reparse(&meta) {
             continue;
@@ -171,8 +179,8 @@ impl Tally {
     /// Un dossier compte son propre bloc, jamais dédupliqué (son `nlink` compte ses sous-dossiers).
     fn dir(&mut self, meta: &Metadata) {
         let size = size(meta);
-        self.bytes += size;
-        self.reclaimable += size;
+        self.bytes = self.bytes.saturating_add(size);
+        self.reclaimable = self.reclaimable.saturating_add(size);
     }
 
     fn file(&mut self, meta: &Metadata, limits: &Limits) {
@@ -189,15 +197,15 @@ impl Tally {
                     self.incomplete = true;
                 } else {
                     self.linked.insert(key, (meta.nlink(), size, 1));
-                    self.bytes += size;
+                    self.bytes = self.bytes.saturating_add(size);
                 }
                 return;
             }
         }
         #[cfg(not(unix))]
         let _ = limits.linked;
-        self.bytes += size;
-        self.reclaimable += size;
+        self.bytes = self.bytes.saturating_add(size);
+        self.reclaimable = self.reclaimable.saturating_add(size);
     }
 
     fn done(self) -> Measure {
@@ -207,7 +215,7 @@ impl Tally {
             .filter(|(links, _, seen)| seen >= links);
         Measure {
             bytes: self.bytes,
-            reclaimable: self.reclaimable + whole.map(|l| l.1).sum::<u64>(),
+            reclaimable: whole.fold(self.reclaimable, |r, l| r.saturating_add(l.1)),
             incomplete: self.incomplete,
         }
     }
@@ -254,6 +262,8 @@ fn reparse(meta: &Metadata) -> bool {
 
 /// Fil courant en basse priorité (processeur et disque). Un fil par mesure : la priorité ne se relève pas
 /// (Linux), elle ne doit pas rester à un fil partagé.
+// ponytail: retours ignorés ; sous Linux seul le `nice` processeur est posé (le disque ne le suit qu'avec
+// CFQ/BFQ) : `ioprio_set(IOPRIO_CLASS_IDLE)` si la mesure gêne un jour.
 fn background_priority() {
     #[cfg(target_os = "macos")]
     // SAFETY: change seulement la classe de service du fil courant.
@@ -275,6 +285,22 @@ fn background_priority() {
     }
 }
 
+/// Parcours d'une mesure et son délai ; un autre parcours sous test (appel système bloqué, panique).
+#[derive(Clone, Copy)]
+struct Walker {
+    walk: fn(&Path, &[PathBuf], Instant, &dyn Fn() -> bool) -> Measure,
+    limit: Duration,
+}
+
+impl Default for Walker {
+    fn default() -> Self {
+        Walker {
+            walk: measure,
+            limit: SCAN_LIMIT,
+        }
+    }
+}
+
 /// Service de l'espace disque, global (`Upkeep::space`).
 #[derive(Default)]
 pub(crate) struct SpaceService {
@@ -283,6 +309,7 @@ pub(crate) struct SpaceService {
     /// Espaces dont la dernière mesure est incomplète : `0009` n'a pas la colonne, gardé en mémoire
     /// jusqu'à la mesure suivante.
     incomplete: Mutex<HashSet<String>>,
+    walker: Mutex<Walker>,
 }
 
 /// Lève `stop` à la destruction : une mesure lâchée (annulée, tâche interrompue) arrête son fil.
@@ -295,7 +322,7 @@ impl Drop for StopOnDrop {
 }
 
 impl SpaceService {
-    fn incomplete(&self) -> MutexGuard<'_, HashSet<String>> {
+    pub(crate) fn incomplete(&self) -> MutexGuard<'_, HashSet<String>> {
         self.incomplete.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -318,7 +345,8 @@ impl SpaceService {
             let _permit = crate::scm::admission()
                 .acquire(Queue::Background, false)
                 .await;
-            let m = walk_thread(&ctx.projects, ws, root, exclude, stop.clone()).await?;
+            let walker = *self.walker.lock().unwrap_or_else(|e| e.into_inner());
+            let m = walk_thread(&ctx.projects, ws, root, exclude, stop.clone(), walker).await?;
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
@@ -347,7 +375,7 @@ impl SpaceService {
         };
         tokio::select! {
             biased;
-            () = ctx.writes.closing() => Err(err("db", "daemon shutting down")),
+            () = ctx.writes.closing() => Err(err("db", SHUTTING_DOWN)),
             _ = cancel.wait_for(|c| *c) => Err(err("cancelled", "cancelled")),
             done = work => done,
         }
@@ -417,10 +445,11 @@ async fn walk_thread(
     root: PathBuf,
     exclude: Vec<PathBuf>,
     stop: Arc<AtomicBool>,
+    walker: Walker,
 ) -> Result<Measure, v1::Error> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let (projects, ws) = (projects.clone(), ws.to_owned());
-    let deadline = Instant::now() + SCAN_LIMIT;
+    let (projects, ws, flag) = (projects.clone(), ws.to_owned(), stop.clone());
+    let deadline = Instant::now() + walker.limit;
     std::thread::Builder::new()
         .name("nyris-space".into())
         .spawn(move || {
@@ -432,14 +461,24 @@ async fn walk_thread(
             let stopped = || {
                 let gone = !alive();
                 if gone {
-                    stop.store(true, Ordering::Relaxed);
+                    flag.store(true, Ordering::Relaxed);
                 }
-                stop.load(Ordering::Relaxed)
+                flag.load(Ordering::Relaxed)
             };
-            let _ = tx.send(measure(&root, &exclude, deadline, &stopped));
+            let _ = tx.send((walker.walk)(&root, &exclude, deadline, &stopped));
         })
         .map_err(|e| err("db", format!("space walk not started: {e}")))?;
-    rx.await.map_err(|_| err("db", "space walk interrupted"))
+    // Un appel système bloqué (NFS `hard`, FUSE figé) ne relit jamais l'échéance : bornée ici, le fil
+    // averti par `stop`.
+    // ponytail: le fil bloqué vit jusqu'au retour de son appel, un au plus par mesure ; `openat` non
+    // bloquant si cela compte un jour.
+    match tokio::time::timeout(walker.limit + walker.limit / 16, rx).await {
+        Ok(m) => m.map_err(|_| err("db", "space walk interrupted")),
+        Err(_) => {
+            stop.store(true, Ordering::Relaxed);
+            Err(err("git_timeout", "space walk timed out"))
+        }
+    }
 }
 
 /// Espaces vivants (sans `gone_at`), dans l'ordre de la base.
@@ -450,6 +489,12 @@ fn live(projects: &Projects) -> Result<Vec<String>, v1::Error> {
         .filter(|w| w.gone_at.is_none())
         .map(|w| w.id)
         .collect())
+}
+
+/// Arrêt du démon ou annulation : la file s'arrête ; tout autre échec est noté sur l'espace (`incomplete`,
+/// sa taille d'avant n'est plus montrée comme vraie) et la file continue.
+fn stops(e: &v1::Error) -> bool {
+    e.code == "cancelled" || (e.code == "db" && e.message == SHUTTING_DOWN)
 }
 
 /// `SpaceScan` : opération `space_scan` sur les espaces demandés (vide : tous), mesurés un à un dans sa
@@ -482,10 +527,11 @@ pub(crate) fn scan(ctx: &OpCtx, req: v1::SpaceScan) -> Result<v1::response::Resu
             let percent = u32::try_from(i * 100 / n).unwrap_or(100);
             op.progress(&format!("{} / {n}", i + 1), Some(percent), "");
             if let Err(e) = space.measure_one(&ctx, ws, &mut cancel).await {
-                if e.code != "cancelled" {
-                    tracing::warn!(op = %op.op_id, code = %e.code, "mesure de l'espace disque arrêtée");
+                if stops(&e) {
+                    break;
                 }
-                break;
+                tracing::warn!(op = %op.op_id, code = %e.code, "mesure de l'espace disque en échec");
+                space.incomplete().insert(ws.clone());
             }
         }
         op.done(Ok(v1::OperationResult::default()));
@@ -534,8 +580,11 @@ pub(crate) async fn run(ctx: OpCtx) {
                 .measure_one(&ctx, &ws, &mut cancel)
                 .await
             {
-                tracing::warn!(code = %e.code, "espace disque : passage quotidien arrêté");
-                break;
+                if stops(&e) {
+                    break;
+                }
+                tracing::warn!(code = %e.code, "espace disque : mesure quotidienne en échec");
+                ctx.projects.upkeep.space.incomplete().insert(ws);
             }
         }
     }
@@ -906,10 +955,100 @@ mod tests {
         let ctx = ctx_with(&root, &space);
         ctx.projects.db().workspace_delete("w").unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let m = walk_thread(&ctx.projects, "w", space, Vec::new(), stop.clone())
-            .await
-            .unwrap();
+        let m = walk_thread(
+            &ctx.projects,
+            "w",
+            space,
+            Vec::new(),
+            stop.clone(),
+            Walker::default(),
+        )
+        .await
+        .unwrap();
         assert!(m.incomplete && stop.load(Ordering::Relaxed));
+    }
+
+    fn set_walker(ctx: &OpCtx, walk: fn(&Path, &[PathBuf], Instant, &dyn Fn() -> bool) -> Measure) {
+        *ctx.projects.upkeep.space.walker.lock().unwrap() = Walker {
+            walk,
+            limit: Duration::from_millis(200),
+        };
+    }
+
+    /// Parcours qui panique sur l'espace `w`, mesure les autres.
+    fn panics_on_w(root: &Path, ex: &[PathBuf], d: Instant, stop: &dyn Fn() -> bool) -> Measure {
+        assert!(!root.ends_with("space"), "parcours interrompu");
+        measure(root, ex, d, stop)
+    }
+
+    /// Appel système bloqué (montage figé) : ne rend la main qu'une fois `stop` levé.
+    fn blocked(_: &Path, _: &[PathBuf], _: Instant, stop: &dyn Fn() -> bool) -> Measure {
+        while !stop() {
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        Measure::default()
+    }
+
+    /// Ajoute l'espace dossier `id` à `path`.
+    fn add_space(ctx: &OpCtx, id: &str, path: &Path) {
+        ctx.projects
+            .db()
+            .workspace_upsert(&WorkspaceRow {
+                id: id.into(),
+                group_id: Some("g".into()),
+                path: path.display().to_string(),
+                kind: "folder".into(),
+                instance_id: format!("{id}-i"),
+                origin: "nyris".into(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    /// Une mesure en échec : l'espace est noté `incomplete` (sa taille d'avant n'est plus montrée comme
+    /// vraie), et les suivants sont mesurés.
+    #[tokio::test]
+    async fn failed_measure_marked_and_next_measured() {
+        let (_dir, root, space) = tmp();
+        let other = root.join("autre");
+        fs::create_dir(&other).unwrap();
+        write(&other.join("f"), 4096);
+        let ctx = ctx_with(&root, &space);
+        add_space(&ctx, "x", &other);
+        ctx.projects
+            .db()
+            .space_put("w", &Measure::default(), 1)
+            .unwrap();
+        set_walker(&ctx, panics_on_w);
+        let mut events = ctx.projects.events();
+        let op = op_id(scan(&ctx, v1::SpaceScan::default()).unwrap());
+        done(&mut events, &op).await;
+        let report = report(&ctx.projects).unwrap();
+        let entry = |id: &str| report.items.iter().find(|e| e.workspace_id == id).cloned();
+        assert!(entry("w").unwrap().incomplete, "échec noté");
+        assert!(entry("x").is_some_and(|e| e.bytes >= 4096 && !e.incomplete));
+        let snapshot = ctx.projects.snapshot(&HashMap::new()).unwrap();
+        let w = snapshot.workspaces.iter().find(|w| w.id == "w").unwrap();
+        assert_eq!(w.disk_bytes, None, "taille périmée cachée");
+    }
+
+    /// Un parcours bloqué dans un appel système : rendu à l'échéance (créneau et tour libérés), espace
+    /// noté `incomplete`, `stop` levé pour que le fil sorte au retour de l'appel.
+    #[tokio::test]
+    async fn blocked_walk_released_at_deadline() {
+        let (_dir, root, space) = tmp();
+        let ctx = ctx_with(&root, &space);
+        set_walker(&ctx, blocked);
+        let mut events = ctx.projects.events();
+        let op = op_id(scan(&ctx, v1::SpaceScan::default()).unwrap());
+        tokio::time::timeout(Duration::from_secs(5), done(&mut events, &op))
+            .await
+            .expect("mesure rendue à l'échéance");
+        assert!(ctx.projects.upkeep.space.incomplete().contains("w"));
+        assert!(
+            ctx.projects.upkeep.space.turn.try_lock().is_ok(),
+            "tour rendu"
+        );
     }
 
     /// Passage quotidien : jamais mesuré, ou il y a plus de 24 h.
