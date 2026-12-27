@@ -433,6 +433,8 @@ pub(crate) async fn ssh_hostname(ssh: &Path, alias: &str, cwd: &Path) -> Option<
         return None;
     }
     let mut cmd = tokio::process::Command::new(ssh);
+    // `Match exec` lance des commandes : jamais l'identité d'un terminal Nyris (`NYRIS_*`).
+    crate::agents::token::scrub_nyris_env_tokio(&mut cmd);
     cmd.args(["-G", "-o", "BatchMode=yes", "--", alias])
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
@@ -787,12 +789,14 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let witness = tmp.path().join("lancé");
+        let env = tmp.path().join("env");
         let ssh = tmp.path().join("ssh");
         std::fs::write(
             &ssh,
             format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\necho hostname github.com\n",
-                witness.display()
+                "#!/bin/sh\necho \"$@\" >> '{}'\nenv >> '{}'\necho hostname github.com\n",
+                witness.display(),
+                env.display()
             ),
         )
         .unwrap();
@@ -813,5 +817,9 @@ mod tests {
             std::fs::read_to_string(&witness).unwrap().trim(),
             "-G -o BatchMode=yes -- work-gh"
         );
+        // `NYRIS_LOGIN_ENV` (posée par `.cargo/config.toml`) sert de témoin : aucune `NYRIS_*` ne passe.
+        assert!(std::env::var_os("NYRIS_LOGIN_ENV").is_some());
+        let env = std::fs::read_to_string(&env).unwrap();
+        assert!(!env.lines().any(|l| l.starts_with("NYRIS_")), "{env}");
     }
 }
