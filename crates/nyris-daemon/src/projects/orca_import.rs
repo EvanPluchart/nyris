@@ -77,8 +77,16 @@ const CONSUMED: [&str; 17] = [
 ];
 
 /// Domaines lus, par nom (`repos`, `worktreeMeta`…).
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Domains(pub(crate) HashMap<String, Value>);
+
+/// Noms des domaines seulement : `settings` porte `agentDefaultEnv`, dont les valeurs peuvent être des
+/// clés d'API, jamais affichées.
+impl std::fmt::Debug for Domains {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
 
 impl Domains {
     fn get(&self, domain: &str) -> &Value {
@@ -428,8 +436,17 @@ pub(crate) fn agent_settings(settings: &Value) -> (Option<Value>, Vec<String>) {
             out.insert(to.to_owned(), v.clone());
         }
     };
-    copy("defaultTuiAgent", "default");
-    copy("disabledTuiAgents", "disabled");
+    // `blank` (« aucun agent ») n'a pas d'équivalent en J6a : non importé (avertissement par l'appelant).
+    if settings["defaultTuiAgent"] != "blank" {
+        copy("defaultTuiAgent", "default");
+    }
+    // La liste vide est le défaut d'Orca : elle ne dit rien.
+    if settings["disabledTuiAgents"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+    {
+        copy("disabledTuiAgents", "disabled");
+    }
     copy("agentCmdOverrides", "commands");
     copy("agentDefaultArgs", "args");
     copy("agentStatusHooksEnabled", "hooks_enabled");
@@ -1109,6 +1126,11 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
         if !nyris.agent_settings {
             plan.agent_settings = Some(agents);
         }
+    }
+    if domains.get("settings")["defaultTuiAgent"] == "blank" {
+        plan.warnings.push(
+            "Agent par défaut d'Orca « aucun » non importé : Nyris choisit l'agent installé".into(),
+        );
     }
     if !env_names.is_empty() {
         plan.warnings.push(format!(
@@ -2056,9 +2078,15 @@ mod tests {
         );
         let text = format!("{report:?}{stored}");
         assert!(!text.contains("sk-"), "{text}");
-        // La base entière : aucune valeur de variable.
-        let db_text = std::fs::read(tmp.path().join("nyris.db")).unwrap_or_default();
-        assert!(!db_text.windows(9).any(|w| w == b"sk-secret"));
+        // Les réglages du démon : aucune valeur de variable.
+        let all: String = projects
+            .db()
+            .conn()
+            .query_row("SELECT group_concat(json) FROM daemon_settings", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(!all.contains("sk-secret"), "{all}");
         // Lu par les réglages d'agent.
         let read = crate::agents::settings::read(&tmp.path().join("absent.json"), Some(&stored));
         assert_eq!(read.default.as_deref(), Some("codex"));
