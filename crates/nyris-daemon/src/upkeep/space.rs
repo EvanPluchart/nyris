@@ -544,11 +544,14 @@ pub(crate) fn scan(ctx: &OpCtx, req: v1::SpaceScan) -> Result<v1::response::Resu
     Ok(v1::response::Result::OperationStarted(started))
 }
 
-/// `SpaceReportGet` : toutes les lignes (la cascade de `0009` retire celles des espaces oubliés).
+/// `SpaceReportGet` : toutes les lignes (la cascade de `0009` retire celles des espaces oubliés), plus les
+/// espaces vivants dont la mesure a échoué sans ligne d'avant. `incomplete` vit en mémoire (`0009` n'a pas
+/// la colonne) : après un redémarrage, le minimum d'une mesure plafonnée se relit comme une taille.
 pub(crate) fn report(projects: &Projects) -> Result<v1::SpaceReport, v1::Error> {
     let rows = projects.db().space_all().map_err(db_err)?;
+    let live = live(projects)?;
     let incomplete = projects.upkeep.space.incomplete();
-    let items: Vec<v1::SpaceEntry> = rows
+    let mut items: Vec<v1::SpaceEntry> = rows
         .into_iter()
         .map(|(ws, bytes, reclaimable, at)| v1::SpaceEntry {
             incomplete: incomplete.contains(&ws),
@@ -558,6 +561,16 @@ pub(crate) fn report(projects: &Projects) -> Result<v1::SpaceReport, v1::Error> 
             scanned_at: at,
         })
         .collect();
+    // Échec sans mesure d'avant : listé quand même, sans taille (`scanned_at` 0 : jamais mesuré).
+    let missing: Vec<String> = live
+        .into_iter()
+        .filter(|ws| incomplete.contains(ws) && !items.iter().any(|e| &e.workspace_id == ws))
+        .collect();
+    items.extend(missing.into_iter().map(|ws| v1::SpaceEntry {
+        workspace_id: ws,
+        incomplete: true,
+        ..Default::default()
+    }));
     let total_bytes = items.iter().map(|e| e.bytes).fold(0, u64::saturating_add);
     Ok(v1::SpaceReport { items, total_bytes })
 }
@@ -983,7 +996,8 @@ mod tests {
 
     /// Parcours qui panique sur l'espace `w`, mesure les autres.
     fn panics_on_w(root: &Path, ex: &[PathBuf], d: Instant, stop: &dyn Fn() -> bool) -> Measure {
-        assert!(!root.ends_with("space"), "parcours interrompu");
+        let name = root.file_name().unwrap().to_string_lossy();
+        assert!(!name.starts_with("space"), "parcours interrompu");
         measure(root, ex, d, stop)
     }
 
@@ -1021,6 +1035,10 @@ mod tests {
         write(&other.join("f"), 4096);
         let ctx = ctx_with(&root, &space);
         add_space(&ctx, "x", &other);
+        // `y` n'a jamais été mesuré : son échec doit paraître quand même.
+        let never = root.join("space2");
+        fs::create_dir(&never).unwrap();
+        add_space(&ctx, "y", &never);
         ctx.projects
             .db()
             .space_put("w", &Measure::default(), 1)
@@ -1033,6 +1051,8 @@ mod tests {
         let entry = |id: &str| report.items.iter().find(|e| e.workspace_id == id).cloned();
         assert!(entry("w").unwrap().incomplete, "échec noté");
         assert!(entry("x").is_some_and(|e| e.bytes >= 4096 && !e.incomplete));
+        let y = entry("y").expect("échec sans mesure d'avant listé");
+        assert_eq!((y.incomplete, y.bytes, y.scanned_at), (true, 0, 0));
         let snapshot = ctx.projects.snapshot(&HashMap::new()).unwrap();
         let w = snapshot.workspaces.iter().find(|w| w.id == "w").unwrap();
         assert_eq!(w.disk_bytes, None, "taille périmée cachée");
