@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use nyris_protocol::v1;
 use nyris_runtime::agents::CATALOG;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast};
 use tokio::time::Instant;
 
 use crate::db::Db;
@@ -37,6 +37,18 @@ const PUBLISH_EVERY: Duration = Duration::from_millis(100);
 const TICK_EVERY: Duration = Duration::from_secs(10);
 /// Âge du premier plan lu pour accepter un rapport 7501.
 const STATUS_FOREGROUND_AGE: Duration = Duration::from_secs(2);
+/// Plus d'identifiants dans un `AgentSeen` (J6c).
+pub(crate) const SEEN_MAX: usize = 256;
+
+/// L'état vient d'entrer en `done` non vu (J6c : non-lu de l'espace) : `after` est `done` non vu et
+/// `before` ne l'était pas (absent compte comme `idle`).
+pub(crate) fn entered_done(
+    before: Option<&v1::AgentState>,
+    after: Option<&v1::AgentState>,
+) -> bool {
+    let done = v1::AgentStatus::Done as i32;
+    after.is_some_and(|a| a.status == done && !a.seen) && before.is_none_or(|b| b.status != done)
+}
 
 /// Agents du démon (dans `State`).
 pub(crate) struct Agents {
@@ -63,6 +75,8 @@ pub(crate) struct Agents {
     /// établi : une détection faite avant (`PATH` du démon, minimal pour une app lancée du Finder) est
     /// refaite à la lecture suivante.
     detection: Mutex<Option<(Instant, Detection, bool)>>,
+    /// Terminal dont l'agent vient d'entrer en `done` non vu (J6c, `finished`).
+    finished: broadcast::Sender<String>,
 }
 
 impl Agents {
@@ -85,6 +99,7 @@ impl Agents {
             spool_notify: Notify::new(),
             foreground: foreground::ForegroundCache::default(),
             detection: Mutex::new(None),
+            finished: broadcast::channel(64).0,
         })
     }
 
@@ -203,20 +218,55 @@ impl Agents {
         self.step(&id, state::Input::Hook(Box::new(ev)), now_ms);
     }
 
-    /// Applique `input` à l'état de `id` ; un changement est publié (regroupé sur 100 ms).
+    /// Applique `input` à l'état de `id` ; un changement est publié (regroupé sur 100 ms), une entrée en
+    /// `done` non vu annoncée à `finished`.
     fn step(&self, id: &str, input: state::Input, now_ms: i64) {
-        let changed = {
+        let (changed, done) = {
             let mut trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
             let tracker = trackers.entry(id.to_owned()).or_default();
+            let before = tracker.state();
             let changed = tracker.step(input, now_ms);
+            let done = changed && entered_done(before.as_ref(), tracker.state().as_ref());
             if tracker.state().is_none() {
                 trackers.remove(id);
             }
-            changed
+            (changed, done)
         };
         if changed {
             self.mark_changed(id);
         }
+        if done {
+            // Personne n'écoute (tests) : rien.
+            let _ = self.finished.send(id.to_owned());
+        }
+    }
+
+    /// Terminaux dont l'agent entre en `done` non vu (J6c : non-lu de l'espace, `activity::run`).
+    pub(crate) fn finished(&self) -> broadcast::Receiver<String> {
+        self.finished.subscribe()
+    }
+
+    /// `AgentSeen` (J6c) : ces terminaux sont montrés à l'écran par un client ; un `done` non vu y devient
+    /// `idle`, vu. Plus de `SEEN_MAX` identifiants : `invalid_argument` ; inconnu ou sans état : ignoré.
+    pub(crate) fn seen(&self, ids: &[String]) -> Result<(), v1::Error> {
+        if ids.len() > SEEN_MAX {
+            return Err(crate::projects::err(
+                "invalid_argument",
+                format!("too many terminals: {} (max {SEEN_MAX})", ids.len()),
+            ));
+        }
+        let now = crate::db::now_ms();
+        for id in ids {
+            let known = self
+                .trackers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(id);
+            if known {
+                self.step(id, state::Input::Seen, now);
+            }
+        }
+        Ok(())
     }
 
     fn mark_changed(&self, id: &str) {
@@ -464,18 +514,30 @@ impl Agents {
         }
     }
 
-    /// Repli sur OSC 7501 après le silence des hooks : sans entrée nouvelle, l'état peut changer.
+    /// Repli sur OSC 7501 après le silence des hooks : sans entrée nouvelle, l'état peut changer (une
+    /// entrée en `done` comprise).
     fn tick(&self) {
         let now = crate::db::now_ms();
-        let changed: Vec<String> = {
+        let changed: Vec<(String, bool)> = {
             let mut trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
             trackers
                 .iter_mut()
-                .filter_map(|(id, t)| t.tick(now).then(|| id.clone()))
+                .filter_map(|(id, t)| {
+                    let before = t.state();
+                    t.tick(now).then(|| {
+                        (
+                            id.clone(),
+                            entered_done(before.as_ref(), t.state().as_ref()),
+                        )
+                    })
+                })
                 .collect()
         };
-        for id in changed {
+        for (id, done) in changed {
             self.mark_changed(&id);
+            if done {
+                let _ = self.finished.send(id);
+            }
         }
     }
 
@@ -596,6 +658,100 @@ pub(crate) mod tests {
         assert_eq!(c.terminal_ids, ["t"]);
         tokio::time::advance(Duration::from_millis(500)).await;
         assert!(events.try_recv().is_err(), "un seul AgentChanged");
+    }
+
+    fn hook_ev(event: &str) -> state::Input {
+        state::Input::Hook(Box::new(v1::AgentHookEvent {
+            agent: "claude".into(),
+            event: event.into(),
+            ..Default::default()
+        }))
+    }
+
+    fn status_of(agents: &Agents, id: &str) -> Option<(v1::AgentStatus, bool)> {
+        agents.state_of(id).map(|s| (s.status(), s.seen))
+    }
+
+    /// `done` non vu, puis `AgentSeen` : `idle`, vu, et un `AgentChanged`.
+    #[tokio::test(start_paused = true)]
+    async fn seen_turns_done_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        agents.step("t", hook_ev("Stop"), 1);
+        assert_eq!(
+            status_of(&agents, "t"),
+            Some((v1::AgentStatus::Done, false))
+        );
+        tokio::spawn(agents.clone().publish_loop());
+        let mut events = agents.terminals.events();
+        agents.seen(&["t".into()]).unwrap();
+        assert_eq!(status_of(&agents, "t"), Some((v1::AgentStatus::Idle, true)));
+        tokio::time::advance(Duration::from_millis(200)).await;
+        let ev = events.recv().await.unwrap();
+        assert!(
+            matches!(&ev.kind, Some(v1::event::Kind::AgentChanged(c)) if c.terminal_ids == ["t"]),
+            "{ev:?}"
+        );
+    }
+
+    /// Identifiant inconnu : `Ok`, aucun état créé ; `working` reste `working`.
+    #[test]
+    fn seen_ignores_unknown_and_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        agents.step("w", hook_ev("UserPromptSubmit"), 1);
+        agents.seen(&["inconnu".into(), "w".into()]).unwrap();
+        assert_eq!(agents.state_of("inconnu"), None);
+        assert!(agents.trackers.lock().unwrap().get("inconnu").is_none());
+        assert_eq!(
+            status_of(&agents, "w"),
+            Some((v1::AgentStatus::Working, false))
+        );
+    }
+
+    /// 257 identifiants : `invalid_argument` ; 256 : accepté.
+    #[test]
+    fn seen_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        let ids: Vec<String> = (0..=SEEN_MAX).map(|i| i.to_string()).collect();
+        assert_eq!(agents.seen(&ids).unwrap_err().code, "invalid_argument");
+        assert!(agents.seen(&ids[..SEEN_MAX]).is_ok());
+    }
+
+    #[test]
+    fn entered_done_cases() {
+        let st = |status: v1::AgentStatus, seen: bool| v1::AgentState {
+            agent: "claude".into(),
+            status: status as i32,
+            seen,
+            ..Default::default()
+        };
+        let (working, done) = (
+            st(v1::AgentStatus::Working, false),
+            st(v1::AgentStatus::Done, false),
+        );
+        assert!(entered_done(Some(&working), Some(&done)));
+        assert!(!entered_done(Some(&done), Some(&done)));
+        assert!(!entered_done(
+            Some(&working),
+            Some(&st(v1::AgentStatus::Done, true))
+        ));
+        assert!(entered_done(None, Some(&done)));
+        assert!(!entered_done(Some(&done), None));
+    }
+
+    /// `Stop` annoncé une fois à `finished` ; un second `Stop` (déjà `done`) ne l'est pas.
+    #[test]
+    fn finished_announces_entry_in_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        let mut finished = agents.finished();
+        agents.step("t", hook_ev("UserPromptSubmit"), 1);
+        agents.step("t", hook_ev("Stop"), 2);
+        agents.step("t", hook_ev("Stop"), 3);
+        assert_eq!(finished.try_recv().unwrap(), "t");
+        assert!(finished.try_recv().is_err());
     }
 
     #[tokio::test(start_paused = true)]

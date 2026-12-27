@@ -111,6 +111,8 @@ message Workspace {
   // doublon), octets mesurés par le dernier `SpaceScan` (absent tant que non mesuré).
   repeated uint32 ports = 39;
   optional uint64 disk_bytes = 40;
+  // J6c : notifications coupées pour cet espace (pastilles gardées). 46 et 47 : libres pour J6c.
+  bool muted = 45;
 }
 message StringList { repeated string items = 1; }
 
@@ -154,6 +156,8 @@ message WorkspaceUpdate {
   StringList links = 10;
   // Base de l'espace, rognée ; `""` : retour à la base du projet.
   optional string base_ref = 11;
+  // J6c : sourdine de l'espace. 18 et 19 : libres pour J6c.
+  optional bool muted = 17;
 }
 message WorkspaceForget { string workspace_id = 1; }
 // `workspace_id` vide : hors projet (`main`).

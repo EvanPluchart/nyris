@@ -924,6 +924,36 @@ impl Connection {
         }
     }
 
+    /// Ces terminaux sont montrés à l'écran (J6c) : un `done` non vu y devient `idle` sur tous les clients.
+    pub async fn agent_seen(&self, terminal_ids: Vec<String>) -> Result<(), ClientError> {
+        match self
+            .agent_request(Method::AgentSeen(v1::AgentSeen { terminal_ids }))
+            .await?
+        {
+            Reply::Ok(_) => Ok(()),
+            other => Err(unexpected("Ok", other)),
+        }
+    }
+
+    async fn attention_reply(&self, method: Method) -> Result<v1::Attention, ClientError> {
+        match self.agent_request(method).await? {
+            Reply::Attention(attention) => Ok(attention),
+            other => Err(unexpected("Attention", other)),
+        }
+    }
+
+    /// Réglages d'attention du démon (J6c) : machine éveillée, notifications importées d'Orca.
+    pub async fn attention(&self) -> Result<v1::Attention, ClientError> {
+        self.attention_reply(Method::AttentionGet(v1::AttentionGet {}))
+            .await
+    }
+
+    /// Garde la machine éveillée pendant que des agents travaillent (J6c), ou plus ; rend les réglages.
+    pub async fn awake_set(&self, enabled: bool) -> Result<v1::Attention, ClientError> {
+        self.attention_reply(Method::AwakeSet(v1::AwakeSet { enabled }))
+            .await
+    }
+
     /// Annule une opération en cours. Les méthodes de worktrees qui suivent échouent toutes en
     /// `unknown_method`, sans rien envoyer, face à un démon sans `CAP_WORKTREE`.
     pub async fn operation_cancel(&self, op_id: &str) -> Result<(), ClientError> {
@@ -1786,6 +1816,63 @@ mod tests {
                 });
                 let items = conn.agent_states().await.unwrap();
                 assert_eq!(items[0].terminal_id, "t");
+                drop(fake.await.unwrap());
+            });
+    }
+
+    /// Démon sans `agent.v1` : les trois méthodes de J6c échouent en `unknown_method` sans rien envoyer ;
+    /// avec elle, `AgentSeen` (100) part avec ses identifiants.
+    #[test]
+    fn attention_methods_need_agent_cap() {
+        use std::task::{Context, Poll, Waker};
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+                let conn = conn_with(&[nyris_protocol::CAP_PROJECT], ours);
+                let mut cx = Context::from_waker(Waker::noop());
+                fn code<T: std::fmt::Debug>(r: Poll<Result<T, ClientError>>) -> String {
+                    match r {
+                        Poll::Ready(Err(ClientError::Daemon(e))) => e.code,
+                        other => panic!("unknown_method attendu : {other:?}"),
+                    }
+                }
+                let codes = [
+                    code(std::pin::pin!(conn.agent_seen(vec!["t".into()])).poll(&mut cx)),
+                    code(std::pin::pin!(conn.attention()).poll(&mut cx)),
+                    code(std::pin::pin!(conn.awake_set(true)).poll(&mut cx)),
+                ];
+                assert!(codes.iter().all(|c| c == "unknown_method"), "{codes:?}");
+                drop(conn);
+                let mut sent = Vec::new();
+                daemon.read_to_end(&mut sent).await.unwrap();
+                assert!(sent.is_empty(), "{} octets envoyés", sent.len());
+
+                let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+                let conn = conn_with(&[nyris_protocol::CAP_AGENT], ours);
+                let fake = tokio::spawn(async move {
+                    let request = match read_frame::<_, Envelope>(&mut daemon).await.unwrap() {
+                        Some(Envelope {
+                            kind: Some(Kind::Request(request)),
+                        }) => request,
+                        other => panic!("requête attendue : {other:?}"),
+                    };
+                    match &request.method {
+                        Some(Method::AgentSeen(s)) => assert_eq!(s.terminal_ids, ["t"]),
+                        other => panic!("AgentSeen attendu : {other:?}"),
+                    }
+                    let response = Envelope {
+                        kind: Some(Kind::Response(v1::Response {
+                            id: request.id,
+                            result: Some(Reply::Ok(v1::Empty {})),
+                        })),
+                    };
+                    write_frame(&mut daemon, &response).await.unwrap();
+                    daemon
+                });
+                conn.agent_seen(vec!["t".into()]).await.unwrap();
                 drop(fake.await.unwrap());
             });
     }

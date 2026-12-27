@@ -23,26 +23,38 @@ pub(crate) fn stamp_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|last| now.duration_since(last) >= ACTIVITY_EVERY)
 }
 
-/// Non-lu, activité et vivacité des espaces, d'après les événements des terminaux et leur activité.
-/// `workspace_of` : espace d'un terminal. Lancée par la tâche 6.
+/// Non-lu de l'espace `ws`, comme une sonnerie (J3 décision 11) : rien s'il est l'espace actif d'un
+/// client ; sinon `unread` posé et, s'il était lu, `ProjectsChanged` publié. Vrai si écrit.
+pub(crate) fn mark_unread(projects: &Projects, ws: &str) -> bool {
+    if lock(&projects.active).values().any(|a| a == ws) {
+        return false;
+    }
+    let written = update(projects, ws, |w| !std::mem::replace(&mut w.unread, true));
+    if written {
+        projects.changed();
+    }
+    written
+}
+
+/// Non-lu, activité et vivacité des espaces, d'après les événements des terminaux, leur activité et la
+/// fin des agents (`finished` : terminal dont l'agent entre en `done` non vu, J6c). `workspace_of` :
+/// espace d'un terminal. Lancée par la tâche 6.
 pub(crate) async fn run(
     projects: Arc<Projects>,
     mut events: broadcast::Receiver<v1::Event>,
     mut activity: broadcast::Receiver<Activity>,
+    mut finished: broadcast::Receiver<String>,
     workspace_of: impl Fn(&str) -> Option<String> + Send + 'static,
 ) {
     // Dernière frappe datée, par espace.
     let mut stamped: HashMap<String, Instant> = HashMap::new();
+    let mut finished_open = true;
     loop {
         tokio::select! {
             event = events.recv() => match event {
                 Ok(v1::Event { kind: Some(v1::event::Kind::TerminalBell(bell)) }) => {
-                    let Some(ws) = workspace_of(&bell.terminal_id) else { continue };
-                    if lock(&projects.active).values().any(|a| *a == ws) {
-                        continue;
-                    }
-                    if update(&projects, &ws, |w| !std::mem::replace(&mut w.unread, true)) {
-                        projects.changed();
+                    if let Some(ws) = workspace_of(&bell.terminal_id) {
+                        mark_unread(&projects, &ws);
                     }
                 }
                 // Toujours publiée : le terminal a pu être oublié déjà (C22).
@@ -69,6 +81,18 @@ pub(crate) async fn run(
                 // Un `Started` a pu être perdu : `live_terminals` relu.
                 Err(broadcast::error::RecvError::Lagged(_)) => projects.changed(),
                 Err(broadcast::error::RecvError::Closed) => return,
+            },
+            done = finished.recv(), if finished_open => match done {
+                Ok(id) => {
+                    if let Some(ws) = workspace_of(&id) {
+                        mark_unread(&projects, &ws);
+                    }
+                }
+                // Des fins perdues : leur non-lu aussi, faute de mieux (rare : 64 en attente).
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(lost = n, "fins d'agents perdues pour le non-lu");
+                }
+                Err(broadcast::error::RecvError::Closed) => finished_open = false,
             },
         }
     }
@@ -258,15 +282,82 @@ mod tests {
         broadcast::Sender<Activity>,
         JoinHandle<()>,
     ) {
+        let (events, activity, _finished, task) = spawn_run_finished(projects);
+        (events, activity, task)
+    }
+
+    /// `spawn_run` avec l'émetteur des fins d'agents.
+    fn spawn_run_finished(
+        projects: &Arc<Projects>,
+    ) -> (
+        broadcast::Sender<v1::Event>,
+        broadcast::Sender<Activity>,
+        broadcast::Sender<String>,
+        JoinHandle<()>,
+    ) {
         let (events, events_rx) = broadcast::channel(16);
         let (activity, activity_rx) = broadcast::channel(16);
+        let (finished, finished_rx) = broadcast::channel(16);
         let workspace_of = |id: &str| match id {
             "t" => Some("w".to_string()),
             "t2" => Some("w2".to_string()),
             _ => None,
         };
-        let task = tokio::spawn(run(projects.clone(), events_rx, activity_rx, workspace_of));
-        (events, activity, task)
+        let task = tokio::spawn(run(
+            projects.clone(),
+            events_rx,
+            activity_rx,
+            finished_rx,
+            workspace_of,
+        ));
+        (events, activity, finished, task)
+    }
+
+    /// Fin d'agent dans `terminal`, puis la sortie témoin ; `run` arrêté et joint : rend les révisions.
+    async fn finish(projects: &Arc<Projects>, terminal: &str) -> Vec<u64> {
+        let mut changes = projects.events();
+        let (events, _activity, finished, task) = spawn_run_finished(projects);
+        finished.send(terminal.into()).unwrap();
+        // La fin est lue avant le témoin : le témoin attend qu'elle ait pris effet.
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while !finished.is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        events.send(exited("t")).unwrap();
+        drop(events);
+        timeout(WAIT, task).await.unwrap().unwrap();
+        revisions(&mut changes)
+    }
+
+    #[tokio::test]
+    async fn agent_done_in_inactive_workspace_sets_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = two_read(dir.path());
+        projects.activate(1, "w2", || true).unwrap();
+        let base = projects.revision();
+        assert_eq!(finish(&projects, "t").await, [base + 1, base + 2]);
+        assert!(unread(&projects, "w"));
+        assert!(!unread(&projects, "w2"));
+    }
+
+    #[tokio::test]
+    async fn done_in_active_workspace_stays_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = two_read(dir.path());
+        projects.activate(1, "w", || true).unwrap();
+        let base = projects.revision();
+        assert_eq!(finish(&projects, "t").await, [base + 1]);
+        assert!(!unread(&projects, "w"));
+    }
+
+    /// `mark_unread` directement : écrit une fois, puis rien (déjà non lu).
+    #[test]
+    fn mark_unread_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = two_read(dir.path());
+        assert!(super::mark_unread(&projects, "w"));
+        assert!(!super::mark_unread(&projects, "w"));
+        assert!(unread(&projects, "w"));
     }
 
     /// `seeded` plus `w2`, les deux lus.

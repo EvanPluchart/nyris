@@ -31,6 +31,8 @@ pub(crate) enum Input {
     Foreground(Option<&'static AgentDef>),
     /// OSC 133 A, la sonde disant le shell revenu au premier plan.
     Prompt,
+    /// Un client montre le terminal à l'écran (J6c, `AgentSeen`) : un `done` non vu devient `idle`, vu.
+    Seen,
 }
 
 /// État venu d'une source, et quand.
@@ -160,6 +162,7 @@ impl Tracker {
                 }
             }
             Input::Prompt => self.clear(true),
+            Input::Seen => self.see(now_ms),
         }
         self.refresh(now_ms)
     }
@@ -201,6 +204,32 @@ impl Tracker {
                 at: now_ms,
             });
         }
+    }
+
+    /// `done` non vu montré à l'écran : vu, et `idle` (spec §5.4 « Vu »). Un `done` gardé après le départ de
+    /// l'agent s'efface tout à fait : il n'attendait plus que d'être vu. Tout autre état : rien.
+    /// J6b : `resumed_at` (« relancé ») s'efface aussi ici, quand il est rempli.
+    fn see(&mut self, now_ms: i64) {
+        let unseen_done = self
+            .last
+            .as_ref()
+            .is_some_and(|s| s.status == v1::AgentStatus::Done as i32 && !s.seen);
+        if !unseen_done {
+            return;
+        }
+        if self.kept_done {
+            self.clear(false);
+            return;
+        }
+        self.seen = true;
+        let idle = |s: &mut Option<Seen>| {
+            if let Some(s) = s.as_mut().filter(|s| s.status == v1::AgentStatus::Done) {
+                s.status = v1::AgentStatus::Idle;
+                s.at = now_ms;
+            }
+        };
+        idle(&mut self.hook);
+        idle(&mut self.osc);
     }
 
     /// Fin de l'état (invite revenue, agent parti) : tout s'efface, sauf un `done` non vu si `keep_done`.
@@ -501,6 +530,43 @@ mod tests {
         t.step(Input::Prompt, 6);
         t.step(Input::Foreground(find("claude")), 7);
         assert_eq!(status(&t), Some((S::Idle, K::None)));
+    }
+
+    /// `Stop` puis vu : `idle`, `seen` ; un nouveau `Stop` redevient `done` non vu ; vu sur `working` : rien.
+    #[test]
+    fn seen_turns_done_idle() {
+        let mut t = Tracker::default();
+        t.step(hook("UserPromptSubmit"), 0);
+        assert!(!t.step(Input::Seen, 1), "working reste working");
+        assert_eq!(status(&t), Some((S::Working, K::None)));
+        t.step(hook("Stop"), 2);
+        assert!(t.step(Input::Seen, 3));
+        let s = t.state().unwrap();
+        assert_eq!((s.status(), s.seen), (S::Idle, true));
+        assert!(!t.step(Input::Seen, 4), "déjà vu");
+        // `idle_prompt` d'un tour vu : reste `idle`.
+        t.step(hook_with("Notification", "idle_prompt"), 5);
+        assert_eq!(status(&t), Some((S::Idle, K::None)));
+        t.step(hook("UserPromptSubmit"), 6);
+        t.step(hook("Stop"), 7);
+        let s = t.state().unwrap();
+        assert_eq!((s.status(), s.seen), (S::Done, false));
+        // Par 7501 aussi.
+        let mut t = Tracker::default();
+        t.step(osc("done", None), 0);
+        assert!(t.step(Input::Seen, 1));
+        assert_eq!(status(&t), Some((S::Idle, K::None)));
+    }
+
+    /// Un `done` gardé à l'invite, une fois vu, s'efface.
+    #[test]
+    fn seen_clears_kept_done() {
+        let mut t = Tracker::default();
+        t.step(hook("Stop"), 0);
+        t.step(Input::Prompt, 1);
+        assert_eq!(status(&t), Some((S::Done, K::None)));
+        assert!(t.step(Input::Seen, 2));
+        assert_eq!(t.state(), None);
     }
 
     #[test]

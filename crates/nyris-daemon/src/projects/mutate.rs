@@ -934,6 +934,7 @@ mod tests {
                     items: vec!["https://exemple.test".into()],
                 }),
                 base_ref: None,
+                muted: None,
             },
         )
         .unwrap();
