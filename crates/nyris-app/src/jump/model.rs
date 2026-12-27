@@ -1,6 +1,9 @@
 //! Palette de saut ⌘J : candidats et sections, sans vue. D'après Orca (MIT, commit `aa011193`) :
 //! `cmd-j/palette-section-render-cap.ts` (50 lignes par section, « Voir plus » +20) et
 //! `worktree-jump/`. Valeurs et comportement seulement, code écrit pour Nyris.
+//!
+//! Indices J5d (`#123`, `!45`, état des vérifications) : `worktree-palette-evidence.ts:169-203` et
+//! `cmd-j/worktree-checks-review-index.ts`, même commit.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;

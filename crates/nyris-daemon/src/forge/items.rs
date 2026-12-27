@@ -5,6 +5,8 @@
 //! `!45` ou l'URL d'une PR, d'une MR ou d'une issue **du dépôt du projet** (jamais d'un autre) lisent
 //! l'objet directement. Titres, branches et logins bornés ici (`cadence::pr`, `issue`), gardés bruts :
 //! l'app les échappe.
+//!
+//! Nommage « Smart » d'après Orca (MIT), `smart-workspace-name-field-model.ts`. Code écrit pour Nyris.
 
 use nyris_protocol::v1;
 use serde::Deserialize;

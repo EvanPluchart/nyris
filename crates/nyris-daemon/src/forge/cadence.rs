@@ -12,6 +12,9 @@
 //!
 //! Tout ce que rend l'hébergeur est borné à la lecture (`pr`, `issue`) et gardé brut : l'app l'échappe à
 //! l'affichage (table des caractères cachés).
+//!
+//! PR liée prioritaire sur la recherche par branche : d'après Orca (MIT), `get-pr-for-branch.ts`. Code écrit
+//! pour Nyris.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

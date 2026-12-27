@@ -120,7 +120,8 @@ message DeleteCheck {
   string archive_hash = 8;
   bool archive_trusted = 9;
   string archive_file = 10;
-  // Mêmes valeurs que `SetupInfo.source` ; `both` : un script local tourne aussi, sans être montré.
+  // Mêmes valeurs que `SetupInfo.source` ; `both` : un script local tourne aussi, sans être montré ;
+  // `local_skipped` (J5d) : script seulement local dans l'espace d'une PR, jamais exécuté.
   string archive_source = 11;
 }
 message WorkspaceDelete {

@@ -2,6 +2,9 @@
 //! `WorkspaceCreate` et se ferme ; la ligne en attente vient de l'instantané, et l'espace créé
 //! devient actif à la fin si l'utilisateur n'a pas changé d'espace entre-temps (C7). Le dialogue est
 //! construit de ses données (`CreatePreview`), sans démon dans les tests (C13).
+//!
+//! Modes Smart, GitHub et GitLab d'après Orca (MIT), `smart-workspace-name-field-model.ts` (nom proposé
+//! depuis une PR, une MR ou une issue). Code écrit pour Nyris.
 
 use std::rc::Rc;
 use std::sync::Arc;

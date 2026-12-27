@@ -5,6 +5,9 @@
 //! La sortie et l'environnement de `gh` / `glab` ne sont pas fiables : stderr passe par `redact` avant toute
 //! erreur, aucun en-tête brut ni corps ne va dans `tracing`, seuls quelques en-têtes sont gardés. Hôte et
 //! dépôt viennent de `remote.<n>.url`, que le dépôt écrit : validés, puis passés en `--flag=valeur`.
+//!
+//! Créneaux d'après Orca (MIT), `github-operation-slots.ts` (4 appels à la fois, globaux) ; réessais et
+//! disjoncteur, `gh-retry-policy.ts` et `gh-rate-limit-breaker.ts`. Code écrit pour Nyris.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;

@@ -198,8 +198,13 @@ pub(crate) async fn check(
     let mut info = archive.info(&ctx.projects.db(), &checkout.id, String::new());
     // Espace d'une PR : le script tourne sur son contenu ; ni « toujours » ni une approbation passée ne
     // valent, seule celle de cette suppression (T11 tour 2, comme le setup).
-    if review_mark(&t.ws.extra_json).is_some() && !info.hash.is_empty() {
-        info.trusted = false;
+    // Un script seulement local n'y tourne jamais (`archive`, mode strict) : dit avant le clic.
+    if review_mark(&t.ws.extra_json).is_some() {
+        if !info.hash.is_empty() {
+            info.trusted = false;
+        } else if info.source == "local" {
+            info.source = "local_skipped".into();
+        }
     }
     c.archive_script = info.script;
     c.archive_hash = info.hash;
@@ -1549,6 +1554,8 @@ mod tests {
     #[tokio::test]
     async fn review_archive_skips_a_local_script() {
         let f = review_archive(true).await;
+        let check = checked(&f.ctx).await;
+        assert_eq!(check.archive_source, "local_skipped", "dit avant le clic");
         let result = deleted(&f.ctx, req(false)).await.unwrap();
         assert_eq!(result.warnings, ["archive_untrusted"]);
         assert!(!f.path.exists());
