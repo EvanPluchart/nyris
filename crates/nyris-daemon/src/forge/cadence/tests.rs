@@ -828,7 +828,8 @@ async fn two_projects_one_repo_one_forced_round() {
     assert_eq!(e.calls().len(), after, "demande restée en attente");
 }
 
-/// La cadence qui panique est relancée (après le délai), jamais morte sans bruit ; une fin normale arrête.
+/// La cadence qui panique est relancée, après un délai qui double (5 s puis 10 s), jamais morte sans
+/// bruit ; une fin normale arrête.
 #[tokio::test(start_paused = true)]
 async fn cadence_restarted_after_panic() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -837,11 +838,48 @@ async fn cadence_restarted_after_panic() {
     let supervised = supervise(Duration::from_secs(5), move || {
         let counted = counted.clone();
         async move {
-            assert!(counted.fetch_add(1, Ordering::SeqCst) > 0, "panique voulue");
+            assert!(
+                counted.fetch_add(1, Ordering::SeqCst) >= 2,
+                "panique voulue"
+            );
         }
     });
-    tokio::time::timeout(Duration::from_secs(60), supervised)
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(120), supervised)
         .await
         .expect("relancée puis finie");
-    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
+    assert!(start.elapsed() >= Duration::from_secs(15), "délai doublé");
+}
+
+/// Plafond atteint : tour repoussé, la PR (qui tient encore) reste, `stale`.
+#[tokio::test]
+async fn deferred_round_marks_stale() {
+    let mut e = env("github", 1, github_rules());
+    select(&e, "w0");
+    e.step().await;
+    {
+        let now = e.fake.forge.now();
+        let mut host = e.poller.hosts["github.com"].try_lock().unwrap();
+        for _ in 0..crate::forge::poll::CAP {
+            host.pacer.counted(Priority::Other, now);
+        }
+    }
+    e.fake.forge.advance(60_000);
+    e.step().await;
+    let r = e.review("w0").unwrap();
+    assert_eq!((r.number, r.stale), (7, true));
+}
+
+/// Plus de `gh` : rien de lu, la PR reste `stale`, jamais fraîche indéfiniment.
+#[tokio::test]
+async fn cli_missing_marks_stale() {
+    let mut e = env("github", 1, github_rules());
+    select(&e, "w0");
+    e.step().await;
+    e.poller.ctx.bins = [None, None];
+    e.fake.forge.advance(60_000);
+    e.step().await;
+    let r = e.review("w0").unwrap();
+    assert_eq!((r.number, r.stale), (7, true));
 }

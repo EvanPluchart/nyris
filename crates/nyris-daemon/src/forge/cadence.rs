@@ -1122,7 +1122,10 @@ async fn round(ctx: &Ctx, st: &mut Host, job: Job) {
     }
     pacer.polled(&repo.key, now);
     let cli = cli_of(&repo.key.provider);
+    // Sans CLI : rien de lu, résumés `stale` (jamais frais indéfiniment).
     let Some(bin) = ctx.bins[at(cli)].clone() else {
+        let kept = Fresh::kept(repo.spaces.len());
+        apply(ctx, &repo, memo, kept, &ups, now).await;
         return;
     };
     let mut places = repo.checkouts.clone();
@@ -1458,23 +1461,35 @@ pub(crate) fn spawn(
     }))
 }
 
-/// Délai avant de relancer une cadence qui a paniqué (jamais en boucle serrée).
+/// Premier délai avant de relancer une cadence qui a paniqué ; doublé à chaque panique jusqu'à
+/// `RESTART_MAX` (une relance repart d'un plafond vide : une panique répétée ne doit pas lancer une vague
+/// de lectures toutes les 5 s), remis au premier après une vie plus longue que `RESTART_MAX`.
 const RESTART: Duration = Duration::from_secs(5);
+const RESTART_MAX: Duration = Duration::from_secs(300);
 
-/// Lance `make()` et le relance après `pause` s'il panique (journalisé) ; une fin normale (canal fermé)
-/// arrête. Annulé (arrêt du démon), la tâche en cours l'est aussi (`JoinSet` rendu).
-async fn supervise<F, Fut>(pause: Duration, mut make: F)
+/// Lance `make()` et le relance après un délai croissant s'il panique (journalisé) ; une fin normale (canal
+/// fermé) arrête. Annulé (arrêt du démon), la tâche en cours l'est aussi (`JoinSet` rendu).
+async fn supervise<F, Fut>(first: Duration, mut make: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
+    let mut pause = first;
     loop {
+        let started = tokio::time::Instant::now();
         let mut task = JoinSet::new();
         task.spawn(make());
         match task.join_next().await {
             Some(Err(e)) if e.is_panic() => {
-                tracing::error!("cadence des hébergeurs : panique, relancée");
+                if started.elapsed() > RESTART_MAX {
+                    pause = first;
+                }
+                tracing::error!(
+                    pause_s = pause.as_secs(),
+                    "cadence des hébergeurs : panique, relancée"
+                );
                 tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(RESTART_MAX);
             }
             _ => return,
         }

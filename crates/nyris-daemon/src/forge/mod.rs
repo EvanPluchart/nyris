@@ -210,6 +210,8 @@ async fn version(cli: Cli, bin: &Path) -> String {
 
 /// État de `host` pour `cli` : `cli_missing`, `rate_limited` (disjoncteur ouvert), sinon celui de son compte
 /// (`ok`, `unauthenticated`, `offline`), `unauthenticated` sans compte ; vide avant toute sonde.
+/// La cadence pose aussi `git_trust_required` sur `Project.forge` (emplacement à approuver qui ne l'est
+/// pas : aucune PR lue) ; texte de `sidebar::error_text`.
 async fn state(cli: Cli, host: &str, terminals: &Terminals) -> String {
     if locate(cli, terminals).await.is_none() {
         return "cli_missing".into();
