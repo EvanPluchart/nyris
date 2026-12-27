@@ -691,6 +691,9 @@ pub(crate) async fn push_pinned(
         let refspec = format!("{}:refs/heads/{}", pin.sha, pin.branch);
         let args = ["push", "--no-recurse-submodules", "--no-follow-tags"];
         let cmd = push_cmd(&g.path, &n, &t.remote, refspec, &args);
+        // Annulée avant le lancement : rien n'est parti, `cancelled` tel quel (pas « incertain »). Aucun
+        // point d'attente jusqu'à celui de `net` : la fenêtre restante est celle d'un autre fil.
+        op.check()?;
         match net(op, cmd, Some(lock), "Envoi").await {
             Ok(_) => {}
             // Annulé pendant git, attendu jusqu'à sa fin : l'envoi a pu aboutir.

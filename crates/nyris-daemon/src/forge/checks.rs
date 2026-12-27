@@ -42,6 +42,8 @@ pub(crate) fn id_ok(id: &str) -> bool {
 pub(crate) struct Found {
     pub check: v1::Check,
     pub actions: bool,
+    /// `check_suite` d'un check-run GitHub (un run d'Actions) ; 0 sinon.
+    pub suite: u64,
 }
 
 /// En échec au sens des relances (celui d'Orca, `isBrokenCheck`).
@@ -281,6 +283,7 @@ fn merge(runs: Vec<Value>, statuses: Vec<Value>, key: &RepoKey) -> Vec<Found> {
         };
         out.push(Found {
             actions: app.slug.as_deref() == Some("github-actions") && r.id > 0,
+            suite,
             check: v1::Check {
                 id: match r.id {
                     0 => String::new(),
@@ -317,6 +320,7 @@ fn merge(runs: Vec<Value>, statuses: Vec<Value>, key: &RepoKey) -> Vec<Found> {
         };
         out.push(Found {
             actions: false,
+            suite: 0,
             check: v1::Check {
                 id: String::new(),
                 name,
@@ -362,6 +366,7 @@ fn jobs(list: Vec<Value>, host: &str) -> Vec<Found> {
             };
             Found {
                 actions: false,
+                suite: 0,
                 check: v1::Check {
                     id: j.id.to_string(),
                     name: bytes_max(j.name.as_deref().unwrap_or_default(), NAME_MAX),
@@ -393,16 +398,24 @@ pub(crate) async fn rerun_writes(
         .iter()
         .filter(|f| failed(&f.check) && req.check_ids.contains(&f.check.id));
     let mut writes: Vec<Write> = Vec::new();
+    // Runs déjà relancés : `--failed` reprend tous leurs jobs en échec, inutile d'en relire d'autres.
+    let mut suites = HashSet::new();
     for f in wanted {
+        if f.suite != 0 && suites.contains(&f.suite) {
+            continue;
+        }
         let w = match review::cli_of(key) {
             Cli::Gh if f.actions => match actions_run(ctx, bin, key, &f.check.id, req).await? {
-                Some(run) => Write {
-                    args: ["run", "rerun", &run.to_string(), "--failed"]
-                        .map(String::from)
-                        .to_vec(),
-                    stdin: None,
-                    api: false,
-                },
+                Some(run) => {
+                    suites.insert(f.suite);
+                    Write {
+                        args: ["run", "rerun", &run.to_string(), "--failed"]
+                            .map(String::from)
+                            .to_vec(),
+                        stdin: None,
+                        api: false,
+                    }
+                }
                 None => continue,
             },
             Cli::Gh => continue,

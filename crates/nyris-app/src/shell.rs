@@ -1340,7 +1340,6 @@ impl Shell {
         if shown {
             self.toggle_right_bar(window, cx);
         } else {
-            right_bar::unhide(right_bar::Panel::Ports, cx);
             bar.update(cx, |b, cx| b.show(right_bar::Panel::Ports, window, cx));
         }
     }
@@ -1358,7 +1357,6 @@ impl Shell {
         let Some(bar) = bar.cloned() else {
             return crate::terminal::view::offline_hint(cx);
         };
-        right_bar::unhide(right_bar::Panel::Review, cx);
         bar.update(cx, |b, cx| b.show(right_bar::Panel::Review, window, cx));
     }
 

@@ -21,19 +21,20 @@ use nyris_ui::zoom::scaled;
 use super::{ago, now_ms, one_line, provider_name};
 use crate::daemon_link::Link;
 
-/// Budget restant (en %) de chaque hôte, lu par le dernier `ForgeStatus` : l'élément de la barre
-/// d'état le montre au lieu du seul palier de `ForgeRef.budget`.
+/// Budget restant (en %) de chaque hôte et sa remise (ms), lus par le dernier `ForgeStatus` : l'élément
+/// de la barre d'état le montre au lieu du seul palier de `ForgeRef.budget`, jusqu'à la remise.
 #[derive(Default)]
-struct Budgets(HashMap<String, u32>);
+struct Budgets(HashMap<String, (u32, i64)>);
 
 impl Global for Budgets {}
 
-/// Budget restant de `host` (%), s'il a été lu.
+/// Budget restant de `host` (%), s'il a été lu et que sa remise n'est pas passée.
 pub(crate) fn budget_percent(host: &str, cx: &App) -> Option<u32> {
-    cx.try_global::<Budgets>()?
+    let (percent, reset) = *cx
+        .try_global::<Budgets>()?
         .0
-        .get(&host.to_ascii_lowercase())
-        .copied()
+        .get(&host.to_ascii_lowercase())?;
+    (now_ms() < reset).then_some(percent)
 }
 
 /// Commande de connexion à `host` pour `provider` : `gh auth login --hostname=<hôte>` (argv, jamais
@@ -110,7 +111,7 @@ impl Hosts {
                 for h in state.hosts.iter().filter(|h| h.core_limit > 0) {
                     let percent =
                         (u64::from(h.core_remaining) * 100 / u64::from(h.core_limit)) as u32;
-                    budgets.insert(h.host.to_ascii_lowercase(), percent);
+                    budgets.insert(h.host.to_ascii_lowercase(), (percent, h.reset_at));
                 }
                 cx.refresh_windows();
                 Ok(state)
@@ -121,8 +122,9 @@ impl Hosts {
     }
 }
 
-/// Lignes d'un hôte : CLI, compte, budget et remise.
-fn host_lines(h: &v1::ForgeHost) -> Vec<String> {
+/// Lignes d'un hôte : CLI, compte, budget et remise (`reset_at`, `breaker_until` : ms), seaux GraphQL et
+/// recherche (0 : inconnu, tu).
+fn host_lines(h: &v1::ForgeHost, now: i64) -> Vec<String> {
     let cli = if h.provider == "gitlab" { "glab" } else { "gh" };
     let mut lines = vec![match (h.cli_present, h.cli_version.is_empty()) {
         (false, _) => format!("{cli} introuvable : installez-le"),
@@ -136,8 +138,7 @@ fn host_lines(h: &v1::ForgeHost) -> Vec<String> {
     if h.core_limit > 0 {
         let mut budget = format!("Budget : {} / {}", h.core_remaining, h.core_limit);
         if h.reset_at > 0 {
-            let now = now_ms() / 1000;
-            let left = (h.reset_at - now).max(0) * 1000;
+            let left = (h.reset_at - now).max(0);
             budget.push_str(&format!(
                 ", remis {}",
                 ago(0, left).replace("il y a", "dans")
@@ -145,7 +146,18 @@ fn host_lines(h: &v1::ForgeHost) -> Vec<String> {
         }
         lines.push(budget);
     }
-    if h.breaker_until > now_ms() / 1000 {
+    let buckets: Vec<String> = [
+        ("GraphQL", h.graphql_remaining),
+        ("Recherche", h.search_remaining),
+    ]
+    .into_iter()
+    .filter(|(_, n)| *n > 0)
+    .map(|(name, n)| format!("{name} : {n} restants"))
+    .collect();
+    if !buckets.is_empty() {
+        lines.push(buckets.join(" · "));
+    }
+    if h.breaker_until > now {
         lines.push("Quota épuisé : en pause".to_owned());
     }
     lines
@@ -211,7 +223,7 @@ impl Render for Hosts {
                             .children(login),
                     )
                     .children(
-                        host_lines(h)
+                        host_lines(h, now_ms())
                             .into_iter()
                             .map(|l| div().text_xs().text_color(muted).child(l)),
                     ),
@@ -267,6 +279,58 @@ mod tests {
             assert_eq!(login_argv("github", bad), None, "{bad:?}");
         }
         assert_eq!(login_argv("bitbucket", "x.org"), None);
+    }
+
+    /// Budget : remise et disjoncteur en ms (comme le démon) ; seaux `graphql` et `search` montrés.
+    #[test]
+    fn host_lines_budget() {
+        let now = 1_000_000_000_000;
+        let h = v1::ForgeHost {
+            provider: "github".into(),
+            cli_present: true,
+            core_remaining: 40,
+            core_limit: 5000,
+            graphql_remaining: 4000,
+            search_remaining: 25,
+            reset_at: now + 150 * 60 * 1000,
+            breaker_until: now - 1,
+            ..Default::default()
+        };
+        let lines = host_lines(&h, now);
+        assert!(
+            lines.contains(&"Budget : 40 / 5000, remis dans 2 h".to_owned()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&"GraphQL : 4000 restants · Recherche : 25 restants".to_owned()),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("Quota épuisé")),
+            "{lines:?}"
+        );
+        let tripped = v1::ForgeHost {
+            breaker_until: now + 60_000,
+            ..h
+        };
+        assert!(
+            host_lines(&tripped, now)
+                .iter()
+                .any(|l| l.contains("Quota épuisé"))
+        );
+    }
+
+    /// Le pourcentage de la barre d'état oublié après la remise du budget (il ne dit plus rien).
+    #[gpui::test]
+    fn budget_percent_forgotten_after_reset(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let now = now_ms();
+            let b = &mut cx.default_global::<Budgets>().0;
+            b.insert("github.com".into(), (12, now + 60_000));
+            b.insert("gitlab.com".into(), (12, now - 1));
+            assert_eq!(budget_percent("GitHub.com", cx), Some(12));
+            assert_eq!(budget_percent("gitlab.com", cx), None);
+        });
     }
 
     /// Clic sur l'élément « Hébergeur » : un `ForgeStatus` du projet, le dialogue ; « Se connecter à

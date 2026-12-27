@@ -564,7 +564,9 @@ pub(crate) fn writes_of(
         }
         K::Merge => vec![merge(false)],
         K::AutoMerge => vec![merge(true)],
-        // `review::gitlab_writes` a vérifié que la MR le demande ; `act`, que la tête est celle vue.
+        // `review::gitlab_writes` a vérifié que la MR le demande ; `act`, que la tête est celle vue. L'API n'a
+        // pas de `sha` : la fenêtre entre cette relecture et le `PUT` ne se ferme pas. Asynchrone (202) : la
+        // relecture qui suit voit encore l'ancienne tête (l'app dit « rebase en cours »).
         K::Rebase => vec![api(format!("{mr}/rebase"), "PUT", &json!({}))],
         K::Close => vec![api(mr, "PUT", &json!({ "state_event": "close" }))],
         K::Reopen => vec![api(mr, "PUT", &json!({ "state_event": "reopen" }))],

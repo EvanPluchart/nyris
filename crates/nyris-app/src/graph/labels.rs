@@ -35,7 +35,9 @@ impl Reviews {
     /// nom ici n'est pas elle.
     pub(crate) fn of(&self, r: &v1::GraphRef) -> Option<&v1::ReviewSummary> {
         let head = match r.kind() {
-            K::Local | K::Workspace => r.name.strip_prefix("refs/heads/")?,
+            // Une référence d'espace n'a pas de nom de branche (le démon la laisse vide) : la branche
+            // locale de la même ligne porte la pastille.
+            K::Local => r.name.strip_prefix("refs/heads/")?,
             K::Remote if !self.remote.is_empty() => r
                 .name
                 .strip_prefix("refs/remotes/")?
@@ -43,8 +45,7 @@ impl Reviews {
                 .strip_prefix('/')?,
             _ => return None,
         };
-        let open = |p: &&v1::ReviewSummary| matches!(p.state.as_str(), "open" | "draft");
-        (self.open.iter().filter(open))
+        (self.open.iter().filter(|p| crate::review::is_open(p)))
             .find(|p| !p.fork && !p.head_branch.is_empty() && p.head_branch == head)
     }
 }

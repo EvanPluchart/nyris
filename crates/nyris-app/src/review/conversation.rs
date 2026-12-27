@@ -40,6 +40,8 @@ const BODY_CUT: usize = 64 * 1024 - 4;
 const SHOWN_STEP: usize = 30;
 /// Nouvelle tête ou nouvelle base lue, son diff pas encore montré.
 pub(crate) const HEAD_MOVED: &str = "La PR a changé (tête ou base) : ouvrez « Fichiers » pour voir son diff avant d'approuver ou de fusionner";
+/// Rebase demandé, la tête relue est encore l'ancienne.
+const REBASING: &str = "Rebase en cours chez GitLab : la page se met à jour quand il aboutit";
 /// La même, « Fichiers » montré : le diff affiché est celui d'avant.
 pub(crate) const FILES_MOVED: &str = "La PR a changé (tête ou base) : ce diff est l'ancien, rouvrez l'onglet « Fichiers » pour voir le nouveau";
 /// Diff jamais ouvert : rien ne s'approuve ni ne se fusionne.
@@ -174,6 +176,9 @@ pub(crate) struct Convo {
     /// Actions parties, pas encore répondues : (sorte, fil). La même ne repart pas (publiée deux fois,
     /// sans retrait possible).
     sending: HashSet<(i32, String)>,
+    /// Tête sur laquelle un rebase a été demandé : GitLab le fait plus tard (202), la relecture voit encore
+    /// cette tête.
+    rebasing: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -199,6 +204,7 @@ impl Convo {
             mention: None,
             clear: false,
             sending: HashSet::new(),
+            rebasing: None,
             _subs: subs,
         }
     }
@@ -345,6 +351,12 @@ impl ReviewPage {
             K::Reviewers => self.convo.clear_reviewer = true,
             K::Reply => drop(self.convo.replies.remove(thread)),
             K::Edit => self.convo.edit = None,
+            K::Rebase => {
+                self.convo.rebasing = match &self.review {
+                    Some(Ok(r)) => Some(r.head_sha.clone()),
+                    _ => None,
+                }
+            }
             _ => {}
         }
         cx.notify();
@@ -695,6 +707,7 @@ impl ReviewPage {
             title: format!("{verb} {label} dans {base} quand ses vérifications passent ?"),
             ok: "Fusion automatique",
         };
+        let rebasing = self.convo.rebasing.as_deref() == Some(r.head_sha.as_str());
         let rebase = Ask {
             req: self.req(K::Rebase),
             title: format!("Rebaser la branche de {label} sur {base} ?"),
@@ -741,7 +754,17 @@ impl ReviewPage {
                                 .child("Fusion automatique demandée"),
                         )
                     })
-                    .when(r.needs_rebase, |row| {
+                    .when(r.needs_rebase && rebasing, |row| {
+                        row.child(
+                            div()
+                                .id("review-rebasing")
+                                .debug_selector(|| "review-rebasing".into())
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(REBASING),
+                        )
+                    })
+                    .when(r.needs_rebase && !rebasing, |row| {
                         row.child(
                             Self::button("review-rebase", "Rebaser la branche…")
                                 .ghost()
@@ -1121,7 +1144,7 @@ fn done_text(kind: K) -> &'static str {
         K::AutoMerge => "Fusion automatique demandée",
         K::Close => "PR fermée",
         K::Reopen => "PR rouverte",
-        K::Rebase => "Rebase demandé",
+        K::Rebase => "Rebase demandé : GitLab le fait sous peu",
         _ => "Fait",
     }
 }
@@ -1247,6 +1270,24 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(actions(&p).is_empty(), "{:?}", actions(&p));
+    }
+
+    /// Rebase GitLab demandé : asynchrone (202), la relecture voit encore l'ancienne tête ; la page dit
+    /// « Rebase en cours » au lieu de reproposer « Rebaser la branche… » sur cette tête.
+    #[gpui::test]
+    fn rebase_in_progress_shown(cx: &mut TestAppContext) {
+        let mut r = review(false);
+        r.needs_rebase = true;
+        let p = page_fake(cx, LEAF, r);
+        let page = loaded(cx, &p);
+        let _ = files_loaded(cx, &p, &page);
+        click(cx, &p, "review-tab-conversation");
+        click(cx, &p, "review-rebase");
+        click(cx, &p, "scm-confirm-ok");
+        crate::daemon_link::tests::until(cx, "rebase envoyé", |_| !actions(&p).is_empty());
+        cx.run_until_parked();
+        assert!(painted(cx, &p, "review-rebasing"));
+        assert!(!painted(cx, &p, "review-rebase"));
     }
 
     /// Base non vérifiable (`base_unverified`) : la page le dit au lieu de renvoyer à « Fichiers », et

@@ -2388,6 +2388,52 @@ pub(crate) mod tests {
         );
     }
 
+    /// GitLab : la tête bouge entre la relecture et la fusion, GitLab refuse le `sha` (409) et la MR relue a
+    /// une autre tête → `forge_head_moved`, jamais réessayé.
+    #[tokio::test]
+    async fn gitlab_merge_head_moved_during_write() {
+        let e = ready_gitlab(json!({ "wait_for": "suite", "exit": 1, "status": 409,
+                                     "stderr": "glab: 409 Conflict" }))
+        .await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        let req = v1::ReviewAction {
+            merge_method: "merge".into(),
+            expected_head: A.into(),
+            ..act_req(K::Merge)
+        };
+        let pending = tokio::spawn(async move { action(&ctx, req).await });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let put = |e: &Env| {
+            e.calls()
+                .iter()
+                .filter(|c| args(c).iter().any(|a| a == "--method=PUT"))
+                .count()
+        };
+        while put(&e) == 0 {
+            assert!(std::time::Instant::now() < deadline, "PUT jamais lancé");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let mut moved = mr_json(7, "feat");
+        moved["sha"] = json!(B);
+        moved["diff_refs"]["head_sha"] = json!(B);
+        let mut r = gitlab_rules(json!({ "exit": 1, "status": 409 }))
+            .as_array()
+            .cloned()
+            .unwrap();
+        r.insert(
+            0,
+            json!({ "args": ["merge_requests/7"], "status": 200, "stdout": moved.to_string() }),
+        );
+        e.rules(Value::Array(r));
+        std::fs::write(e.fake.path("suite"), "").unwrap();
+        let refused = pending.await.unwrap().unwrap_err();
+        assert_eq!(
+            (refused.code.as_str(), refused.message.as_str()),
+            ("forge_head_moved", "head moved")
+        );
+        assert_eq!(put(&e), 1, "jamais réessayé");
+    }
+
     /// GitLab : relecteurs résolus avant la lecture de la MR (sa liste, la plus fraîche possible au `PUT`) ;
     /// liste lue bornée (plus de 100) : refus, rien d'écrit (le `PUT` remplacerait la liste entière).
     #[tokio::test]
@@ -2588,6 +2634,46 @@ pub(crate) mod tests {
             .filter(|a| a.iter().any(|x| x.contains("actions/jobs/")))
             .collect();
         assert_eq!(jobs.len(), 1, "job de l'autre app jamais lu : {jobs:?}");
+    }
+
+    /// GitHub : jobs choisis d'un même run (même `check_suite`) : un seul relu, une seule relance.
+    #[tokio::test]
+    async fn rerun_reads_one_job_per_suite() {
+        let actions = json!({ "id": 15368, "slug": "github-actions" });
+        let run = |id: u64| {
+            json!({ "id": id, "name": format!("t{id}"), "status": "completed", "conclusion": "failure",
+                    "app": actions, "check_suite": { "id": 2 } })
+        };
+        let runs = json!({ "check_runs": [run(4), run(5), run(6)] });
+        let job =
+            |id: u64| json!({ "id": id, "run_id": 10, "head_sha": A, "conclusion": "failure" });
+        let mut r = rules(json!({ "args": ["run", "rerun"], "stdout": "" }));
+        let r = r.as_array_mut().unwrap();
+        for (args, out) in [
+            ("/check-runs", runs.to_string()),
+            ("/statuses?", "[]".into()),
+            ("actions/jobs/4", job(4).to_string()),
+            ("actions/jobs/5", job(5).to_string()),
+            ("actions/jobs/6", job(6).to_string()),
+        ] {
+            r.insert(0, json!({ "args": [args], "status": 200, "stdout": out }));
+        }
+        let e = ready(Value::Null).await;
+        e.rules(Value::Array(r.clone()));
+        let ctx = ctx_of(&e, WriteGate::default());
+        let req = v1::ReviewAction {
+            expected_head: A.into(),
+            check_ids: vec!["4".into(), "5".into(), "6".into()],
+            ..act_req(K::RerunFailed)
+        };
+        action(&ctx, req).await.unwrap();
+        let calls: Vec<Vec<String>> = e.calls().iter().map(args).collect();
+        let jobs = calls
+            .iter()
+            .filter(|a| a.iter().any(|x| x.contains("actions/jobs/")))
+            .count();
+        let reruns = calls.iter().filter(|a| a[0] == "run").count();
+        assert_eq!((jobs, reruns), (1, 1), "{calls:?}");
     }
 
     /// GitHub : statuts lus dans `commits/<tête>/statuses` (tous, avec leur auteur) : un succès d'un autre

@@ -2766,6 +2766,43 @@ fn pr_badge_from_cached_list(cx: &mut TestAppContext) {
     assert_eq!(g.fake.asked("ForgeStatus"), 2);
 }
 
+/// Lecture des PR refusée (démon relancé…) : les pastilles d'avant restent, et une relecture repart
+/// après `REVIEWS_RETRY` (jamais en boucle à chaque image).
+#[gpui::test]
+fn refused_reviews_read_retried(cx: &mut TestAppContext) {
+    let (g, v) = pr_fake(cx);
+    g.fake.reply(
+        "ForgeStatus",
+        crate::source_control::tests::refused("db", "busy"),
+    );
+    let checkout = v.read_with(cx, |v, cx| v.checkout(cx)).unwrap();
+    let event = v1::Event {
+        kind: Some(v1::event::Kind::GitChanged(v1::GitChanged {
+            workspace_id: "lab".into(),
+            checkout_id: checkout,
+            kinds: vec!["review".into()],
+        })),
+    };
+    g.link.update(cx, |_, cx| cx.emit(LinkEvent::Event(event)));
+    painted(cx, &g);
+    cx.run_until_parked();
+    painted(cx, &g);
+    assert_eq!(
+        g.fake.asked("ForgeStatus"),
+        2,
+        "refusée, pas relancée aussitôt"
+    );
+    assert!(
+        v.read_with(cx, |v, _| !v.reviews.open.is_empty()),
+        "pastilles gardées"
+    );
+    cx.executor().advance_clock(super::REVIEWS_RETRY);
+    cx.run_until_parked();
+    painted(cx, &g);
+    cx.run_until_parked();
+    assert_eq!(g.fake.asked("ForgeStatus"), 3, "relue");
+}
+
 /// Pastille à 200 % : sa hauteur doublée (`zoom::scaled`).
 #[gpui::test]
 fn pr_badge_scales_with_zoom(cx: &mut TestAppContext) {

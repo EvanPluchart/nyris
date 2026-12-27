@@ -1379,6 +1379,26 @@ mod cadence {
         assert_eq!(linked_review(&snapshot(&f.conn).await, &ws), "");
     }
 
+    /// Réponse de création au bon commit mais d'un autre dépôt de tête ou de base : `forge_uncertain`, jamais
+    /// un succès (chaque clause de la vérification compte).
+    #[tokio::test]
+    async fn create_response_repos_checked() {
+        for (field, value) in [("head", "autre/r"), ("base", "autre/r")] {
+            let f = forged(gh_rules(json!([]))).await;
+            let (_, config) = ssh_push(&f, "distant.git", "github.com/o/r", "");
+            let (_, ws) = project_with(&f, &pairs(&config)).await;
+            let mut answer = created("o/r", &head_sha(&f));
+            answer[field]["repo"]["full_name"] = json!(value);
+            f.rules(create_rules(
+                json!({ "status": 201, "stdout": answer.to_string() }),
+            ));
+            let draft = draft_of(&f, &ws).await;
+            let (done, _) = create_until_done(&f, create_req(&ws, &draft)).await;
+            assert_eq!(outcome_code(done), "forge_uncertain", "{field}");
+            assert_eq!(linked_review(&snapshot(&f.conn).await, &ws), "", "{field}");
+        }
+    }
+
     /// Destination d'envoi : plusieurs URL d'envoi, ou un dépôt du même propriétaire sous un autre nom
     /// (`o:main` désignerait `o/r`) : `forge_head_elsewhere` dès le brouillon. Un dépôt qui n'est pas un
     /// fork de la cible : refusé avant tout envoi.
@@ -2735,6 +2755,23 @@ mod cadence {
                     "description": "Corps\nligne 2" })
         );
         assert_eq!(linked_review(&snapshot(&f.conn).await, &ws), "gitlab:3");
+    }
+
+    /// GitLab : réponse de création sur un autre commit que celui confirmé : `forge_uncertain`, espace non
+    /// lié.
+    #[tokio::test]
+    async fn gitlab_create_response_sha_checked() {
+        let f = forged_with(&["glab"], json!([])).await;
+        let (_, config) = ssh_push(&f, "distant.git", "gitlab.com/g/p", "");
+        let (_, ws) = project_at(&f, "https://gitlab.com/g/p", &pairs(&config)).await;
+        let mr = json!({ "iid": 3, "title": "Ma PR", "state": "opened", "draft": false,
+            "web_url": "https://gitlab.com/g/p/-/merge_requests/3", "source_branch": "main",
+            "source_project_id": 1, "target_project_id": 1, "sha": "a".repeat(40) });
+        f.rules(glab_create_rules(&mr));
+        let draft = draft_of(&f, &ws).await;
+        let (done, _) = create_until_done(&f, create_req(&ws, &draft)).await;
+        assert_eq!(outcome_code(done), "forge_uncertain");
+        assert_eq!(linked_review(&snapshot(&f.conn).await, &ws), "");
     }
 
     /// GitLab : une branche qui part vers un autre projet (fork) est refusée dès le brouillon

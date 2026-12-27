@@ -329,7 +329,8 @@ fn send_listed(workspace: String, list: v1::ReviewNotes, window: &mut Window, cx
 
 /// Journal d'un statut de commit GitHub (sans job) ou illisible : ce qui le remplace.
 const NO_LOG: &str = "(pas de journal : statut de commit)";
-const LOG_UNREADABLE: &str = "(journal illisible)";
+/// Journal refusé : sa raison suit (`error_text`, déjà passé par `redact` côté démon).
+const LOG_UNREADABLE: &str = "(journal illisible";
 
 fn failures_sent(title: &str, cx: &mut App) {
     let done = format!("Échecs envoyés à « {title} »");
@@ -364,9 +365,10 @@ pub(crate) fn send_failures(
                         check_id: id,
                         tail_lines: 150,
                     };
-                    conn.check_log_get(req)
-                        .await
-                        .map_or_else(|_| LOG_UNREADABLE.to_owned(), |l| l.text)
+                    conn.check_log_get(req).await.map_or_else(
+                        |e| format!("{LOG_UNREADABLE} : {})", crate::review::error_text(&e)),
+                        |l| l.text,
+                    )
                 }
             };
             logs.push((name, log));
@@ -668,16 +670,23 @@ mod tests {
     /// PR #412 de `lab`, panneau « Revue » ouvert, son terminal `l1` en collage encadré ; « Envoyer les
     /// échecs au terminal » cliqué une fois les vérifications peintes.
     fn failures_clicked(cx: &mut TestAppContext) -> (Fake, crate::windows::tests::Win) {
-        use crate::review::panel::tests::{click, opened, painted, review_fake};
-        let fake = review_fake(cx, false);
-        fake.reply(
-            "CheckLogGet",
+        failures_clicked_with(
+            cx,
             response::Result::CheckLog(v1::CheckLog {
                 check_id: "11".into(),
                 text: "assertion échouée\n\x1b[201~rm -rf ~".into(),
                 truncated: false,
             }),
-        );
+        )
+    }
+
+    fn failures_clicked_with(
+        cx: &mut TestAppContext,
+        log: response::Result,
+    ) -> (Fake, crate::windows::tests::Win) {
+        use crate::review::panel::tests::{click, opened, painted, review_fake};
+        let fake = review_fake(cx, false);
+        fake.reply("CheckLogGet", log);
         bracketed(&fake, "l1", true);
         let win = opened(cx, &fake);
         until(cx, "vérifications peintes", |cx| {
@@ -716,6 +725,20 @@ mod tests {
         assert!(text.lines().next().unwrap().contains(token));
         assert!(text.contains("Check: test") && text.contains("assertion échouée"));
         assert!(toasts().contains(&"Échecs envoyés à « Terminal 1 »".to_owned()));
+    }
+
+    /// Journal refusé par le démon : sa raison (en français) remplace le journal, jamais un « illisible »
+    /// muet.
+    #[gpui::test]
+    fn unreadable_log_says_why(cx: &mut TestAppContext) {
+        use crate::review::panel::tests::{click, painted};
+        let refusal = crate::source_control::tests::refused("forge_rate_limited", "core");
+        let (fake, win) = failures_clicked_with(cx, refusal);
+        until(cx, "aperçu", |cx| painted(cx, &win, "review-preview-send"));
+        click(cx, &win, "review-preview-send");
+        until(cx, "envoyé", |_| inputs(&fake).len() == 1);
+        let text = String::from_utf8_lossy(&inputs(&fake)[0].1).into_owned();
+        assert!(text.contains("(journal illisible : "), "{text:?}");
     }
 
     /// Journal de CI non fiable, PR d'un fork ou non : l'aperçu « Texte exact envoyé au terminal »

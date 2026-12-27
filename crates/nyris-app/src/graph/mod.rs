@@ -44,6 +44,8 @@ use paint::{LANE_W, MAX_LANES, Painter, ROW_H, is_here, row_shapes};
 
 /// Le graphe ouvert est rouvert (bail du démon renouvelé) à ce rythme tant que la vue vit.
 const LEASE_RENEW: Duration = Duration::from_secs(60);
+/// Lecture des PR refusée : relue après ce délai (une fois, jamais à chaque image).
+pub(crate) const REVIEWS_RETRY: Duration = Duration::from_secs(30);
 /// Pause sans déplacement avant d'écrire la ligne choisie dans la feuille.
 const SELECT_WRITE: Duration = Duration::from_millis(300);
 /// Lignes de squelette montrées avant les premières infos.
@@ -488,8 +490,14 @@ impl GraphView {
         let task = crate::sidebar::call(cx, async move { conn.open_reviews(&project).await });
         let remote = forge.remote;
         self._reviews = cx.spawn(async move |this, cx| {
-            // Refus (démon relancé…) : les pastilles d'avant restent jusqu'à la prochaine lecture.
+            // Refus (démon relancé…) : les pastilles d'avant restent ; relues après `REVIEWS_RETRY`.
             let Ok(open) = task.await else {
+                cx.background_executor().timer(REVIEWS_RETRY).await;
+                this.update(cx, |v, cx| {
+                    v.reviews_stale = true;
+                    cx.notify();
+                })
+                .ok();
                 return;
             };
             this.update(cx, |v, cx| {

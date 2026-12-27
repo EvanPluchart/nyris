@@ -116,7 +116,7 @@ impl BandPrefs {
         }
     }
 
-    fn write(&self, settings: &mut Settings) {
+    pub(crate) fn write(&self, settings: &mut Settings) {
         let mut table = match settings.root_value("right_bar") {
             Some(Value::Object(table)) => table.clone(),
             _ => Map::new(),
@@ -333,8 +333,10 @@ impl RightBar {
         self.opened(cx);
     }
 
-    /// Ouverte sur `panel`, qui prend le focus.
+    /// Ouverte sur `panel`, le focus dedans ; un geste : `panel` remis dans la bande s'il en était masqué
+    /// (sinon un autre panneau s'ouvrirait sans rien dire).
     pub(crate) fn show(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        unhide(panel, cx);
         self.open = true;
         self.panel = panel;
         self.save(cx);
@@ -342,8 +344,10 @@ impl RightBar {
         window.focus(&self.focus, cx);
     }
 
-    /// Ouverte sur `panel`, le focus laissé où il est ; écrite si elle change.
+    /// Ouverte sur `panel`, le focus laissé où il est ; écrite si elle change. Remis dans la bande comme
+    /// pour `show`.
     pub(crate) fn reveal(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        unhide(panel, cx);
         if !self.open || self.panel != panel {
             self.open = true;
             self.panel = panel;
