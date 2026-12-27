@@ -541,8 +541,9 @@ pub(crate) struct NewWorkspace {
     /// Résultats de la dernière recherche de PR ou d'issues, et celui choisi.
     pub(crate) items: Vec<v1::WorkItem>,
     pub(crate) chosen: Option<v1::WorkItem>,
-    /// `issueCommand` de l'aperçu lancée à la création (une issue choisie) : approuvée par cette case.
-    pub(crate) run_issue_command: bool,
+    /// `issueCommand` de l'aperçu lancée à la création (une PR ou une issue choisie) : l'empreinte
+    /// approuvée par la case, qui ne vaut que tant que l'aperçu montre cette empreinte-là.
+    pub(crate) issue_approved: Option<String>,
     /// Résultats de la dernière recherche de références, et le champ qui les a demandés.
     refs: Vec<v1::Ref>,
     searching: Option<Field>,
@@ -673,7 +674,7 @@ impl NewWorkspace {
             forges: init.forges,
             items: Vec::new(),
             chosen: None,
-            run_issue_command: false,
+            issue_approved: None,
             refs: Vec::new(),
             searching: None,
             advanced: false,
@@ -761,10 +762,10 @@ impl NewWorkspace {
         cx.notify();
     }
 
-    /// `issueCommand` de l'aperçu, développée pour l'issue choisie (texte exact écrit au terminal) ;
-    /// `None` : pas d'issue choisie, aucune commande, ou URL / numéro impossibles à citer.
+    /// `issueCommand` de l'aperçu, développée pour la PR ou l'issue choisie (texte exact écrit au
+    /// terminal) ; `None` : rien de choisi, aucune commande, ou URL / numéro impossibles à citer.
     pub(crate) fn issue_command(&self) -> Option<(v1::SetupInfo, Option<String>)> {
-        let chosen = self.chosen.as_ref().filter(|i| i.kind == "issue")?;
+        let chosen = self.chosen.as_ref()?;
         let info = self.preview.issue_command.clone()?;
         if info.script.is_empty() {
             return None;
@@ -800,7 +801,9 @@ impl NewWorkspace {
             let review = chosen.filter(|i| i.kind == "pr").map(link);
             let issue = chosen.filter(|i| i.kind == "issue").map(link);
             let approved_issue_hash = match self.issue_command() {
-                Some((info, Some(_))) if self.run_issue_command => info.hash,
+                Some((info, Some(_))) if self.issue_approved.as_ref() == Some(&info.hash) => {
+                    info.hash
+                }
                 _ => String::new(),
             };
             return v1::WorkspaceCreate {
@@ -960,6 +963,7 @@ impl NewWorkspace {
         self.item_search = Task::ready(());
         self.items.clear();
         self.chosen = None;
+        self.issue_approved = None;
         if self.tab == Tab::Forge && self.provider().is_empty() {
             self.tab = Tab::Smart;
         }
@@ -1434,9 +1438,9 @@ impl Render for NewWorkspace {
                     (true, false) => row.child(
                         Checkbox::new("new-workspace-issue-run")
                             .label("Approuver et lancer cette commande")
-                            .checked(self.run_issue_command)
-                            .on_click(cx.listener(|v, checked: &bool, _, cx| {
-                                v.run_issue_command = *checked;
+                            .checked(self.issue_approved.as_ref() == Some(&info.hash))
+                            .on_click(cx.listener(move |v, checked: &bool, _, cx| {
+                                v.issue_approved = checked.then(|| info.hash.clone());
                                 cx.notify();
                             })),
                     ),
@@ -3197,7 +3201,7 @@ pub(crate) mod tests {
             Some("claude https://github.com/o/r/issues/5")
         );
         assert!(cx.debug_bounds("new-workspace-issue-command").is_some());
-        view.update(cx, |v, _| v.run_issue_command = true);
+        view.update(cx, |v, _| v.issue_approved = Some("h1".into()));
         click(cx, "new-workspace-create");
         let sent = sent.borrow();
         let req = &sent[0].0;
@@ -3208,6 +3212,65 @@ pub(crate) mod tests {
                 req.approved_issue_hash.as_str()
             ),
             ("github:5", "", "h1")
+        );
+    }
+
+    /// L'approbation de la commande d'issue retient son empreinte : une commande changée depuis (aperçu
+    /// relu) n'est pas approuvée par la case cochée avant ; un autre projet l'efface.
+    #[gpui::test]
+    fn issue_approval_bound_to_hash(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let mut p = preview();
+        p.issue_command = Some(v1::SetupInfo {
+            source: "file".into(),
+            file: ".orca/issue-command".into(),
+            script: "claude {{artifact_url}}".into(),
+            hash: "h1".into(),
+            ..Default::default()
+        });
+        let (view, _) = opened(cx, p);
+        view.update_in(cx, |v, window, cx| {
+            v.set_tab(Tab::Smart, window, cx);
+            v.choose_item(issue_item(), cx);
+        });
+        view.update(cx, |v, _| v.issue_approved = Some("h1".into()));
+        let sent = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, _| v.request().approved_issue_hash)
+        };
+        assert_eq!(sent(cx), "h1");
+        view.update(cx, |v, _| {
+            v.preview.issue_command.as_mut().unwrap().hash = "h2".into();
+        });
+        assert_eq!(sent(cx), "", "commande changée : non approuvée");
+    }
+
+    /// Une PR choisie : la commande d'issue part aussi (URL de la PR, son numéro).
+    #[gpui::test]
+    fn issue_command_for_a_review(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let mut p = preview();
+        p.issue_command = Some(v1::SetupInfo {
+            source: "file".into(),
+            file: ".orca/issue-command".into(),
+            script: "claude {{artifact_url}} {{issue}}".into(),
+            hash: "h1".into(),
+            ..Default::default()
+        });
+        let (view, _) = opened(cx, p);
+        let pr = v1::WorkItem {
+            kind: "pr".into(),
+            number: 7,
+            url: "https://github.com/o/r/pull/7".into(),
+            ..issue_item()
+        };
+        view.update_in(cx, |v, window, cx| {
+            v.set_tab(Tab::Smart, window, cx);
+            v.choose_item(pr, cx);
+        });
+        let (_, expanded) = view.read_with(cx, |v, _| v.issue_command()).expect("commande");
+        assert_eq!(
+            expanded.as_deref(),
+            Some("claude https://github.com/o/r/pull/7 7")
         );
     }
 
