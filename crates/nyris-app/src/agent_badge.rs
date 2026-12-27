@@ -241,10 +241,11 @@ mod tests {
     #[gpui::test]
     fn badge_mapping(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let t = cx.update(|cx| {
-            nyris_ui::init(cx, ThemeChoice::Dark, &dir.path().join("themes"));
-            nyris_ui::tokens(cx).clone()
-        });
+        // Le watcher des thèmes (FSEvents sous macOS) réveille sa tâche depuis son propre thread.
+        cx.executor().allow_parking();
+        cx.update(|cx| nyris_ui::init(cx, ThemeChoice::Dark, &dir.path().join("themes")));
+        cx.run_until_parked();
+        let t = cx.update(|cx| nyris_ui::tokens(cx).clone());
         use v1::AgentStatus as S;
         use v1::BlockKind as K;
         let cases = [
