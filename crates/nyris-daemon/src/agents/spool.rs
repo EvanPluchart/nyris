@@ -3,7 +3,7 @@
 //! `AgentHookEvent` accepté du même terminal, et toutes les 5 s tant qu'il n'est pas vide ; chaque
 //! événement relu repasse par `Agents::accept` (jeton, âge, ordre).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nyris_protocol::v1;
 
@@ -15,11 +15,38 @@ pub(crate) fn valid_terminal(name: &str) -> bool {
     uuid::Uuid::try_parse(name).is_ok_and(|u| u.hyphenated().to_string() == name)
 }
 
-/// Lit puis efface chaque `<uuid>.jsonl` de `dir` (seulement celui de `only` s'il est donné) et rend ses
-/// événements dans l'ordre du fichier. Un nom qui n'est pas un UUID, un lien ou un fichier de plus de
-/// 1 Mio est effacé sans être lu ; une ligne illisible est sautée. Un dossier `dir` qui est un lien n'est
-/// pas parcouru.
-pub(crate) fn drain(dir: &Path, only: Option<&str>) -> Vec<v1::AgentHookEvent> {
+/// Suffixe d'un fichier pris pour être relu : effacé seulement une fois ses événements appliqués
+/// (`done`) ; un reste (démon arrêté pendant la relecture) est relu au passage suivant.
+const TAKEN: &str = ".jsonl.lu";
+
+/// Événements d'un fichier pris, dans l'ordre du fichier ; `done` l'efface une fois appliqués.
+#[derive(Debug)]
+pub(crate) struct Batch {
+    taken: PathBuf,
+    pub events: Vec<v1::AgentHookEvent>,
+}
+
+/// Efface le fichier de `batch` : ses événements sont appliqués.
+pub(crate) fn done(batch: &Batch) {
+    if let Err(e) = std::fs::remove_file(&batch.taken) {
+        tracing::debug!(path = %batch.taken.display(), error = %e, "dossier d'attente : effacement");
+    }
+}
+
+/// Efface `path` ; une erreur (fichier déjà parti) est journalisée seulement.
+fn discard(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path) {
+        tracing::debug!(path = %path.display(), error = %e, "dossier d'attente : effacement");
+    }
+}
+
+/// Prend chaque `<uuid>.jsonl` de `dir` (seulement celui de `only` s'il est donné) en le renommant en
+/// `<uuid>.jsonl.lu`, et rend ses événements dans l'ordre du fichier, avec les restes `.jsonl.lu` d'une
+/// relecture interrompue ; les fichiers pris ne sont effacés que par `done`. Un `.jsonl` dont le `.lu`
+/// existe encore attend le passage suivant. Un nom qui n'est pas un UUID, un lien ou un fichier de plus
+/// de 1 Mio est effacé sans être lu ; une ligne illisible est sautée. Un dossier `dir` qui est un lien
+/// n'est pas parcouru.
+pub(crate) fn drain(dir: &Path, only: Option<&str>) -> Vec<Batch> {
     let mut out = Vec::new();
     if std::fs::symlink_metadata(dir).map_or(true, |m| !m.is_dir()) {
         return out;
@@ -30,40 +57,54 @@ pub(crate) fn drain(dir: &Path, only: Option<&str>) -> Vec<v1::AgentHookEvent> {
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(stem) = name.strip_suffix(".jsonl") else {
-            // Reste d'un vidage interrompu, ou intrus : effacé, le dossier ne reste pas « en attente ».
-            if only.is_none() {
-                let _ = std::fs::remove_file(&path);
+        let (stem, taken) = match (name.strip_suffix(TAKEN), name.strip_suffix(".jsonl")) {
+            (Some(stem), _) => (stem, true),
+            (None, Some(stem)) => (stem, false),
+            _ => {
+                // Intrus : effacé, le dossier ne reste pas « en attente ».
+                if only.is_none() {
+                    discard(&path);
+                }
+                continue;
             }
-            continue;
         };
         if only.is_some_and(|o| o != stem) {
             continue;
         }
-        let meta = std::fs::symlink_metadata(&path);
         let readable = valid_terminal(stem)
-            && meta
-                .as_ref()
-                .is_ok_and(|m| m.is_file() && m.len() <= FILE_MAX);
-        // Renommé d'abord : un hook qui écrit ensuite crée un fichier neuf, relu au passage suivant.
-        let taken = dir.join(format!("{name}.lu"));
-        if !readable || std::fs::rename(&path, &taken).is_err() {
-            if let Err(e) = std::fs::remove_file(&path) {
-                tracing::debug!(path = %path.display(), error = %e, "dossier d'attente : effacement");
-            }
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= FILE_MAX);
+        if !readable {
+            discard(&path);
             continue;
         }
-        let text = read_bounded(&taken);
-        let _ = std::fs::remove_file(&taken);
-        let Ok(text) = text else {
+        let path = if taken {
+            path
+        } else {
+            // Renommé d'abord : un hook qui écrit ensuite crée un fichier neuf, relu au passage suivant.
+            let to = dir.join(format!("{stem}{TAKEN}"));
+            if std::fs::symlink_metadata(&to).is_ok() {
+                continue;
+            }
+            if std::fs::rename(&path, &to).is_err() {
+                discard(&path);
+                continue;
+            }
+            to
+        };
+        let Ok(text) = read_bounded(&path) else {
+            discard(&path);
             continue;
         };
         let text = String::from_utf8_lossy(&text);
-        out.extend(
-            text.lines()
-                .filter_map(nyris_runtime::agents::parse_spool_line)
-                .filter(|ev| ev.terminal_id == stem),
-        );
+        let events = text
+            .lines()
+            .filter_map(nyris_runtime::agents::parse_spool_line)
+            .filter(|ev| ev.terminal_id == stem)
+            .collect();
+        out.push(Batch {
+            taken: path,
+            events,
+        });
     }
     out
 }
@@ -122,7 +163,8 @@ mod tests {
         )
         .unwrap();
         let got = drain(dir.path(), Some(T));
-        let events: Vec<_> = got.iter().map(|e| e.event.as_str()).collect();
+        assert_eq!(got.len(), 1);
+        let events: Vec<_> = got[0].events.iter().map(|e| e.event.as_str()).collect();
         assert_eq!(
             events,
             ["SessionStart", "Stop"],
@@ -133,7 +175,33 @@ mod tests {
             dir.path().join(format!("{other}.jsonl")).exists(),
             "autre terminal gardé"
         );
-        assert_eq!(drain(dir.path(), None).len(), 1);
+        done(&got[0]);
+        let rest = drain(dir.path(), None);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].events.len(), 1);
+        rest.iter().for_each(done);
+        assert!(!pending(dir.path()));
+    }
+
+    /// Relecture interrompue (démon arrêté avant `done`) : le fichier pris reste, relu au passage
+    /// suivant avec ses événements ; un `.jsonl` écrit entre-temps attend que le `.lu` soit effacé.
+    #[test]
+    fn interrupted_drain_is_replayed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(format!("{T}.jsonl"));
+        std::fs::write(&file, line("SessionStart", T)).unwrap();
+        let first = drain(dir.path(), None);
+        assert_eq!(first[0].events.len(), 1);
+        drop(first);
+        assert!(pending(dir.path()), "rien d'effacé avant d'être appliqué");
+        std::fs::write(&file, line("Stop", T)).unwrap();
+        let again = drain(dir.path(), None);
+        assert_eq!(again.len(), 1, "le .jsonl attend son tour");
+        assert_eq!(again[0].events[0].event, "SessionStart");
+        again.iter().for_each(done);
+        let last = drain(dir.path(), None);
+        assert_eq!(last[0].events[0].event, "Stop");
+        last.iter().for_each(done);
         assert!(!pending(dir.path()));
     }
 

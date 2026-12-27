@@ -248,20 +248,25 @@ impl Agents {
     }
 
     /// Relit le dossier d'attente (seulement `only` s'il est donné) et passe chaque événement par
-    /// `accept` ; un refus est journalisé, jamais rejoué. Un vidage à la fois (`spool_loop` seule).
+    /// `accept`, chaque fichier effacé après ses événements ; un refus est journalisé, jamais rejoué. Un vidage à la fois (`spool_loop` seule).
     async fn drain_spool(self: &Arc<Self>, only: Option<String>) {
         let dir = self.spool_dir.clone();
-        let Ok(events) =
+        let Ok(batches) =
             tokio::task::spawn_blocking(move || spool::drain(&dir, only.as_deref())).await
         else {
             return;
         };
-        for ev in events {
-            let id = ev.terminal_id.clone();
-            match self.accept(ev, crate::db::now_ms()).await {
-                Ok(how) => tracing::debug!(terminal = id, ?how, "hook rejoué"),
-                Err(e) => tracing::debug!(terminal = id, code = e.code, "hook rejoué refusé"),
+        for mut batch in batches {
+            for ev in std::mem::take(&mut batch.events) {
+                let id = ev.terminal_id.clone();
+                match self.accept(ev, crate::db::now_ms()).await {
+                    Ok(how) => tracing::debug!(terminal = id, ?how, "hook rejoué"),
+                    Err(e) => tracing::debug!(terminal = id, code = e.code, "hook rejoué refusé"),
+                }
             }
+            // Effacé une fois appliqué : un arrêt pendant la relecture la refait au démarrage (les
+            // doublons sont jetés par l'ordre de la session).
+            spool::done(&batch);
         }
     }
 
