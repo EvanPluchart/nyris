@@ -108,9 +108,11 @@ pub(crate) fn reason_text(reason: &str, ws: Option<&v1::Workspace>, evaluated_at
 }
 
 /// Fichiers ignorés relevés dans l'espace : « .env, local.json et 3 autres » ; relevé interrompu : dit.
+/// Relevé interrompu sans rien trouver : dit aussi, un fichier ignoré peut partir sans qu'on le sache.
 fn ignored_text(c: &v1::CleanupCandidate) -> Option<String> {
     if c.ignored_paths.is_empty() && c.ignored_count == 0 {
-        return None;
+        return (!c.ignored_complete)
+            .then(|| "relevé incomplet : des fichiers ignorés peuvent être perdus".to_owned());
     }
     let mut text = c
         .ignored_paths
@@ -277,6 +279,16 @@ pub(crate) struct CleanupView {
 }
 
 impl CleanupView {
+    /// Titre du dialogue : la question, puis ce qui se passe (jamais la question au-dessus du résultat).
+    pub(crate) fn title(&self) -> String {
+        match self.state {
+            State::Asking => title(&self.plan),
+            State::Running { .. } => "Nettoyage en cours".into(),
+            State::Done(_) => "Nettoyage terminé".into(),
+            State::Failed(_) => "Nettoyage non fait".into(),
+        }
+    }
+
     fn asks(&self) -> bool {
         matches!(self.state, State::Asking)
             && (proposed(&self.plan).next().is_some() || !self.plan.branches.is_empty())
@@ -738,7 +750,8 @@ impl Render for CleanupView {
 /// Ouvre le dialogue sur `plan`.
 pub(crate) fn open_cleanup(plan: v1::CleanupPlan, window: &mut Window, cx: &mut App) {
     let later_focus = cx.focus_handle();
-    let rows = vec![true; proposed(&plan).count()];
+    // Relevé des fichiers ignorés incomplet : décochée d'abord, on la coche en connaissance de cause.
+    let rows = proposed(&plan).map(|c| c.ignored_complete).collect();
     let branches = vec![true; plan.branches.len()];
     let shown_at = cx.background_executor().now();
     let view = cx.new(|_| CleanupView {
@@ -761,7 +774,7 @@ pub(crate) fn open_cleanup(plan: v1::CleanupPlan, window: &mut Window, cx: &mut 
         focus(window, cx);
         let v = shown.read(cx);
         let (asks, ready) = (v.asks(), v.any_checked());
-        let title = title(&v.plan);
+        let title = v.title();
         let (later, ok, closed) = (shown.clone(), shown.clone(), shown.clone());
         let footer = if asks {
             DialogFooter::new()
@@ -819,7 +832,16 @@ pub(crate) fn preview_now(window: &mut Window, cx: &mut App) {
         .spawn(cx, async move |cx| {
             let got = task.await;
             cx.update(|window, cx| match got {
-                Ok(plan) => open_cleanup(plan, window, cx),
+                // L'aperçu annonce `UpkeepChanged { cleanup }` : l'ouverture d'elle-même a pu montrer ce
+                // plan déjà ; sinon elle ne le remontrera pas.
+                Ok(plan) => {
+                    if plan.pending {
+                        cx.global_mut::<Watch>().shown = Some(plan.evaluated_at);
+                    }
+                    if !window.has_active_dialog(cx) {
+                        open_cleanup(plan, window, cx)
+                    }
+                }
                 Err(e) => {
                     let text = crate::sidebar::error_text(&e);
                     toast(Notification::warning(text.clone()), &text, cx)
@@ -914,8 +936,24 @@ mod tests {
             action: action.into(),
             reason: "unchanged".into(),
             fingerprint: format!("fp-{ws}"),
+            ignored_complete: true,
             ..Default::default()
         }
+    }
+
+    /// Relevé des fichiers ignorés interrompu sans rien trouver : dit, jamais tu ; entier et vide : rien.
+    #[test]
+    fn ignored_incomplete_warns() {
+        let mut c = candidate("a", "delete");
+        assert_eq!(ignored_text(&c), None);
+        c.ignored_complete = false;
+        let text = ignored_text(&c).expect("relevé incomplet tu");
+        assert!(
+            text.contains("relevé incomplet : des fichiers ignorés peuvent être perdus"),
+            "{text}"
+        );
+        let lines = target_lines(&c, None, None, 0);
+        assert!(lines.lost.is_some());
     }
 
     fn branch(name: &str) -> v1::KeptBranch {
@@ -1208,6 +1246,22 @@ mod tests {
         assert_eq!(ids(&run.dismiss), [("w10".into(), "fp-w10".into())]);
         assert_eq!(run.branches, [branch("fini")]);
         assert!(!run.later);
+        let title = view.read_with(cx, |v, _| v.title());
+        assert_eq!(title, "Nettoyage en cours");
+    }
+
+    /// Une ligne dont le relevé des fichiers ignorés est incomplet part décochée (on peut la cocher).
+    #[gpui::test]
+    fn incomplete_survey_starts_unchecked(cx: &mut TestAppContext) {
+        let mut plan = pending();
+        plan.items[1].ignored_complete = false;
+        let fake = fake(cx, plan);
+        let (_, view) = launched_with_dialog(cx, &fake);
+        assert_eq!(view.read_with(cx, |v, _| v.rows.clone()), [true, false]);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.title()),
+            "Supprimer 2 espaces ?"
+        );
     }
 
     /// Un clic sur « Supprimer définitivement » dès l'ouverture (frappe destinée à autre chose) : rien.
@@ -1256,6 +1310,10 @@ mod tests {
     fn pending_opens_once(cx: &mut TestAppContext) {
         let fake = fake(cx, pending());
         let (win, _) = launched_with_dialog(cx, &fake);
+        // Fermé sans réponse (`close_dialog` n'appelle pas `on_close`) : le plan attend toujours, et
+        // plus aucun dialogue ne retient le suivant.
+        frame(cx, win.1).update(|window, cx| window.close_dialog(cx));
+        assert!(runs(&fake).is_empty());
         let link = cx.update(|cx| Link::global(cx)).unwrap();
         let before = fake.asked("CleanupPreview");
         for _ in 0..2 {
