@@ -37,6 +37,17 @@ updater-install-admission}.ts` (cadence 24 h, nouvel essai 1 h doublé jusqu'à 
 automatique), `updater-daemon-protocol-hold` (règle de retenue), `releases/updater-release-delay.ts` (« une date inconnue
 échoue fermée »), `local-builds/`, `macos-update-requirement/`. En-tête de chaque fichier repris.
 
+## Amendements de la relecture (spec §14, font foi sur les tâches)
+
+- **R26 — tâche 0 (avant tout)** : essai jetable sur macOS 14 et 15 (à faire par le propriétaire ou sur un runner `macos-latest`) : un binaire ad hoc peut-il renommer `/Applications/Nyris.app` (protection « App Management ») ? Résultat écrit dans `docs/release/README.md` ; refus → la pose macOS au chemin B passe en `notify` + ouverture du `.dmg` (branche de la tâche 5, test `app_management_refusal_falls_back`).
+- **R1 — copie stable et identité de l'app** (tâche 4 étendue) : `Paths::bin_dir()` (R2 : `data_local_dir`, partagé ; `$NYRIS_HOME/bin` si `NYRIS_HOME` explicite) ; l'app, à chaque lancement, compare `bin/current` à sa version (`install.json`) et copie puis bascule si `current` est plus ancien ou absent ; `client::daemon_binary()` et `pty_host::default_binary()` lancent `bin/current/…` s'il existe, sinon le voisin ; `hook_binary()` vise `bin/current/nyris` ; `bin/apps.json` (racines d'app admises, chemins canoniques) écrit par la pose et par l'app, lu par la règle d'identité de J8a (test `app_identity_from_apps_json`, `daemon_binary_prefers_current`, `app_copies_when_current_older`).
+- **R1 — `--boot` et sentinelle** (tâche 8) : `bin/boot/nyris-daemon --boot` (copié une fois, jamais remplacé par une pose ordinaire) lit `bin/boot.json` (démarrages ratés de `current` dans la fenêtre) et lance `bin/current` ou, au troisième échec dans les 15 min, `bin/previous` ; le service utilisateur (J14h) et l'app lancent toujours `--boot` ; aucune dépendance à un « `OnFailure` » de launchd.
+- **R6** : `trust.json` (à côté de `bin/`, dossier `update/`) garde `keys_seq`, le plus haut `published_at` par canal, les versions écartées et le niveau de signature installé, écriture atomique ; `update_channels` et `update_skipped` ne sont plus que l'affichage ; test `restore_db_does_not_lower_replay_guard`.
+- **R5** : « migration de moins de 15 min » se lit dans `schema_migrations.applied_at` (posé par J14a) ; « plus récent » par ensemble et `READS_NEWER: &[i64]` compilé (tâche 3).
+- **R7** : `UpdateOp` : la variante 7 `UpdateMarkOk` est **retirée** (numéro réservé) ; 9 `AppIdle { int64 idle_since_ms = 1; repeated string blocking = 2; }` (remplace `UpdateIdle`) ; 10 `ApplyAck { bool accept = 1; string reason = 2; }` ; phase `apply_requested` ; le démon tient seul les compteurs de lancement de l'app (succès = poignée de main de l'app) ; tests `app_refuses_apply_when_blocked`, `apply_requested_then_ack`.
+- **R24** : comparaison de versions par canal (`newer_in_channel` de J14b) ; changer de canal attend que le canal visé dépasse l'installée ou passe par un geste humain.
+- **R14** : la page Mises à jour s'enregistre par `register_block(Page::Updates, …)` de J14a (plus d'attente de J14e).
+
 ## Carte du parallélisme
 
 Ordre : **1 → 2 → 3 → 4 → (5 ∥ 6 ∥ 7) → 8 → 9 → 10 → 11 → 12**. 5, 6, 7 (pose par OS) sont disjoints.

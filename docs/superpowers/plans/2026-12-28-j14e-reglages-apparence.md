@@ -34,6 +34,14 @@ rapides) ; §12 Rulings 25, 26.
 `leftSidebarTintOpacity`, `appIcon`, `appFontFamily`). T3Code (`apps/web/src/openVsxThemes.ts`, via `docs/features.md`
 l. 76 seulement : pas de code lu).
 
+## Amendements de la relecture (spec §14, font foi sur les tâches)
+
+- **R14** : l'AppCommand 41, l'énumération `Page`, la navigation, `open_settings` et `register_block` sont faits par **J14a** (tâche 5 bis) : la tâche 1 ne garde que `themes.catalog.v1` ; la tâche 2 ne garde que les **lignes générées** (`rows.rs`) ; la tâche 9 est faite par J14a (supprimée ici) ; la tâche 4 garde la navigation **par la recherche** et les verrous.
+- **R28** : police appliquée = `ui_font_size × zoom` (base `rem`) ; densité = facteur sur les seules hauteurs de ligne et marges passées par `zoom::scaled` (liste des composants touchés écrite dans `nyris-ui/src/appearance.rs`) ; les espacements `rem` de gpui-kit n'en dépendent pas ; test `density_scales_lists_not_terminal` inchangé, `density_does_not_touch_rem`.
+- **R29** : icône de fenêtre : X11 `WindowOptions.icon`, Windows `WM_SETICON` sur le `HWND` (raw-window-handle), macOS Dock (`objc2-app-kit` **0.3**) ; Wayland : sans objet (icône du `.desktop`) ; test `window_icon_per_platform` (sans tête : la fonction choisie par plateforme).
+- **R8, R9** : les lignes lisent le registre partagé de `nyris_runtime::settings_registry` et écrivent par nom pointé.
+- **R39** : `Page` n'a pas de variante pour les pages d'Orca placées ailleurs (spec R39) ; le test `orca_pages_all_placed` lit la table de R39.
+
 ## Carte du parallélisme
 
 Ordre : **1 → 2 → 3 → 4 → (5 ∥ 6) → 7 → 8 → 9 → 10**. 5 (apparence, `nyris-ui`) et 6 (OpenVSX, démon) sont disjoints.

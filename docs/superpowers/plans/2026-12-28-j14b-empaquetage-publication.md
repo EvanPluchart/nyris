@@ -42,6 +42,15 @@ fraîcheur ; la pose est à J14c) ; §8 (clés hors dépôt) ; §9 (`release_ver
 2. La vérification du manifeste (spec §5.5, « J14b écrit, J14c lit ») est **écrite ici** : le flux `manifest` la rejoue
    sur ce qu'il vient de signer avant de publier, et J14c l'appelle telle quelle.
 
+## Amendements de la relecture (spec §14, font foi sur les tâches)
+
+- **R24** : une Nightly porte `<prochaine mineure>.0-nightly.AAAAMMJJ.N` ; `Version::cmp` ne compare que dans un canal (`fn newer_in_channel`) ; la CI réécrit `version` du `Cargo.toml` du workspace par `sed` avant le build et vérifie l'égalité avec l'étiquette (test `workflow_sets_version_from_tag`).
+- **R25** : signature `ECDSA_P256_SHA256_ASN1` (DER d'`openssl`) ; clés publiques en point non compressé de 65 octets **en hexadécimal** dans `keys.rs` (et non `include_bytes!` de fichiers `.pub` binaires ; les fichiers `packaging/keys/*.pub.hex` restent la source lue par le script de génération) ; `Trust` en paramètre ; ordre de `signing` par OS : macOS `developer-id > adhoc > none`, Windows `authenticode > none`, Linux `gpg > none` (AppImage : `none`) — remplace l'ordre de la tâche 2.
+- **R37** : `release.yml` construit par `-p nyris-app -p nyris-daemon -p nyris-pty-host -p nyris-cli -p nyris-launcher` ; test `no_fake_forge_in_packages` (liste des fichiers de chaque paquet) ; les actions de `ci.yml` sont aussi épinglées par SHA (`actions_pinned_by_sha` couvre `ci.yml`).
+- **R1, R2** : `install.json` porte aussi `version` (lu par J14c pour le « paquet remplacé » et la copie stable) ; la disposition `bin/` est celle de `Paths::bin_dir()` (J14c), le paquet n'y écrit rien.
+- **R26** : `scripts/package/macos.sh` embarque un `Info.plist` dans `nyris-daemon` et `nyris-pty-host` (`-sectcreate __TEXT __info_plist`, identifiants `dev.nyris.daemon`, `dev.nyris.pty-host`) ; test `daemon_has_embedded_plist` (`otool -s __TEXT __info_plist`).
+- **R21** : `sherpa-onnx` est construit hors ligne en CI (`SHERPA_ONNX_LIB_DIR` vers une archive épinglée par SHA-256) : J14b prépare l'étape et sa somme dans `packaging/third_party/sherpa-onnx.sha256` quand J14m4 l'ajoute (étape sautée tant que le crate est absent).
+
 ## Carte du parallélisme
 
 Ordre : **1 → 2 → (3 ∥ 4 ∥ 5 ∥ 6) → 7 → 8 → 9 → 10**. 3 (runtime et outil), 4 (macOS), 5 (Windows), 6 (Linux) touchent

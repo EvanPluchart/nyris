@@ -35,6 +35,12 @@ setup-script-import-conductor.ts` (`.conductor/settings.toml`, `settings.local.t
 d'Orca lue sur une machine : tests sur fichiers d'exemple écrits à la main (fixtures existantes de J3 :
 `crates/nyris-daemon/tests/fixtures/orca_schema.sql`).
 
+## Amendements de la relecture (spec §14, font foi sur les tâches)
+
+- **R34** : une clé **déjà présente** dans `settings.json` n'est jamais écrasée, au premier import comme aux suivants (l'aperçu la montre « gardée ») ; la provenance est écrite après le fichier ; un écart se rattrape au démarrage (test `first_import_keeps_existing_keys`, `provenance_catch_up_after_crash`).
+- **R11** : `OrcaDomainReport` est défini dans `project.proto` (section `// J14f`), jamais dans `settings.proto` ; `settings.proto` importe `project.proto` pour `ImportConductor`, l'inverse jamais.
+- **R8** : le patch des réglages écrit par nom pointé ; les raccourcis par `ReplaceDocument` (`PatchOp { key: "" }`) avec `expected_revision`.
+
 ## Carte du parallélisme
 
 Ordre : **1 → 2 → (3 ∥ 4 ∥ 5) → 6 → 7 → 8 → 9**.
