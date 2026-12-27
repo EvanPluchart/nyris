@@ -1,5 +1,9 @@
 # J12 — Navigateur intégré, émulateur, computer use : conception
 
+> **Remplacée** le 2026-12-28 par `2026-12-28-j12-navigateur-emulateur-computer-use-design.md` et ses plans
+> `2026-12-28-j12{a..o}-*.md` (numéros fixés par le coordinateur, import et mots de passe ramenés en J12). Cette
+> spec et ses plans du 2026-12-24 ne se construisent plus ; ils restent comme trace.
+
 Date : 2026-12-24. Spec parente : `2026-12-17-nyris-architecture-design.md` (§1 Electron comme problème, §3 licences et
 « Git doit être installé » comme modèle des outils du système, §4 démon propriétaire de l'état et app client mince, §6
 trames de 16 Mio et capacités, §7 aucun secret en clair, §12 signature ad hoc et autorisations macOS redemandées à
