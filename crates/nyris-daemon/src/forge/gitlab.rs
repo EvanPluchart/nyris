@@ -73,6 +73,7 @@ struct Mr {
 #[serde(default)]
 struct Pipeline {
     id: u64,
+    sha: String,
     status: String,
 }
 
@@ -220,8 +221,9 @@ pub(crate) struct Detail {
     pub checks: String,
     /// `detailed_merge_status` `need_rebase`.
     pub needs_rebase: bool,
-    /// Identifiant du pipeline de tête (ses jobs : vérifications, relances).
-    pub pipeline: Option<u64>,
+    /// Pipeline de tête : (identifiant, sha). Son sha peut être une autre tête (pipeline périmé) ou un
+    /// commit de résultat fusionné : `checks::of_head` le vérifie avant d'en lire les jobs.
+    pub pipeline: Option<(u64, String)>,
 }
 
 fn hex(s: Option<String>) -> String {
@@ -265,7 +267,11 @@ pub(crate) fn parse_detail(body: &[u8], host: &str, repo: &str) -> Option<Detail
         can_merge: m.user.is_some_and(|u| u.can_merge),
         checks: checks.unwrap_or_else(|| "none".to_owned()),
         needs_rebase: m.detailed_merge_status.as_deref() == Some("need_rebase"),
-        pipeline: m.head_pipeline.as_ref().map(|p| p.id).filter(|id| *id > 0),
+        pipeline: m
+            .head_pipeline
+            .as_ref()
+            .filter(|p| p.id > 0)
+            .map(|p| (p.id, hex(Some(p.sha.clone())))),
     })
 }
 

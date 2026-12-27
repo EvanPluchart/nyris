@@ -32,11 +32,12 @@ pub(crate) fn id_ok(id: &str) -> bool {
     (1..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Une vérification lue, et le run GitHub Actions qui la relance (aucun : statut de commit, autre app).
+/// Une vérification lue ; `actions` : un check-run de l'app GitHub Actions (seul relançable, son run relu
+/// par `actions/jobs/<id>`, jamais d'après une URL qu'une autre app écrit).
 #[derive(Debug, PartialEq)]
 pub(crate) struct Found {
     pub check: v1::Check,
-    pub run: Option<u64>,
+    pub actions: bool,
 }
 
 /// En échec au sens des relances (celui d'Orca, `isBrokenCheck`).
@@ -67,14 +68,14 @@ pub(crate) async fn get(ctx: &Ctx, req: v1::ChecksGet) -> Result<v1::Checks, v1:
     })
 }
 
-/// Vérifications de la tête `head` : GitHub, check-runs et statuts (fusionnés par nom) ; GitLab, jobs du
-/// pipeline de tête `pipeline` (aucun : rien).
+/// Vérifications de la tête `head` : GitHub, check-runs et statuts ; GitLab, jobs du pipeline de tête
+/// `pipeline` (id, sha) s'il est bien celui de `head` (`linked`) ; sinon rien.
 async fn of_head(
     ctx: &Ctx,
     bin: &Path,
     key: &RepoKey,
     head: &str,
-    pipeline: Option<u64>,
+    pipeline: Option<(u64, String)>,
 ) -> Result<Vec<Found>, v1::Error> {
     if !review::sha_ok(head) {
         return Err(err("forge_failed", "pull request without a readable head"));
@@ -87,7 +88,7 @@ async fn of_head(
             let statuses = read(format!("{base}/status?per_page=100")).await?;
             Ok(merge(&runs.body, &statuses.body, key))
         }
-        Cli::Glab => match pipeline {
+        Cli::Glab => match linked(ctx, bin, key, head, pipeline).await? {
             None => Ok(Vec::new()),
             Some(id) => {
                 let path = format!(
@@ -98,6 +99,40 @@ async fn of_head(
             }
         },
     }
+}
+
+/// Le pipeline de tête GitLab `pipeline`, s'il est celui de `head` : même sha, ou pipeline de résultat
+/// fusionné (son commit a `head` pour parent, relu par `repository/commits/<sha>`). Sinon (pipeline
+/// périmé, sha illisible) : aucun.
+async fn linked(
+    ctx: &Ctx,
+    bin: &Path,
+    key: &RepoKey,
+    head: &str,
+    pipeline: Option<(u64, String)>,
+) -> Result<Option<u64>, v1::Error> {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Commit {
+        parent_ids: Vec<Value>,
+    }
+    let Some((id, sha)) = pipeline else {
+        return Ok(None);
+    };
+    if sha.eq_ignore_ascii_case(head) {
+        return Ok(Some(id));
+    }
+    if !review::sha_ok(&sha) {
+        return Ok(None);
+    }
+    let path = format!("projects/{}/repository/commits/{sha}", encode(&key.repo));
+    let out = review::read(ctx, bin, key, vec!["api".into(), path], Bucket::Core).await?;
+    let parents = object::<Commit>(&out.body).parent_ids;
+    let merged = parents
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|p| p.eq_ignore_ascii_case(head));
+    Ok(merged.then_some(id))
 }
 
 #[derive(Deserialize, Default)]
@@ -116,7 +151,21 @@ struct CheckRun {
     started_at: Option<String>,
     completed_at: Option<String>,
     html_url: Option<String>,
-    details_url: Option<String>,
+    app: Option<App>,
+    check_suite: Option<Id>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct App {
+    id: u64,
+    slug: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Id {
+    id: u64,
 }
 
 #[derive(Deserialize, Default)]
@@ -133,6 +182,7 @@ struct Status {
     target_url: Option<String>,
     created_at: Option<String>,
     updated_at: Option<String>,
+    creator: Option<Id>,
 }
 
 fn time(s: &Option<String>) -> i64 {
@@ -155,17 +205,20 @@ fn items<T: for<'de> Deserialize<'de>>(list: Vec<Value>) -> impl Iterator<Item =
         .take(ITEMS_MAX)
 }
 
-/// Check-runs (`commits/<tête>/check-runs`) puis statuts (`commits/<tête>/status`), fusionnés par nom : un
-/// nom déjà vu (check-run, ou statut plus ancien) n'est pas repris.
+/// Check-runs (`commits/<tête>/check-runs`) puis statuts (`commits/<tête>/status`). Doublons écartés par
+/// provenance, jamais par nom seul (une autre app cacherait un échec sous un succès du même nom) :
+/// check-runs par (app, suite, nom), le premier (le plus récent) gardé ; statuts par (auteur, contexte). Un
+/// check-run ne cache jamais un statut. Aucun état n'est fusionné ici : chaque vérification est rendue.
 fn merge(runs: &[u8], statuses: &[u8], key: &RepoKey) -> Vec<Found> {
     let mut out: Vec<Found> = Vec::new();
     let mut seen = HashSet::new();
-    let mut push = |found: Found| {
-        if !found.check.name.is_empty() && seen.insert(found.check.name.clone()) {
-            out.push(found);
-        }
-    };
     for r in items::<CheckRun>(object::<CheckRuns>(runs).check_runs) {
+        let name = bytes_max(r.name.as_deref().unwrap_or_default(), NAME_MAX);
+        let app = r.app.unwrap_or_default();
+        let suite = r.check_suite.map_or(0, |s| s.id);
+        if name.is_empty() || !seen.insert(("run", app.id, suite, name.clone())) {
+            continue;
+        }
         let state = match (r.status.as_deref(), r.conclusion.as_deref()) {
             (Some("completed"), Some("success" | "neutral")) => "success",
             (Some("completed"), Some("skipped" | "stale")) => "skipped",
@@ -175,36 +228,39 @@ fn merge(runs: &[u8], statuses: &[u8], key: &RepoKey) -> Vec<Found> {
             (Some("in_progress"), _) => "running",
             _ => "queued",
         };
-        let url = https(r.html_url.as_deref().unwrap_or_default(), &key.host);
-        let details = r.details_url.as_deref().unwrap_or_default();
-        push(Found {
-            run: actions_run(details, key).or_else(|| actions_run(&url, key)),
+        out.push(Found {
+            actions: app.slug.as_deref() == Some("github-actions") && r.id > 0,
             check: v1::Check {
                 id: match r.id {
                     0 => String::new(),
                     id => id.to_string(),
                 },
-                name: bytes_max(r.name.as_deref().unwrap_or_default(), NAME_MAX),
+                name,
                 state: state.into(),
                 stage: String::new(),
                 started_at: time(&r.started_at),
                 finished_at: time(&r.completed_at),
-                url,
+                url: https(r.html_url.as_deref().unwrap_or_default(), &key.host),
             },
         });
     }
     for st in items::<Status>(object::<Combined>(statuses).statuses) {
+        let name = bytes_max(st.context.as_deref().unwrap_or_default(), NAME_MAX);
+        let creator = st.creator.map_or(0, |c| c.id);
+        if name.is_empty() || !seen.insert(("status", creator, 0, name.clone())) {
+            continue;
+        }
         let state = match st.state.as_deref() {
             Some("success") => "success",
             Some("failure" | "error") => "failure",
             Some("pending") => "running",
             _ => "queued",
         };
-        push(Found {
-            run: None,
+        out.push(Found {
+            actions: false,
             check: v1::Check {
                 id: String::new(),
-                name: bytes_max(st.context.as_deref().unwrap_or_default(), NAME_MAX),
+                name,
                 state: state.into(),
                 stage: String::new(),
                 started_at: time(&st.created_at),
@@ -214,20 +270,6 @@ fn merge(runs: &[u8], statuses: &[u8], key: &RepoKey) -> Vec<Found> {
         });
     }
     out
-}
-
-/// Run GitHub Actions d'une URL de job `https://<hôte>/<dépôt>/actions/runs/<run>/job/<job>` de ce dépôt.
-fn actions_run(url: &str, key: &RepoKey) -> Option<u64> {
-    let url = https(url, &key.host);
-    let path = url.strip_prefix("https://")?.split_once('/')?.1;
-    let rest = path
-        .get(..key.repo.len())
-        .filter(|r| r.eq_ignore_ascii_case(&key.repo))?;
-    let run = path[rest.len()..]
-        .strip_prefix("/actions/runs/")?
-        .split('/')
-        .next()?;
-    run.parse().ok().filter(|_| id_ok(run))
 }
 
 #[derive(Deserialize, Default)]
@@ -261,7 +303,7 @@ fn jobs(body: &[u8], host: &str) -> Vec<Found> {
                 _ => "queued",
             };
             Found {
-                run: None,
+                actions: false,
                 check: v1::Check {
                     id: j.id.to_string(),
                     name: bytes_max(j.name.as_deref().unwrap_or_default(), NAME_MAX),
@@ -277,14 +319,16 @@ fn jobs(body: &[u8], host: &str) -> Vec<Found> {
 }
 
 /// Écritures de `RERUN_FAILED` (tête déjà vérifiée = `expected_head` par `review::act`) : vérifications de
-/// cette tête relues ; parmi les `check_ids` vus, celles encore en échec. GitHub : `gh run rerun <run>
-/// --failed`, une fois par run ; GitLab : `POST …/jobs/<id>/retry` par job. Aucune : `invalid_argument`.
+/// cette tête relues ; parmi les `check_ids` vus, celles encore en échec. GitHub : seuls les check-runs de
+/// GitHub Actions, chacun relu (`actions/jobs/<id>` : même tête, encore en échec), puis `gh run rerun
+/// <run_id de cette réponse> --failed`, une fois par run ; GitLab : `POST …/jobs/<id>/retry` par job du
+/// pipeline de cette tête. Aucune : `invalid_argument`.
 pub(crate) async fn rerun_writes(
     ctx: &Ctx,
     bin: &Path,
     key: &RepoKey,
     req: &v1::ReviewAction,
-    pipeline: Option<u64>,
+    pipeline: Option<(u64, String)>,
 ) -> Result<Vec<Write>, v1::Error> {
     let found = of_head(ctx, bin, key, &req.expected_head, pipeline).await?;
     let wanted = found
@@ -293,7 +337,7 @@ pub(crate) async fn rerun_writes(
     let mut writes: Vec<Write> = Vec::new();
     for f in wanted {
         let w = match review::cli_of(key) {
-            Cli::Gh => match f.run {
+            Cli::Gh if f.actions => match actions_run(ctx, bin, key, &f.check.id, req).await? {
                 Some(run) => Write {
                     args: ["run", "rerun", &run.to_string(), "--failed"]
                         .map(String::from)
@@ -303,6 +347,7 @@ pub(crate) async fn rerun_writes(
                 },
                 None => continue,
             },
+            Cli::Gh => continue,
             Cli::Glab => Write {
                 args: vec![
                     "api".into(),
@@ -321,6 +366,34 @@ pub(crate) async fn rerun_writes(
         true => Err(err("invalid_argument", "no failed check to rerun: reload")),
         false => Ok(writes),
     }
+}
+
+/// Run du job GitHub Actions `id`, relu par `actions/jobs/<id>` : seulement s'il est sur la tête vue et
+/// encore en échec.
+async fn actions_run(
+    ctx: &Ctx,
+    bin: &Path,
+    key: &RepoKey,
+    id: &str,
+    req: &v1::ReviewAction,
+) -> Result<Option<u64>, v1::Error> {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct ActionsJob {
+        run_id: u64,
+        head_sha: String,
+        conclusion: Option<String>,
+    }
+    let path = format!("repos/{}/actions/jobs/{id}", key.repo);
+    let out = review::read(ctx, bin, key, vec!["api".into(), path], Bucket::Core).await?;
+    let job = object::<ActionsJob>(&out.body);
+    let ok = job.run_id > 0
+        && job.head_sha.eq_ignore_ascii_case(&req.expected_head)
+        && matches!(
+            job.conclusion.as_deref(),
+            Some("failure" | "cancelled" | "timed_out")
+        );
+    Ok(ok.then_some(job.run_id))
 }
 
 /// `CheckLogGet` : fin du journal du job `check_id`.
@@ -393,47 +466,61 @@ mod tests {
     #[test]
     fn merge_check_runs_and_statuses() {
         let job = |run: u64, id: u64| format!("https://github.com/o/r/actions/runs/{run}/job/{id}");
+        let actions = json!({ "id": 15368, "slug": "github-actions" });
+        let evil = json!({ "id": 666, "slug": "evil-app" });
         let runs = json!({ "check_runs": [
             { "id": 1, "name": "test", "status": "completed", "conclusion": "failure",
               "started_at": "2026-01-02T03:04:05Z", "completed_at": "2026-01-02T03:05:05Z",
-              "html_url": job(900, 1), "details_url": job(900, 1) },
-            { "id": 2, "name": "lint", "status": "in_progress", "conclusion": null,
-              "html_url": "https://evil.example/x", "details_url": "https://github.com/autre/r/actions/runs/5/job/2" },
-            { "id": 3, "name": "ci", "status": "completed", "conclusion": "neutral" },
+              "html_url": job(900, 1), "details_url": job(900, 1), "app": actions,
+              "check_suite": { "id": 70 } },
+            // Une autre app : même nom, succès, URL d'un job Actions. Elle ne cache pas l'échec, et n'est
+            // jamais un job Actions (relance).
+            { "id": 2, "name": "test", "status": "completed", "conclusion": "success",
+              "html_url": "https://evil.example/x", "details_url": job(900, 1), "app": evil,
+              "check_suite": { "id": 71 } },
+            { "id": 3, "name": "ci", "status": "in_progress", "conclusion": null, "app": actions,
+              "check_suite": { "id": 70 } },
+            { "id": 5, "name": "ci", "status": "completed", "conclusion": "neutral", "app": actions,
+              "check_suite": { "id": 70 } },
             null, "texte", { "id": 4, "name": "", "status": "queued" } ] });
+        // Un statut n'est jamais caché par un check-run du même nom ; dédoublé par (auteur, contexte).
         let statuses = json!({ "statuses": [
-            { "context": "ci", "state": "failure" },
+            { "context": "ci", "state": "failure", "creator": { "id": 9 } },
+            { "context": "ci", "state": "success", "creator": { "id": 9 } },
+            { "context": "ci", "state": "success", "creator": { "id": 10 } },
             { "context": "deploy", "state": "pending", "target_url": "https://github.com/o/r/d",
-              "created_at": "2026-01-02T03:04:05Z" } ] });
+              "created_at": "2026-01-02T03:04:05Z", "creator": { "id": 9 } } ] });
         let got = merge(
             runs.to_string().as_bytes(),
             statuses.to_string().as_bytes(),
             &key(),
         );
-        let rows: Vec<(&str, &str, &str, Option<u64>)> = got
+        let rows: Vec<(&str, &str, &str, bool)> = got
             .iter()
             .map(|f| {
                 (
                     f.check.id.as_str(),
                     f.check.name.as_str(),
                     f.check.state.as_str(),
-                    f.run,
+                    f.actions,
                 )
             })
             .collect();
         assert_eq!(
             rows,
             [
-                ("1", "test", "failure", Some(900)),
-                ("2", "lint", "running", None),
-                ("3", "ci", "success", None),
-                ("", "deploy", "running", None),
+                ("1", "test", "failure", true),
+                ("2", "test", "success", false),
+                ("3", "ci", "running", true),
+                ("", "ci", "failure", false),
+                ("", "ci", "success", false),
+                ("", "deploy", "running", false),
             ]
         );
         assert_eq!(got[0].check.url, job(900, 1));
         assert_eq!(got[0].check.finished_at - got[0].check.started_at, 60_000);
         assert_eq!(got[1].check.url, "");
-        assert_eq!(got[3].check.url, "https://github.com/o/r/d");
+        assert_eq!(got[5].check.url, "https://github.com/o/r/d");
         assert!(merge(b"[]", b"\"x\"", &key()).is_empty());
     }
 

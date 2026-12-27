@@ -237,7 +237,7 @@ async fn act(
     {
         return Err(err("invalid_argument", "description too long to edit here"));
     }
-    let pipeline = detail.as_ref().and_then(|d| d.pipeline);
+    let pipeline = detail.as_ref().and_then(|d| d.pipeline.clone());
     let writes = match &detail {
         _ if req.kind() == v1::ReviewActionKind::RerunFailed => {
             checks::rerun_writes(ctx, bin, key, req, pipeline).await?
@@ -2109,9 +2109,18 @@ pub(crate) mod tests {
         ] {
             assert_eq!(check(&req, Cli::Gh).unwrap_err().message, message);
         }
-        let runs = json!({ "check_runs": [{ "id": 1, "name": "t", "status": "completed",
-            "conclusion": "success",
-            "details_url": "https://github.com/o/r/actions/runs/9/job/1" }] });
+        let actions = json!({ "id": 15368, "slug": "github-actions" });
+        let job_url = |id: u64| format!("https://github.com/o/r/actions/runs/9/job/{id}");
+        let run = |id: u64, conclusion: &str, app: &Value| {
+            json!({ "id": id, "name": format!("t{id}"), "status": "completed",
+                    "conclusion": conclusion, "app": app, "check_suite": { "id": 1 },
+                    "details_url": job_url(id), "html_url": job_url(id) })
+        };
+        // 1 réussi ; 2 en échec mais son job dit une autre tête ; 3 d'une autre app, URL d'un job Actions.
+        let runs = json!({ "check_runs": [
+            run(1, "success", &actions), run(2, "failure", &actions),
+            run(3, "failure", &json!({ "id": 666, "slug": "evil" })) ] });
+        let job2 = json!({ "id": 2, "run_id": 9, "head_sha": B, "conclusion": "failure" });
         let mut r = rules(json!({}));
         let r = r.as_array_mut().unwrap();
         r.insert(
@@ -2122,15 +2131,139 @@ pub(crate) mod tests {
             0,
             json!({ "args": ["/status?"], "status": 200, "stdout": "{}" }),
         );
+        r.insert(
+            0,
+            json!({ "args": ["actions/jobs/2"], "status": 200, "stdout": job2.to_string() }),
+        );
         let e = ready(Value::Null).await;
         e.rules(Value::Array(r.clone()));
         let ctx = ctx_of(&e, WriteGate::default());
-        let got = action(&ctx, rerun(A, &["1"])).await.unwrap_err();
-        assert_eq!(got.message, "no failed check to rerun: reload");
+        for ids in [&["1"][..], &["2"], &["3"]] {
+            let got = action(&ctx, rerun(A, ids)).await.unwrap_err();
+            assert_eq!(got.message, "no failed check to rerun: reload", "{ids:?}");
+        }
         assert!(
             e.calls().iter().all(|c| args(c)[0] != "run"),
             "rien de relancé"
         );
+        let jobs: Vec<Vec<String>> = e
+            .calls()
+            .iter()
+            .map(args)
+            .filter(|a| a.iter().any(|x| x.contains("actions/jobs/")))
+            .collect();
+        assert_eq!(jobs.len(), 1, "job de l'autre app jamais lu : {jobs:?}");
+    }
+
+    /// GitLab : un pipeline de tête dont le sha n'est pas la tête de la MR ne compte que si c'est un
+    /// pipeline de résultat fusionné de cette tête (commit dont un parent est la tête) ; sinon aucune
+    /// vérification, et rien n'est relancé.
+    #[tokio::test]
+    async fn gitlab_stale_pipeline_ignored() {
+        let e = ready_gitlab(json!({})).await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        let jobs = json!([{ "id": 11, "name": "test", "stage": "test", "status": "failed" }]);
+        let with = |sha: &str, parents: &[&str]| {
+            let mut mr = mr_json(7, "feat");
+            mr["head_pipeline"] = json!({ "id": 55, "sha": sha, "status": "failed" });
+            let mut rules = gitlab_rules(json!({}));
+            rules[7] =
+                json!({ "args": ["merge_requests/7"], "status": 200, "stdout": mr.to_string() });
+            let r = rules.as_array_mut().unwrap();
+            r.insert(
+                0,
+                json!({ "args": ["pipelines/55/jobs"], "status": 200, "stdout": jobs.to_string() }),
+            );
+            r.insert(0, json!({ "args": [format!("repository/commits/{sha}")], "status": 200,
+                                "stdout": json!({ "id": sha, "parent_ids": parents }).to_string() }));
+            e.rules(rules);
+        };
+        let req = || v1::ChecksGet {
+            project_id: "p0".into(),
+            number: 7,
+        };
+        let rerun = v1::ReviewAction {
+            expected_head: A.into(),
+            check_ids: vec!["11".into()],
+            ..act_req(K::RerunFailed)
+        };
+        with(A, &[]);
+        assert_eq!(checks::get(&ctx, req()).await.unwrap().checks.len(), 1);
+        with(B, &[C]);
+        assert!(checks::get(&ctx, req()).await.unwrap().checks.is_empty());
+        let got = action(&ctx, rerun.clone()).await.unwrap_err();
+        assert_eq!(got.message, "no failed check to rerun: reload");
+        assert!(
+            e.calls()
+                .iter()
+                .all(|c| !args(c).iter().any(|a| a.ends_with("/retry")))
+        );
+        // Résultat fusionné : `B` a pour parents la cible et la tête `A`.
+        with(B, &[C, A]);
+        assert_eq!(checks::get(&ctx, req()).await.unwrap().checks.len(), 1);
+        action(&ctx, rerun).await.unwrap();
+    }
+
+    /// Gardes sur la MR relue : fusion automatique sans pipeline actif (échoué, absent), READY sans marque de
+    /// brouillon, commentaire de ligne sans `diff_refs` : refus, rien d'écrit.
+    #[tokio::test]
+    async fn gitlab_guards_on_reread_mr() {
+        let e = ready_gitlab(json!({})).await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        let with = |f: &dyn Fn(&mut Value)| {
+            let mut mr = mr_json(7, "feat");
+            f(&mut mr);
+            let mut rules = gitlab_rules(json!({}));
+            rules[7] =
+                json!({ "args": ["merge_requests/7"], "status": 200, "stdout": mr.to_string() });
+            e.rules(rules);
+        };
+        let auto = || v1::ReviewAction {
+            merge_method: "merge".into(),
+            expected_head: A.into(),
+            ..act_req(K::AutoMerge)
+        };
+        let line = || v1::ReviewAction {
+            body: "x".into(),
+            path: "a".into(),
+            line: 1,
+            side: "RIGHT".into(),
+            expected_head: A.into(),
+            ..act_req(K::LineComment)
+        };
+        let before = e.calls().len();
+        type Change<'a> = &'a dyn Fn(&mut Value);
+        let cases: [(Change, v1::ReviewAction, &str); 4] = [
+            (
+                &|m| m["head_pipeline"] = json!({ "status": "failed" }),
+                auto(),
+                "auto-merge needs a running pipeline",
+            ),
+            (
+                &|m| m["head_pipeline"] = json!(null),
+                auto(),
+                "auto-merge needs a running pipeline",
+            ),
+            (
+                &|m| m["title"] = json!("MR prête"),
+                act_req(K::Ready),
+                "draft mark not found in the title",
+            ),
+            (
+                &|m| m["diff_refs"] = json!(null),
+                line(),
+                "merge request without diff refs",
+            ),
+        ];
+        for (f, req, message) in cases {
+            with(f);
+            assert_eq!(action(&ctx, req).await.unwrap_err().message, message);
+        }
+        let wrote = e.calls()[before..]
+            .iter()
+            .filter(|c| args(c).iter().any(|a| a.starts_with("--method=")))
+            .count();
+        assert_eq!(wrote, 0, "rien d'écrit");
     }
 
     /// Écritures en chaîne (approuver puis noter) : la note refusée après une approbation faite rend

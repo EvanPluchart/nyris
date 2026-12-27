@@ -1323,26 +1323,36 @@ mod cadence {
     }
 
     /// RERUN_FAILED, GitHub : vérifications de la tête vue relues ; parmi celles que l'utilisateur a vues, les
-    /// jobs Actions encore en échec font relancer leur run, une fois chacun (`gh run rerun <run> --failed`) ;
-    /// ni un job réussi, ni une vérification sans run Actions. GitLab : `POST …/jobs/<id>/retry` pour chaque
+    /// jobs GitHub Actions encore en échec, relus un à un (`actions/jobs/<id>` : même tête, leur `run_id`),
+    /// font relancer leur run, une fois chacun (`gh run rerun <run> --failed`) ; ni un job réussi, ni le
+    /// check-run d'une autre app. GitLab : `POST …/jobs/<id>/retry` pour chaque
     /// job encore en échec du pipeline de tête. Écritures jamais réessayées.
     #[tokio::test]
     async fn rerun_failed_argv() {
         let run = |id: u64, name: &str, conclusion: &str, run: u64| {
             json!({ "id": id, "name": name, "status": "completed", "conclusion": conclusion,
+                    "app": { "id": 15368, "slug": "github-actions" }, "check_suite": { "id": run },
                     "html_url": format!("https://github.com/o/r/actions/runs/{run}/job/{id}"),
                     "details_url": format!("https://github.com/o/r/actions/runs/{run}/job/{id}") })
         };
-        let mut other = run(5, "externe", "failure", 0);
-        other["details_url"] = json!("https://ci.example/5");
-        other["html_url"] = json!("https://ci.example/5");
+        // Une autre app, URL d'un job Actions : jamais relancée.
+        let mut other = run(5, "externe", "failure", 900);
+        other["app"] = json!({ "id": 666, "slug": "externe" });
         let runs = json!({ "total_count": 5, "check_runs": [
             run(1, "test", "failure", 900), run(2, "lint", "timed_out", 900),
             run(3, "build", "cancelled", 901), run(4, "doc", "success", 902), other ] });
         let mut rules = gh_rules(json!([pull(7, "main")]));
         let r = rules.as_array_mut().unwrap();
+        let job = |id: u64, run: u64| {
+            json!({ "cli": "gh", "args": [format!("repos/o/r/actions/jobs/{id}")], "status": 200,
+                    "stdout": json!({ "id": id, "run_id": run, "head_sha": "a".repeat(40),
+                                      "conclusion": "failure" }).to_string() })
+        };
         for (i, rule) in [
             json!({ "cli": "gh", "args": ["run", "rerun"], "stdout": "" }),
+            job(1, 900),
+            job(2, 900),
+            job(3, 901),
             json!({ "cli": "gh", "args": ["/check-runs"], "status": 200, "stdout": runs.to_string() }),
             json!({ "cli": "gh", "args": ["/status"], "status": 200, "stdout": "{\"statuses\":[]}" }),
             json!({ "cli": "gh", "args": ["repos/o/r/pulls/7"], "status": 200,
