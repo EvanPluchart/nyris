@@ -170,9 +170,22 @@ async fn preview_with(
             plan.items.push(candidate(&c, &verdict, bytes));
         }
     }
-    *service.plan() = plan.clone();
-    announce(ctx);
+    if keep(ctx, &rules, plan.clone()) {
+        announce(ctx);
+    }
     Ok(plan)
+}
+
+/// Garde `plan`, dressé sous `rules`, si la politique rangée l'est toujours : un `CleanupPolicySet` arrivé
+/// pendant l'évaluation l'a périmé (il range, puis vide le plan ; relu sous le verrou du plan, jamais
+/// l'inverse).
+fn keep(ctx: &OpCtx, rules: &Rules, plan: v1::CleanupPlan) -> bool {
+    let mut kept = ctx.projects.upkeep.cleanup.plan();
+    if Rules::load(&ctx.projects.db()) != *rules {
+        return false;
+    }
+    *kept = plan;
+    true
 }
 
 /// Ligne de l'aperçu, chaque liste et chaque texte plafonnés.
@@ -374,6 +387,28 @@ mod tests {
             (out.action.as_str(), out.keep_cause.as_str()),
             ("keep", "waiting")
         );
+    }
+
+    /// Politique changée pendant une évaluation : son plan, dressé sous l'ancienne, n'est pas gardé.
+    #[tokio::test]
+    async fn stale_plan_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = seeded(dir.path());
+        let old = Rules::load(&ctx.projects.db());
+        enable_merged(&ctx);
+        let stale = v1::CleanupPlan {
+            evaluated_at: 7,
+            ..Default::default()
+        };
+        assert!(!keep(&ctx, &old, stale));
+        assert_eq!(preview(&ctx, false).await.unwrap().evaluated_at, 0);
+        let now = Rules::load(&ctx.projects.db());
+        let fresh = v1::CleanupPlan {
+            evaluated_at: 8,
+            ..Default::default()
+        };
+        assert!(keep(&ctx, &now, fresh));
+        assert_eq!(preview(&ctx, false).await.unwrap().evaluated_at, 8);
     }
 
     /// Nouvelle politique : le plan gardé, évalué sous l'ancienne, est vidé ; `UpkeepChanged{cleanup}`.
