@@ -201,6 +201,10 @@ fn refusal_text(e: &ClientError) -> String {
             "Une branche locale de ce nom existe et diffère de la PR : renommez-la ou supprimez-la".into()
         }
         "hooks_changed" => "Les crochets git ont changé depuis leur affichage : revoyez-les".into(),
+        "hooks_too_many" => format!(
+            "{} crochets git : trop pour les montrer ici, revoyez-les dans le dépôt",
+            message.split(' ').next().filter(|n| n.parse::<u32>().is_ok()).unwrap_or("Trop de")
+        ),
         "dirty_worktree" => "L'espace a des changements non commités".into(),
         "archive_hook_failed" => format!("Le script d'archive a échoué : {message}"),
         "cancelled" => "Annulé".into(),
@@ -470,6 +474,10 @@ mod tests {
         );
         assert!(text("conflicts", "git am in progress").contains("git am"));
         assert!(text("too_large", "104857600 bytes of untracked files").contains("100 Mo"));
+        assert!(
+            text("hooks_too_many", "70 hooks: review them in the repository")
+                .starts_with("70 crochets")
+        );
         assert_eq!(text("too_large", "frame"), "Réponse du démon trop grosse");
         assert_eq!(
             text("too_large", "forge output over 8388608 bytes"),

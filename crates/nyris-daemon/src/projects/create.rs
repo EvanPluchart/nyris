@@ -374,28 +374,25 @@ async fn create(
 
 /// Clé d'`extra_json` d'un espace créé depuis une PR (T11 tour 1) : `{"fork": …, "hooks": …}`. Son setup ne
 /// part que sur l'empreinte exacte de son contenu, jamais « toujours » (`runner::setup_run`, l'aperçu) ; fork,
-/// tout git de Nyris qui y écrit coupe ses crochets tant que `hooks` n'est pas vrai (`scm::Gesture`). Seule
-/// la création la pose (l'import d'Orca ne la connaît pas ; posée à la main, elle ne fait que restreindre).
+/// tout git de Nyris qui y écrit coupe ses crochets sauf tant que leurs fichiers ont l'empreinte approuvée
+/// (`hooks`, relue sous le verrou de chaque geste : `scm::gesture_guard`). Seule la création la pose
+/// (l'import d'Orca ne la connaît pas ; posée à la main, elle ne fait que restreindre).
 const REVIEW_KEY: &str = "nyrisReview";
 
 /// Marque d'un espace créé depuis une PR.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ReviewMark {
     pub fork: bool,
-    /// Crochets réactivés par l'utilisateur (`WorkspaceHooks`).
-    pub hooks: bool,
+    /// Empreinte des crochets réactivés par l'utilisateur (`WorkspaceHooks`) : ils ne tournent que tant
+    /// que leurs fichiers l'ont.
+    pub hooks: Option<String>,
 }
 
 impl ReviewMark {
-    /// Fork aux crochets pas réactivés : tout git de Nyris qui écrit les coupe.
-    pub(crate) fn hooks_off(self) -> bool {
-        self.fork && !self.hooks
-    }
-
     /// `Workspace.review_hooks` : `off`, `on`, ou vide (même dépôt).
     pub(crate) fn shown(mark: Option<ReviewMark>) -> String {
         match mark {
-            Some(m) if m.fork && m.hooks => "on".into(),
+            Some(m) if m.fork && m.hooks.is_some() => "on".into(),
             Some(m) if m.fork => "off".into(),
             _ => String::new(),
         }
@@ -408,12 +405,14 @@ pub(crate) fn review_mark(extra_json: &str) -> Option<ReviewMark> {
     let mark = extra.get(REVIEW_KEY)?;
     Some(ReviewMark {
         fork: mark.get("fork").and_then(serde_json::Value::as_bool) != Some(false),
-        hooks: mark.get("hooks").and_then(serde_json::Value::as_bool) == Some(true),
+        hooks: (mark.get("hooks").and_then(serde_json::Value::as_str))
+            .filter(|h| !h.is_empty())
+            .map(str::to_owned),
     })
 }
 
 /// `extra_json` avec la marque `mark`, ses autres clés gardées.
-pub(crate) fn with_review_mark(extra_json: &str, mark: ReviewMark) -> String {
+pub(crate) fn with_review_mark(extra_json: &str, mark: &ReviewMark) -> String {
     let mut extra: serde_json::Value = serde_json::from_str(extra_json).unwrap_or_default();
     if !extra.is_object() {
         extra = serde_json::json!({});
@@ -913,9 +912,9 @@ async fn create_worktree(
             Some(Item::Review(s, _)) => {
                 let mark = ReviewMark {
                     fork: s.fork,
-                    hooks: false,
+                    hooks: None,
                 };
-                with_review_mark(&shared_files::links_json(&made.shared), mark)
+                with_review_mark(&shared_files::links_json(&made.shared), &mark)
             }
             _ => shared_files::links_json(&made.shared),
         },
@@ -971,7 +970,7 @@ async fn create_worktree(
             host,
             number,
         };
-        warnings.extend(issue_tab(ctx, req, checkout, &ws, &linked).await);
+        warnings.extend(issue_tab(ctx, req, checkout, &ws, &linked, strict).await);
     }
     Ok(v1::OperationResult {
         project_id: req.project_id.clone(),
@@ -993,13 +992,15 @@ struct Linked<'a> {
 /// Onglet `#<n>` d'un espace créé depuis une PR ou une issue : `issueCommand` du checkout principal, développé
 /// (`quote::issue_command` : URL validée et numéro, cités) et écrit à la première invite, si cette
 /// commande exacte est approuvée (dans le dialogue : `approved_issue_hash`, alors retenue) ; sinon
-/// l'onglet s'ouvre sans commande (`issue_command_not_run`, `issue_command_refused`).
+/// l'onglet s'ouvre sans commande (`issue_command_not_run`, `issue_command_refused`). Espace d'une PR
+/// (`strict`) : approuvée par cette création seule.
 async fn issue_tab(
     ctx: &OpCtx,
     req: &v1::WorkspaceCreate,
     checkout: &CheckoutRow,
     ws: &WorkspaceRow,
     issue: &Linked<'_>,
+    strict: bool,
 ) -> Vec<String> {
     let root = PathBuf::from(&checkout.path);
     let found = tokio::task::spawn_blocking(move || super::config::issue_command(&root)).await;
@@ -1012,9 +1013,15 @@ async fn issue_tab(
         }
     };
     let hash = trust::hash(&command);
-    let mut trusted = trust::issue_trusted(&ctx.projects.db(), &checkout.id, &file, &command);
+    // Espace d'une PR : la commande tournerait sur le contenu de la PR ; seule l'approbation de cette
+    // création-ci vaut, jamais une passée.
+    let exact = req.approved_issue_hash == hash;
+    let mut trusted = match strict {
+        true => exact,
+        false => trust::issue_trusted(&ctx.projects.db(), &checkout.id, &file, &command),
+    };
     if !trusted
-        && req.approved_issue_hash == hash
+        && exact
         && let Ok(_gate) = ctx.writes.enter().await
     {
         let db = ctx.projects.db();

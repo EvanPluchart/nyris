@@ -1938,6 +1938,39 @@ mod cadence {
         }
     }
 
+    /// `issueCommand` approuvée avant (création depuis une issue) : un espace de PR ne la lance pas sans
+    /// l'approbation de cette création-ci (`issue_command_not_run`), elle tournerait sur le contenu de la PR.
+    #[tokio::test]
+    async fn issue_command_in_review_needs_this_approval() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (p, sha) = review_project(&f, None).await;
+        let repo = f.root.join("app").join("repo");
+        std::fs::create_dir(repo.join(".orca")).unwrap();
+        std::fs::write(repo.join(".orca/issue-command"), "echo nyris-{{issue}}\n").unwrap();
+        let mut rules = with_first(pull7("o/r", &sha));
+        let list = rules.as_array_mut().unwrap();
+        list.insert(0, issue_rule(5, "https://github.com/o/r/issues/5"));
+        f.rules(rules);
+        let preview = f
+            .conn
+            .workspace_create_preview(v1::WorkspaceCreatePreview {
+                project_id: p.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut req = from(&p, "", "github:5");
+        req.approved_issue_hash = preview.issue_command.expect("issueCommand").hash;
+        let r = ws_result(ws_until_done(&f, req).await);
+        assert!(r.warnings.is_empty(), "{r:?}");
+        // Retenue pour ce projet ; l'espace de la PR la redemande.
+        let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
+        assert!(
+            r.warnings.contains(&"issue_command_not_run".to_owned()),
+            "{r:?}"
+        );
+    }
+
     /// Commit de Nyris dans l'espace `w` (un fichier de plus, indexé) : son issue.
     async fn nyris_commit(
         f: &Forged,
@@ -2014,6 +2047,104 @@ mod cadence {
             "{done:?}"
         );
         assert!(marker.exists(), "crochets réactivés : lancés");
+        // Crochet changé après l'approbation (par un agent, un tirer) : coupé de nouveau, à revoir.
+        let changed = f.root.join("crochet-change");
+        std::fs::write(
+            Path::new(&w.path).join(".hooks/pre-commit"),
+            format!("#!/bin/sh\ntouch '{}'\n", changed.display()),
+        )
+        .unwrap();
+        let done = nyris_commit(&f, &w, "trois").await;
+        assert!(
+            matches!(done, v1::operation_done::Outcome::Result(_)),
+            "{done:?}"
+        );
+        assert!(!changed.exists(), "crochet changé lancé sans revue");
+        let w = workspace(&snapshot(&f.conn).await, &w.id);
+        assert_eq!(w.review_hooks, "off");
+    }
+
+    /// Crochets réactivés : un geste qui change l'arbre (passer sur une branche) les coupe quand même,
+    /// l'arbre pouvant les changer en route (`post-checkout` lancé après l'arbre changé).
+    #[tokio::test]
+    async fn fork_review_tree_moves_run_no_hooks() {
+        let f = forged(gh_rules(json!([]))).await;
+        let marker = f.root.join("apres-extraction");
+        let hook = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+        let hooks = [(".hooks/post-checkout", hook.as_str())];
+        let fetch = "+refs/heads/*:refs/remotes/origin/*";
+        let config = [("core.hooksPath", ".hooks")];
+        let (p, sha) = review_project_with(&f, None, fetch, &config, &hooks).await;
+        f.rules(with_first(pull7("pirate/r", &sha)));
+        let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
+        let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
+        let ask = |enable: bool, hash: &str| v1::WorkspaceHooks {
+            workspace_id: w.id.clone(),
+            enable,
+            hash: hash.into(),
+        };
+        let shown = f.conn.workspace_hooks(ask(false, "")).await.unwrap();
+        f.conn
+            .workspace_hooks(ask(true, &shown.hash))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&marker);
+        let mut events = f.conn.events();
+        let req = v1::GitRefOp {
+            workspace_id: w.id.clone(),
+            kind: v1::GitRefKind::BranchCreate.into(),
+            name: "autre".into(),
+            checkout: true,
+            ..Default::default()
+        };
+        let op = f.conn.git_ref_op(req).await.unwrap();
+        let done = tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(v1::event::Kind::OperationDone(d)) = events.recv().await.unwrap().kind
+                    && d.op_id == op
+                {
+                    return d.outcome.expect("issue");
+                }
+            }
+        })
+        .await
+        .expect("jamais fini");
+        assert!(
+            matches!(done, v1::operation_done::Outcome::Result(_)),
+            "{done:?}"
+        );
+        assert_eq!(
+            in_ws(&w, &["symbolic-ref", "HEAD"]).unwrap(),
+            "refs/heads/autre"
+        );
+        assert!(!marker.exists(), "post-checkout du fork lancé");
+    }
+
+    /// Plus de crochets que la liste n'en montre : refus, rien d'approuvé sans avoir été montré.
+    #[tokio::test]
+    async fn fork_review_hooks_too_many_to_show() {
+        let f = forged(gh_rules(json!([]))).await;
+        let names: Vec<String> = (0..70).map(|i| format!(".hooks/h{i:02}")).collect();
+        let hooks: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "#!/bin/sh\n")).collect();
+        let fetch = "+refs/heads/*:refs/remotes/origin/*";
+        let config = [("core.hooksPath", ".hooks")];
+        let (p, sha) = review_project_with(&f, None, fetch, &config, &hooks).await;
+        f.rules(with_first(pull7("pirate/r", &sha)));
+        let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
+        for enable in [false, true] {
+            let ask = v1::WorkspaceHooks {
+                workspace_id: r.workspace_id.clone(),
+                enable,
+                hash: String::new(),
+            };
+            match f.conn.workspace_hooks(ask).await {
+                Err(nyris_runtime::client::ClientError::Daemon(e)) => {
+                    assert_eq!(e.code, "hooks_too_many", "{e:?}");
+                    assert!(e.message.contains("70"), "{e:?}");
+                }
+                other => panic!("refus attendu : {other:?}"),
+            }
+        }
     }
 
     /// PR du même dépôt : l'espace garde les crochets du dépôt approuvé (collaborateurs) ; rien à activer.

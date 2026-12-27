@@ -524,9 +524,12 @@ async fn pull(
 /// opérations de références, annuler) : celle du geste (`Gesture::writes` : aucune approuvé, les crochets
 /// tournent comme au terminal, spec §5.2 ; sinon neutralisé, crochets coupés), puis aucun remisage
 /// automatique, moteur `merge` du rebase sans fusion recréée ni autre branche déplacée, ni `gc`, ni
-/// maintenance, ni `fsmonitor`.
+/// maintenance, ni `fsmonitor`. Espace de la PR d'un fork : crochets coupés même réactivés (`fork_review`).
 pub(crate) fn tree_moving(g: &Gesture) -> Neutral {
     let mut n = g.writes();
+    if g.fork_review && !g.hooks_off {
+        n.config.extend(super::config::hooks_off(&g.classified));
+    }
     n.config.extend(tree_set());
     n
 }

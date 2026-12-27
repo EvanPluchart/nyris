@@ -786,6 +786,12 @@ impl NewWorkspace {
         Some((info, expanded))
     }
 
+    /// La commande d'issue part sans case à cocher : approuvée avant pour ce projet, et pas pour une PR (elle
+    /// tournerait sur le contenu de la PR : le démon ne prend que l'approbation de cette création).
+    pub(crate) fn issue_trusted(&self, info: &v1::SetupInfo) -> bool {
+        info.trusted && self.chosen.as_ref().is_none_or(|i| i.kind != "pr")
+    }
+
     /// Le focus est dans ce dialogue, pas dans un autre posé dessus.
     fn has_focus(&self, window: &Window, cx: &App) -> bool {
         let container = self.container.as_ref();
@@ -1432,12 +1438,16 @@ impl Render for NewWorkspace {
                     .gap_1()
                     .debug_selector(|| "new-workspace-issue-command".into())
                     .child(div().text_sm().text_color(muted).child(shown));
-                match (expanded.is_some(), info.trusted) {
+                let label = match self.chosen.as_ref().is_some_and(|i| i.kind == "pr") {
+                    true => "Approuver et lancer cette commande sur le contenu de la PR",
+                    false => "Approuver et lancer cette commande",
+                };
+                match (expanded.is_some(), self.issue_trusted(&info)) {
                     (false, _) => row,
                     (true, true) => row.child(div().text_xs().text_color(muted).child("Approuvée")),
                     (true, false) => row.child(
                         Checkbox::new("new-workspace-issue-run")
-                            .label("Approuver et lancer cette commande")
+                            .label(label)
                             .checked(self.issue_approved.as_ref() == Some(&info.hash))
                             .on_click(cx.listener(move |v, checked: &bool, _, cx| {
                                 v.issue_approved = checked.then(|| info.hash.clone());
@@ -3273,6 +3283,37 @@ pub(crate) mod tests {
             expanded.as_deref(),
             Some("claude https://github.com/o/r/pull/7 7")
         );
+    }
+
+    /// Commande approuvée avant pour ce projet : retenue pour une issue, redemandée pour une PR (elle
+    /// tournerait sur le contenu de la PR).
+    #[gpui::test]
+    fn issue_command_reasked_for_a_review(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let mut p = preview();
+        let info = v1::SetupInfo {
+            source: "file".into(),
+            file: ".orca/issue-command".into(),
+            script: "claude {{issue}}".into(),
+            hash: "h1".into(),
+            trusted: true,
+            ..Default::default()
+        };
+        p.issue_command = Some(info.clone());
+        let (view, _) = opened(cx, p);
+        view.update_in(cx, |v, window, cx| {
+            v.set_tab(Tab::Smart, window, cx);
+            v.choose_item(issue_item(), cx);
+        });
+        assert!(view.read_with(cx, |v, _| v.issue_trusted(&info)));
+        let pr = v1::WorkItem {
+            kind: "pr".into(),
+            number: 7,
+            url: "https://github.com/o/r/pull/7".into(),
+            ..issue_item()
+        };
+        view.update(cx, |v, cx| v.choose_item(pr, cx));
+        assert!(!view.read_with(cx, |v, _| v.issue_trusted(&info)));
     }
 
     /// Mode « Smart » sans choix : rien ne part.
