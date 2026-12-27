@@ -1655,6 +1655,8 @@ Chaque ligne garde sa case ouverte dans `docs/features.md`, annotée « Reste ap
 - **Entrée dans `homebrew/cask`** (l. 821, partie) — accord d'un tiers : critères de notoriété du dépôt officiel ; et au
   chemin B, les casks qui échouent à Gatekeeper y sont refusés. Le tap du projet porte `nyris` et `nyris@rc`.
 - Toute case `[cloud]` que J10 à J13 enverraient ici sans équivalent local, ajoutée par J14k avec sa raison.
+- **Forges de T3Code sans API publique documentée** (l. 241 : GitCafe, Cursor Origin, TanStack Source) — accord d'un
+  tiers : aucune API publique à appeler ; le trait `Forge` de J14n les accueillera quand elle existera (relevé par J14n).
 
 ## 12. Rulings
 
