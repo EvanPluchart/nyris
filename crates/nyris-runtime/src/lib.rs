@@ -1,6 +1,7 @@
 //! Chemins, dossier privé, jeton local, publication du point d'accès et
 //! client du démon Nyris, arbre de disposition des panneaux et onglets, format des notes de revue.
 
+pub mod agents;
 pub mod client;
 pub mod clock;
 pub mod endpoint;

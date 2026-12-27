@@ -1,0 +1,1066 @@
+//! Catalogue des agents (J6a, spec §5.2) et construction de leurs lignes de commande, partagés par le
+//! démon, la CLI et l'app.
+//!
+//! Repris d'Orca (MIT, « Copyright (c) 2026 Lovecast Inc. », commit `aa011193`) :
+//! `src/shared/agent-launch/catalog/{tui-agent-config,tui-agent-config-types,tui-agent-display-names}.ts`
+//! (identifiants, noms, commandes de détection et alias, commande de lancement, processus attendu, mode
+//! d'invite, séparateur `--`), `src/shared/agent-launch/startup/{agent-resume-argv,tui-agent-startup,
+//! flag-prompt-startup}.ts` (arguments de reprise et drapeaux d'invite),
+//! `src/shared/program-status/agent-status-projector.ts` (`APP_TO_AGENT_TYPE`) et
+//! `src/shared/agent-launch/catalog/tui-agent-selection.ts` (`DEFAULT_DISABLED_TUI_AGENTS`, vide). Les
+//! champs propres à Windows, à WSL et au collage d'Electron ne sont pas repris ; une reprise qui demande la
+//! transcription ou le dossier (pi, prime-agent, dsh, hermes) ou dont la commande de lancement a des
+//! sous-commandes (kiro, rovo, muse, opencode2) attend J14. Valeurs de la spec, qui priment sur Orca :
+//! `claude`, `codex` (`--no-daemon`, `-m`, effort par `-c`), `omp` (`--session-id`, `--model`,
+//! `--thinking`). Pas de `--prefill` pour Claude (spec §5.2).
+
+/// Comment l'invite de départ atteint l'agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptMode {
+    /// Argument positionnel, après `--` si [`AgentDef::separator`].
+    Argv,
+    /// Drapeau suivi de l'invite (`--prompt`, `--prompt-interactive`, `-i`).
+    Flag(&'static str),
+    /// Tapée dans l'agent une fois lancé (J6b).
+    StdinAfterStart,
+    /// Aucune invite au lancement.
+    None,
+}
+
+/// Comment reprendre une session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resume {
+    None,
+    /// Drapeau suivi de l'identifiant (`claude --resume <id>`).
+    Flag(&'static str),
+    /// Sous-commande suivie de l'identifiant (`codex resume <id>`).
+    Sub(&'static str),
+}
+
+/// Un agent du catalogue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentDef {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// Commande cherchée dans le `PATH`, puis ses alias.
+    pub detect: &'static [&'static str],
+    /// Commande de lancement, mot par mot.
+    pub launch: &'static [&'static str],
+    /// Noms courts du processus au premier plan qui identifient l'agent.
+    pub process: &'static [&'static str],
+    pub prompt: PromptMode,
+    /// `--` avant une invite positionnelle.
+    pub separator: bool,
+    pub model_flag: Option<&'static str>,
+    pub effort_flag: Option<&'static str>,
+    pub session_flag: Option<&'static str>,
+    pub resume: Resume,
+    pub default_disabled: bool,
+    /// Valeur `app` de ses rapports OSC 7501 quand elle diffère de son identifiant.
+    pub osc_app: Option<&'static str>,
+}
+
+/// Les 47 agents d'Orca, dans son ordre.
+pub static CATALOG: &[AgentDef] = &[
+    AgentDef {
+        id: "claude",
+        name: "Claude",
+        detect: &["claude"],
+        launch: &["claude"],
+        process: &["claude"],
+        prompt: PromptMode::Argv,
+        separator: true,
+        model_flag: Some("--model"),
+        effort_flag: Some("--effort"),
+        session_flag: Some("--session-id"),
+        resume: Resume::Flag("--resume"),
+        default_disabled: false,
+        osc_app: Some("claude-code"),
+    },
+    AgentDef {
+        id: "claude-agent-teams",
+        name: "Claude Agent Teams",
+        detect: &["orca", "orca-dev", "orca-ide"],
+        launch: &["orca", "claude-teams"],
+        process: &["claude"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "codebuddy",
+        name: "CodeBuddy",
+        detect: &["codebuddy", "cbc"],
+        launch: &["codebuddy"],
+        process: &["codebuddy"],
+        prompt: PromptMode::Argv,
+        separator: true,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::Flag("--resume"),
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "openclaude",
+        name: "OpenClaude",
+        detect: &["openclaude"],
+        launch: &["openclaude"],
+        process: &["openclaude"],
+        prompt: PromptMode::Argv,
+        separator: true,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "codex",
+        name: "Codex",
+        detect: &["codex"],
+        launch: &["codex", "--no-daemon"],
+        process: &["codex"],
+        prompt: PromptMode::Argv,
+        separator: true,
+        model_flag: Some("-m"),
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::Sub("resume"),
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "autohand",
+        name: "Autohand Code",
+        detect: &["autohand"],
+        launch: &["autohand"],
+        process: &["autohand"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "ante",
+        name: "Ante",
+        detect: &["ante"],
+        launch: &["ante"],
+        process: &["ante"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "trae",
+        name: "Trae",
+        detect: &["traecli"],
+        launch: &["traecli"],
+        process: &["traecli"],
+        prompt: PromptMode::Argv,
+        separator: true,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "opencode",
+        name: "OpenCode",
+        detect: &["opencode"],
+        launch: &["opencode"],
+        process: &["opencode"],
+        prompt: PromptMode::Flag("--prompt"),
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::Flag("--session"),
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "opencode2",
+        name: "OpenCode 2",
+        detect: &["opencode2"],
+        launch: &["opencode2", "--standalone"],
+        process: &["opencode2"],
+        prompt: PromptMode::Flag("--prompt"),
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "mimo-code",
+        name: "MiMo Code",
+        detect: &["mimo"],
+        launch: &["mimo"],
+        process: &["mimo"],
+        prompt: PromptMode::Flag("--prompt"),
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::Flag("--session"),
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "minimax-code",
+        name: "MiniMax Code",
+        detect: &["mcode"],
+        launch: &["mcode"],
+        process: &["minimax-code"],
+        prompt: PromptMode::Argv,
+        separator: true,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: Some("mcode"),
+    },
+    AgentDef {
+        id: "pi",
+        name: "Pi",
+        detect: &["pi"],
+        launch: &["pi"],
+        process: &["pi"],
+        prompt: PromptMode::Argv,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "omp",
+        name: "OMP",
+        detect: &["omp"],
+        launch: &["omp"],
+        process: &["omp"],
+        prompt: PromptMode::Argv,
+        separator: true,
+        model_flag: Some("--model"),
+        effort_flag: Some("--thinking"),
+        session_flag: Some("--session-id"),
+        resume: Resume::Flag("--resume"),
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "prime-agent",
+        name: "Prime Agent",
+        detect: &["prime-agent"],
+        launch: &["prime-agent"],
+        process: &["prime-agent"],
+        prompt: PromptMode::Argv,
+        separator: true,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "qoder",
+        name: "Qoder CLI",
+        detect: &["qodercli", "qoder"],
+        launch: &["qodercli"],
+        process: &["qodercli"],
+        prompt: PromptMode::Flag("--prompt-interactive"),
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::Flag("--resume"),
+        default_disabled: false,
+        osc_app: Some("qodercli"),
+    },
+    AgentDef {
+        id: "qoder-cn",
+        name: "Qoder CLI China",
+        detect: &["qoderclicn", "qodercn"],
+        launch: &["qoderclicn"],
+        process: &["qoderclicn"],
+        prompt: PromptMode::Flag("--prompt-interactive"),
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::Flag("--resume"),
+        default_disabled: false,
+        osc_app: Some("qoderclicn"),
+    },
+    AgentDef {
+        id: "gemini",
+        name: "Gemini",
+        detect: &["gemini"],
+        launch: &["gemini"],
+        process: &["gemini"],
+        prompt: PromptMode::Flag("--prompt-interactive"),
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::Flag("--resume"),
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "antigravity",
+        name: "Antigravity",
+        detect: &["agy"],
+        launch: &["agy"],
+        process: &["agy"],
+        prompt: PromptMode::Flag("--prompt-interactive"),
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::Flag("--conversation"),
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "aider",
+        name: "Aider",
+        detect: &["aider"],
+        launch: &["aider"],
+        process: &["aider"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "goose",
+        name: "Goose",
+        detect: &["goose"],
+        launch: &["goose"],
+        process: &["goose"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "amp",
+        name: "Amp",
+        detect: &["amp"],
+        launch: &["amp"],
+        process: &["amp"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "kilo",
+        name: "Kilocode",
+        detect: &["kilo"],
+        launch: &["kilo"],
+        process: &["kilo"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "kiro",
+        name: "Kiro",
+        detect: &["kiro-cli"],
+        launch: &["kiro-cli", "chat", "--tui"],
+        process: &["kiro-cli"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: Some("kiro-cli"),
+    },
+    AgentDef {
+        id: "crush",
+        name: "Charm",
+        detect: &["crush"],
+        launch: &["crush"],
+        process: &["crush"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "aug",
+        name: "Auggie",
+        detect: &["auggie"],
+        launch: &["auggie"],
+        process: &["auggie"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "cline",
+        name: "Cline",
+        detect: &["cline"],
+        launch: &["cline"],
+        process: &["cline"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "freebuff",
+        name: "Freebuff",
+        detect: &["freebuff"],
+        launch: &["freebuff"],
+        process: &["freebuff"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "codebuff",
+        name: "Codebuff",
+        detect: &["codebuff"],
+        launch: &["codebuff"],
+        process: &["codebuff"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "command-code",
+        name: "Command Code",
+        detect: &["command-code"],
+        launch: &["command-code", "--trust"],
+        process: &["command-code"],
+        prompt: PromptMode::Argv,
+        separator: true,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "continue",
+        name: "Continue",
+        detect: &["cn"],
+        launch: &["cn"],
+        process: &["cn"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "cursor",
+        name: "Cursor",
+        detect: &["cursor-agent"],
+        launch: &["cursor-agent"],
+        process: &["cursor-agent"],
+        prompt: PromptMode::Argv,
+        separator: true,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::Flag("--resume"),
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "droid",
+        name: "Droid",
+        detect: &["droid"],
+        launch: &["droid"],
+        process: &["droid"],
+        prompt: PromptMode::Argv,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::Flag("--resume"),
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "kimi",
+        name: "Kimi",
+        detect: &["kimi", "kimi-code"],
+        launch: &["kimi"],
+        process: &["kimi"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::Flag("--session"),
+        default_disabled: false,
+        osc_app: Some("kimi-code"),
+    },
+    AgentDef {
+        id: "mistral-vibe",
+        name: "Mistral Vibe",
+        detect: &["vibe", "mistral-vibe"],
+        launch: &["vibe"],
+        process: &["vibe"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "qwen-code",
+        name: "Qwen Code",
+        detect: &["qwen"],
+        launch: &["qwen"],
+        process: &["qwen"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::Flag("--resume"),
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "rovo",
+        name: "Rovo Dev",
+        detect: &["acli"],
+        launch: &["acli", "rovodev", "run"],
+        process: &["acli"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "hermes",
+        name: "Hermes",
+        detect: &["hermes"],
+        launch: &["hermes", "--tui"],
+        process: &["hermes"],
+        prompt: PromptMode::None,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "openclaw",
+        name: "OpenClaw",
+        detect: &["openclaw"],
+        launch: &["openclaw"],
+        process: &["openclaw"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "copilot",
+        name: "GitHub Copilot",
+        detect: &["copilot"],
+        launch: &["copilot"],
+        process: &["copilot"],
+        prompt: PromptMode::Flag("-i"),
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "grok",
+        name: "Grok",
+        detect: &["grok"],
+        launch: &["grok"],
+        process: &["grok"],
+        prompt: PromptMode::Argv,
+        separator: true,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::Flag("--resume"),
+        default_disabled: false,
+        osc_app: Some("grok-build"),
+    },
+    AgentDef {
+        id: "muse",
+        name: "Muse",
+        detect: &["muse"],
+        launch: &["muse", "--trust-workspace"],
+        process: &["muse"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "dsh",
+        name: "DeepSeek Harness",
+        detect: &["dsh-tui", "dst"],
+        launch: &["dsh-tui", "."],
+        process: &["dsh"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: Some("dsh-tui"),
+    },
+    AgentDef {
+        id: "zcode",
+        name: "ZCode",
+        detect: &["zcode"],
+        launch: &["zcode"],
+        process: &["zcode-cli"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::Flag("--resume"),
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "devin",
+        name: "Devin",
+        detect: &["devin"],
+        launch: &["devin"],
+        process: &["devin"],
+        prompt: PromptMode::Argv,
+        separator: true,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::Flag("--resume"),
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "jcode",
+        name: "Jcode",
+        detect: &["jcode"],
+        launch: &["jcode"],
+        process: &["jcode"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::Flag("--resume"),
+        default_disabled: false,
+        osc_app: None,
+    },
+    AgentDef {
+        id: "reasonix",
+        name: "Reasonix",
+        detect: &["reasonix"],
+        launch: &["reasonix"],
+        process: &["reasonix"],
+        prompt: PromptMode::StdinAfterStart,
+        separator: false,
+        model_flag: None,
+        effort_flag: None,
+        session_flag: None,
+        resume: Resume::None,
+        default_disabled: false,
+        osc_app: None,
+    },
+];
+
+/// L'agent d'identifiant `id`.
+pub fn find(id: &str) -> Option<&'static AgentDef> {
+    CATALOG.iter().find(|d| d.id == id)
+}
+
+/// L'agent dont `name` (nom court du processus au premier plan) est un processus attendu ; le premier du
+/// catalogue gagne (`claude` avant `claude-agent-teams`). Un interpréteur (`node`, `python`…) n'identifie
+/// jamais un agent seul.
+pub fn by_process(name: &str) -> Option<&'static AgentDef> {
+    if name.is_empty() {
+        return None;
+    }
+    CATALOG.iter().find(|d| d.process.contains(&name))
+}
+
+/// L'agent d'un rapport OSC 7501 `app=…` : la valeur propre de l'agent (`claude-code` → `claude`), sinon son
+/// identifiant.
+pub fn by_osc_app(app: &str) -> Option<&'static AgentDef> {
+    CATALOG
+        .iter()
+        .find(|d| d.osc_app == Some(app))
+        .or_else(|| find(app))
+}
+
+/// Lancement d'un agent : tout est optionnel.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LaunchSpec<'a> {
+    /// Surcharge de la commande (`agents.<id>.command`) : remplace [`AgentDef::launch`].
+    pub command: Option<&'a [String]>,
+    /// Arguments ajoutés après la commande (`agents.<id>.args`).
+    pub extra_args: &'a [String],
+    pub prompt: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub permission: Option<&'a str>,
+}
+
+/// Reprise d'une session.
+#[derive(Debug, Clone, Copy)]
+pub struct ResumeSpec<'a> {
+    pub session_id: &'a str,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub permission: Option<&'a str>,
+}
+
+/// Arguments de modèle, d'effort et de permission. Codex prend l'effort par `-c` ; une permission
+/// `default` ou `bypassPermissions` n'est jamais émise (spec §5.7), et seul Claude en prend une.
+fn options(
+    def: &AgentDef,
+    model: Option<&str>,
+    effort: Option<&str>,
+    permission: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let (Some(flag), Some(m)) = (def.model_flag, model.filter(|m| !m.is_empty())) {
+        out.extend([flag.to_owned(), m.to_owned()]);
+    }
+    if let Some(e) = effort.filter(|e| !e.is_empty()) {
+        if def.id == "codex" {
+            out.extend(["-c".to_owned(), format!("model_reasoning_effort={e}")]);
+        } else if let Some(flag) = def.effort_flag {
+            out.extend([flag.to_owned(), e.to_owned()]);
+        }
+    }
+    if def.id == "claude"
+        && let Some(p) =
+            permission.filter(|p| !p.is_empty() && *p != "default" && *p != "bypassPermissions")
+    {
+        out.extend(["--permission-mode".to_owned(), p.to_owned()]);
+    }
+    out
+}
+
+/// Ligne de commande du lancement de `def`, mot par mot (jamais passée à un shell ici).
+pub fn launch_argv(def: &AgentDef, spec: &LaunchSpec) -> Vec<String> {
+    let mut argv: Vec<String> = match spec.command.filter(|c| !c.is_empty()) {
+        Some(command) => command.to_vec(),
+        None => def.launch.iter().map(|&w| w.to_owned()).collect(),
+    };
+    argv.extend(spec.extra_args.iter().cloned());
+    if let (Some(flag), Some(id)) = (def.session_flag, spec.session_id) {
+        argv.extend([flag.to_owned(), id.to_owned()]);
+    }
+    argv.extend(options(def, spec.model, spec.effort, spec.permission));
+    if let Some(prompt) = spec.prompt.filter(|p| !p.is_empty()) {
+        match def.prompt {
+            PromptMode::Argv => {
+                if def.separator {
+                    argv.push("--".into());
+                }
+                argv.push(prompt.to_owned());
+            }
+            PromptMode::Flag(flag) => argv.extend([flag.to_owned(), prompt.to_owned()]),
+            PromptMode::StdinAfterStart | PromptMode::None => {}
+        }
+    }
+    argv
+}
+
+/// Ligne de commande de la reprise de `spec.session_id` ; `None` pour un agent sans reprise.
+pub fn resume_argv(def: &AgentDef, spec: &ResumeSpec) -> Option<Vec<String>> {
+    let word = match def.resume {
+        Resume::None => return None,
+        Resume::Flag(word) | Resume::Sub(word) => word,
+    };
+    let mut argv: Vec<String> = def.launch.iter().map(|&w| w.to_owned()).collect();
+    argv.extend(options(def, spec.model, spec.effort, spec.permission));
+    argv.extend([word.to_owned(), spec.session_id.to_owned()]);
+    Some(argv)
+}
+
+/// Nouvel identifiant de session (UUID v4 en minuscules), pour `--session-id`.
+pub fn new_session_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(words: &[&str]) -> Vec<String> {
+        words.iter().map(|&w| w.to_owned()).collect()
+    }
+
+    #[test]
+    fn catalog_has_47_entries() {
+        assert_eq!(CATALOG.len(), 47);
+        let ids: std::collections::HashSet<_> = CATALOG.iter().map(|d| d.id).collect();
+        assert_eq!(ids.len(), 47);
+        for d in CATALOG {
+            assert!(
+                !d.detect.is_empty() && !d.launch.is_empty() && !d.process.is_empty(),
+                "{}",
+                d.id
+            );
+            assert!(!d.name.is_empty());
+            assert!(!d.process.contains(&"node"), "{}", d.id);
+        }
+    }
+
+    #[test]
+    fn catalog_spec_values() {
+        let claude = find("claude").unwrap();
+        assert_eq!(claude.launch, ["claude"]);
+        assert_eq!(claude.session_flag, Some("--session-id"));
+        assert_eq!(claude.effort_flag, Some("--effort"));
+        assert_eq!(claude.model_flag, Some("--model"));
+        assert_eq!(claude.resume, Resume::Flag("--resume"));
+        assert_eq!(claude.osc_app, Some("claude-code"));
+        assert_eq!((claude.prompt, claude.separator), (PromptMode::Argv, true));
+        let codex = find("codex").unwrap();
+        assert_eq!(codex.launch, ["codex", "--no-daemon"]);
+        assert_eq!(codex.model_flag, Some("-m"));
+        assert_eq!(codex.resume, Resume::Sub("resume"));
+        assert_eq!((codex.prompt, codex.separator), (PromptMode::Argv, true));
+        let omp = find("omp").unwrap();
+        assert_eq!(omp.launch, ["omp"]);
+        assert_eq!(omp.session_flag, Some("--session-id"));
+        assert_eq!(omp.model_flag, Some("--model"));
+        assert_eq!(omp.effort_flag, Some("--thinking"));
+        assert_eq!(omp.resume, Resume::Flag("--resume"));
+        assert_eq!(by_process("claude").unwrap().id, "claude");
+        assert_eq!(by_process("node"), None);
+        assert_eq!(by_process(""), None);
+        assert_eq!(by_osc_app("claude-code").unwrap().id, "claude");
+        assert_eq!(by_osc_app("codex").unwrap().id, "codex");
+        assert_eq!(by_osc_app("inconnu"), None);
+    }
+
+    #[test]
+    fn launch_argv_claude() {
+        let spec = LaunchSpec {
+            session_id: Some("abc"),
+            model: Some("opus"),
+            prompt: Some("-x help"),
+            ..Default::default()
+        };
+        assert_eq!(
+            launch_argv(find("claude").unwrap(), &spec),
+            s(&[
+                "claude",
+                "--session-id",
+                "abc",
+                "--model",
+                "opus",
+                "--",
+                "-x help"
+            ])
+        );
+        // Une invite « help » reste une invite.
+        let help = LaunchSpec {
+            prompt: Some("help"),
+            ..Default::default()
+        };
+        assert_eq!(
+            launch_argv(find("claude").unwrap(), &help),
+            s(&["claude", "--", "help"])
+        );
+    }
+
+    #[test]
+    fn launch_argv_codex_no_daemon() {
+        let spec = LaunchSpec {
+            model: Some("o3"),
+            effort: Some("high"),
+            prompt: Some("fix"),
+            ..Default::default()
+        };
+        assert_eq!(
+            launch_argv(find("codex").unwrap(), &spec),
+            s(&[
+                "codex",
+                "--no-daemon",
+                "-m",
+                "o3",
+                "-c",
+                "model_reasoning_effort=high",
+                "--",
+                "fix"
+            ])
+        );
+    }
+
+    #[test]
+    fn launch_argv_override() {
+        let command = s(&["/opt/c", "--x"]);
+        let extra = s(&["--y", "1"]);
+        let spec = LaunchSpec {
+            command: Some(&command),
+            extra_args: &extra,
+            ..Default::default()
+        };
+        assert_eq!(
+            launch_argv(find("claude").unwrap(), &spec),
+            s(&["/opt/c", "--x", "--y", "1"])
+        );
+        let go = LaunchSpec {
+            prompt: Some("go"),
+            ..Default::default()
+        };
+        assert_eq!(
+            launch_argv(find("gemini").unwrap(), &go),
+            s(&["gemini", "--prompt-interactive", "go"])
+        );
+        assert_eq!(launch_argv(find("aider").unwrap(), &go), s(&["aider"]));
+    }
+
+    #[test]
+    fn resume_argv_rules() {
+        let claude = find("claude").unwrap();
+        let spec = ResumeSpec {
+            session_id: "id",
+            model: Some("m"),
+            effort: Some("high"),
+            permission: None,
+        };
+        assert_eq!(
+            resume_argv(claude, &spec).unwrap(),
+            s(&[
+                "claude", "--model", "m", "--effort", "high", "--resume", "id"
+            ])
+        );
+        let with = |p| ResumeSpec {
+            session_id: "id",
+            model: None,
+            effort: None,
+            permission: p,
+        };
+        for p in ["default", "bypassPermissions"] {
+            assert_eq!(
+                resume_argv(claude, &with(Some(p))).unwrap(),
+                s(&["claude", "--resume", "id"])
+            );
+        }
+        assert_eq!(
+            resume_argv(claude, &with(Some("plan"))).unwrap(),
+            s(&["claude", "--permission-mode", "plan", "--resume", "id"])
+        );
+        assert_eq!(
+            resume_argv(find("codex").unwrap(), &with(None)).unwrap(),
+            s(&["codex", "--no-daemon", "resume", "id"])
+        );
+        assert_eq!(resume_argv(find("aider").unwrap(), &with(None)), None);
+    }
+
+    #[test]
+    fn session_ids_are_lowercase_v4() {
+        let id = new_session_id();
+        let parsed = uuid::Uuid::parse_str(&id).unwrap();
+        assert_eq!(parsed.get_version_num(), 4);
+        assert!(!id.chars().any(|c| c.is_ascii_uppercase()), "{id}");
+    }
+}
