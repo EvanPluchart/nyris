@@ -74,12 +74,22 @@ fn kept(plan: &v1::CleanupPlan) -> impl Iterator<Item = &v1::CleanupCandidate> {
     plan.items.iter().filter(|c| c.action == "keep")
 }
 
-/// « Supprimer 3 espaces ? » ; seulement des branches : « Supprimer 2 branches ? » ; rien : « Nettoyage ».
-pub(crate) fn title(plan: &v1::CleanupPlan) -> String {
-    match (proposed(plan).count(), plan.branches.len()) {
+/// Ce que le bouton supprime, d'après les cases cochées (`rows`, `branches`) : « Supprimer 1 espace et
+/// 2 branches ? ». Rien de coché : ce que le plan propose (le bouton est alors désactivé) ; rien du tout :
+/// « Nettoyage ».
+pub(crate) fn title(plan: &v1::CleanupPlan, rows: &[bool], branches: &[bool]) -> String {
+    let checked = |v: &[bool]| v.iter().filter(|on| **on).count();
+    let (mut n, mut m) = (checked(rows), checked(branches));
+    if n + m == 0 {
+        (n, m) = (proposed(plan).count(), plan.branches.len());
+    }
+    let spaces = plural(n, "espace", "espaces");
+    let refs = plural(m, "branche", "branches");
+    match (n, m) {
         (0, 0) => "Nettoyage".into(),
-        (0, n) => format!("Supprimer {} ?", plural(n, "branche", "branches")),
-        (n, _) => format!("Supprimer {} ?", plural(n, "espace", "espaces")),
+        (_, 0) => format!("Supprimer {spaces} ?"),
+        (0, _) => format!("Supprimer {refs} ?"),
+        _ => format!("Supprimer {spaces} et {refs} ?"),
     }
 }
 
@@ -202,41 +212,79 @@ pub(crate) fn request(plan: &v1::CleanupPlan, rows: &[bool], branches: &[bool]) 
     }
 }
 
-/// Ce qu'un lot a fait, d'après le plan relu après lui ; `None` tant qu'une cible attend encore.
+/// `text` avec sa première lettre en minuscule (le reste, un nom de fichier compris, tel quel).
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map_or_else(String::new, |c| c.to_lowercase().chain(chars).collect())
+}
+
+/// Cause d'une issue du démon, en minuscule d'abord ; sans la liste des fichiers ignorés, que l'issue ne
+/// porte pas (l'aperçu les nommait).
+fn done_cause(d: &v1::CleanupDone) -> String {
+    let c = v1::CleanupCandidate {
+        keep_cause: d.keep_cause.clone(),
+        ignored_complete: true,
+        ..Default::default()
+    };
+    lower_first(&cause_text(&c))
+}
+
+/// Nom montré et branche d'un espace, relevés à l'envoi : un espace supprimé quitte l'instantané.
+#[derive(Clone, Default)]
+pub(crate) struct Named {
+    name: String,
+    branch: String,
+}
+
+/// Ce qu'un lot a fait, d'après la seule issue que le démon a dite pour lui (`done`, de son identifiant) :
+/// jamais d'après le plan, qu'une autre fenêtre peut vider. Vrai : une branche supprimée est au journal.
 fn outcome(
     sent: &v1::CleanupRun,
-    after: &v1::CleanupPlan,
-    names: &HashMap<String, String>,
-) -> Option<Vec<String>> {
-    let name = |ws: &str| names.get(ws).cloned().unwrap_or_else(|| shown(ws));
+    done: &[v1::CleanupDone],
+    names: &HashMap<String, Named>,
+) -> (Vec<String>, bool) {
+    let unknown = "issue inconnue (nettoyage interrompu)";
     let mut lines = Vec::new();
     for t in &sent.delete {
-        match after
-            .items
-            .iter()
-            .find(|c| c.workspace_id == t.workspace_id)
-        {
-            None => lines.push(format!("{} : supprimé", name(&t.workspace_id))),
-            Some(c) if c.action == "delete" => return None,
-            Some(c) => lines.push(format!(
-                "{} : gardé, {}",
-                name(&t.workspace_id),
-                cause_text(c).to_lowercase()
-            )),
-        }
-    }
-    for b in &sent.branches {
-        let left = after
-            .branches
-            .iter()
-            .any(|k| k.project_id == b.project_id && k.branch == b.branch);
-        lines.push(match left {
-            true => format!(
-                "Branche {} : non supprimée (elle a changé ou n'a pas pu être relue)",
-                shown(&b.branch)
+        let named = names
+            .get(&t.workspace_id)
+            .cloned()
+            .unwrap_or_else(|| Named {
+                name: shown(&t.workspace_id),
+                branch: String::new(),
+            });
+        let d = done.iter().find(|d| d.workspace_id == t.workspace_id);
+        let what = match d.map(|d| (d, d.outcome.as_str())) {
+            Some((d, "deleted")) if d.branch_deleted && !named.branch.is_empty() => format!(
+                "supprimé, avec sa branche {} (« Annuler » ne la rend pas)",
+                shown(&named.branch)
             ),
-            false => format!("Branche {} : supprimée", shown(&b.branch)),
-        });
+            Some((_, "deleted")) => "supprimé".into(),
+            Some((d, "skipped")) => format!("gardé, {}", done_cause(d)),
+            Some((d, "failed")) => format!("non supprimé, {}", done_cause(d)),
+            Some((_, "gone")) => "déjà parti".into(),
+            _ => unknown.into(),
+        };
+        lines.push(format!("{} : {what}", named.name));
+    }
+    let mut undo = false;
+    for b in &sent.branches {
+        let d = (done.iter()).find(|d| d.project_id == b.project_id && d.branch == b.branch);
+        let what = match d.map(|d| (d.outcome.as_str(), d.journaled)) {
+            Some(("deleted", true)) => {
+                undo = true;
+                "supprimée".into()
+            }
+            Some(("deleted", false)) => {
+                "supprimée, hors du journal (« Annuler » ne la rend pas)".into()
+            }
+            Some(("failed", _)) => "non supprimée (git l'a refusé)".into(),
+            Some(_) => "non supprimée (elle a changé ou n'a pas pu être relue)".into(),
+            None => unknown.to_owned(),
+        };
+        lines.push(format!("Branche {} : {what}", shown(&b.branch)));
     }
     if !sent.dismiss.is_empty() {
         lines.push(format!(
@@ -244,17 +292,24 @@ fn outcome(
             plural(sent.dismiss.len(), "espace écarté", "espaces écartés")
         ));
     }
-    Some(lines)
+    (lines, undo)
 }
 
 enum State {
     Asking,
     Running {
         sent: v1::CleanupRun,
-        /// Noms montrés, relevés à l'envoi : un espace supprimé quitte l'instantané.
-        names: HashMap<String, String>,
+        names: HashMap<String, Named>,
+        /// Identifiant du lot, rendu par la réponse ; `None` avant elle.
+        batch: Option<String>,
+        /// Fins de lot vues avant la réponse : la sienne peut arriver la première.
+        early: Vec<v1::UpkeepChanged>,
     },
-    Done(Vec<String>),
+    Done {
+        lines: Vec<String>,
+        /// Une branche supprimée est au journal : « Annuler » la rend.
+        undo: bool,
+    },
     Failed(String),
 }
 
@@ -282,9 +337,9 @@ impl CleanupView {
     /// Titre du dialogue : la question, puis ce qui se passe (jamais la question au-dessus du résultat).
     pub(crate) fn title(&self) -> String {
         match self.state {
-            State::Asking => title(&self.plan),
+            State::Asking => title(&self.plan, &self.rows, &self.branches),
             State::Running { .. } => "Nettoyage en cours".into(),
-            State::Done(_) => "Nettoyage terminé".into(),
+            State::Done { .. } => "Nettoyage terminé".into(),
             State::Failed(_) => "Nettoyage non fait".into(),
         }
     }
@@ -326,27 +381,32 @@ impl CleanupView {
             .and_then(|l| l.read(cx).projects.read(cx).snapshot().cloned())
             .map(|s| {
                 (s.workspaces.iter())
-                    .map(|w| (w.id.clone(), shown(&plan::label(w))))
+                    .map(|w| {
+                        let named = Named {
+                            name: shown(&plan::label(w)),
+                            branch: w.branch.clone(),
+                        };
+                        (w.id.clone(), named)
+                    })
                     .collect()
             })
             .unwrap_or_default();
-        // Abonné avant l'envoi : l'annonce de la fin du lot ne peut pas passer avant.
-        // ponytail: une annonce d'aperçu restée en route (au plus quelques ms après l'ouverture, bien
-        // avant `ARMING`) passerait pour la fin ; la relecture attend de toute façon chaque cible.
+        // Abonné avant l'envoi : la fin du lot ne peut pas passer avant. Seule celle de son identifiant
+        // compte ; une reconnexion perd l'issue, et le dit.
         if let Some(link) = Link::global(cx) {
-            self._events = Some(cx.subscribe(&link, |v, _, e: &LinkEvent, cx| {
-                if let LinkEvent::Event(v1::Event {
+            self._events = Some(cx.subscribe(&link, |v, _, e: &LinkEvent, cx| match e {
+                LinkEvent::Event(v1::Event {
                     kind: Some(v1::event::Kind::UpkeepChanged(u)),
-                }) = e
-                    && u.kinds.iter().any(|k| k == "cleanup")
-                {
-                    v.reread(cx);
-                }
+                }) if !u.batch_id.is_empty() => v.ended(u.clone(), cx),
+                LinkEvent::Connected { .. } => v.lost(cx),
+                _ => {}
             }));
         }
         self.state = State::Running {
             sent: sent.clone(),
             names,
+            batch: None,
+            early: Vec::new(),
         };
         cx.notify();
         let Some(conn) = conn(cx) else {
@@ -355,42 +415,71 @@ impl CleanupView {
         };
         let task = call(cx, async move { conn.cleanup_run(sent).await });
         cx.spawn(async move |this, cx| {
-            if let Err(e) = task.await {
-                this.update(cx, |v, cx| {
+            let got = task.await;
+            this.update(cx, |v, cx| match got {
+                Ok(id) => v.started(id, cx),
+                Err(e) => {
                     v.state = State::Failed(crate::sidebar::error_text(&e));
-                    cx.notify();
-                })
-                .ok();
-            }
-        })
-        .detach();
-    }
-
-    /// Fin de lot annoncée : le plan relu dit ce qui a été fait.
-    fn reread(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.state, State::Running { .. }) {
-            return;
-        }
-        let Some(conn) = conn(cx) else {
-            return;
-        };
-        let task = call(cx, async move { conn.cleanup_preview(false).await });
-        cx.spawn(async move |this, cx| {
-            let Ok(after) = task.await else {
-                return;
-            };
-            this.update(cx, |v, cx| {
-                if let State::Running { sent, names } = &v.state
-                    && let Some(lines) = outcome(sent, &after, names)
-                {
-                    v.state = State::Done(lines);
-                    v._events = None;
                     cx.notify();
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Le démon a pris le lot `id` : sa fin, déjà vue, conclut ; un démon qui ne dit pas d'identifiant
+    /// (plus ancien) ne dira pas non plus l'issue.
+    fn started(&mut self, id: String, cx: &mut Context<Self>) {
+        let State::Running { batch, early, .. } = &mut self.state else {
+            return;
+        };
+        if id.is_empty() {
+            return self.lost(cx);
+        }
+        let seen = early.iter().position(|u| u.batch_id == id);
+        let seen = seen.map(|at| early.swap_remove(at));
+        *batch = Some(id);
+        if let Some(u) = seen {
+            self.ended(u, cx);
+        }
+    }
+
+    /// Une fin de lot : la sienne donne le résultat, une autre est ignorée (gardée avant la réponse).
+    fn ended(&mut self, u: v1::UpkeepChanged, cx: &mut Context<Self>) {
+        let State::Running {
+            sent,
+            names,
+            batch,
+            early,
+        } = &mut self.state
+        else {
+            return;
+        };
+        match batch {
+            Some(id) if *id == u.batch_id => {
+                let (lines, undo) = outcome(sent, &u.done, names);
+                self.state = State::Done { lines, undo };
+                self._events = None;
+                cx.notify();
+            }
+            Some(_) => {}
+            None => early.push(u),
+        }
+    }
+
+    /// Liaison retrouvée pendant le lot : sa fin a pu se perdre, l'issue est dite inconnue.
+    fn lost(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.state, State::Running { .. }) {
+            return;
+        }
+        let text = "Issue inconnue : la liaison au démon a changé pendant le nettoyage. « Aperçu du nettoyage » montre ce qui reste.";
+        self.state = State::Done {
+            lines: vec![text.into()],
+            undo: false,
+        };
+        self._events = None;
+        cx.notify();
     }
 
     /// « Ouvrir l'espace » d'une ligne gardée : la question reste pour plus tard, l'espace s'affiche.
@@ -447,8 +536,15 @@ impl CleanupView {
             )))
             .role(Role::ListItem)
             .aria_label(format!(
-                "{}, {}, {}, {}",
-                lines.name, lines.place, lines.why, lines.size
+                "{}, {}, {}, {}{}",
+                lines.name,
+                lines.place,
+                lines.why,
+                lines.size,
+                lines
+                    .branch
+                    .as_ref()
+                    .map_or(String::new(), |b| format!(", {b}"))
             ))
             .items_start()
             .gap(scaled(8., cx))
@@ -468,6 +564,9 @@ impl CleanupView {
                             .child(lines.place),
                     )
                     .child(div().text_xs().text_color(muted).child(lines.why))
+                    .children(
+                        (lines.branch.clone()).map(|t| div().text_xs().text_color(muted).child(t)),
+                    )
                     .children(
                         lines
                             .lost
@@ -532,6 +631,8 @@ pub(crate) struct TargetLines {
     pub(crate) size: String,
     /// Fichiers ignorés qui partiront avec l'espace.
     pub(crate) lost: Option<String>,
+    /// Sort de sa branche : supprimée avec lui si elle est fusionnée, hors du journal.
+    pub(crate) branch: Option<String>,
 }
 
 pub(crate) fn target_lines(
@@ -552,17 +653,24 @@ pub(crate) fn target_lines(
     if let Some(p) = project {
         place.push(shown(&p.name));
     }
-    // Taille connue seulement d'une mesure entière (le démon met 0 sinon) : jamais « 0 o » faute de mesure.
-    let size = match ws.and_then(|w| w.disk_bytes) {
-        Some(_) => format_bytes(c.reclaimable_bytes),
-        None => "—".into(),
+    // Une seule source, le plan : taille connue d'une mesure entière, sinon dite inconnue (jamais « 0 o »).
+    let size = match c.reclaimable_known {
+        true => format_bytes(c.reclaimable_bytes),
+        false => "taille inconnue".into(),
     };
+    let branch = ws.filter(|w| !w.branch.is_empty()).map(|w| {
+        format!(
+            "Sa branche {} part avec lui si elle est fusionnée ; « Annuler » ne la rend pas",
+            shown(&w.branch)
+        )
+    });
     TargetLines {
         name,
         place: place.join(" · "),
         why: reason_text(&c.reason, ws, evaluated_at),
         size,
         lost: ignored_text(c).map(|f| format!("Fichiers ignorés supprimés avec lui : {f}")),
+        branch,
     }
 }
 
@@ -613,8 +721,8 @@ impl Render for CleanupView {
             State::Failed(text) => {
                 return body.child(note("cleanup-failed", text.clone(), cx));
             }
-            State::Done(lines) => {
-                let deleted_branch = lines.iter().any(|l| l.ends_with(": supprimée"));
+            State::Done { lines, undo } => {
+                let undo = *undo;
                 return body
                     .child(section("cleanup-done", "Nettoyage terminé".into(), cx))
                     .child(
@@ -625,11 +733,11 @@ impl Render for CleanupView {
                             .text_sm()
                             .children(lines.iter().map(|l| div().child(l.clone()))),
                     )
-                    // Aucun « Annuler » : `CleanupRun` ne dit pas quelles lignes ont été journalisées (B2).
-                    .when(deleted_branch, |b| {
+                    // Aucun bouton « Annuler » (B2) ; l'indication, seulement si le démon a journalisé.
+                    .when(undo, |b| {
                         b.child(note(
                             "cleanup-undo-hint",
-                            "« Annuler la dernière opération git » de l'espace principal rend une branche supprimée, sans son suivi amont.",
+                            "« Annuler la dernière opération git » de l'espace principal rend la dernière branche supprimée, sans son suivi amont.",
                             cx,
                         ))
                     });
@@ -659,6 +767,13 @@ impl Render for CleanupView {
                     .aria_label("Espaces à supprimer")
                     .children(rows),
             );
+        }
+        if !targets.is_empty() {
+            body = body.child(note(
+                "cleanup-uncheck-note",
+                "Une case décochée écarte l'espace : il n'est plus proposé tant qu'il ne change pas.",
+                cx,
+            ));
         }
         if plan.items_truncated {
             body = body.child(note(
@@ -750,8 +865,16 @@ impl Render for CleanupView {
 /// Ouvre le dialogue sur `plan`.
 pub(crate) fn open_cleanup(plan: v1::CleanupPlan, window: &mut Window, cx: &mut App) {
     let later_focus = cx.focus_handle();
-    // Relevé des fichiers ignorés incomplet : décochée d'abord, on la coche en connaissance de cause.
-    let rows = proposed(&plan).map(|c| c.ignored_complete).collect();
+    // Relevé des fichiers ignorés incomplet, ou espace absent de l'instantané (nom et chemin inconnus) :
+    // décochée d'abord, on la coche en connaissance de cause.
+    let snap = Link::global(cx).and_then(|l| l.read(cx).projects.read(cx).snapshot().cloned());
+    let known = |ws: &str| {
+        snap.as_ref()
+            .is_some_and(|s| s.workspaces.iter().any(|w| w.id == ws))
+    };
+    let rows = proposed(&plan)
+        .map(|c| c.ignored_complete && known(&c.workspace_id))
+        .collect();
     let branches = vec![true; plan.branches.len()];
     let shown_at = cx.background_executor().now();
     let view = cx.new(|_| CleanupView {
@@ -834,11 +957,12 @@ pub(crate) fn preview_now(window: &mut Window, cx: &mut App) {
             cx.update(|window, cx| match got {
                 // L'aperçu annonce `UpkeepChanged { cleanup }` : l'ouverture d'elle-même a pu montrer ce
                 // plan déjà ; sinon elle ne le remontrera pas.
+                // Montré seulement s'il s'ouvre : sinon l'ouverture d'elle-même le montrera.
                 Ok(plan) => {
-                    if plan.pending {
-                        cx.global_mut::<Watch>().shown = Some(plan.evaluated_at);
-                    }
                     if !window.has_active_dialog(cx) {
+                        if plan.pending {
+                            cx.global_mut::<Watch>().shown = Some(plan.evaluated_at);
+                        }
                         open_cleanup(plan, window, cx)
                     }
                 }
@@ -986,14 +1110,37 @@ mod tests {
             ],
             vec![branch("x")],
         );
-        assert_eq!(title(&three), "Supprimer 3 espaces ?");
+        // Les cases cochées, branches comprises (I2).
+        assert_eq!(
+            title(&three, &[true, true, true], &[true]),
+            "Supprimer 3 espaces et 1 branche ?"
+        );
+        assert_eq!(
+            title(&three, &[true, false, false], &[false]),
+            "Supprimer 1 espace ?"
+        );
+        assert_eq!(
+            title(&three, &[false, false, false], &[true]),
+            "Supprimer 1 branche ?"
+        );
+        // Rien de coché : ce que le plan propose.
+        assert_eq!(
+            title(&three, &[false; 3], &[false]),
+            "Supprimer 3 espaces et 1 branche ?"
+        );
         let one = plan_of(vec![candidate("a", "delete")], Vec::new());
-        assert_eq!(title(&one), "Supprimer 1 espace ?");
+        assert_eq!(title(&one, &[true], &[]), "Supprimer 1 espace ?");
         let branches = plan_of(vec![candidate("k", "keep")], vec![branch("x"), branch("y")]);
-        assert_eq!(title(&branches), "Supprimer 2 branches ?");
+        assert_eq!(
+            title(&branches, &[], &[true, true]),
+            "Supprimer 2 branches ?"
+        );
         let mut dismissed = candidate("d", "delete");
         dismissed.dismissed = true;
-        assert_eq!(title(&plan_of(vec![dismissed], Vec::new())), "Nettoyage");
+        assert_eq!(
+            title(&plan_of(vec![dismissed], Vec::new()), &[], &[]),
+            "Nettoyage"
+        );
     }
 
     /// Ligne décochée : dans `dismiss`, avec son empreinte ; branche décochée : ni supprimée ni écartée.
@@ -1120,17 +1267,51 @@ mod tests {
             l.lost.as_deref(),
             Some("Fichiers ignorés supprimés avec lui : .e\\u{202e}nv")
         );
-        // Sans mesure : « — », jamais « 0 o ».
-        assert_eq!(l.size, "—");
+        // Taille inconnue du plan : dite, jamais « 0 o », même si l'instantané a mesuré depuis (I4).
+        assert_eq!(l.size, "taille inconnue");
         let measured = v1::Workspace {
             disk_bytes: Some(4 << 20),
-            ..ws
+            ..ws.clone()
         };
+        assert_eq!(
+            target_lines(&c, Some(&measured), None, 0).size,
+            "taille inconnue"
+        );
         c.reclaimable_bytes = 3 << 20;
-        assert_eq!(target_lines(&c, Some(&measured), None, 0).size, "3 Mo");
+        c.reclaimable_known = true;
+        assert_eq!(target_lines(&c, Some(&ws), None, 0).size, "3 Mo");
+        c.reclaimable_bytes = 0;
+        assert_eq!(target_lines(&c, None, None, 0).size, "0 o", "0 mesuré");
+        // Sa branche part avec lui si elle est fusionnée, hors du journal (I3) ; sans branche, rien.
+        let fate = l.branch.expect("sort de la branche dit");
+        assert_eq!(
+            fate,
+            "Sa branche fe\\u{a}at part avec lui si elle est fusionnée ; « Annuler » ne la rend pas"
+        );
+        assert_eq!(target_lines(&c, None, None, 0).branch, None);
     }
 
-    /// Après le lot : supprimé, gardé avec sa cause, branche restée ; une cible encore `delete` attend.
+    fn done(ws: &str, outcome: &str, cause: &str) -> v1::CleanupDone {
+        v1::CleanupDone {
+            workspace_id: ws.into(),
+            outcome: outcome.into(),
+            keep_cause: cause.into(),
+            ..Default::default()
+        }
+    }
+
+    fn branch_done(name: &str, outcome: &str, journaled: bool) -> v1::CleanupDone {
+        v1::CleanupDone {
+            project_id: "p-orca".into(),
+            branch: name.into(),
+            outcome: outcome.into(),
+            journaled,
+            ..Default::default()
+        }
+    }
+
+    /// L'issue vient du démon seul (I1) : supprimé (avec sa branche), gardé ou refusé avec sa cause, déjà
+    /// parti, inconnu s'il n'en dit rien ; une branche n'est « rendue par Annuler » que journalisée (I3).
     #[test]
     fn outcome_after_run() {
         let sent = v1::CleanupRun {
@@ -1147,21 +1328,57 @@ mod tests {
             branches: vec![branch("x"), branch("y")],
             ..Default::default()
         };
-        let names = HashMap::from([("a".to_owned(), "A".to_owned())]);
-        let mut kept = candidate("b", "keep");
-        kept.keep_cause = "busy".into();
-        let after = plan_of(vec![kept], vec![branch("y")]);
+        let named = |name: &str, branch: &str| Named {
+            name: name.into(),
+            branch: branch.into(),
+        };
+        let names = HashMap::from([("a".to_owned(), named("A", "feat"))]);
+        let mut deleted = done("a", "deleted", "");
+        deleted.branch_deleted = true;
+        let all = [
+            deleted,
+            done("b", "skipped", "ignored-files"),
+            branch_done("x", "deleted", true),
+            branch_done("y", "skipped", false),
+        ];
+        let (lines, undo) = outcome(&sent, &all, &names);
         assert_eq!(
-            outcome(&sent, &after, &names).unwrap(),
+            lines,
             [
-                "A : supprimé",
-                "b : gardé, occupé : une opération est en cours",
+                "A : supprimé, avec sa branche feat (« Annuler » ne la rend pas)",
+                "b : gardé, fichiers ignorés",
                 "Branche x : supprimée",
                 "Branche y : non supprimée (elle a changé ou n'a pas pu être relue)",
             ]
         );
-        let waiting = plan_of(vec![candidate("b", "delete")], Vec::new());
-        assert_eq!(outcome(&sent, &waiting, &names), None);
+        assert!(undo);
+        // Rien dit par le démon (lot interrompu, ou un plan vidé ailleurs) : jamais « supprimé ».
+        let (lines, undo) = outcome(&sent, &[], &names);
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.ends_with("issue inconnue (nettoyage interrompu)")),
+            "{lines:?}"
+        );
+        assert!(!undo);
+        let failed = [
+            done("a", "failed", "uncommitted-changes"),
+            done("b", "gone", ""),
+            branch_done("x", "deleted", false),
+            branch_done("y", "failed", false),
+        ];
+        let (lines, undo) = outcome(&sent, &failed, &names);
+        assert_eq!(
+            lines,
+            [
+                "A : non supprimé, modifications non commitées",
+                "b : déjà parti",
+                "Branche x : supprimée, hors du journal (« Annuler » ne la rend pas)",
+                "Branche y : non supprimée (git l'a refusé)",
+            ]
+        );
+        assert!(!undo, "rien de journalisé : pas d'indication d'annulation");
+        assert_eq!(lower_first("Fichiers .ENV"), "fichiers .ENV");
     }
 
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
@@ -1188,9 +1405,16 @@ mod tests {
         let fake = Fake::with(cx, &super::super::tests::CAPS, &[], Vec::new());
         *fake.answer.lock().unwrap() = Some(Box::new(move |m| match m {
             Method::CleanupPreview(_) => Some(response::Result::CleanupPlan(plan.clone())),
+            Method::CleanupRun(_) => Some(started()),
             _ => None,
         }));
         fake
+    }
+
+    fn started() -> response::Result {
+        response::Result::CleanupStarted(v1::CleanupStarted {
+            batch_id: "lot-1".into(),
+        })
     }
 
     /// Plan en attente : `w2` et `w10` à supprimer, `api-y` gardé.
@@ -1260,8 +1484,96 @@ mod tests {
         assert_eq!(view.read_with(cx, |v, _| v.rows.clone()), [true, false]);
         assert_eq!(
             view.read_with(cx, |v, _| v.title()),
-            "Supprimer 2 espaces ?"
+            "Supprimer 1 espace et 1 branche ?"
         );
+    }
+
+    /// Une cible absente de l'instantané (nom et chemin inconnus) part décochée (I5).
+    #[gpui::test]
+    fn unknown_workspace_starts_unchecked(cx: &mut TestAppContext) {
+        let mut plan = pending();
+        plan.items[0].workspace_id = "inconnu".into();
+        let fake = fake(cx, plan);
+        let (_, view) = launched_with_dialog(cx, &fake);
+        assert_eq!(view.read_with(cx, |v, _| v.rows.clone()), [false, true]);
+    }
+
+    fn batch_end(id: &str, done: Vec<v1::CleanupDone>) -> LinkEvent {
+        LinkEvent::Event(v1::Event {
+            kind: Some(v1::event::Kind::UpkeepChanged(v1::UpkeepChanged {
+                kinds: vec!["cleanup".into()],
+                batch_id: id.into(),
+                done,
+                ..Default::default()
+            })),
+        })
+    }
+
+    /// Branches seules : la fin d'un autre lot ne conclut pas ; celle de son identifiant donne l'issue que
+    /// le démon dit, même arrivée avant la réponse (I1, lot identifié).
+    #[gpui::test]
+    fn result_matches_batch_id(cx: &mut TestAppContext) {
+        // Rien en attente : seul ce dialogue-ci s'ouvre.
+        let mut plan = plan_of(Vec::new(), vec![branch("fini")]);
+        plan.pending = false;
+        let fake = fake(cx, plan.clone());
+        let link = launched(cx, &fake);
+        let win = first(cx, &link);
+        let mut vcx = frame(cx, win.1);
+        vcx.update(|window, cx| open_cleanup(plan, window, cx));
+        let view = OPENED.with(|o| o.borrow().last().cloned().unwrap());
+        // La fin du lot passe avant la réponse : gardée, puis reconnue à l'arrivée de l'identifiant.
+        fake.held.lock().unwrap().insert("CleanupRun".into());
+        cx.executor().advance_clock(ARMING);
+        let mut vcx = frame(cx, win.1);
+        click(&mut vcx, "cleanup-confirm");
+        until(cx, "lot envoyé", |_| !runs(&fake).is_empty());
+        link.update(cx, |_, cx| cx.emit(batch_end("autre", Vec::new())));
+        let ended = vec![branch_done("fini", "deleted", true)];
+        link.update(cx, |_, cx| cx.emit(batch_end("lot-1", ended)));
+        assert_eq!(view.read_with(cx, |v, _| v.title()), "Nettoyage en cours");
+        fake.held.lock().unwrap().remove("CleanupRun");
+        until(cx, "issue du lot", |cx| {
+            view.read_with(cx, |v, _| v.title()) == "Nettoyage terminé"
+        });
+        let lines = view.read_with(cx, |v, _| match &v.state {
+            State::Done { lines, undo } => (lines.clone(), *undo),
+            _ => unreachable!(),
+        });
+        assert_eq!(lines, (vec!["Branche fini : supprimée".to_owned()], true));
+    }
+
+    /// Réponse reçue, une fin étrangère (un autre lot, une autre fenêtre) ne conclut pas (I1).
+    #[gpui::test]
+    fn foreign_batch_end_ignored(cx: &mut TestAppContext) {
+        // Rien en attente : seul ce dialogue-ci s'ouvre.
+        let mut plan = plan_of(Vec::new(), vec![branch("fini")]);
+        plan.pending = false;
+        let fake = fake(cx, plan.clone());
+        let link = launched(cx, &fake);
+        let win = first(cx, &link);
+        let mut vcx = frame(cx, win.1);
+        vcx.update(|window, cx| open_cleanup(plan, window, cx));
+        let view = OPENED.with(|o| o.borrow().last().cloned().unwrap());
+        cx.executor().advance_clock(ARMING);
+        let mut vcx = frame(cx, win.1);
+        click(&mut vcx, "cleanup-confirm");
+        until(cx, "réponse reçue", |cx| {
+            view.read_with(cx, |v, _| {
+                matches!(&v.state, State::Running { batch: Some(_), .. })
+            })
+        });
+        // Un `CleanupPolicySet` d'une autre fenêtre : annonce sans lot, plan vidé.
+        let policy = LinkEvent::Event(v1::Event {
+            kind: Some(v1::event::Kind::UpkeepChanged(v1::UpkeepChanged {
+                kinds: vec!["cleanup".into()],
+                ..Default::default()
+            })),
+        });
+        link.update(cx, |_, cx| cx.emit(policy));
+        link.update(cx, |_, cx| cx.emit(batch_end("autre", Vec::new())));
+        frame(cx, win.1);
+        assert_eq!(view.read_with(cx, |v, _| v.title()), "Nettoyage en cours");
     }
 
     /// Un clic sur « Supprimer définitivement » dès l'ouverture (frappe destinée à autre chose) : rien.

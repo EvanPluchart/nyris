@@ -61,7 +61,7 @@ fn cut(text: &str, max: usize) -> String {
 
 /// Titre de la confirmation : « Arrêter node (PID 4242) ? ».
 pub(crate) fn kill_title(p: &v1::Port) -> String {
-    format!("Arrêter {} (PID {}) ?", process_of(p), p.pid)
+    format!("Arrêter {} (PID {}) ?", cut(&process_of(p), 64), p.pid)
 }
 
 /// Texte de la confirmation : la commande (échappée, coupée), sinon le port.
@@ -272,7 +272,8 @@ impl PortsPanel {
                             .child(div().min_w_0().truncate().child(process))
                             .child(
                                 div()
-                                    .flex_shrink_0()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(muted)
                                     .child(address),
@@ -595,6 +596,9 @@ mod tests {
             kill_title(&port("lab", 1, 7, "")),
             "Arrêter processus (PID 7) ?"
         );
+        // Nom hostile au plafond du démon : titre coupé.
+        let long = kill_title(&port("lab", 1, 7, &"\u{202e}".repeat(256)));
+        assert!(long.chars().count() < 100 && long.contains('…'), "{long}");
     }
 
     #[test]

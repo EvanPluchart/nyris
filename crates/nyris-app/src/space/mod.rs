@@ -181,7 +181,10 @@ pub(crate) fn rows(
 /// « Mesure en cours : 3 / 12 » de l'opération `space_scan`, ou son échec.
 fn scan_text(op: &v1::Operation) -> String {
     match &op.error {
-        Some(e) => format!("Mesure en échec : {}", display(&e.message)),
+        Some(e) => format!(
+            "Mesure en échec : {}",
+            crate::sidebar::pending::error_text("space_scan", e)
+        ),
         None if op.phase.is_empty() => "Mesure en cours…".into(),
         None => format!("Mesure en cours : {}", display(&op.phase)),
     }

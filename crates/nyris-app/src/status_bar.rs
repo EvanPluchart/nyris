@@ -910,7 +910,6 @@ mod tests {
         assert_eq!(open, Some((true, crate::right_bar::Panel::Changes)));
     }
 
-    /// Menu de la barre : « Branche » décoché, l'élément disparaît.
     /// « Espaces : 2 Go », somme des tailles connues ; aucune mesurée : masqué ; un clic ouvre la vue.
     #[gpui::test]
     fn disk_item_sums_and_hides(cx: &mut TestAppContext) {
@@ -955,6 +954,7 @@ mod tests {
         });
     }
 
+    /// Menu de la barre : « Branche » décoché, l'élément disparaît.
     #[gpui::test]
     fn branch_item_hideable(cx: &mut TestAppContext) {
         let fake = git_fake(cx);
