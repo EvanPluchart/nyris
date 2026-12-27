@@ -232,7 +232,7 @@ pub(crate) const PAGES_MAX: usize = 20;
 const TOTAL_MAX: usize = 4 * 1024 * 1024;
 /// Identifiant, login ou chemin venus de l'hébergeur : gardés s'ils tiennent.
 const ID_MAX: usize = 256;
-const PATH_MAX: usize = 4096;
+pub(crate) const PATH_MAX: usize = 4096;
 
 /// Commentaires d'une PR, page `page` (1 d'abord).
 pub(crate) fn comments_path(repo: &str, number: u32, page: usize) -> String {
@@ -489,7 +489,7 @@ impl Page {
         text
     }
 
-    fn comment(
+    pub(crate) fn comment(
         &mut self,
         id: String,
         author: &str,
@@ -651,7 +651,7 @@ pub(crate) fn capped(s: &str) -> String {
 }
 
 /// Identifiant ou login : gardé s'il tient dans `ID_MAX` octets, sinon vide.
-fn short(s: &str) -> String {
+pub(crate) fn short(s: &str) -> String {
     if s.len() <= ID_MAX {
         s.to_owned()
     } else {
@@ -659,7 +659,7 @@ fn short(s: &str) -> String {
     }
 }
 
-fn bytes_max(s: &str, max: usize) -> String {
+pub(crate) fn bytes_max(s: &str, max: usize) -> String {
     let mut end = s.len().min(max);
     while !s.is_char_boundary(end) {
         end -= 1;
@@ -686,7 +686,7 @@ pub(crate) struct Write {
     pub api: bool,
 }
 
-fn api(path: String, method: &str, body: &Value) -> Write {
+pub(crate) fn api(path: String, method: &str, body: &Value) -> Write {
     Write {
         args: vec![
             "api".into(),

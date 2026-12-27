@@ -1109,14 +1109,15 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
     }
 }
 
-/// Contexte de la page de PR : l'exécuteur du démon, `gh` du `PATH` de connexion.
+/// Contexte de la page de PR : l'exécuteur du démon, `gh` et `glab` du `PATH` de connexion.
 async fn review_ctx(state: &State) -> crate::forge::review::Ctx {
-    let gh = crate::forge::exec::locate(crate::forge::exec::Cli::Gh, &state.terminals).await;
+    use crate::forge::exec::{Cli, locate};
     crate::forge::review::Ctx {
         forge: crate::forge::exec::forge(),
         projects: state.projects.clone(),
         writes: state.writes.clone(),
-        gh,
+        gh: locate(Cli::Gh, &state.terminals).await,
+        glab: locate(Cli::Glab, &state.terminals).await,
     }
 }
 

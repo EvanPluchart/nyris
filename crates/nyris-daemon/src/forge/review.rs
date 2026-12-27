@@ -1,5 +1,5 @@
-//! Page de PR (J5d T5) : `ReviewGet`, `ReviewAction` (GitHub ; GitLab en tâche 6) et références
-//! `refs/nyris/pull/<distant>/<n>/{head,base}` de l'emplacement.
+//! Page de PR (J5d T5, GitHub) et de MR (T6, GitLab) : `ReviewGet`, `ReviewAction` et références
+//! `refs/nyris/{pull,merge-requests}/<distant>/<n>/{head,base}` de l'emplacement.
 //!
 //! Hors de `mutates()` : un appel de `gh` ne tient jamais la barrière d'écriture. Une action passe
 //! `enter()` d'abord (arrêt commencé : `db`, rien lancé), fait ses appels dans une tâche à part attendue en
@@ -22,9 +22,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use nyris_protocol::v1;
 
 use super::budget::Bucket;
-use super::cadence::{Upstream, cache_row, link_number, net_allowed, upstream_of};
+use super::cadence::{ITEMS_MAX, Upstream, cache_row, link_number, net_allowed, upstream_of};
 use super::exec::{Cli, CliOutput, Forge, ForgeCall, Intent, host_ok, repo_ok};
 use super::github::{self, Full, PAGES_MAX};
+use super::gitlab;
 use super::poll::RepoKey;
 use crate::projects::discovery::db_err;
 use crate::projects::git::{self, Mode};
@@ -44,22 +45,46 @@ pub(crate) struct Ctx {
     pub forge: &'static Forge,
     pub projects: Arc<Projects>,
     pub writes: WriteGate,
-    /// `gh` (rendu par `locate`).
+    /// `gh` et `glab` (rendus par `locate`).
     pub gh: Option<PathBuf>,
+    pub glab: Option<PathBuf>,
 }
 
-/// `ReviewGet` (bras 71) : la PR de l'espace, ou `project_id` + `number`. Lectures de geste ; emplacement à
-/// clé de transport non approuvée : le cache seul. Références récupérées hors de la réponse.
+/// `ReviewGet` (bras 71) : la PR (GitHub) ou la MR (GitLab) de l'espace, ou `project_id` + `number`.
+/// Lectures de geste ; emplacement non approuvé : `git_trust_required`. Références récupérées hors de la
+/// réponse.
 pub(crate) async fn get(ctx: &Ctx, req: v1::ReviewGet) -> Result<v1::Review, v1::Error> {
     let (project_id, number, place) = which(&ctx.projects, &req)?;
     let (key, remote) = repo_of(&ctx.projects, &project_id)?;
     if !net_allowed(&ctx.projects, locations(&ctx.projects, &project_id)).await {
         return Err(trust_required());
     }
-    let bin = ctx.gh.clone().ok_or_else(cli_missing)?;
-    let full = pull(ctx, &bin, &key, number).await?;
-    let summary = summary(ctx, &key, &full);
-    let mut page = github::Page::new(&full, &key.host, summary.clone());
+    let bin = bin_of(ctx, &key)?;
+    let (full, review) = match cli_of(&key) {
+        Cli::Gh => github_page(ctx, &bin, &key, number).await?,
+        Cli::Glab => gitlab_page(ctx, &bin, &key, number).await?,
+    };
+    let mut review = review;
+    let ids = review.threads.iter().map(|t| t.id.clone()).collect();
+    ctx.forge.threads_fetched(&key, number, ids);
+    let summary = review
+        .summary
+        .clone()
+        .unwrap_or_else(|| summary(ctx, &key, &full));
+    store(ctx, &key, &full, &summary).await;
+    refs(ctx, &mut review, place, &remote, &key, &full).await;
+    Ok(review)
+}
+
+/// Page GitHub : `pulls/N`, GraphQL paginée (fils, réglages, revues), commentaires.
+async fn github_page(
+    ctx: &Ctx,
+    bin: &Path,
+    key: &RepoKey,
+    number: u32,
+) -> Result<(Full, v1::Review), v1::Error> {
+    let full = pull(ctx, bin, key, number).await?;
+    let mut page = github::Page::new(&full, &key.host, summary(ctx, key, &full));
     let mut after: Option<String> = None;
     for i in 0..PAGES_MAX {
         let q = github::review_query(&key.repo, number, after.as_deref())
@@ -70,7 +95,7 @@ pub(crate) async fn get(ctx: &Ctx, req: v1::ReviewGet) -> Result<v1::Review, v1:
             "-f".into(),
             format!("query={q}"),
         ];
-        let out = read(ctx, &bin, &key, args, Bucket::Graphql).await?;
+        let out = read(ctx, bin, key, args, Bucket::Graphql).await?;
         after = page.graphql(&out.body, i == 0);
         if after.is_none() {
             break;
@@ -79,26 +104,73 @@ pub(crate) async fn get(ctx: &Ctx, req: v1::ReviewGet) -> Result<v1::Review, v1:
     }
     for p in 1..=PAGES_MAX {
         let args = vec!["api".into(), github::comments_path(&key.repo, number, p)];
-        let out = read(ctx, &bin, &key, args, Bucket::Core).await?;
+        let out = read(ctx, bin, key, args, Bucket::Core).await?;
         if !page.comments(&out.body) {
             break;
         }
         page.review.truncated |= p == PAGES_MAX;
     }
-    let ids = page.review.threads.iter().map(|t| t.id.clone()).collect();
-    ctx.forge.threads_fetched(&key, number, ids);
-    let summary = page.review.summary.clone().unwrap_or(summary);
-    store(ctx, &key, &full, &summary).await;
-    refs(ctx, &mut page.review, place, &remote, &full).await;
-    Ok(page.review)
+    Ok((full, page.review))
+}
+
+/// Page GitLab : `merge_requests/:iid` (pipeline de tête compris), approbations, discussions paginées.
+/// GitLab fusionne selon le réglage du projet : les trois sortes sont offertes (`--squash`, `--rebase`),
+/// l'hôte refuse celle que le projet interdit.
+async fn gitlab_page(
+    ctx: &Ctx,
+    bin: &Path,
+    key: &RepoKey,
+    iid: u32,
+) -> Result<(Full, v1::Review), v1::Error> {
+    let d = mr(ctx, bin, key, iid).await?;
+    let args = vec!["api".into(), gitlab::approvals_path(&key.repo, iid)];
+    let approved = gitlab::parse_approved(&read(ctx, bin, key, args, Bucket::Core).await?.body);
+    let mut s = summary(ctx, key, &d.full);
+    s.checks = d.checks.clone();
+    s.decision = approved.decision;
+    let mut page = github::Page::new(&d.full, &key.host, s);
+    let r = &mut page.review;
+    r.merge_methods = vec!["merge".into(), "squash".into(), "rebase".into()];
+    r.can_merge = d.can_merge;
+    for login in approved.by {
+        r.reviewers.retain(|x| x.login != login);
+        r.reviewers.push(v1::Reviewer {
+            login,
+            state: "approved".into(),
+        });
+    }
+    for p in 1..=PAGES_MAX {
+        let args = vec!["api".into(), gitlab::discussions_path(&key.repo, iid, p)];
+        let out = read(ctx, bin, key, args, Bucket::Core).await?;
+        if !gitlab::discussions(&mut page, &out.body, &d.full.pr.url) {
+            break;
+        }
+        page.review.truncated |= p == PAGES_MAX;
+    }
+    let r = &mut page.review;
+    let authors = r
+        .threads
+        .iter()
+        .flat_map(|t| &t.comments)
+        .chain(&r.comments);
+    let mut participants = vec![r.author.clone()];
+    for c in authors {
+        if !participants.contains(&c.author) {
+            participants.push(c.author.clone());
+        }
+    }
+    participants.retain(|l| !l.is_empty());
+    participants.truncate(ITEMS_MAX);
+    r.participants = participants;
+    Ok((d.full, page.review))
 }
 
 /// `ReviewAction` (bras 72), hors de `mutates()`.
 pub(crate) async fn action(ctx: &Ctx, mut req: v1::ReviewAction) -> Result<(), v1::Error> {
     drop(ctx.writes.enter().await?);
-    check(&req)?;
-    req.expected_head.make_ascii_lowercase();
     let (key, _) = repo_of(&ctx.projects, &req.project_id)?;
+    check(&req, cli_of(&key))?;
+    req.expected_head.make_ascii_lowercase();
     // Un fil vient du client : il doit être l'un de ceux que la page de cette PR a lus (identifiant global,
     // il viserait sinon la PR d'un autre dépôt).
     if matches!(
@@ -113,7 +185,7 @@ pub(crate) async fn action(ctx: &Ctx, mut req: v1::ReviewAction) -> Result<(), v
     if !net_allowed(&ctx.projects, locations(&ctx.projects, &req.project_id)).await {
         return Err(trust_required());
     }
-    let bin = ctx.gh.clone().ok_or_else(cli_missing)?;
+    let bin = bin_of(ctx, &key)?;
     let closing = ctx.writes.closing();
     let launched = Arc::new(AtomicBool::new(false));
     let work = {
@@ -130,7 +202,8 @@ pub(crate) async fn action(ctx: &Ctx, mut req: v1::ReviewAction) -> Result<(), v
     }
 }
 
-/// L'action, une fois admise : PR relue, identité vérifiée, écriture, relecture, cache, événement.
+/// L'action, une fois admise : PR relue, identité vérifiée, écritures (dans l'ordre, la première en échec
+/// arrête), relecture, cache, événement.
 async fn act(
     ctx: &Ctx,
     bin: &Path,
@@ -138,7 +211,14 @@ async fn act(
     req: &v1::ReviewAction,
     launched: &AtomicBool,
 ) -> Result<(), v1::Error> {
-    let full = pull(ctx, bin, key, req.number).await?;
+    let detail = match cli_of(key) {
+        Cli::Glab => Some(mr(ctx, bin, key, req.number).await?),
+        Cli::Gh => None,
+    };
+    let full = match &detail {
+        Some(d) => d.full.clone(),
+        None => pull(ctx, bin, key, req.number).await?,
+    };
     let spaces = attached(ctx, &req.project_id, key, &full).await?;
     let head = &full.pr.head_sha;
     if !req.expected_head.is_empty() && !req.expected_head.eq_ignore_ascii_case(head) {
@@ -151,38 +231,49 @@ async fn act(
     {
         return Err(err("invalid_argument", "description too long to edit here"));
     }
-    if req.kind() == v1::ReviewActionKind::AutoMerge && full.node_id.is_empty() {
-        return Err(err("forge_failed", "pull request without a node id"));
-    }
-    let w = github::write_of(&key.repo, req, &full).ok_or_else(unsupported)?;
-    // Arrêt commencé pendant la relecture : l'écriture n'est pas lancée.
-    drop(ctx.writes.enter().await?);
-    let bucket = match w.args.get(1).is_some_and(|a| a == "graphql") {
-        true => Bucket::Graphql,
-        false => Bucket::Core,
-    };
-    let call = ForgeCall {
-        stdin: w.stdin,
-        intent: Intent::Write,
-        include: w.api,
-        ..gh_call(bin, key, w.args, bucket)
-    };
-    launched.store(true, Ordering::SeqCst);
-    if let Err(e) = ctx.forge.run(call).await {
-        // Un avis ou une fusion liés à la tête vue (`commit_id`, `sha`) refusés par l'hébergeur : la tête a
-        // pu bouger entre-temps. Relue (lecture), une autre tête donne « head moved » ; rien n'est réessayé.
-        // Écriture peut-être faite (`forge_uncertain`) : rien à conclure de la relecture.
-        if e.code != "forge_uncertain"
-            && !req.expected_head.is_empty()
-            && let Ok(now) = pull(ctx, bin, key, req.number).await
-            && !req.expected_head.eq_ignore_ascii_case(&now.pr.head_sha)
-        {
-            return Err(err("invalid_argument", "head moved"));
+    let writes = match &detail {
+        Some(d) => gitlab_writes(ctx, bin, key, req, d).await?,
+        None => {
+            if req.kind() == v1::ReviewActionKind::AutoMerge && full.node_id.is_empty() {
+                return Err(err("forge_failed", "pull request without a node id"));
+            }
+            vec![github::write_of(&key.repo, req, &full).ok_or_else(unsupported)?]
         }
-        return Err(e);
+    };
+    for (i, w) in writes.into_iter().enumerate() {
+        // Arrêt commencé pendant la relecture : l'écriture n'est pas lancée.
+        drop(ctx.writes.enter().await?);
+        let bucket = match w.args.get(1).is_some_and(|a| a == "graphql") {
+            true => Bucket::Graphql,
+            false => Bucket::Core,
+        };
+        let call = ForgeCall {
+            stdin: w.stdin,
+            intent: Intent::Write,
+            include: w.api,
+            ..forge_call(bin, key, w.args, bucket)
+        };
+        launched.store(true, Ordering::SeqCst);
+        if let Err(e) = ctx.forge.run(call).await {
+            // Une écriture d'avant a abouti (approuver puis noter) : ni échec net, ni « head moved ».
+            if i > 0 {
+                return Err(err("forge_uncertain", "an earlier step went through"));
+            }
+            // Une fusion liée à la tête vue (`sha`) refusée par l'hébergeur : la tête a pu bouger entre-temps.
+            // Relue (lecture), une autre tête donne « head moved » ; rien n'est réessayé. Écriture peut-être
+            // faite (`forge_uncertain`) : rien à conclure de la relecture.
+            if e.code != "forge_uncertain"
+                && !req.expected_head.is_empty()
+                && let Ok(now) = reread(ctx, bin, key, req.number).await
+                && !req.expected_head.eq_ignore_ascii_case(&now.pr.head_sha)
+            {
+                return Err(err("invalid_argument", "head moved"));
+            }
+            return Err(e);
+        }
     }
     // Relecture hors cadence : le cache et les résumés suivent l'action.
-    if let Ok(after) = pull(ctx, bin, key, req.number).await {
+    if let Ok(after) = reread(ctx, bin, key, req.number).await {
         let s = summary(ctx, key, &after);
         store(ctx, key, &after, &s).await;
     }
@@ -193,8 +284,65 @@ async fn act(
     Ok(())
 }
 
+/// Écritures GitLab de `req` : relecteurs résolus (`users?username=`, nom exact) pour REVIEWERS, approbation
+/// de l'utilisateur relue pour REQUEST_CHANGES ; lectures seulement.
+async fn gitlab_writes(
+    ctx: &Ctx,
+    bin: &Path,
+    key: &RepoKey,
+    req: &v1::ReviewAction,
+    d: &gitlab::Detail,
+) -> Result<Vec<github::Write>, v1::Error> {
+    let mut ids = Vec::new();
+    let mut approved = false;
+    match req.kind() {
+        // `reviewer_ids` remplace la liste : actuels − retirés + ajoutés.
+        v1::ReviewActionKind::Reviewers => {
+            let removed = |l: &str| {
+                req.remove_reviewers
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(l))
+            };
+            ids.extend(
+                d.reviewers
+                    .iter()
+                    .filter(|(_, l)| !removed(l))
+                    .map(|(id, _)| *id),
+            );
+            for login in &req.add_reviewers {
+                let known = d
+                    .reviewers
+                    .iter()
+                    .find(|(_, l)| l.eq_ignore_ascii_case(login));
+                let id = match known {
+                    Some((id, _)) => *id,
+                    None => {
+                        let args = vec!["api".into(), gitlab::users_path(login)];
+                        let out = read(ctx, bin, key, args, Bucket::Core).await?;
+                        gitlab::user_id(&out.body, login)
+                            .ok_or_else(|| err("invalid_argument", "unknown GitLab user"))?
+                    }
+                };
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        v1::ReviewActionKind::RequestChanges => {
+            let args = vec![
+                "api".into(),
+                gitlab::approvals_path(&key.repo, d.full.pr.number),
+            ];
+            let out = read(ctx, bin, key, args, Bucket::Core).await?;
+            approved = gitlab::parse_approved(&out.body).mine;
+        }
+        _ => {}
+    }
+    gitlab::writes_of(&key.repo, req, d, &ids, approved).ok_or_else(unsupported)
+}
+
 /// Vérification du client, avant tout appel (`invalid_argument`).
-fn check(a: &v1::ReviewAction) -> Result<(), v1::Error> {
+fn check(a: &v1::ReviewAction, cli: Cli) -> Result<(), v1::Error> {
     use v1::ReviewActionKind as K;
     let bad = |m: &str| Err(err("invalid_argument", m));
     let kind = a.kind();
@@ -227,9 +375,14 @@ fn check(a: &v1::ReviewAction) -> Result<(), v1::Error> {
             let all = a.add_reviewers.iter().chain(&a.remove_reviewers);
             let none = a.add_reviewers.is_empty() && a.remove_reviewers.is_empty();
             let many = a.add_reviewers.len().max(a.remove_reviewers.len()) > REVIEWERS_MAX;
-            match none || many || !all.clone().all(|l| github_login_ok(l)) {
-                true => bad("reviewers: GitHub logins"),
-                false => Ok(()),
+            let ok = |l: &String| match cli {
+                Cli::Gh => github_login_ok(l),
+                Cli::Glab => gitlab_login_ok(l),
+            };
+            match (none || many || !all.clone().all(ok), cli) {
+                (true, Cli::Gh) => bad("reviewers: GitHub logins"),
+                (true, Cli::Glab) => bad("reviewers: GitLab logins"),
+                (false, _) => Ok(()),
             }
         }
         // Avis et commentaire de ligne liés au commit vu (`commit_id`) : jamais posés sur des commits
@@ -267,6 +420,15 @@ fn github_login_ok(login: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
 }
 
+/// Login GitLab (passé en valeur de `users?username=`, encodé).
+fn gitlab_login_ok(login: &str) -> bool {
+    let b = login.as_bytes();
+    (1..=255).contains(&b.len())
+        && (b[0].is_ascii_alphanumeric() || matches!(b[0], b'_' | b'.'))
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+}
+
 fn thread_ok(id: &str) -> bool {
     (1..=256).contains(&id.len())
         && id
@@ -293,8 +455,22 @@ fn unsupported() -> v1::Error {
     err("unsupported", "not implemented yet")
 }
 
-fn cli_missing() -> v1::Error {
-    err("forge_cli_missing", "gh not found")
+fn cli_of(key: &RepoKey) -> Cli {
+    match key.provider.as_str() {
+        "gitlab" => Cli::Glab,
+        _ => Cli::Gh,
+    }
+}
+
+/// `gh` ou `glab`, d'après l'hébergeur du dépôt.
+fn bin_of(ctx: &Ctx, key: &RepoKey) -> Result<PathBuf, v1::Error> {
+    let cli = cli_of(key);
+    let bin = match cli {
+        Cli::Gh => &ctx.gh,
+        Cli::Glab => &ctx.glab,
+    };
+    bin.clone()
+        .ok_or_else(|| err("forge_cli_missing", format!("{} not found", cli.name())))
 }
 
 /// Emplacement d'une page : dossier, checkout, espace (vide : le projet).
@@ -335,7 +511,7 @@ fn which(projects: &Projects, req: &v1::ReviewGet) -> Result<(String, u32, Place
     Ok((req.project_id.clone(), req.number, place))
 }
 
-/// Hébergeur du projet (`Project.forge`), revérifié ; GitLab : tâche 6. Rend aussi le distant choisi.
+/// Hébergeur du projet (`Project.forge`), revérifié. Rend aussi le distant choisi.
 fn repo_of(projects: &Projects, project_id: &str) -> Result<(RepoKey, String), v1::Error> {
     let known = projects.db().projects().map_err(db_err)?;
     if !known.iter().any(|p| p.id == project_id) {
@@ -344,10 +520,12 @@ fn repo_of(projects: &Projects, project_id: &str) -> Result<(RepoKey, String), v
     let f = projects
         .forge_of(project_id)
         .ok_or_else(|| err("invalid_argument", "project without a known forge"))?;
-    if f.provider != "github" {
-        return Err(unsupported());
-    }
-    if !host_ok(&f.host) || !repo_ok(Cli::Gh, &f.repo) {
+    let cli = match f.provider.as_str() {
+        "github" => Cli::Gh,
+        "gitlab" => Cli::Glab,
+        _ => return Err(unsupported()),
+    };
+    if !host_ok(&f.host) || !repo_ok(cli, &f.repo) {
         return Err(err("invalid_argument", "forge repository refused"));
     }
     let key = RepoKey {
@@ -368,9 +546,9 @@ fn locations(projects: &Projects, project_id: &str) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-fn gh_call(bin: &Path, key: &RepoKey, args: Vec<String>, bucket: Bucket) -> ForgeCall {
+fn forge_call(bin: &Path, key: &RepoKey, args: Vec<String>, bucket: Bucket) -> ForgeCall {
     ForgeCall {
-        cli: Cli::Gh,
+        cli: cli_of(key),
         bin: bin.to_path_buf(),
         host: key.host.clone(),
         repo: Some(key.repo.clone()),
@@ -390,7 +568,7 @@ async fn read(
     args: Vec<String>,
     bucket: Bucket,
 ) -> Result<CliOutput, v1::Error> {
-    ctx.forge.run(gh_call(bin, key, args, bucket)).await
+    ctx.forge.run(forge_call(bin, key, args, bucket)).await
 }
 
 /// `pulls/N`, lu pour la page ou une action.
@@ -400,6 +578,23 @@ async fn pull(ctx: &Ctx, bin: &Path, key: &RepoKey, n: u32) -> Result<Full, v1::
     github::parse_full(&out.body, &key.host)
         .filter(|f| f.pr.number == n)
         .ok_or_else(|| err("forge_failed", "unreadable pull request"))
+}
+
+/// `merge_requests/:iid`, lu pour la page ou une action.
+async fn mr(ctx: &Ctx, bin: &Path, key: &RepoKey, iid: u32) -> Result<gitlab::Detail, v1::Error> {
+    let args = vec!["api".into(), gitlab::mr_path(&key.repo, iid)];
+    let out = read(ctx, bin, key, args, Bucket::Core).await?;
+    gitlab::parse_detail(&out.body, &key.host, &key.repo)
+        .filter(|d| d.full.pr.number == iid)
+        .ok_or_else(|| err("forge_failed", "unreadable merge request"))
+}
+
+/// PR ou MR relue après une écriture.
+async fn reread(ctx: &Ctx, bin: &Path, key: &RepoKey, n: u32) -> Result<Full, v1::Error> {
+    match cli_of(key) {
+        Cli::Gh => pull(ctx, bin, key, n).await,
+        Cli::Glab => Ok(mr(ctx, bin, key, n).await?.full),
+    }
 }
 
 fn summary(ctx: &Ctx, key: &RepoKey, full: &Full) -> v1::ReviewSummary {
@@ -521,15 +716,29 @@ pub(crate) fn ref_ok(name: &str) -> bool {
         })
 }
 
+/// Espace de noms des références d'une PR (`pull`, GitHub) ou d'une MR (`merge-requests`, GitLab), chez
+/// l'hébergeur comme sous `refs/nyris/`.
+fn ref_ns(key: &RepoKey) -> &'static str {
+    match cli_of(key) {
+        Cli::Gh => "pull",
+        Cli::Glab => "merge-requests",
+    }
+}
+
 /// Références de la PR `n` de `remote` : (tête, base ou `None` si la branche de base est refusée), et les
 /// refspecs de leur récupération. `None` : distant refusé.
-fn ref_names(remote: &str, n: u32, base: &str) -> Option<(String, Option<String>, Vec<String>)> {
+fn ref_names(
+    ns: &str,
+    remote: &str,
+    n: u32,
+    base: &str,
+) -> Option<(String, Option<String>, Vec<String>)> {
     if remote.contains('/') || !ref_ok(remote) {
         return None;
     }
-    let at = format!("refs/nyris/pull/{remote}/{n}");
+    let at = format!("refs/nyris/{ns}/{remote}/{n}");
     let head = format!("{at}/head");
-    let mut specs = vec![format!("+refs/pull/{n}/head:{head}")];
+    let mut specs = vec![format!("+refs/{ns}/{n}/head:{head}")];
     let base_ref = (ref_ok(base)).then(|| format!("{at}/base"));
     if let Some(b) = &base_ref {
         specs.push(format!("+refs/heads/{base}:{b}"));
@@ -539,12 +748,20 @@ fn ref_names(remote: &str, n: u32, base: &str) -> Option<(String, Option<String>
 
 /// `head_ref` / `base_ref` s'ils sont là (tête à jour) ; sinon récupération dans une tâche détachée,
 /// `GitChanged{review}` à sa fin. Sans distant sûr, sans réseau permis : rien.
-async fn refs(ctx: &Ctx, review: &mut v1::Review, place: Place, remote: &str, full: &Full) {
-    let Some((head, base, specs)) = ref_names(remote, full.pr.number, &full.base) else {
+async fn refs(
+    ctx: &Ctx,
+    review: &mut v1::Review,
+    place: Place,
+    remote: &str,
+    key: &RepoKey,
+    full: &Full,
+) {
+    let ns = ref_ns(key);
+    let Some((head, base, specs)) = ref_names(ns, remote, full.pr.number, &full.base) else {
         return;
     };
     let (root, checkout, ws) = place;
-    let prefix = format!("refs/nyris/pull/{remote}/{}/", full.pr.number);
+    let prefix = format!("refs/nyris/{ns}/{remote}/{}/", full.pr.number);
     let args = ["for-each-ref", "--format=%(refname) %(objectname)", &prefix];
     let listed = git::git(&root, &args, &[], Mode::Read)
         .await
@@ -656,17 +873,16 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn ctx_of(e: &Env, writes: WriteGate) -> Ctx {
-        let gh = e
-            .fake
-            .tmp
-            .path()
-            .join("bin")
-            .join(format!("gh{}", std::env::consts::EXE_SUFFIX));
+        let bin = |cli: &str| {
+            let dir = e.fake.tmp.path().join("bin");
+            Some(dir.join(format!("{cli}{}", std::env::consts::EXE_SUFFIX)))
+        };
         Ctx {
             forge: &e.fake.forge,
             projects: e.projects.clone(),
             writes,
-            gh: Some(gh),
+            gh: bin("gh"),
+            glab: bin("glab"),
         }
     }
 
@@ -1228,11 +1444,15 @@ pub(crate) mod tests {
     /// `git_trust_required`, une action aussi, et rien n'est appelé.
     #[tokio::test]
     async fn review_get_unapproved_says_trust_required() {
-        for (key, value) in [
-            ("http.proxy", "http://127.0.0.1:9"),
-            ("core.fsmonitor", "./x"),
+        for (key, value, gitlab) in [
+            ("http.proxy", "http://127.0.0.1:9", false),
+            ("core.fsmonitor", "./x", false),
+            ("core.fsmonitor", "./x", true),
         ] {
-            let mut e = ready(json!({})).await;
+            let mut e = match gitlab {
+                true => ready_gitlab(json!({})).await,
+                false => ready(json!({})).await,
+            };
             let calls = e.calls().len();
             let root = e.dir.path().join("p0").join("repo");
             crate::projects::test_git::sh_git(&root, &["config", key, value]);
@@ -1251,9 +1471,410 @@ pub(crate) mod tests {
         }
     }
 
+    const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const D: &str = "dddddddddddddddddddddddddddddddddddddddd";
+
+    /// MR `n` de `g/p0` (gitlab.example.com), en brouillon, tête `A`.
+    fn mr_json(n: u64, branch: &str) -> Value {
+        json!({ "iid": n, "title": "Draft: MR", "state": "opened", "draft": true,
+                "source_branch": branch, "target_branch": "main",
+                "source_project_id": 1, "target_project_id": 1, "sha": A,
+                "web_url": format!("https://gitlab.example.com/g/p0/-/merge_requests/{n}"),
+                "description": "Description", "author": { "id": 1, "username": "ana" },
+                "reviewers": [{ "id": 5, "username": "bob" }],
+                "diff_refs": { "base_sha": C, "start_sha": D, "head_sha": A },
+                "detailed_merge_status": "mergeable", "merge_when_pipeline_succeeds": false,
+                "user": { "can_merge": true }, "head_pipeline": { "status": "success" } })
+    }
+
+    /// Écritures d'abord (`write` fusionné dans la première), puis lectures de la page et de la cadence.
+    fn gitlab_rules(write: Value) -> Value {
+        let mut first = json!({ "args": ["--method="], "status": 201, "stdout": "{}" });
+        for (k, v) in write.as_object().cloned().unwrap_or_default() {
+            first[k] = v;
+        }
+        let discussion = json!([
+            { "id": "d1", "individual_note": false, "notes": [
+                { "id": 11, "body": "Ici", "author": { "username": "bob" }, "created_at": "2026-01-02T03:04:05.000Z",
+                  "resolvable": true, "resolved": false,
+                  "position": { "new_path": "src/a.rs", "old_path": "src/a.rs", "new_line": 4 } }] },
+            { "id": "d2", "individual_note": true, "notes": [
+                { "id": 12, "body": "Merci", "author": { "username": "ana" }, "created_at": "2026-01-02T03:04:05Z" }] }
+        ]);
+        let approvals = json!({ "approved": false, "approvals_left": 1, "user_has_approved": true,
+                                "approved_by": [{ "user": { "username": "carol" } }] });
+        json!([
+            first,
+            { "args": ["--sha="], "stdout": "" },
+            { "args": ["--method=POST"], "status": 201, "stdout": "{}" },
+            { "args": ["users?username=alice"], "status": 200,
+              "stdout": json!([{ "id": 42, "username": "alice" }]).to_string() },
+            { "args": ["users?username="], "status": 200, "stdout": "[]" },
+            { "args": ["/discussions"], "status": 200, "stdout": discussion.to_string() },
+            { "args": ["/approvals"], "status": 200, "stdout": approvals.to_string() },
+            { "args": ["merge_requests/7"], "status": 200, "stdout": mr_json(7, "feat").to_string() },
+            { "args": ["merge_requests/8"], "status": 200, "stdout": mr_json(8, "main").to_string() },
+            { "args": ["merge_requests?state=opened"], "status": 200,
+              "stdout": json!([mr_json(7, "feat")]).to_string() },
+            { "args": ["merge_requests?state=all"], "status": 200, "stdout": "[]" },
+        ])
+    }
+
+    /// `w0` sélectionné, sa MR 7 retenue par la cadence.
+    async fn ready_gitlab(write: Value) -> Env {
+        let mut e = env("gitlab", 1, gitlab_rules(write));
+        select(&e, "w0");
+        e.step().await;
+        assert_eq!(e.review("w0").map(|r| r.number), Some(7));
+        e
+    }
+
+    fn gitlab_key() -> RepoKey {
+        RepoKey {
+            provider: "gitlab".into(),
+            host: "gitlab.example.com".into(),
+            repo: "g/p0".into(),
+        }
+    }
+
+    /// Page de MR : MR, approbations, discussions (fil sur `new_line`, note seule en commentaire), relecteurs
+    /// (demandé, approuvé), pipeline et décision ; chaque `glab api` porte `--hostname=`.
+    #[tokio::test]
+    async fn gitlab_page() {
+        let e = ready_gitlab(json!({})).await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        let before = e.calls().len();
+        let req = v1::ReviewGet {
+            workspace_id: "w0".into(),
+            ..Default::default()
+        };
+        let r = get(&ctx, req).await.unwrap();
+        let s = r.summary.clone().unwrap();
+        assert_eq!(
+            (
+                s.provider.as_str(),
+                s.state.as_str(),
+                s.checks.as_str(),
+                s.decision.as_str()
+            ),
+            ("gitlab", "draft", "success", "review_required")
+        );
+        assert_eq!(
+            (r.base.as_str(), r.head_sha.as_str(), r.base_sha.as_str()),
+            ("main", A, C)
+        );
+        assert!(r.can_merge && r.mergeable && !r.auto_merge);
+        assert_eq!(r.merge_methods, ["merge", "squash", "rebase"]);
+        let reviewers: Vec<_> = r
+            .reviewers
+            .iter()
+            .map(|x| (x.login.as_str(), x.state.as_str()))
+            .collect();
+        assert_eq!(reviewers, [("bob", "requested"), ("carol", "approved")]);
+        assert_eq!(r.threads.len(), 1);
+        let t = &r.threads[0];
+        assert_eq!(
+            (t.id.as_str(), t.path.as_str(), t.line, t.side.as_str()),
+            ("d1", "src/a.rs", 4, "RIGHT")
+        );
+        assert_eq!(
+            t.comments[0].url,
+            "https://gitlab.example.com/g/p0/-/merge_requests/7#note_11"
+        );
+        assert_eq!(r.comments.len(), 1);
+        assert_eq!(r.participants, ["ana", "bob"]);
+        let calls = e.calls()[before..].to_vec();
+        assert!(calls.len() >= 3);
+        for c in &calls {
+            assert_eq!(c["cli"], "glab");
+            assert!(
+                args(c).iter().any(|a| a == "--hostname=gitlab.example.com"),
+                "{c}"
+            );
+        }
+        assert!(ctx.forge.thread_known(&gitlab_key(), 7, "d1"));
+    }
+
+    /// Chaque sorte GitLab : écritures attendues dans l'ordre (argv sans corps, corps sur stdin), tête vue
+    /// pour approuver, fusionner et commenter une ligne ; `--hostname=` ou `--repo=` sur chaque appel.
+    #[tokio::test]
+    async fn gitlab_actions_argv_and_stdin() {
+        let e = ready_gitlab(json!({})).await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        ctx.forge
+            .threads_fetched(&gitlab_key(), 7, vec!["d1".into()]);
+        let mr = "projects/g%2Fp0/merge_requests/7";
+        type Write = (&'static [&'static str], &'static [&'static str]);
+        let cases: Vec<(v1::ReviewAction, Vec<Write>)> = vec![
+            (
+                v1::ReviewAction {
+                    body: "CORPS-0".into(),
+                    ..act_req(K::Comment)
+                },
+                vec![(
+                    &["/merge_requests/7/notes", "--method=POST", "--input"],
+                    &["CORPS-0"],
+                )],
+            ),
+            (
+                v1::ReviewAction {
+                    body: "CORPS-1".into(),
+                    thread_id: "d1".into(),
+                    ..act_req(K::Reply)
+                },
+                vec![(&["/discussions/d1/notes", "--method=POST"], &["CORPS-1"])],
+            ),
+            (
+                v1::ReviewAction {
+                    thread_id: "d1".into(),
+                    ..act_req(K::ResolveThread)
+                },
+                vec![(&["/discussions/d1", "--method=PUT"], &["\"resolved\":true"])],
+            ),
+            (
+                v1::ReviewAction {
+                    thread_id: "d1".into(),
+                    ..act_req(K::UnresolveThread)
+                },
+                vec![(
+                    &["/discussions/d1", "--method=PUT"],
+                    &["\"resolved\":false"],
+                )],
+            ),
+            (
+                v1::ReviewAction {
+                    title: "Titre".into(),
+                    body: "CORPS-4".into(),
+                    ..act_req(K::Edit)
+                },
+                vec![(&["--method=PUT"], &["Titre", "\"description\":\"CORPS-4"])],
+            ),
+            (
+                v1::ReviewAction {
+                    add_reviewers: vec!["alice".into()],
+                    remove_reviewers: vec!["bob".into()],
+                    ..act_req(K::Reviewers)
+                },
+                vec![(&["--method=PUT"], &["\"reviewer_ids\":[42]"])],
+            ),
+            (
+                act_req(K::Ready),
+                vec![(&["--method=PUT"], &["{\"title\":\"MR\"}"])],
+            ),
+            (
+                v1::ReviewAction {
+                    body: "CORPS-7".into(),
+                    expected_head: A.into(),
+                    ..act_req(K::Approve)
+                },
+                vec![
+                    (
+                        &["approve", "7", "--repo=https://gitlab.example.com/g/p0"],
+                        &[],
+                    ),
+                    (&["/notes", "--method=POST"], &["CORPS-7"]),
+                ],
+            ),
+            (
+                v1::ReviewAction {
+                    body: "CORPS-8".into(),
+                    expected_head: A.into(),
+                    ..act_req(K::RequestChanges)
+                },
+                vec![
+                    (&["/merge_requests/7/unapprove", "--method=POST"], &[]),
+                    (&["/notes", "--method=POST"], &["CORPS-8"]),
+                ],
+            ),
+            (
+                v1::ReviewAction {
+                    merge_method: "rebase".into(),
+                    expected_head: A.into(),
+                    ..act_req(K::Merge)
+                },
+                vec![(&["merge", "--auto-merge=false", "--rebase", "--yes"], &[])],
+            ),
+            (
+                act_req(K::Close),
+                vec![(&["--method=PUT"], &["\"state_event\":\"close\""])],
+            ),
+            (
+                act_req(K::Reopen),
+                vec![(&["--method=PUT"], &["\"state_event\":\"reopen\""])],
+            ),
+            (
+                v1::ReviewAction {
+                    body: "CORPS-12".into(),
+                    path: "src/a.rs".into(),
+                    line: 3,
+                    side: "LEFT".into(),
+                    expected_head: A.into(),
+                    ..act_req(K::LineComment)
+                },
+                vec![(
+                    &["/merge_requests/7/discussions", "--method=POST"],
+                    &[
+                        "CORPS-12",
+                        "\"old_line\":3",
+                        "\"position_type\":\"text\"",
+                        "\"start_sha\":\"dddd",
+                        "\"base_sha\":\"cccc",
+                        "\"head_sha\":\"aaaa",
+                        "\"new_path\":\"src/a.rs",
+                    ],
+                )],
+            ),
+        ];
+        let sha = format!("--sha={A}");
+        for (req, writes) in cases {
+            let kind = req.kind();
+            let before = e.calls().len();
+            action(&ctx, req)
+                .await
+                .unwrap_or_else(|x| panic!("{kind:?} : {x:?}"));
+            let calls = e.calls()[before..].to_vec();
+            assert!(
+                args(&calls[0]).iter().any(|a| a.ends_with(mr)),
+                "{kind:?} : MR relue d'abord"
+            );
+            let sent: Vec<&Value> = calls
+                .iter()
+                .filter(|c| {
+                    args(c)
+                        .iter()
+                        .any(|a| a.starts_with("--method=") || a.starts_with("--sha="))
+                })
+                .collect();
+            assert_eq!(sent.len(), writes.len(), "{kind:?} : {sent:?}");
+            for (w, (argv, stdin)) in sent.iter().zip(writes) {
+                let a = args(w);
+                assert!(
+                    !a.iter().any(|x| x.contains("CORPS")),
+                    "{kind:?} : corps dans l'argv {a:?}"
+                );
+                for want in argv {
+                    assert!(
+                        a.iter().any(|x| x.contains(want)),
+                        "{kind:?} : {want} absent de {a:?}"
+                    );
+                }
+                if a[0] != "api" {
+                    assert!(a.contains(&sha), "{kind:?} : tête vue {a:?}");
+                }
+                let input = w["stdin"].as_str().unwrap();
+                for want in stdin {
+                    assert!(
+                        input.contains(want),
+                        "{kind:?} : {want} absent du stdin {input}"
+                    );
+                }
+            }
+            for c in &calls {
+                let a = args(c);
+                let want = match a[0] == "api" {
+                    true => "--hostname=gitlab.example.com",
+                    false => "--repo=https://gitlab.example.com/g/p0",
+                };
+                assert!(a.iter().any(|x| x == want), "{kind:?} : {a:?}");
+            }
+        }
+    }
+
+    /// GitLab : tête vue ≠ tête de la MR → « head moved », rien d'écrit ; login hors forme GitLab, ou inconnu
+    /// de l'hôte → `invalid_argument` sans écriture ; fil non lu → refus.
+    #[tokio::test]
+    async fn gitlab_refusals() {
+        let e = ready_gitlab(json!({})).await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        let wrote = || {
+            e.calls()
+                .iter()
+                .filter(|c| {
+                    args(c)
+                        .iter()
+                        .any(|a| a.starts_with("--method=") || a.starts_with("--sha="))
+                })
+                .count()
+        };
+        let moved = action(
+            &ctx,
+            v1::ReviewAction {
+                expected_head: B.into(),
+                ..act_req(K::Approve)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (moved.code.as_str(), moved.message.as_str()),
+            ("invalid_argument", "head moved")
+        );
+        for bad in ["-x", "a,b", "a b"] {
+            let req = v1::ReviewAction {
+                add_reviewers: vec![bad.into()],
+                ..act_req(K::Reviewers)
+            };
+            assert_eq!(
+                action(&ctx, req).await.unwrap_err().code,
+                "invalid_argument",
+                "{bad}"
+            );
+        }
+        let unknown = v1::ReviewAction {
+            add_reviewers: vec!["zed".into()],
+            ..act_req(K::Reviewers)
+        };
+        assert_eq!(
+            action(&ctx, unknown).await.unwrap_err().code,
+            "invalid_argument"
+        );
+        let thread = v1::ReviewAction {
+            thread_id: "d9".into(),
+            ..act_req(K::ResolveThread)
+        };
+        assert_eq!(
+            action(&ctx, thread).await.unwrap_err().code,
+            "invalid_argument"
+        );
+        assert_eq!(wrote(), 0);
+        // `_` en tête : un login GitLab, accepté.
+        let ok = v1::ReviewAction {
+            add_reviewers: vec!["_alice".into()],
+            ..act_req(K::Reviewers)
+        };
+        assert_ne!(
+            action(&ctx, ok).await.unwrap_err().message,
+            "reviewers: GitLab logins"
+        );
+    }
+
+    /// Écritures en chaîne (approuver puis noter) : la note refusée après une approbation faite rend
+    /// `forge_uncertain`, jamais un échec net ni « head moved » ; rien n'est réessayé.
+    #[tokio::test]
+    async fn gitlab_partial_write_is_uncertain() {
+        let e =
+            ready_gitlab(json!({ "exit": 1, "status": 422, "stderr": "glab: 422 Unprocessable" }))
+                .await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        let req = v1::ReviewAction {
+            body: "ok".into(),
+            expected_head: A.into(),
+            ..act_req(K::Approve)
+        };
+        let refused = action(&ctx, req).await.unwrap_err();
+        assert_eq!(refused.code, "forge_uncertain", "{refused:?}");
+        let count = |needle: &str| {
+            e.calls()
+                .iter()
+                .filter(|c| args(c).iter().any(|a| a.starts_with(needle)))
+                .count()
+        };
+        assert_eq!((count("--sha="), count("--method=POST")), (1, 1));
+    }
+
     #[test]
     fn ref_names_safe() {
-        let (head, base, specs) = ref_names("origin", 7, "main").unwrap();
+        let (head, base, specs) = ref_names("pull", "origin", 7, "main").unwrap();
         assert_eq!(head, "refs/nyris/pull/origin/7/head");
         assert_eq!(base.as_deref(), Some("refs/nyris/pull/origin/7/base"));
         assert_eq!(
@@ -1266,14 +1887,25 @@ pub(crate) mod tests {
         for remote in [
             "-o", "a/b", "a:b", "a..b", "+x", "x*", "x.lock", ".x", "", "a b", "x^", "é",
         ] {
-            assert_eq!(ref_names(remote, 7, "main"), None, "{remote:?}");
+            assert_eq!(ref_names("pull", remote, 7, "main"), None, "{remote:?}");
         }
         for base in [
             "a:b", "-x", "a..b", "x@{1}", "*", "a//b", "a/", "a b", "x.lock", "~1",
         ] {
-            let (_, b, specs) = ref_names("origin", 7, base).unwrap();
+            let (_, b, specs) = ref_names("pull", "origin", 7, base).unwrap();
             assert_eq!((b, specs.len()), (None, 1), "{base:?}");
         }
-        assert!(ref_names("origin", 7, "feature/x-1.2").unwrap().1.is_some());
+        assert!(
+            ref_names("pull", "origin", 7, "feature/x-1.2")
+                .unwrap()
+                .1
+                .is_some()
+        );
+        let (head, _, specs) = ref_names("merge-requests", "origin", 7, "main").unwrap();
+        assert_eq!(head, "refs/nyris/merge-requests/origin/7/head");
+        assert_eq!(
+            specs[0],
+            "+refs/merge-requests/7/head:refs/nyris/merge-requests/origin/7/head"
+        );
     }
 }

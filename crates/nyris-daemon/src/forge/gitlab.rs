@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::cadence::{ITEMS_MAX, Pr, encode, issue, pr};
+use super::github::{Full, PATH_MAX, Page, Write, api, bytes_max, capped, short};
 
 fn project(repo: &str) -> String {
     format!("projects/{}", encode(repo))
@@ -56,6 +57,15 @@ struct Mr {
     sha: String,
     web_url: String,
     head_pipeline: Option<Pipeline>,
+    // Page de MR (tâche 6).
+    description: Option<String>,
+    target_branch: String,
+    diff_refs: Option<DiffRefs>,
+    author: Option<User>,
+    reviewers: Vec<Option<User>>,
+    merge_when_pipeline_succeeds: bool,
+    detailed_merge_status: Option<String>,
+    user: Option<Viewer>,
 }
 
 #[derive(Deserialize, Default)]
@@ -65,7 +75,10 @@ struct Pipeline {
 }
 
 fn mr_of(v: Value, host: &str, repo: &str) -> Option<(Pr, Option<String>)> {
-    let m: Mr = serde_json::from_value(v).ok()?;
+    summary_of(&serde_json::from_value(v).ok()?, host, repo)
+}
+
+fn summary_of(m: &Mr, host: &str, repo: &str) -> Option<(Pr, Option<String>)> {
     let state = match m.state.as_str() {
         "opened" if m.draft || m.work_in_progress => "draft",
         "opened" => "open",
@@ -74,7 +87,10 @@ fn mr_of(v: Value, host: &str, repo: &str) -> Option<(Pr, Option<String>)> {
         _ => return None,
     };
     let same = m.source_project_id.is_some() && m.source_project_id == m.target_project_id;
-    let checks = m.head_pipeline.map(|p| checks_of(&p.status).to_owned());
+    let checks = m
+        .head_pipeline
+        .as_ref()
+        .map(|p| checks_of(&p.status).to_owned());
     let pr = pr(
         m.iid,
         &m.title,
@@ -123,16 +139,13 @@ pub(crate) fn parse_mr(body: &[u8], host: &str, repo: &str) -> Option<(Pr, Strin
 struct Approvals {
     approved: bool,
     approvals_left: u64,
+    approved_by: Vec<Option<ApprovedBy>>,
+    user_has_approved: bool,
 }
 
 /// Décision de revue d'après `approvals` : `approved`, `review_required` (il en manque) ou vide.
 pub(crate) fn parse_approvals(body: &[u8]) -> String {
-    match serde_json::from_slice::<Approvals>(body) {
-        Ok(a) if a.approved => "approved",
-        Ok(a) if a.approvals_left > 0 => "review_required",
-        _ => "",
-    }
-    .to_owned()
+    parse_approved(body).decision
 }
 
 #[derive(Deserialize, Default)]
@@ -157,12 +170,371 @@ pub(crate) fn parse_issue(body: &[u8], host: &str, fetched_at: i64) -> Option<v1
     )
 }
 
+// --- Page de MR (tâche 6) ---
+
+/// Discussions d'une MR, page `page` (1 d'abord).
+pub(crate) fn discussions_path(repo: &str, iid: u32, page: usize) -> String {
+    format!(
+        "{}/merge_requests/{iid}/discussions?per_page=100&page={page}",
+        project(repo)
+    )
+}
+
+/// Compte GitLab de nom `login` (valeur encodée).
+pub(crate) fn users_path(login: &str) -> String {
+    format!("users?username={}", encode(login))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct User {
+    id: u64,
+    username: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DiffRefs {
+    base_sha: Option<String>,
+    start_sha: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Viewer {
+    can_merge: bool,
+}
+
+/// Une MR lue pour la page ou une action : `Full` (comme une PR GitHub), plus ce que GitLab demande.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Detail {
+    pub full: Full,
+    /// `diff_refs.start_sha` (commentaire de ligne).
+    pub start_sha: String,
+    /// Relecteurs actuels : (id, login).
+    pub reviewers: Vec<(u64, String)>,
+    pub can_merge: bool,
+    /// Pipeline de tête : `none`, `pending`, `success` ou `failure`.
+    pub checks: String,
+}
+
+fn hex(s: Option<String>) -> String {
+    s.filter(|s| s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or_default()
+}
+
+/// `merge_requests/:iid` pour la page ; `None` : pas une MR lisible.
+pub(crate) fn parse_detail(body: &[u8], host: &str, repo: &str) -> Option<Detail> {
+    let m: Mr = serde_json::from_slice(body).ok()?;
+    let (pr, checks) = summary_of(&m, host, repo)?;
+    let refs = m.diff_refs.unwrap_or_default();
+    let reviewers: Vec<(u64, String)> = m
+        .reviewers
+        .into_iter()
+        .flatten()
+        .map(|u| (u.id, short(&u.username)))
+        .filter(|(id, l)| *id > 0 && !l.is_empty())
+        .take(ITEMS_MAX)
+        .collect();
+    let full = Full {
+        pr,
+        node_id: String::new(),
+        // Borné par la sortie de l'appel ; coupé à `BODY_MAX` par la page.
+        body: m.description.unwrap_or_default(),
+        base: Some(m.target_branch)
+            .filter(|b| b.len() <= 255)
+            .unwrap_or_default(),
+        base_sha: hex(refs.base_sha),
+        author: short(&m.author.map(|a| a.username).unwrap_or_default()),
+        mergeable: m.detailed_merge_status.as_deref() == Some("mergeable"),
+        auto_merge: m.merge_when_pipeline_succeeds,
+        requested: reviewers.iter().map(|(_, l)| l.clone()).collect(),
+    };
+    Some(Detail {
+        full,
+        start_sha: hex(refs.start_sha),
+        reviewers,
+        can_merge: m.user.is_some_and(|u| u.can_merge),
+        checks: checks.unwrap_or_else(|| "none".to_owned()),
+    })
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ApprovedBy {
+    user: Option<User>,
+}
+
+/// Approbations lues : décision, logins qui ont approuvé, l'utilisateur a approuvé.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Approved {
+    pub decision: String,
+    pub by: Vec<String>,
+    pub mine: bool,
+}
+
+pub(crate) fn parse_approved(body: &[u8]) -> Approved {
+    let Ok(a) = serde_json::from_slice::<Approvals>(body) else {
+        return Approved::default();
+    };
+    let decision = match (a.approved, a.approvals_left) {
+        (true, _) => "approved",
+        (false, n) if n > 0 => "review_required",
+        _ => "",
+    };
+    Approved {
+        decision: decision.to_owned(),
+        by: a
+            .approved_by
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b.user.map(|u| short(&u.username)))
+            .filter(|l| !l.is_empty())
+            .take(ITEMS_MAX)
+            .collect(),
+        mine: a.user_has_approved,
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Discussion {
+    id: String,
+    individual_note: bool,
+    notes: Vec<Option<Note>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Note {
+    id: u64,
+    body: Option<String>,
+    author: Option<User>,
+    created_at: String,
+    system: bool,
+    resolvable: bool,
+    resolved: bool,
+    position: Option<Position>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Position {
+    new_path: Option<String>,
+    old_path: Option<String>,
+    new_line: Option<u64>,
+    old_line: Option<u64>,
+}
+
+/// Une page de discussions dans `page` : note seule → commentaire ; fil → `ReviewThread` (`new_line` :
+/// RIGHT, `old_line` seul : LEFT, sans position : périmé, ligne 0). Notes système écartées. Vrai : page
+/// pleine (il peut y en avoir une suite).
+pub(crate) fn discussions(page: &mut Page, body: &[u8], mr_url: &str) -> bool {
+    let Ok(items) = serde_json::from_slice::<Vec<Value>>(body) else {
+        return false;
+    };
+    let full = items.len() >= ITEMS_MAX;
+    for v in items.into_iter().take(ITEMS_MAX) {
+        let Ok(d) = serde_json::from_value::<Discussion>(v) else {
+            continue;
+        };
+        let notes: Vec<Note> = d
+            .notes
+            .into_iter()
+            .flatten()
+            .filter(|n| !n.system)
+            .collect();
+        page.review.truncated |= notes.len() > ITEMS_MAX;
+        let Some(first) = notes.first() else {
+            continue;
+        };
+        let comments: Vec<v1::ReviewComment> = notes
+            .iter()
+            .take(ITEMS_MAX)
+            .map(|n| {
+                let author = n
+                    .author
+                    .as_ref()
+                    .map(|a| a.username.as_str())
+                    .unwrap_or_default();
+                let url = format!("{mr_url}#note_{}", n.id);
+                let body = n.body.as_deref().unwrap_or_default();
+                page.comment(n.id.to_string(), author, body, &n.created_at, &url)
+            })
+            .collect();
+        if d.individual_note {
+            page.review.comments.extend(comments);
+            continue;
+        }
+        let (path, line, side) = match &first.position {
+            Some(p) => match (p.new_line, p.old_line) {
+                (Some(l), _) => (p.new_path.clone(), l, "RIGHT"),
+                (None, Some(l)) => (p.old_path.clone().or(p.new_path.clone()), l, "LEFT"),
+                (None, None) => (p.new_path.clone(), 0, ""),
+            },
+            None => (None, 0, ""),
+        };
+        let resolvable: Vec<&Note> = notes.iter().filter(|n| n.resolvable).collect();
+        page.review.threads.push(v1::ReviewThread {
+            id: short(&d.id),
+            path: bytes_max(&path.unwrap_or_default(), PATH_MAX),
+            line: u32::try_from(line).unwrap_or(0),
+            side: side.into(),
+            outdated: first.position.is_none(),
+            resolved: !resolvable.is_empty() && resolvable.iter().all(|n| n.resolved),
+            comments,
+        });
+    }
+    full
+}
+
+/// Identifiant du compte `login` dans une réponse `users?username=` (nom exact, casse ignorée).
+pub(crate) fn user_id(body: &[u8], login: &str) -> Option<u64> {
+    let users: Vec<Option<User>> = serde_json::from_slice(body).ok()?;
+    users
+        .into_iter()
+        .flatten()
+        .find(|u| u.id > 0 && u.username.eq_ignore_ascii_case(login))
+        .map(|u| u.id)
+}
+
+/// Titre sans marque de brouillon (`Draft:`, `[Draft]`, `(Draft)`, casse ignorée).
+fn undraft(title: &str) -> String {
+    let t = title.trim_start();
+    for mark in ["draft:", "[draft]", "(draft)"] {
+        if t.len() >= mark.len()
+            && t.is_char_boundary(mark.len())
+            && t[..mark.len()].eq_ignore_ascii_case(mark)
+        {
+            return t[mark.len()..].trim_start().to_owned();
+        }
+    }
+    t.to_owned()
+}
+
+fn mr_cmd(args: Vec<String>) -> Write {
+    Write {
+        args,
+        stdin: None,
+        api: false,
+    }
+}
+
+/// Les écritures de `a` (déjà vérifiée par `review::check`) sur la MR `d` de `repo`, dans l'ordre.
+/// `reviewer_ids` : relecteurs voulus (REVIEWERS) ; `approved` : l'utilisateur a approuvé (REQUEST_CHANGES).
+/// Corps sur stdin (`--input -`) ; tête vue (`expected_head`) pour approuver, fusionner, commenter une
+/// ligne.
+pub(crate) fn writes_of(
+    repo: &str,
+    a: &v1::ReviewAction,
+    d: &Detail,
+    reviewer_ids: &[u64],
+    approved: bool,
+) -> Option<Vec<Write>> {
+    use serde_json::json;
+    use v1::ReviewActionKind as K;
+    let iid = d.full.pr.number;
+    let mr = mr_path(repo, iid);
+    let note = |body: &str| api(format!("{mr}/notes"), "POST", &json!({ "body": body }));
+    let thread = format!("{mr}/discussions/{}", encode(&a.thread_id));
+    let sha = format!("--sha={}", a.expected_head);
+    let merge = |auto: &str| {
+        let mut args = vec![
+            "mr".into(),
+            "merge".into(),
+            iid.to_string(),
+            auto.into(),
+            sha.clone(),
+        ];
+        match a.merge_method.as_str() {
+            "squash" => args.push("--squash".into()),
+            "rebase" => args.push("--rebase".into()),
+            _ => {}
+        }
+        args.push("--yes".into());
+        mr_cmd(args)
+    };
+    Some(match a.kind() {
+        K::Comment => vec![note(&a.body)],
+        K::Reply => vec![api(
+            format!("{thread}/notes"),
+            "POST",
+            &json!({ "body": a.body }),
+        )],
+        K::ResolveThread => vec![api(thread, "PUT", &json!({ "resolved": true }))],
+        K::UnresolveThread => vec![api(thread, "PUT", &json!({ "resolved": false }))],
+        K::Edit => {
+            let mut put = json!({ "title": a.title });
+            if a.body != capped(&d.full.body) {
+                put["description"] = json!(a.body);
+            }
+            vec![api(mr, "PUT", &put)]
+        }
+        K::Reviewers => vec![api(mr, "PUT", &json!({ "reviewer_ids": reviewer_ids }))],
+        K::Ready => vec![api(
+            mr,
+            "PUT",
+            &json!({ "title": undraft(&d.full.pr.title) }),
+        )],
+        // `--sha` : approuvé seulement si la tête est celle que l'utilisateur a vue.
+        K::Approve => {
+            let mut w = vec![mr_cmd(vec![
+                "mr".into(),
+                "approve".into(),
+                iid.to_string(),
+                sha.clone(),
+            ])];
+            if !a.body.trim().is_empty() {
+                w.push(note(&a.body));
+            }
+            w
+        }
+        // Approbation retirée d'abord (jamais « approuvée » avec des changements demandés), puis la note.
+        K::RequestChanges => {
+            let mut w = Vec::new();
+            if approved {
+                w.push(Write {
+                    args: vec![
+                        "api".into(),
+                        format!("{mr}/unapprove"),
+                        "--method=POST".into(),
+                    ],
+                    stdin: None,
+                    api: true,
+                });
+            }
+            w.push(note(&a.body));
+            w
+        }
+        K::Merge => vec![merge("--auto-merge=false")],
+        K::AutoMerge => vec![merge("--auto-merge")],
+        K::Close => vec![api(mr, "PUT", &json!({ "state_event": "close" }))],
+        K::Reopen => vec![api(mr, "PUT", &json!({ "state_event": "reopen" }))],
+        K::LineComment => {
+            let mut position = json!({ "position_type": "text", "base_sha": d.full.base_sha,
+                "start_sha": d.start_sha, "head_sha": a.expected_head,
+                "old_path": a.path, "new_path": a.path });
+            match a.side.as_str() {
+                "LEFT" => position["old_line"] = json!(a.line),
+                _ => position["new_line"] = json!(a.line),
+            }
+            vec![api(
+                format!("{mr}/discussions"),
+                "POST",
+                &json!({ "body": a.body, "position": position }),
+            )]
+        }
+        K::Unspecified | K::RerunFailed => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
     use crate::forge::cadence::{Upstream, link};
+    use nyris_protocol::v1;
 
     fn mr(iid: u64, branch: &str, source: u64) -> Value {
         json!({ "iid": iid, "title": format!("MR {iid}"), "state": "opened", "draft": false,
@@ -221,6 +593,125 @@ mod tests {
             link(&prs, &up("g/sub/p", "feat"), Some(8)).map(|p| p.number),
             Some(8)
         );
+    }
+
+    /// Réponses enregistrées → page de MR : chemin encodé en un segment (sous-groupes), MR (nuls tolérés,
+    /// sha non hexadécimal écarté), approbations, discussions (fil `new_line` RIGHT, `old_line` seul LEFT,
+    /// sans position : périmé ligne 0 ; note système écartée ; note seule : commentaire).
+    #[test]
+    fn mr_from_recorded() {
+        let repo = "group/sub/proj";
+        assert_eq!(
+            mr_path(repo, 7),
+            "projects/group%2Fsub%2Fproj/merge_requests/7"
+        );
+        assert_eq!(
+            discussions_path(repo, 7, 2),
+            "projects/group%2Fsub%2Fproj/merge_requests/7/discussions?per_page=100&page=2"
+        );
+        assert_eq!(users_path("a&b=c"), "users?username=a%26b%3Dc");
+        let mr = json!({ "iid": 7, "title": "Draft: Ajoute X", "state": "opened", "draft": true,
+            "source_branch": "feat", "target_branch": "main", "source_project_id": 3,
+            "target_project_id": 3, "sha": "a".repeat(40), "description": null,
+            "web_url": "https://gitlab.corp/group/sub/proj/-/merge_requests/7",
+            "author": { "id": 1, "username": "ana" }, "head_pipeline": null,
+            "reviewers": [{ "id": 5, "username": "bob" }, null],
+            "diff_refs": { "base_sha": "b".repeat(40), "start_sha": "zz", "head_sha": "a".repeat(40) },
+            "detailed_merge_status": "not_approved", "merge_when_pipeline_succeeds": true,
+            "user": { "can_merge": false } });
+        let d = parse_detail(mr.to_string().as_bytes(), "gitlab.corp", repo).unwrap();
+        assert_eq!((d.full.pr.number, d.full.pr.state.as_str()), (7, "draft"));
+        assert_eq!(d.full.pr.head_repo.as_deref(), Some(repo));
+        assert_eq!((d.full.base.as_str(), d.full.body.as_str()), ("main", ""));
+        assert_eq!(
+            (d.full.base_sha.clone(), d.start_sha.as_str()),
+            ("b".repeat(40), "")
+        );
+        assert!(d.full.auto_merge && !d.full.mergeable && !d.can_merge);
+        assert_eq!(d.reviewers, [(5, "bob".to_owned())]);
+        assert_eq!(d.full.requested, ["bob"]);
+        assert_eq!(d.checks, "none");
+        assert_eq!(undraft(&d.full.pr.title), "Ajoute X");
+        assert_eq!(undraft("[DRAFT]  Y"), "Y");
+        let a = parse_approved(
+            br#"{"approved":true,"user_has_approved":true,"approved_by":[{"user":{"username":"carol"}},{"user":null}]}"#,
+        );
+        assert_eq!(
+            (a.decision.as_str(), a.by.as_slice(), a.mine),
+            ("approved", &["carol".to_owned()][..], true)
+        );
+        assert_eq!(
+            user_id(
+                br#"[{"id":42,"username":"Alice"},{"id":43,"username":"alice2"}]"#,
+                "alice"
+            ),
+            Some(42)
+        );
+        assert_eq!(
+            user_id(br#"[{"id":43,"username":"alice2"}]"#, "alice"),
+            None
+        );
+        let note = |id: u64, position: Value, system: bool| {
+            json!({ "id": id, "body": format!("n{id}"), "author": { "username": "bob" },
+                    "created_at": "2026-01-02T03:04:05.000Z", "system": system,
+                    "resolvable": true, "resolved": id != 3, "position": position })
+        };
+        let page_json = json!([
+            { "id": "d1", "individual_note": false, "notes": [
+                note(1, json!({ "new_path": "a.rs", "old_path": "a.rs", "new_line": 4, "old_line": null }), false),
+                note(2, Value::Null, true)] },
+            { "id": "d2", "individual_note": false, "notes": [
+                note(3, json!({ "new_path": "b.rs", "old_path": "old.rs", "new_line": null, "old_line": 9 }), false)] },
+            { "id": "d3", "individual_note": false, "notes": [note(4, Value::Null, false)] },
+            { "id": "d4", "individual_note": true, "notes": [note(5, Value::Null, false)] },
+            { "id": "d5", "individual_note": true, "notes": [note(6, Value::Null, true)] },
+            "pas une discussion"
+        ]);
+        let summary = v1::ReviewSummary::default();
+        let mut page = Page::new(&d.full, "gitlab.corp", summary);
+        let more = discussions(&mut page, page_json.to_string().as_bytes(), &d.full.pr.url);
+        assert!(!more, "page incomplète : fin");
+        let r = page.review;
+        let threads: Vec<_> = r
+            .threads
+            .iter()
+            .map(|t| {
+                (
+                    t.id.as_str(),
+                    t.path.as_str(),
+                    t.line,
+                    t.side.as_str(),
+                    t.outdated,
+                    t.resolved,
+                    t.comments.len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            threads,
+            [
+                ("d1", "a.rs", 4, "RIGHT", false, true, 1),
+                ("d2", "old.rs", 9, "LEFT", false, false, 1),
+                ("d3", "", 0, "", true, true, 1),
+            ]
+        );
+        let c = &r.threads[0].comments[0];
+        assert_eq!(
+            (
+                c.id.as_str(),
+                c.author.as_str(),
+                c.url.as_str(),
+                c.created_at
+            ),
+            (
+                "1",
+                "bob",
+                "https://gitlab.corp/group/sub/proj/-/merge_requests/7#note_1",
+                1_767_323_045_000
+            )
+        );
+        assert_eq!(r.comments.len(), 1);
+        assert_eq!(r.comments[0].body, "n5");
     }
 
     /// Pipeline de tête, approbations, états de MR ; JSON hostile sans panique.

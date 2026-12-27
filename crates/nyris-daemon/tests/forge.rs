@@ -557,17 +557,17 @@ mod cadence {
             std::fs::write(self.state.join("scenario.json"), scenario).unwrap();
         }
 
-        /// Appels de `gh` dont un argument contient `needle`, et leur nombre.
-        fn gh_calls(&self, needle: &str) -> usize {
+        /// Appels de `gh` ou `glab` dont un argument contient `needle`, et leur nombre.
+        fn forge_calls(&self, needle: &str) -> usize {
             calls(&self.state)
                 .into_iter()
-                .filter(|c| c["cli"] == "gh" && c["args"].to_string().contains(needle))
+                .filter(|c| c["args"].to_string().contains(needle))
                 .count()
         }
 
         async fn until_call(&self, needle: &str) -> Instant {
             let deadline = Instant::now() + WAIT;
-            while self.gh_calls(needle) == 0 {
+            while self.forge_calls(needle) == 0 {
                 assert!(
                     Instant::now() < deadline,
                     "{needle} jamais lu : {}",
@@ -600,9 +600,13 @@ mod cadence {
     }
 
     async fn forged(rules: Value) -> Forged {
+        forged_with(&["gh"], rules).await
+    }
+
+    async fn forged_with(clis: &[&str], rules: Value) -> Forged {
         let home = Home::new().await;
         let root = std::fs::canonicalize(home.dir.path()).unwrap();
-        let (bin, state) = fake_forge(&root.join("faux"), &["gh"], rules);
+        let (bin, state) = fake_forge(&root.join("faux"), clis, rules);
         let git = Command::new("sh")
             .args(["-c", "command -v git"])
             .output()
@@ -646,13 +650,15 @@ mod cadence {
 
     /// `project`, avec la configuration locale `config` posée avant l'approbation.
     async fn project_with(f: &Forged, config: &[(&str, &str)]) -> (String, String) {
+        project_at(f, "https://github.com/o/r", config).await
+    }
+
+    /// `project_with`, `origin` = `url`.
+    async fn project_at(f: &Forged, url: &str, config: &[(&str, &str)]) -> (String, String) {
         let dir = f.root.join("app");
         std::fs::create_dir(&dir).unwrap();
         let repo = common::git_repo(&dir);
-        common::git(
-            &repo,
-            &["config", "remote.origin.url", "https://github.com/o/r"],
-        );
+        common::git(&repo, &["config", "remote.origin.url", url]);
         for (k, v) in config {
             common::git(&repo, &["config", k, v]);
         }
@@ -955,6 +961,217 @@ mod cadence {
                 "refs/nyris/pull/origin/7/base"
             )
         );
+    }
+
+    /// MR GitLab `7` (branche `branch`, sous-groupes `g/sub/p` sur gitlab.com), tête `head`, base `main` à
+    /// `base`.
+    fn mr(branch: &str, head: &str, base: &str) -> Value {
+        json!({ "iid": 7, "title": "MR 7", "state": "opened", "draft": false,
+                "source_branch": branch, "target_branch": "main",
+                "source_project_id": 1, "target_project_id": 1, "sha": head,
+                "web_url": "https://gitlab.com/g/sub/p/-/merge_requests/7",
+                "description": "Description", "author": { "id": 1, "username": "ana" },
+                "diff_refs": { "base_sha": base, "start_sha": base, "head_sha": head },
+                "user": { "can_merge": true } })
+    }
+
+    /// Règles de `glab` : écritures d'abord, puis la page (discussions, approbations, MR) et la cadence.
+    fn glab_rules(mr: &Value) -> Value {
+        let auth = json!([{ "host": "gitlab.com", "state": "success", "user": "moi" }]);
+        json!([
+            { "cli": "glab", "args": ["auth", "status"], "stdout": auth.to_string() },
+            { "cli": "glab", "args": ["--version"], "stdout": "glab 1.140.0 (abc)\n" },
+            { "cli": "glab", "args": ["--method="], "status": 201, "stdout": "{}" },
+            { "cli": "glab", "args": ["--sha="], "stdout": "" },
+            { "cli": "glab", "args": ["/discussions"], "status": 200, "stdout": "[]" },
+            { "cli": "glab", "args": ["/approvals"], "status": 200,
+              "stdout": "{\"approved\":false,\"approvals_left\":1}" },
+            { "cli": "glab", "args": ["merge_requests/7"], "status": 200, "stdout": mr.to_string() },
+            { "cli": "glab", "args": ["merge_requests?state=opened"], "status": 200,
+              "stdout": json!([mr]).to_string() },
+            { "cli": "glab", "args": ["merge_requests?state=all"], "status": 200, "stdout": "[]" },
+        ])
+    }
+
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    /// Projet GitLab `g/sub/p` sur gitlab.com, branche `main` suivie, MR 7 retenue : (projet, espace).
+    async fn gitlab_ready(f: &Forged) -> (String, String) {
+        let (p, ws) = project_at(f, "https://gitlab.com/g/sub/p", &[]).await;
+        tracked(f);
+        f.conn.git_status_get(&ws).await.unwrap();
+        select(&f.conn, &ws).await;
+        let r = until_review(f, &ws).await;
+        assert_eq!((r.provider.as_str(), r.number), ("gitlab", 7));
+        (p, ws)
+    }
+
+    fn glab_args(f: &Forged, needle: &str) -> Vec<Vec<String>> {
+        calls(&f.state)
+            .into_iter()
+            .filter(|c| c["cli"] == "glab" && c["args"].to_string().contains(needle))
+            .map(|c| serde_json::from_value(c["args"].clone()).unwrap())
+            .collect()
+    }
+
+    /// « Fusionner » : `glab mr merge 7 --auto-merge=false --sha=<tête vue>` ; « Fusion automatique » :
+    /// `--auto-merge` (jamais `=false`), même `--sha`, `--squash` demandé ; dépôt par `--repo=`.
+    #[tokio::test]
+    async fn gitlab_merge_argv() {
+        let f = forged_with(&["glab"], glab_rules(&mr("main", HEAD, HEAD))).await;
+        let (p, _) = gitlab_ready(&f).await;
+        for (kind, method) in [
+            (v1::ReviewActionKind::Merge, "merge"),
+            (v1::ReviewActionKind::AutoMerge, "squash"),
+        ] {
+            let req = v1::ReviewAction {
+                project_id: p.clone(),
+                number: 7,
+                kind: kind.into(),
+                merge_method: method.into(),
+                expected_head: HEAD.into(),
+                ..Default::default()
+            };
+            f.conn.review_action(req).await.unwrap();
+        }
+        let merges = glab_args(&f, "--sha=");
+        assert_eq!(merges.len(), 2, "{merges:?}");
+        let sha = format!("--sha={HEAD}");
+        let has = |a: &[String], x: &str| a.iter().any(|y| y == x);
+        let (m, auto) = (&merges[0], &merges[1]);
+        assert_eq!(&m[..3], ["mr", "merge", "7"]);
+        assert!(has(m, "--auto-merge=false") && has(m, &sha), "{m:?}");
+        assert!(!has(m, "--auto-merge") && !has(m, "--squash"), "{m:?}");
+        assert!(has(auto, "--auto-merge") && has(auto, &sha) && has(auto, "--squash"));
+        assert!(!has(auto, "--auto-merge=false"), "{auto:?}");
+        for a in [m, auto] {
+            assert!(has(a, "--repo=https://gitlab.com/g/sub/p"), "{a:?}");
+        }
+    }
+
+    /// Chaque `glab api` de la page et d'une action porte `--hostname=<hôte du dépôt>` ; les autres
+    /// sous-commandes, `--repo=https://<hôte>/<chemin>`.
+    #[tokio::test]
+    async fn hostname_on_every_api_call() {
+        let f = forged_with(&["glab"], glab_rules(&mr("main", HEAD, HEAD))).await;
+        let (p, ws) = gitlab_ready(&f).await;
+        let page = f
+            .conn
+            .review_get(v1::ReviewGet {
+                workspace_id: ws,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.head_sha, HEAD);
+        let req = v1::ReviewAction {
+            project_id: p,
+            number: 7,
+            kind: v1::ReviewActionKind::Approve.into(),
+            expected_head: HEAD.into(),
+            ..Default::default()
+        };
+        f.conn.review_action(req).await.unwrap();
+        let all = glab_args(&f, "");
+        let api: Vec<_> = all.iter().filter(|a| a[0] == "api").collect();
+        assert!(api.len() >= 4, "{all:?}");
+        assert!(
+            api.iter().any(|a| a
+                .iter()
+                .any(|x| x.contains("projects/g%2Fsub%2Fp/merge_requests/7"))),
+            "{api:?}"
+        );
+        for a in &all {
+            let want = match a[0].as_str() {
+                "api" => "--hostname=gitlab.com",
+                "auth" | "--version" => continue,
+                _ => "--repo=https://gitlab.com/g/sub/p",
+            };
+            assert!(a.iter().any(|x| x == want), "{a:?}");
+        }
+        assert!(
+            all.iter()
+                .any(|a| a.starts_with(&["mr".into(), "approve".into()])),
+            "{all:?}"
+        );
+    }
+
+    /// `ReviewGet` d'une MR : tête et base récupérées sous `refs/nyris/merge-requests/origin/7/` depuis un
+    /// dépôt nu (`refs/merge-requests/7/head`), aucune branche de l'utilisateur touchée.
+    #[tokio::test]
+    async fn gitlab_refs_under_nyris_ns() {
+        let f = forged_with(&["glab"], json!([])).await;
+        let bare = f.root.join("distant.git");
+        common::git(
+            &f.root,
+            &["init", "-q", "--bare", "-b", "main", "distant.git"],
+        );
+        let work = f.root.join("travail");
+        std::fs::create_dir(&work).unwrap();
+        let src = common::git_repo(&work);
+        let url = format!("file://{}", bare.display());
+        common::git(&src, &["push", "-q", &url, "HEAD:refs/heads/main"]);
+        common::git(&src, &["commit", "-q", "--allow-empty", "-m", "mr"]);
+        common::git(
+            &src,
+            &["push", "-q", &url, "HEAD:refs/merge-requests/7/head"],
+        );
+        let head = common::git_out(&src, &["rev-parse", "HEAD"]);
+        let base = common::git_out(&src, &["rev-parse", "HEAD~1"]);
+        f.rules(glab_rules(&mr("feat", &head, &base)));
+        let insteadof = format!("url.{url}.insteadOf");
+        let (p, _) = project_at(
+            &f,
+            "https://gitlab.com/g/sub/p",
+            &[(&insteadof, "https://gitlab.com/g/sub/p")],
+        )
+        .await;
+        let repo = f.root.join("app").join("repo");
+        let mine = || {
+            common::git_out(
+                &repo,
+                &["for-each-ref", "refs/heads", "refs/remotes", "refs/tags"],
+            )
+        };
+        let before = mine();
+        let req = v1::ReviewGet {
+            project_id: p,
+            number: 7,
+            ..Default::default()
+        };
+        let first = f.conn.review_get(req.clone()).await.unwrap();
+        assert_eq!(
+            (first.head_sha.as_str(), first.base.as_str()),
+            (head.as_str(), "main")
+        );
+        let nyris = || {
+            common::git_out(
+                &repo,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    "refs/nyris",
+                ],
+            )
+        };
+        let deadline = Instant::now() + WAIT;
+        while !nyris().contains("/head") {
+            assert!(
+                Instant::now() < deadline,
+                "références jamais récupérées : {}",
+                log(&f.home)
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            nyris(),
+            format!(
+                "refs/nyris/merge-requests/origin/7/base {base}\nrefs/nyris/merge-requests/origin/7/head {head}"
+            )
+        );
+        assert_eq!(mine(), before, "branches de l'utilisateur touchées");
+        let again = f.conn.review_get(req).await.unwrap();
+        assert_eq!(again.head_ref, "refs/nyris/merge-requests/origin/7/head");
     }
 
     /// Arrêt pendant une lecture de la cadence dont `gh` ne finit pas : le démon sort sous 5 s ; le faux
