@@ -255,6 +255,8 @@ enum Held {
 
 /// Attente d'un verdict, au plus : passé ce délai, la sonde est tenue pour venue d'un simple shell.
 const PROBE_WAIT: Duration = Duration::from_millis(250);
+/// Éléments retenus au plus derrière les sondes : au-delà, une sonde n'est plus répondue.
+const HELD_MAX: usize = 64;
 
 /// Persistance d'un terminal : son dossier `terminals_dir()/<id>`, son journal et l'état de son point de
 /// reprise. Tenue par le thread de l'émulateur.
@@ -843,6 +845,20 @@ impl Session {
         // Repères d'agent : jugés côté asynchrone, d'après le premier plan (spec §5.4).
         match mark {
             osc::Mark::StatusQuery => {
+                // Un flot de sondes (`cat` d'un fichier) : au-delà de `HELD_MAX` éléments retenus, plus
+                // aucune réponse ; une sonde qui suit une sonde sans verdict partage son verdict (un seul
+                // signal, une seule lecture du premier plan).
+                if self.held.len() >= HELD_MAX {
+                    return;
+                }
+                let pending = self.held.iter().rev().find_map(|h| match h {
+                    Held::Probe(seq, at) => Some((*seq, *at)),
+                    Held::Bytes(_) => None,
+                });
+                if let Some((seq, at)) = pending {
+                    self.held.push_back(Held::Probe(seq, at));
+                    return;
+                }
                 let seq = self.probe_seq;
                 self.probe_seq += 1;
                 self.held
@@ -1120,18 +1136,15 @@ impl Session {
     /// Verdict de la sonde `seq` : sa réponse prend sa place parmi les réponses retenues si un agent est au
     /// premier plan ; puis ce qui n'attend plus aucune sonde part, dans l'ordre.
     fn verdict(&mut self, seq: u64, agent: bool) {
-        let Some(at) = self
-            .held
-            .iter()
-            .position(|h| matches!(h, Held::Probe(s, _) if *s == seq))
-        else {
-            return;
-        };
-        self.held[at] = Held::Bytes(if agent {
-            crate::agents::status_osc::PROBE_REPLY.to_vec()
-        } else {
-            Vec::new()
-        });
+        for h in self.held.iter_mut() {
+            if matches!(h, Held::Probe(s, _) if *s == seq) {
+                *h = Held::Bytes(if agent {
+                    crate::agents::status_osc::PROBE_REPLY.to_vec()
+                } else {
+                    Vec::new()
+                });
+            }
+        }
         self.release_held();
     }
 
@@ -1146,18 +1159,18 @@ impl Session {
         }
     }
 
-    /// Sondes sans verdict à leur échéance : tenues pour refusées.
+    /// Sondes sans verdict à leur échéance : tenues pour refusées. Les échéances croissent dans la file :
+    /// seule la première sonde est regardée.
     fn expire_probes(&mut self, now: Instant) {
-        let expired: Vec<u64> = self
-            .held
-            .iter()
-            .filter_map(|h| match h {
-                Held::Probe(seq, at) if *at <= now => Some(*seq),
-                _ => None,
-            })
-            .collect();
-        for seq in expired {
-            self.verdict(seq, false);
+        loop {
+            let first = self.held.iter().find_map(|h| match h {
+                Held::Probe(seq, at) => Some((*seq, *at)),
+                Held::Bytes(_) => None,
+            });
+            match first {
+                Some((seq, at)) if at <= now => self.verdict(seq, false),
+                _ => return,
+            }
         }
     }
 

@@ -556,9 +556,7 @@ impl Existing {
             checkouts,
             workspaces: db.workspaces()?,
             sidebar: Some(db.layout_get(SIDEBAR)?).filter(|(_, v)| *v > 0),
-            agent_settings: db
-                .setting_get(crate::agents::ORCA_SETTINGS_KEY)?
-                .is_some(),
+            agent_settings: db.setting_get(crate::agents::ORCA_SETTINGS_KEY)?.is_some(),
         })
     }
 }
@@ -1101,7 +1099,13 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
     let (agents, env_names) = agent_settings(domains.get("settings"));
     if let Some(agents) = agents {
         let bucket = if nyris.agent_settings { KNOWN } else { NEW };
-        plan.items.push(item("agent_settings", "agents", "Réglages des agents", "", bucket));
+        plan.items.push(item(
+            "agent_settings",
+            "agents",
+            "Réglages des agents",
+            "",
+            bucket,
+        ));
         if !nyris.agent_settings {
             plan.agent_settings = Some(agents);
         }
@@ -2046,7 +2050,10 @@ mod tests {
             .unwrap();
         assert_eq!(stored["default"], "codex");
         assert_eq!(stored["commands"]["claude"], "/opt/claude --x");
-        assert_eq!(stored["notifications"], json!({"enabled": true, "terminalBell": false}));
+        assert_eq!(
+            stored["notifications"],
+            json!({"enabled": true, "terminalBell": false})
+        );
         let text = format!("{report:?}{stored}");
         assert!(!text.contains("sk-"), "{text}");
         // La base entière : aucune valeur de variable.

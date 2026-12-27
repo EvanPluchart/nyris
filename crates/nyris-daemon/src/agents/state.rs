@@ -31,8 +31,6 @@ pub(crate) enum Input {
     Foreground(Option<&'static AgentDef>),
     /// OSC 133 A, la sonde disant le shell revenu au premier plan.
     Prompt,
-    /// Le shell du terminal est sorti.
-    Exited,
 }
 
 /// État venu d'une source, et quand.
@@ -63,6 +61,8 @@ pub(crate) struct Tracker {
     since_ms: i64,
     /// Dernier état rendu (source comprise), pour dire s'il a changé.
     last: Option<v1::AgentState>,
+    /// Un `done` non vu gardé à l'invite : le prochain agent au premier plan repart de rien.
+    kept_done: bool,
     /// Raison du dernier `SessionEnd` (la clôture de la session est J6b).
     pub(crate) last_session_end_reason: String,
 }
@@ -105,13 +105,20 @@ impl Tracker {
         match input {
             Input::Hook(ev) => self.hook(&ev, now_ms),
             Input::Status(r, def) => {
-                self.agent = Some(r.app.as_deref().and_then(by_osc_app).unwrap_or(def).id);
+                // L'agent est celui du premier plan : `app=` ne le renomme pas en un autre.
+                let _ = r.app.as_deref().and_then(by_osc_app);
+                self.agent = Some(def.id);
                 self.process = true;
-                self.osc = report_to_state(&r).map(|(status, kind)| Seen {
-                    status,
-                    kind,
-                    at: now_ms,
-                });
+                let next = report_to_state(&r);
+                // Le même état répété garde son heure d'entrée : seul un changement compte pour le repli.
+                let same = self.osc.map(|o| (o.status, o.kind)) == next;
+                if !same {
+                    self.osc = next.map(|(status, kind)| Seen {
+                        status,
+                        kind,
+                        at: now_ms,
+                    });
+                }
                 if let Some(msg) = r.msg {
                     self.line = clean_notice(&msg, LINE_MAX);
                 }
@@ -130,27 +137,36 @@ impl Tracker {
                     None => body,
                 };
                 let text = clean_notice(&text, LINE_MAX);
-                if self.agent.is_some() {
+                // Au nom de l'agent seulement s'il est au premier plan ; sinon une notification du terminal.
+                if self.agent.is_some() && self.process {
                     self.line = text;
                 } else {
                     self.notice = text;
                 }
             }
             Input::Foreground(Some(def)) => {
-                if self.agent.is_some_and(|a| a != def.id) {
+                if self.kept_done || self.agent.is_some_and(|a| a != def.id) {
                     // Un autre agent a pris le premier plan : rien de l'ancien ne vaut pour lui.
                     self.clear(false);
                 }
                 self.agent = Some(def.id);
                 self.process = true;
             }
-            Input::Foreground(None) | Input::Prompt => self.clear(true),
-            Input::Exited => self.clear(false),
+            // Plus d'agent au premier plan : l'état s'efface, sauf tant que les hooks parlent (un agent
+            // lancé par un enveloppeur, `node`, n'est pas reconnu à son nom).
+            Input::Foreground(None) => {
+                let hooks_live = self.hook_at.is_some_and(|at| now_ms - at < HOOK_SILENCE_MS);
+                if !hooks_live {
+                    self.clear(true);
+                }
+            }
+            Input::Prompt => self.clear(true),
         }
         self.refresh(now_ms)
     }
 
     fn hook(&mut self, ev: &v1::AgentHookEvent, now_ms: i64) {
+        self.kept_done = false;
         if let Some(def) = find(&ev.agent) {
             self.agent = Some(def.id);
         }
@@ -217,6 +233,7 @@ impl Tracker {
                 at: since,
             });
             self.since_ms = since;
+            self.kept_done = true;
         }
     }
 
@@ -399,6 +416,30 @@ mod tests {
         assert_eq!(status(&t), Some((S::Done, K::None)));
     }
 
+    /// `blocked` par hook, puis `working` répété par 7501 pendant plus de 2 min (Claude, question
+    /// ouverte) : reste `blocked`.
+    #[test]
+    fn repeated_osc_does_not_override() {
+        let mut t = Tracker::default();
+        t.step(osc("working", None), 0);
+        t.step(hook("PermissionRequest"), 10);
+        for at in [1_000, 60_000, HOOK_SILENCE_MS + 100] {
+            t.step(osc("working", None), at);
+        }
+        assert_eq!(status(&t), Some((S::Blocked, K::Permission)));
+    }
+
+    /// Plus d'agent au premier plan alors que les hooks parlent : l'état reste.
+    #[test]
+    fn hooks_survive_unknown_foreground() {
+        let mut t = Tracker::default();
+        t.step(hook("UserPromptSubmit"), 0);
+        t.step(Input::Foreground(None), 1_000);
+        assert_eq!(status(&t), Some((S::Working, K::None)));
+        t.step(Input::Foreground(None), HOOK_SILENCE_MS + 1);
+        assert_eq!(t.state(), None);
+    }
+
     #[test]
     fn osc_alone_and_kinds() {
         let mut t = Tracker::default();
@@ -456,9 +497,11 @@ mod tests {
         assert_eq!(status(&t), Some((S::Working, K::None)));
         t.step(Input::Prompt, 4);
         assert_eq!(t.state(), None, "un état autre que done s'efface");
+        // Un `done` gardé : le prochain agent au premier plan repart de rien.
         t.step(hook("Stop"), 5);
-        t.step(Input::Exited, 6);
-        assert_eq!(t.state(), None);
+        t.step(Input::Prompt, 6);
+        t.step(Input::Foreground(find("claude")), 7);
+        assert_eq!(status(&t), Some((S::Idle, K::None)));
     }
 
     #[test]

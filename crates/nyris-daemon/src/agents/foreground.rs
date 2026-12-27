@@ -54,6 +54,34 @@ impl ForegroundCache {
         Some((pid, by_process(&name)?))
     }
 
+    /// Groupe au premier plan de `id` et l'agent du catalogue qu'il est (`None` : pas un agent), relu si
+    /// la dernière lecture a plus de `max_age` ; `None` dehors : premier plan inconnu (pty-host d'avant J6,
+    /// lecture en échec).
+    pub(crate) async fn lookup<F, Fut>(
+        &self,
+        read: F,
+        id: &str,
+        max_age: Duration,
+    ) -> Option<(u32, Option<&'static AgentDef>)>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Option<(u32, String)>>,
+    {
+        let cached = {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries
+                .get(id)
+                .filter(|e| !max_age.is_zero() && e.at.elapsed() <= max_age)
+                .map(|e| e.found.clone())
+        };
+        let found = match cached {
+            Some(found) => found,
+            None => self.refresh(read, id).await,
+        };
+        let (pid, name) = found?;
+        Some((pid, by_process(&name)))
+    }
+
     /// Groupe au premier plan de `id`, quel qu'il soit, relu par `read` si la dernière lecture a plus de
     /// `max_age` ; `None` : inconnu.
     pub(crate) async fn pid<F, Fut>(&self, read: F, id: &str, max_age: Duration) -> Option<u32>

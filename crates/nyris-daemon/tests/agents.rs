@@ -409,23 +409,28 @@ async fn forged_status_in_shell_ignored() {
     let forged = home.home.join("forge.txt");
     std::fs::write(
         &forged,
-        b"\x1b]7501;?\x1b\\\x1b]7501;state=blocked:kind=permission\x07\x1b]9;faux\x07",
+        b"\x1b]7501;?\x1b\\\x1b]7501;state=blocked:kind=permission\x07\x1b]9;faux\x07\x1b[c",
     )
     .unwrap();
     let got = home.home.join("lu.txt");
+    let done = home.home.join("fini");
+    // Mode brut, 1 s au plus : tout ce que le terminal aurait écrit dans l'entrée du shell est lu.
     let line = format!(
-        "cat '{}'; IFS= read -r -t 1 x; printf '%s' \"$x\" > '{}'\n",
+        "stty -icanon -echo min 0 time 10; cat '{}'; head -c 200 > '{}'; stty sane; touch '{}'\n",
         forged.display(),
-        got.display()
+        got.display(),
+        done.display()
     );
     conn.terminal_input(&id, line.as_bytes()).await.unwrap();
     let deadline = Instant::now() + WAIT;
-    while !got.exists() {
+    while !done.exists() {
         assert!(Instant::now() < deadline, "jamais lu");
         sleep(Duration::from_millis(30)).await;
     }
     let read = std::fs::read(&got).unwrap();
     assert!(!read.windows(4).any(|w| w == b"7501"), "{read:?}");
+    // La réponse à DA1 arrive, seule : la lecture voyait bien l'entrée.
+    assert!(read.starts_with(b"\x1b[?"), "{read:?}");
     let states = conn.agent_states().await.unwrap();
     let state = states.iter().find(|t| t.terminal_id == id);
     // Seule la notification OSC 9 d'un simple shell reste (notice), jamais un état d'agent.

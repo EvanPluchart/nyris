@@ -243,10 +243,22 @@ impl Agents {
         }
     }
 
-    /// Oublie la réception d'un terminal sorti.
+    /// Oublie tout d'un terminal sorti : état (publié s'il y en avait un), réception, premier plan.
     pub(crate) fn forget_terminal(&self, id: &str) {
-        let mut reception = self.reception.lock().unwrap_or_else(|e| e.into_inner());
-        reception.remove(id);
+        self.reception
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        self.foreground.drop_terminal(id);
+        let had = self
+            .trackers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+            .is_some();
+        if had {
+            self.mark_changed(id);
+        }
     }
 }
 

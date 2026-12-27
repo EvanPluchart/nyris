@@ -320,12 +320,12 @@ impl Agents {
                 if !agents.terminals.knows(&id) {
                     return;
                 }
-                let def = agents.foreground_agent(&id, Duration::ZERO).await;
-                agents.step(
-                    &id,
-                    state::Input::Foreground(def.map(|(_, d)| d)),
-                    crate::db::now_ms(),
-                );
+                let terminals = agents.terminals.clone();
+                let read = |id: String| async move { terminals.foreground_name(&id).await };
+                // Premier plan inconnu : rien n'en est conclu (Q15).
+                if let Some((_, def)) = agents.foreground.lookup(read, &id, Duration::ZERO).await {
+                    agents.step(&id, state::Input::Foreground(def), crate::db::now_ms());
+                }
             }
         });
     }
@@ -344,10 +344,14 @@ impl Agents {
                 Some(signal) = signals.recv() => self.signal(signal).await,
                 event = events.recv() => match event {
                     Ok(event) => self.terminal_event(event).await,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    // Des sorties ont pu passer : les terminaux sortis sont retrouvés au balayage.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => self.sweep(),
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
-                _ = tick.tick() => self.tick(),
+                _ = tick.tick() => {
+                    self.sweep();
+                    self.tick();
+                }
             }
         }
         publisher.abort();
@@ -358,12 +362,17 @@ impl Agents {
     async fn signal(self: &Arc<Self>, signal: AgentSignal) {
         let now = crate::db::now_ms();
         match signal {
+            // Chaque sonde dans sa propre tâche : la lecture du pty-host d'un terminal ne retarde pas le
+            // verdict d'un autre.
             AgentSignal::StatusQuery(id, seq) => {
-                let agent = self.foreground_agent(&id, Duration::ZERO).await;
-                self.terminals.status_verdict(&id, seq, agent.is_some());
-                if let Some((_, def)) = agent {
-                    self.step(&id, state::Input::Foreground(Some(def)), now);
-                }
+                let agents = self.clone();
+                tokio::spawn(async move {
+                    let agent = agents.foreground_agent(&id, Duration::ZERO).await;
+                    agents.terminals.status_verdict(&id, seq, agent.is_some());
+                    if let Some((_, def)) = agent {
+                        agents.step(&id, state::Input::Foreground(Some(def)), now);
+                    }
+                });
             }
             AgentSignal::Status(id, report) => {
                 // Racine seulement : les enregistrements `id=…` sont des tâches filles.
@@ -390,7 +399,11 @@ impl Agents {
                 self.step(&t.terminal_id, state::Input::Title(title), now);
             }
             Some(Kind::TerminalCommand(c)) => match c.phase() {
-                v1::CommandPhase::Running => self.after_command(&c.terminal_id),
+                v1::CommandPhase::Running => {
+                    self.foreground.forget(&c.terminal_id);
+                    self.after_command(&c.terminal_id);
+                }
+                v1::CommandPhase::Finished => self.foreground.forget(&c.terminal_id),
                 // Une invite ne clôt l'état que si la sonde dit le shell revenu au premier plan : un
                 // OSC 133 A forgé pendant que l'agent travaille ne compte pas (spec §5.4 b).
                 v1::CommandPhase::Prompt => {
@@ -404,12 +417,23 @@ impl Agents {
                 }
                 _ => {}
             },
-            Some(Kind::TerminalExited(e)) => {
-                self.step(&e.terminal_id, state::Input::Exited, now);
-                self.foreground.drop_terminal(&e.terminal_id);
-                self.forget_terminal(&e.terminal_id);
-            }
+            Some(Kind::TerminalExited(e)) => self.forget_terminal(&e.terminal_id),
             _ => {}
+        }
+    }
+
+    /// Terminaux sortis ou oubliés dont un état reste (sortie manquée) : effacés, tout ce qui les
+    /// concerne oublié.
+    fn sweep(&self) {
+        let ids: Vec<String> = {
+            let trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
+            trackers.keys().cloned().collect()
+        };
+        for id in ids {
+            // `ended` : `Some` une fois sorti, ou terminal oublié.
+            if self.terminals.ended(&id).is_some() {
+                self.forget_terminal(&id);
+            }
         }
     }
 
@@ -523,7 +547,11 @@ pub(crate) mod tests {
         let mut events = agents.terminals.events();
         tokio::spawn(agents.clone().publish_loop());
         for i in 0..10 {
-            let ev = if i % 2 == 0 { "UserPromptSubmit" } else { "Stop" };
+            let ev = if i % 2 == 0 {
+                "UserPromptSubmit"
+            } else {
+                "Stop"
+            };
             let ev = v1::AgentHookEvent {
                 terminal_id: "t".into(),
                 agent: "claude".into(),
