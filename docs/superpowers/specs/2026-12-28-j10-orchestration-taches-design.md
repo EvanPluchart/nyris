@@ -278,8 +278,9 @@ leur jalon :
     puis 124.
 - **Dépendances.**
   - Crates neufs en dépendance directe, tous « MIT OR Apache-2.0 », pour le trousseau (§4, §5.15, §15) :
-    - `keyring` 4.2, que J14i nommait et qui est avancé ici ;
-    - `keyring-core`, pour injecter le magasin d'essai ;
+    - `keyring-core` et les trois magasins que `keyring` 4.2 tire : `apple-native-keyring-store`,
+      `windows-native-keyring-store` et `zbus-secret-service-keyring-store`, aux mêmes versions. `keyring` lui-même
+      n'est pas pris : sans sa feature `v1`, il ne compile pas, et `v1` impose le magasin global (plan J10e) ;
     - `zeroize`, déjà au lock par transitivité.
   - Forges par `gh` et `glab` (J5).
   - Linear et Jira par la commande `curl` du système, comme `git` : un binaire, pas un crate.
@@ -915,8 +916,8 @@ réglable.
   Les médias font 10 Mio au plus et vont dans `<NYRIS_HOME>/cache/tasks/` (200 Mio, purge à 7 jours). « Lancer un
   agent » depuis un élément joint leurs chemins à l'invite.
 - **Nouvel espace** : modes **Linear** et **Jira** à côté de Smart, GitHub et GitLab (l. 136, 137).
-- **Import d'Orca** : J10e relit une fois `workspaces.extra_json` (clés `linkedLinearIssue`, `linkedJiraIssue`, noms
-  vérifiés au plan) et pose `linked_issue` quand la source est connectée, sans écraser un lien existant. Marque :
+- **Import d'Orca** : J10e relit une fois `workspaces.extra_json` (clés d'Orca `linkedLinearIssue` et
+  `linkedLinearIssueOrganizationUrlKey`, `linkedWorkItem` et `linkedItems[]` où `provider == "jira"` ; relevé du plan J10e) et pose `linked_issue` quand la source est connectée, sans écraser un lien existant. Marque :
   `daemon_settings` `tasks.orca_links_copied`, forme de `copy_orca_links`.
 - **Sortie non fiable** : la sortie texte de `nyris linear` et `nyris jira` encadre descriptions et commentaires ; le
   JSON ajoute `"untrusted": true`.
