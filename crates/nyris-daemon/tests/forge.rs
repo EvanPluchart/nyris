@@ -1860,6 +1860,21 @@ mod cadence {
             in_ws(&w, &["rev-parse", "--abbrev-ref", "@{u}"]).as_deref(),
             Some("origin/feat")
         );
+        // T11 tour 3 (N1) : la règle ajoutée est un motif ; la branche de la PR supprimée chez l'hébergeur
+        // (fin normale d'une PR), `git fetch` du dépôt passe toujours.
+        let repo = f.root.join("app").join("repo");
+        let fetch_ok = || {
+            Command::new("git")
+                .args(["fetch", "-q", "origin"])
+                .current_dir(&repo)
+                .env("GIT_SSH", f.root.join("fake-ssh.sh"))
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(fetch_ok(), "fetch avant suppression");
+        common::git(&f.root.join("distant.git"), &["branch", "-q", "-D", "feat"]);
+        assert!(fetch_ok(), "fetch après suppression de la branche de la PR");
     }
 
     /// Une branche locale `feat` déjà là : reprise à la tête vérifiée (amont posé), avancée si elle est

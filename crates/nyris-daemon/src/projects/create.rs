@@ -372,7 +372,7 @@ async fn create(
     outcome
 }
 
-/// Clé d'`extra_json` d'un espace créé depuis une PR (T11 tour 1) : `{"fork": …, "hooks": …}`. Son setup ne
+/// Clé d'`extra_json` d'un espace créé depuis une PR (T11 tour 1) : `{"fork": …}`. Son setup ne
 /// part que sur l'empreinte exacte de son contenu, jamais « toujours » (`runner::setup_run`, l'aperçu) ; fork,
 /// tout git de Nyris qui y écrit coupe ses crochets, toujours (ruling I4 révisé : lier une approbation à tout
 /// le code qu'un crochet peut lancer n'est pas tenable ; git au terminal reste libre). Seule la création la pose
@@ -395,9 +395,14 @@ impl ReviewMark {
     }
 }
 
-/// Marque lue dans `extra_json` ; un champ illisible vaut le plus strict.
+/// Marque lue dans `extra_json` ; un champ illisible vaut le plus strict, une colonne illisible qui nomme la
+/// marque aussi (fork).
 pub(crate) fn review_mark(extra_json: &str) -> Option<ReviewMark> {
-    let extra: serde_json::Value = serde_json::from_str(extra_json).ok()?;
+    let Ok(extra) = serde_json::from_str::<serde_json::Value>(extra_json) else {
+        return extra_json
+            .contains(REVIEW_KEY)
+            .then_some(ReviewMark { fork: true });
+    };
     let mark = extra.get(REVIEW_KEY)?;
     Some(ReviewMark {
         fork: mark.get("fork").and_then(serde_json::Value::as_bool) != Some(false),
@@ -629,7 +634,10 @@ async fn advance(
 
 /// Amont `<remote>/<head>` de la branche `branch`, écrit à la main : `git branch -u` refuse quand aucune
 /// règle `fetch` du distant ne range la tête (clone à branche unique). `@{u}` toujours introuvable : une
-/// règle `fetch` explicite pour cette branche, là où `review_start` l'a récupérée (ruling J5d T11).
+/// règle `fetch` pour cette branche, là où `review_start` l'a récupérée (ruling J5d T11). La règle est un
+/// motif (`<head>*`, ruling T11 tour 3) : une règle exacte ferait échouer tout `git fetch` du distant une
+/// fois la branche de la PR supprimée chez l'hébergeur ; le motif prend aussi les branches qui commencent
+/// par ce nom.
 async fn track(
     repo: &Path,
     branch: &str,
@@ -659,7 +667,11 @@ async fn track(
     if found.is_ok_and(|f| f.trim() == tracking) {
         return Ok(());
     }
-    let spec = format!("+{merge}:{tracking}");
+    // Une référence validée ne contient jamais `*` ; vérifié quand même, le motif en dépend.
+    if head.contains('*') {
+        return Err(err("invalid_argument", "head branch contains '*'"));
+    }
+    let spec = format!("+{merge}*:{tracking}*");
     let key = format!("remote.{remote}.fetch");
     set(&["config", "--local", "--add", &key, &spec])
         .await
@@ -1556,6 +1568,26 @@ pub(crate) mod tests {
     use crate::projects::git;
     use crate::projects::test_git::{isolated_env, repo, sh_git};
     use crate::projects::tests::projects_in;
+
+    /// T11 tour 3 (N3) : une marque illisible vaut la plus stricte (fork) ; sans marque, ou colonne vide,
+    /// aucune.
+    #[test]
+    fn review_mark_fails_closed() {
+        let fork = Some(ReviewMark { fork: true });
+        assert_eq!(
+            review_mark(r#"{"nyrisReview": {"fork": false}}"#),
+            Some(ReviewMark { fork: false })
+        );
+        assert_eq!(review_mark(r#"{"nyrisReview": {}}"#), fork);
+        assert_eq!(
+            review_mark(r#"{"nyrisReview": {"fork": fal"#),
+            fork,
+            "JSON coupé"
+        );
+        assert_eq!(review_mark(r#"{"autre": 1}"#), None);
+        assert_eq!(review_mark(""), None);
+        assert_eq!(review_mark("pas du json"), None);
+    }
 
     /// Projet `p` (emplacement `c`) de type `kind` sur `path`.
     pub(crate) fn project(dir: &Path, kind: &str, path: &Path) -> Arc<Projects> {

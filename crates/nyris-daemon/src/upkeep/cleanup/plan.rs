@@ -756,7 +756,8 @@ pub(super) async fn kept_branches(ctx: &OpCtx) -> (Vec<v1::KeptBranch>, bool) {
     (out, false)
 }
 
-/// Neutralisation d'une écriture dans le dépôt de `r` : celle d'un geste (`Gesture::writes`).
+/// Neutralisation d'une écriture dans le dépôt de `r` : celle d'un geste (`Gesture::writes`), crochets
+/// coupés (passage de fond, SPEC BOUNDARY ; T11 tour 3).
 fn writes(r: &Reader) -> Neutral {
     Gesture {
         path: r.path.clone(),
@@ -764,7 +765,7 @@ fn writes(r: &Reader) -> Neutral {
         classified: r.classified.clone(),
         approved: r.approved,
         neutral: r.neutral.clone(),
-        hooks_off: false,
+        hooks_off: true,
     }
     .writes()
 }
@@ -1147,6 +1148,25 @@ mod tests {
             .await
             .unwrap();
         assert!(stored(&ctx).is_some(), "refus durable rangé");
+    }
+
+    /// T11 tour 3 : la suppression d'une branche gardée part d'un passage de fond : crochets coupés, dépôt
+    /// approuvé compris (SPEC BOUNDARY).
+    #[test]
+    fn kept_branch_delete_runs_without_hooks() {
+        let r = Reader {
+            path: "/r".into(),
+            checkout_id: "c".into(),
+            classified: Default::default(),
+            approved: true,
+            neutral: Neutral::default(),
+        };
+        let n = writes(&r);
+        assert!(
+            n.config.iter().any(|(k, _)| k == "core.hooksPath"),
+            "{:?}",
+            n.config
+        );
     }
 
     /// Un espace écarté (`dismiss`) ne fait pas attendre ; son refus est rangé avec la version du classement,
