@@ -1,6 +1,8 @@
 syntax = "proto3";
 package nyris.v1;
 
+import "nyris/v1/agent.proto";
+
 // État d'un terminal émulé par le démon (crate `nyris-term`). `Row` et `StyleRun` servent aussi aux images
 // (`Frame`) envoyées aux clients.
 //
@@ -145,6 +147,8 @@ message TerminalInfo {
   // Ceux de `TerminalCreate` ; vides : aucun.
   string tab_title = 10;
   string tab_color = 11;
+  // État de l'agent reconnu dans ce terminal (`agent.v1`) ; absent hors agent.
+  AgentState agent = 12;
 }
 message Terminals { repeated TerminalInfo items = 1; }
 
@@ -216,7 +220,9 @@ message SearchMatch {
 // `IDLE`. Sinon, dernier repère OSC 133 : C → `BUSY`, A, B ou D → `IDLE`. Sinon `UNKNOWN`. Capacité
 // `terminal.probe.v1` (un démon plus ancien répond `unknown_method`).
 message TerminalProbe { string terminal_id = 1; }
-message Probe { ProbeState state = 1; }
+// `command` : nom court du processus au premier plan (J6a) ; vide : inconnu (shell au premier plan, pty-host
+// d'avant J6, plateforme sans inspection).
+message Probe { ProbeState state = 1; string command = 2; }
 enum ProbeState {
   PROBE_STATE_UNKNOWN = 0;
   PROBE_STATE_IDLE = 1;

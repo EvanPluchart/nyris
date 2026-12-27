@@ -321,6 +321,7 @@ mod unix {
             v1::InspectOk {
                 pid: pid as u32,
                 cwd,
+                name: String::new(),
             }
         }
 

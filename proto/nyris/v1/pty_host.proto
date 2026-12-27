@@ -100,8 +100,10 @@ message PtyInfo {
   bool exited = 7;
   int32 exit_code = 8;
 }
-// `cwd` vide : inconnu (processus disparu, plateforme sans inspection).
-message InspectOk { uint32 pid = 1; string cwd = 2; }
+// `cwd` vide : inconnu (processus disparu, plateforme sans inspection). `name` (J6a) : nom court du
+// processus (`proc_name` sous macOS, `/proc/<pid>/comm` sous Linux) ; vide : inconnu (pty-host d'avant J6,
+// Windows).
+message InspectOk { uint32 pid = 1; string cwd = 2; string name = 3; }
 // `code` : unsupported, not_found, exists, bad_request, spawn_failed,
 // write_buffer_full, input_closed, io, bad_token, unsupported_version.
 message Err { string code = 1; string message = 2; }

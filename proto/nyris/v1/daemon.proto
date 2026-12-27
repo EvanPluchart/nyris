@@ -1,6 +1,7 @@
 syntax = "proto3";
 package nyris.v1;
 
+import "nyris/v1/agent.proto";
 import "nyris/v1/git.proto";
 import "nyris/v1/project.proto";
 import "nyris/v1/terminal.proto";
@@ -52,6 +53,8 @@ message HelloAck {
   // `ui.windows`.
   // Les cinq dernières sont annoncées aussi par le client dans `Hello` : sans elles, le démon ne lui
   // pousse pas les événements correspondants.
+  // "agent.v1" (J6a) : agents (`AgentCatalogGet`…, `TerminalInfo.agent`). Annoncée aussi par le client :
+  // sans elle, le démon ne lui pousse pas `AgentChanged`.
   repeated string capabilities = 4;
 }
 enum RejectReason { REJECT_REASON_UNSPECIFIED = 0; REJECT_REASON_BAD_TOKEN = 1; REJECT_REASON_UNSUPPORTED_VERSION = 2; REJECT_REASON_UNSUPPORTED_AUTH = 3; }
@@ -134,6 +137,11 @@ message Request {
     CleanupPolicySet cleanup_policy_set = 82;
     CleanupPreview cleanup_preview = 83;
     CleanupRun cleanup_run = 84;
+    // J6a : agents (`agent.v1`). 89 à 125 : J6b à J6e.
+    AgentCatalogGet agent_catalog_get = 85;
+    AgentDetect agent_detect = 86;
+    AgentStatesGet agent_states_get = 87;
+    AgentHookEvent agent_hook_event = 88;
   }
   reserved 55, 56, 57;
 }
@@ -201,6 +209,9 @@ message Response {
     SpaceReport space_report = 42;
     CleanupPlan cleanup_plan = 43;
     CleanupStarted cleanup_started = 44;
+    // J6a : agents (`agent.v1`) ; `AgentCatalogGet`, `AgentDetect` et `AgentStatesGet` y répondent. 46 à 67 :
+    // J6b à J6e.
+    AgentReply agent_reply = 45;
   }
 }
 message Empty {}
@@ -235,6 +246,8 @@ message Event {
     GitChanged git_changed = 12;
     // J5e : entretien des espaces (`workspace.upkeep.v1`).
     UpkeepChanged upkeep_changed = 13;
+    // J6a : agents (`agent.v1`) ; seulement aux clients qui l'annoncent.
+    AgentChanged agent_changed = 14;
   }
 }
 message ShuttingDown {}

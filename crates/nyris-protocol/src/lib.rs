@@ -69,6 +69,11 @@ pub const CAP_GIT: &str = "git.v1";
 /// envoie pas `UpkeepChanged`.
 pub const CAP_UPKEEP: &str = "workspace.upkeep.v1";
 
+/// Capacité annoncée par le démon (`HelloAck`) et par le client (`Hello`) : agents (`AgentCatalogGet`,
+/// `AgentDetect`, `AgentStatesGet`, `AgentHookEvent`, `TerminalInfo.agent`). Sans elle côté client, le
+/// démon ne lui envoie pas `AgentChanged`.
+pub const CAP_AGENT: &str = "agent.v1";
+
 /// Plafonds de `upkeep.proto` (textes en octets, coupés à une frontière UTF-8) : le démon les applique et
 /// pose le drapeau `…truncated` du message ; l'app les connaît. Une réponse entière reste sous la moitié
 /// de [`MAX_FRAME_LEN`] (`upkeep_worst_case_fits_frame`).
@@ -99,7 +104,72 @@ pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests {
+    use prost::Message;
+
     use super::v1;
+
+    /// Un `TerminalInfo` qui porte un `AgentState` (champ 12) se relit à l'identique ; un `TerminalInfo`
+    /// d'avant J6 se relit sans agent ; `Probe.command` et `InspectOk.name` absents se relisent vides.
+    #[test]
+    fn agent_messages_roundtrip() {
+        let info = v1::TerminalInfo {
+            terminal_id: "t".into(),
+            agent: Some(v1::AgentState {
+                agent: "claude".into(),
+                status: v1::AgentStatus::Blocked as i32,
+                kind: v1::BlockKind::Permission as i32,
+                line: "Bash".into(),
+                session_id: "s".into(),
+                source: v1::StateSource::Hook as i32,
+                subagents: 2,
+                since_ms: 7,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let bytes = info.encode_to_vec();
+        assert_eq!(v1::TerminalInfo::decode(bytes.as_slice()).unwrap(), info);
+        let old = v1::TerminalInfo {
+            terminal_id: "t".into(),
+            ..Default::default()
+        };
+        let read = v1::TerminalInfo::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert!(read.agent.is_none());
+        // Un `Probe` et un `InspectOk` d'avant J6 n'ont que leurs premiers champs.
+        let probe = v1::Probe::decode(&[0x08, 0x02][..]).unwrap();
+        assert_eq!((probe.state, probe.command.as_str()), (2, ""));
+        let inspect = v1::InspectOk::decode(&[0x08, 0x07][..]).unwrap();
+        assert_eq!((inspect.pid, inspect.name.as_str()), (7, ""));
+        // Requête 88 et réponse 45 sur le fil.
+        let ev = v1::Request {
+            id: 3,
+            method: Some(v1::request::Method::AgentHookEvent(Box::new(
+                v1::AgentHookEvent {
+                    terminal_id: "t".into(),
+                    event: "Stop".into(),
+                    lines: vec![v1::LineHashes {
+                        path: "a.rs".into(),
+                        hashes: vec![u64::MAX, 1],
+                    }],
+                    ..Default::default()
+                },
+            ))),
+        };
+        assert_eq!(
+            v1::Request::decode(ev.encode_to_vec().as_slice()).unwrap(),
+            ev
+        );
+        let reply = v1::Response {
+            id: 3,
+            result: Some(v1::response::Result::AgentReply(v1::AgentReply {
+                kind: Some(v1::agent_reply::Kind::States(v1::AgentStates::default())),
+            })),
+        };
+        assert_eq!(
+            v1::Response::decode(reply.encode_to_vec().as_slice()).unwrap(),
+            reply
+        );
+    }
 
     #[test]
     fn clone_url_is_not_in_debug() {

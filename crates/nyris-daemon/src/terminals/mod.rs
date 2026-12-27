@@ -1285,6 +1285,7 @@ impl Terminals {
                     workspace_id: meta.workspace_id.clone().unwrap_or_default(),
                     tab_title: meta.tab_title.clone().unwrap_or_default(),
                     tab_color: meta.tab_color.clone().unwrap_or_default(),
+                    agent: None,
                 }
             })
             .collect();

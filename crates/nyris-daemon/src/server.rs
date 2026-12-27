@@ -320,6 +320,7 @@ pub(crate) struct ClientCaps {
     pub(crate) layout_tabs: bool,
     pub(crate) git: bool,
     pub(crate) upkeep: bool,
+    pub(crate) agent: bool,
 }
 
 impl ClientCaps {
@@ -333,6 +334,7 @@ impl ClientCaps {
             layout_tabs: has(nyris_protocol::CAP_LAYOUT_TABS),
             git: has(nyris_protocol::CAP_GIT),
             upkeep: has(nyris_protocol::CAP_UPKEEP),
+            agent: has(nyris_protocol::CAP_AGENT),
         }
     }
 
@@ -352,6 +354,7 @@ impl ClientCaps {
             }
             Some(v1::event::Kind::GitChanged(_)) => self.git,
             Some(v1::event::Kind::UpkeepChanged(_)) => self.upkeep,
+            Some(v1::event::Kind::AgentChanged(_)) => self.agent,
             Some(v1::event::Kind::LayoutChanged(l)) => {
                 // ponytail: une lecture JSON par événement et par connexion, à mettre en cache par
                 // version si les dispositions grossissent.
@@ -757,6 +760,7 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::PortKill(_)
                 | Method::SpaceScan(_)
                 | Method::CleanupPolicySet(_)
+                | Method::AgentHookEvent(_)
         )
     )
 }
@@ -811,6 +815,7 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             .map_or_else(Error, |state| {
                 response::Result::Probe(v1::Probe {
                     state: state.into(),
+                    command: String::new(),
                 })
             }),
         Some(Method::TerminalKill(kill)) => ok(terminals.kill(kill).await),
@@ -1076,6 +1081,13 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             .map_or_else(Error, |batch_id| {
                 response::Result::CleanupStarted(v1::CleanupStarted { batch_id })
             }),
+        // Agents (J6a) : routés, servis tâche par tâche.
+        Some(
+            Method::AgentCatalogGet(_)
+            | Method::AgentDetect(_)
+            | Method::AgentStatesGet(_)
+            | Method::AgentHookEvent(_),
+        ) => Error(projects::err("unsupported", "not implemented yet")),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1470,6 +1482,7 @@ mod tests {
             layout_tabs: true,
             git: true,
             upkeep: true,
+            agent: true,
         };
         let none = ClientCaps::default();
         for event in [
@@ -2006,6 +2019,7 @@ mod tests {
             layout_tabs: true,
             git: false,
             upkeep: true,
+            agent: true,
         };
         assert!(!others.forwards(&changed));
         assert!(ClientCaps::from_hello(&[nyris_protocol::CAP_GIT.into()]).git);
@@ -2027,8 +2041,64 @@ mod tests {
             layout_tabs: true,
             git: true,
             upkeep: false,
+            agent: true,
         };
         assert!(!others.forwards(&changed));
+    }
+
+    /// `AgentChanged` ne part qu'aux clients `agent.v1`.
+    #[test]
+    fn agent_changed_only_to_agent_clients() {
+        let changed = v1::Event {
+            kind: Some(v1::event::Kind::AgentChanged(v1::AgentChanged {
+                terminal_ids: vec!["t".into()],
+            })),
+        };
+        let agent = ClientCaps::from_hello(&[nyris_protocol::CAP_AGENT.into()]);
+        assert!(agent.agent && agent.forwards(&changed));
+        let others = ClientCaps {
+            layout_named: true,
+            layout_workspace: true,
+            project: true,
+            worktree: true,
+            layout_tabs: true,
+            git: true,
+            upkeep: true,
+            agent: false,
+        };
+        assert!(!others.forwards(&changed));
+    }
+
+    /// Requêtes 85 à 88 routées, encore `unsupported` ; `AgentHookEvent` seul passe par la barrière.
+    #[tokio::test]
+    async fn agent_requests_routed_but_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let methods = [
+            (Method::AgentCatalogGet(Default::default()), false),
+            (Method::AgentDetect(Default::default()), false),
+            (Method::AgentStatesGet(Default::default()), false),
+            (Method::AgentHookEvent(Default::default()), true),
+        ];
+        for (method, writes) in methods {
+            assert_eq!(mutates(Some(&method)), writes, "{method:?}");
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            assert_eq!(error_code(reply(rx.recv().await.unwrap())), "unsupported");
+        }
+    }
+
+    /// `agent.v1` n'est pas encore annoncé : les états ne se lisent qu'à la tâche 10.
+    #[tokio::test]
+    async fn capabilities_unchanged_before_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (_client, ack, _phase) = accepted(&state, &[]).await;
+        assert!(
+            !ack.capabilities
+                .iter()
+                .any(|c| c == nyris_protocol::CAP_AGENT)
+        );
     }
 
     /// `PortKill` et `SpaceScan` passent par la barrière d'écriture ; `PortsList` et `SpaceReportGet` non.

@@ -2,6 +2,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../proto");
     let fds = protox::compile(
         [
+            "nyris/v1/agent.proto",
             "nyris/v1/daemon.proto",
             "nyris/v1/git.proto",
             "nyris/v1/project.proto",
@@ -16,6 +17,8 @@ fn main() {
     prost_build::Config::new()
         // Son URL peut porter un mot de passe : `Debug` écrit à la main (`lib.rs`).
         .skip_debug([".nyris.v1.ProjectClone"])
+        // Le plus gros bras de `Request` de loin (24 champs) : en boîte, la requête reste petite.
+        .boxed(".nyris.v1.Request.method.agent_hook_event")
         .compile_fds(fds)
         .expect("génération du code protobuf");
 }

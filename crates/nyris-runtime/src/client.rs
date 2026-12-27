@@ -866,6 +866,58 @@ impl Connection {
         }
     }
 
+    /// Requête d'agents (J6a) : démon sans `CAP_AGENT` → `unknown_method`, rien d'envoyé.
+    async fn agent_request(&self, method: Method) -> Result<Reply, ClientError> {
+        self.require(nyris_protocol::CAP_AGENT)?;
+        self.request(method).await
+    }
+
+    async fn agent_catalog_reply(&self, method: Method) -> Result<v1::AgentCatalog, ClientError> {
+        match self.agent_request(method).await? {
+            Reply::AgentReply(v1::AgentReply {
+                kind: Some(v1::agent_reply::Kind::Catalog(catalog)),
+            }) => Ok(catalog),
+            other => Err(unexpected("AgentCatalog", other)),
+        }
+    }
+
+    /// Catalogue des agents (installés, activés, défaut), sans redétecter si la dernière détection a
+    /// moins de 5 min.
+    pub async fn agent_catalog(&self) -> Result<v1::AgentCatalog, ClientError> {
+        self.agent_catalog_reply(Method::AgentCatalogGet(v1::AgentCatalogGet {}))
+            .await
+    }
+
+    /// Catalogue après détection ; `force` redétecte même si la dernière a moins de 5 min.
+    pub async fn agent_detect(&self, force: bool) -> Result<v1::AgentCatalog, ClientError> {
+        self.agent_catalog_reply(Method::AgentDetect(v1::AgentDetect { force }))
+            .await
+    }
+
+    /// État de l'agent de chaque terminal qui en a un.
+    pub async fn agent_states(&self) -> Result<Vec<v1::TerminalAgent>, ClientError> {
+        match self
+            .agent_request(Method::AgentStatesGet(v1::AgentStatesGet {}))
+            .await?
+        {
+            Reply::AgentReply(v1::AgentReply {
+                kind: Some(v1::agent_reply::Kind::States(states)),
+            }) => Ok(states.items),
+            other => Err(unexpected("AgentStates", other)),
+        }
+    }
+
+    /// Événement de hook d'agent (`nyris hook`), réduit par la CLI.
+    pub async fn agent_hook_event(&self, ev: v1::AgentHookEvent) -> Result<(), ClientError> {
+        match self
+            .agent_request(Method::AgentHookEvent(Box::new(ev)))
+            .await?
+        {
+            Reply::Ok(_) => Ok(()),
+            other => Err(unexpected("Ok", other)),
+        }
+    }
+
     /// Annule une opération en cours. Les méthodes de worktrees qui suivent échouent toutes en
     /// `unknown_method`, sans rien envoyer, face à un démon sans `CAP_WORKTREE`.
     pub async fn operation_cancel(&self, op_id: &str) -> Result<(), ClientError> {
@@ -1650,6 +1702,79 @@ mod tests {
                 let mut sent = Vec::new();
                 daemon.read_to_end(&mut sent).await.unwrap();
                 assert!(sent.is_empty(), "{} octets envoyés", sent.len());
+            });
+    }
+
+    /// Démon sans `agent.v1` : les quatre méthodes d'agents échouent en `unknown_method` sans rien
+    /// envoyer ; avec elle, `AgentStatesGet` (87) part et sa réponse (45) revient.
+    #[test]
+    fn agent_methods_need_agent_cap() {
+        use std::task::{Context, Poll, Waker};
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+                let conn = conn_with(
+                    &[nyris_protocol::CAP_PROJECT, nyris_protocol::CAP_UPKEEP],
+                    ours,
+                );
+                let mut cx = Context::from_waker(Waker::noop());
+                fn code<T: std::fmt::Debug>(r: Poll<Result<T, ClientError>>) -> String {
+                    match r {
+                        Poll::Ready(Err(ClientError::Daemon(e))) => {
+                            assert!(e.message.contains(nyris_protocol::CAP_AGENT), "{e:?}");
+                            e.code
+                        }
+                        other => panic!("unknown_method attendu : {other:?}"),
+                    }
+                }
+                let codes = [
+                    code(std::pin::pin!(conn.agent_catalog()).poll(&mut cx)),
+                    code(std::pin::pin!(conn.agent_detect(true)).poll(&mut cx)),
+                    code(std::pin::pin!(conn.agent_states()).poll(&mut cx)),
+                    code(std::pin::pin!(conn.agent_hook_event(Default::default())).poll(&mut cx)),
+                ];
+                assert!(codes.iter().all(|c| c == "unknown_method"), "{codes:?}");
+                drop(conn);
+                let mut sent = Vec::new();
+                daemon.read_to_end(&mut sent).await.unwrap();
+                assert!(sent.is_empty(), "{} octets envoyés", sent.len());
+
+                let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+                let conn = conn_with(&[nyris_protocol::CAP_AGENT], ours);
+                let fake = tokio::spawn(async move {
+                    let request = match read_frame::<_, Envelope>(&mut daemon).await.unwrap() {
+                        Some(Envelope {
+                            kind: Some(Kind::Request(request)),
+                        }) => request,
+                        other => panic!("requête attendue : {other:?}"),
+                    };
+                    assert!(matches!(request.method, Some(Method::AgentStatesGet(_))));
+                    let states = v1::AgentStates {
+                        items: vec![v1::TerminalAgent {
+                            terminal_id: "t".into(),
+                            state: Some(v1::AgentState {
+                                agent: "claude".into(),
+                                ..Default::default()
+                            }),
+                        }],
+                    };
+                    let response = Envelope {
+                        kind: Some(Kind::Response(v1::Response {
+                            id: request.id,
+                            result: Some(Reply::AgentReply(v1::AgentReply {
+                                kind: Some(v1::agent_reply::Kind::States(states)),
+                            })),
+                        })),
+                    };
+                    write_frame(&mut daemon, &response).await.unwrap();
+                    daemon
+                });
+                let items = conn.agent_states().await.unwrap();
+                assert_eq!(items[0].terminal_id, "t");
+                drop(fake.await.unwrap());
             });
     }
 
