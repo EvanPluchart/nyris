@@ -3706,18 +3706,9 @@ mod cadence {
         });
         policy.merged = true;
         f.conn.cleanup_policy_set(policy).await.unwrap();
-        let deadline = Instant::now() + WAIT;
-        let kept = loop {
-            let c = cleanup_item(&f, &ws).await;
-            if c.blockers.iter().any(|b| b == "open-pr") {
-                break c;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "PR du cache jamais relue : {c:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        };
+        // Premier aperçu après le redémarrage, avant ou après l'amorçage de la cadence : la ligne ouverte
+        // du cache (lien ou branche, `cached_open`) garde déjà l'espace.
+        let kept = cleanup_item(&f, &ws).await;
         assert_eq!(
             (
                 kept.action.as_str(),

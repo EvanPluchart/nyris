@@ -706,6 +706,7 @@ async fn kept_branch_deleted_and_undone() {
 
 /// Dépôt approuvé dont un crochet `reference-transaction` touche un témoin : la suppression d'une branche
 /// gardée (passage du nettoyage) ne le lance pas, alors qu'un `git branch` ordinaire, si.
+#[cfg(unix)]
 #[tokio::test]
 async fn kept_branch_delete_runs_no_hook() {
     use std::os::unix::fs::PermissionsExt;
@@ -741,26 +742,23 @@ async fn kept_branch_delete_runs_no_hook() {
     assert!(marker.exists(), "le crochet tourne pour git");
     common::git(&b.repo, &["branch", "-D", "temoin"]);
     std::fs::remove_file(&marker).unwrap();
-    // L'emplacement approuvé tel que relevé (crochet compris).
-    let deadline = Instant::now() + common::GUARD;
-    let trust = loop {
-        let s = match b
-            .conn
-            .request(nyris_protocol::v1::request::Method::ProjectList(
-                v1::ProjectList {},
-            ))
-            .await
-        {
-            Ok(nyris_protocol::v1::response::Result::ProjectSnapshot(s)) => s,
-            other => panic!("ProjectSnapshot attendu : {other:?}"),
-        };
-        let t = s.projects[0].checkouts[0].git_trust.clone();
-        if let Some(t) = t.filter(|t| !t.hooks.is_empty()) {
-            break t;
-        }
-        assert!(Instant::now() < deadline, "relevé jamais fait");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    // L'emplacement approuvé tel que relevé (crochet compris) : la lecture d'état fait le relevé.
+    b.conn.git_status_get("m").await.unwrap();
+    let s = match b
+        .conn
+        .request(nyris_protocol::v1::request::Method::ProjectList(
+            v1::ProjectList {},
+        ))
+        .await
+    {
+        Ok(nyris_protocol::v1::response::Result::ProjectSnapshot(s)) => s,
+        other => panic!("ProjectSnapshot attendu : {other:?}"),
     };
+    let trust = s.projects[0].checkouts[0]
+        .git_trust
+        .clone()
+        .expect("relevé fait");
+    assert!(!trust.hooks.is_empty(), "{trust:?}");
     let approve = v1::HookTrust {
         project_id: "p".into(),
         file: "c".into(),
