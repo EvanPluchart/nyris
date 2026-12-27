@@ -1019,7 +1019,9 @@ L'option `--current` de `linear` et de `jira` désigne l'élément lié à l'esp
 | `orch_runs` | `id`, `objective`, `coordinator_kind`, `coordinator_id`, `parent_run_id?`, `workspace_id?`, `created_at`, `closed_at?` |
 | `orch_tasks` | `id`, `run_id`, `title`, `spec`, `item_ref?`, `deps` (JSON), `parent_id?`, `status`, `result?`, `note?`, `note_at?`, `created_by`, `created_at`, `updated_at` |
 | `orch_dispatches` | `id`, `task_id`, `run_id`, `retry_of?`, `chain_failures`, `target_kind`, `target_id`, `workspace_id`, `agent`, `model?`, `effort?`, `permission`, `surface`, `preamble`, `depth`, `keep_open`, `state`, `stop_reason?`, `outcome?`, `report?`, `report_path?`, `files_modified?` (JSON), `auto_release_at?`, `released_at?`, `last_heard_at`, `started_at`, `settled_at?` |
-| `orch_messages` | `id`, `run_id?`, `from_kind`, `from_id`, `from_label`, `to_address`, `type`, `subject`, `body`, `thread_id?`, `task_id?`, `dispatch_id?`, `files_modified?`, `report_path?`, `outcome?`, `created_at`, `handled_at?` |
+| `orch_messages` | `id`, `run_id?`, `from_kind`, `from_id`, `from_label`, `to_address`, `type`, `subject`, `body`, `thread_id?`, `task_id?`, `dispatch_id?`, `files_modified?`, `report_path?`, `outcome?`, `created_at` |
+| `orch_deliveries` | `message_id`, `mailbox`, `handled_at?` (une ligne par destinataire, §15 Q6) |
+| `orch_current` | `caller_key` (clé primaire), `run_id` (§15 Q7) |
 | `orch_gates` | `id`, `task_id`, `run_id`, `dispatch_id?`, `question`, `options` (JSON), `human_only`, `status`, `resolution?`, `resolved_by?`, `created_at`, `resolved_at?` |
 | `orch_human_cards` | `id`, `kind` (`approve`, `gate`, `full_access`, `trust`), `dispatch_id?`, `gate_id?`, `prompt_ref?`, `summary`, `reason?`, `state` (`open`, `allowed`, `denied`, `expired`), `created_at`, `answered_at?` |
 | `orch_requests` | `request_id`, `caller`, `command`, `state`, `result` (JSON), `created_at` (purge à 24 h) |
