@@ -5666,6 +5666,85 @@ mod daemon_tests {
         });
     }
 
+    /// Bout en bout (J6a) : vrai démon, app sans fenêtre. Un faux agent `claude` (copie de `bash`
+    /// sous ce nom) au premier plan du premier panneau lance de vrais hooks par la commande figée :
+    /// la pastille de l'onglet et son libellé lu passent de « Claude travaille » à « Claude a fini ».
+    #[cfg(unix)]
+    #[gpui::test]
+    fn tab_badge_end_to_end(cx: &mut TestAppContext) {
+        use crate::test_support::{a11y_role, a11y_tree};
+        let Some((daemon, shell, cx)) = open(cx) else {
+            return;
+        };
+        // `nyris` (le hook) vit à côté du démon ; absent, les hooks restent inertes.
+        let hook = std::env::current_exe().ok().and_then(|exe| {
+            exe.ancestors()
+                .skip(1)
+                .take(5)
+                .map(|d| d.join("nyris"))
+                .find(|p| p.is_file())
+        });
+        if hook.is_none() {
+            let required = std::env::var("NYRIS_REQUIRE_DAEMON_TESTS").is_ok_and(|v| v == "1");
+            assert!(!required, "binaire nyris absent de target/<profil>/");
+            eprintln!("test sauté : binaire nyris absent");
+            return;
+        }
+        wait(&shell, cx, "connecté", connected);
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
+        until(cx, "premier panneau", |cx| {
+            ws.read_with(cx, |ws, cx| {
+                ws.active_view(cx).is_some_and(|v| v.read(cx).is_linked())
+            })
+        });
+        let id = ws.read_with(cx, |ws, cx| {
+            ws.active_view(cx).unwrap().read(cx).terminal_id.clone()
+        });
+        // Faux agent : `hook EV` envoie l'événement EV sur stdin de la commande figée, comme Claude ;
+        // `gate N` attend le fichier `gate-N` du test.
+        let dir = tempfile::tempdir().unwrap();
+        let bash = ["/bin/bash", "/bin/sh"]
+            .into_iter()
+            .find(|s| std::path::Path::new(s).is_file())
+            .unwrap();
+        let claude = dir.path().join("claude");
+        std::fs::copy(bash, &claude).unwrap();
+        let frozen = r#"[ -z "$NYRIS_HOOK" ] || "$NYRIS_HOOK" hook claude >/dev/null 2>&1 || : # nyris-agent-hook"#
+            .replace('\'', r"'\''");
+        let gates = dir.path().display().to_string();
+        let script = format!(
+            "hook() {{ printf '{{\"session_id\":\"s1\",\"hook_event_name\":\"%s\",\"cwd\":\"%s\"}}' \"$1\" \"$PWD\" | /bin/sh -c '{frozen}'; }}\n\
+             gate() {{ while [ ! -e '{gates}/gate-'\"$1\" ]; do sleep 0.02; done; }}\n\
+             hook SessionStart; hook UserPromptSubmit; gate 1; hook Stop; gate 2\n"
+        );
+        let file = dir.path().join("agent.sh");
+        std::fs::write(&file, script).unwrap();
+        let line = format!("'{}' '{}'\n", claude.display(), file.display());
+        let rt = cx.update(|_, cx| Tokio::handle(cx));
+        let conn = rt.block_on(daemon.connect());
+        rt.block_on(conn.terminal_input(&id, line.as_bytes()))
+            .unwrap();
+        cx.simulate_accessibility_activation();
+        let label = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let (nodes, _) = a11y_tree(cx);
+            a11y_role(&nodes, "Tab")
+                .iter()
+                .filter_map(|t| t["label"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        until(cx, "Claude travaille", |cx| {
+            label(cx).iter().any(|l| l.contains(", Claude travaille"))
+        });
+        assert!(cx.debug_bounds("tab-agent-0").is_some(), "point montré");
+        std::fs::write(dir.path().join("gate-1"), "").unwrap();
+        until(cx, "Claude a fini", |cx| {
+            label(cx).iter().any(|l| l.contains(", Claude a fini"))
+        });
+        std::fs::write(dir.path().join("gate-2"), "").unwrap();
+    }
+
     /// Démon qui tombe juste après la poignée de main : le délai continue de doubler. Il ne repart
     /// de 500 ms qu'après 10 s de connexion.
     #[gpui::test]
