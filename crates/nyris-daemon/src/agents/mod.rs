@@ -347,13 +347,13 @@ impl Agents {
             dirty.insert(id.to_owned());
         }
         self.dirty_notify.notify_one();
-        let working = {
-            let trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
-            trackers.values().any(|t| {
-                t.state()
-                    .is_some_and(|s| !s.agent.is_empty() && s.status() == v1::AgentStatus::Working)
-            })
-        };
+        // Calculé et publié sous le verrou : deux changements concurrents ne publient pas dans le
+        // désordre.
+        let trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
+        let working = trackers.values().any(|t| {
+            t.state()
+                .is_some_and(|s| !s.agent.is_empty() && s.status() == v1::AgentStatus::Working)
+        });
         self.working
             .send_if_modified(|w| std::mem::replace(w, working) != working);
     }

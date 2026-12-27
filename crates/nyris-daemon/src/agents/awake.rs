@@ -26,6 +26,9 @@ pub(crate) const RETRY_BASE: Duration = Duration::from_secs(30);
 /// Plus grand multiple du délai de base (`MAX_RETRY_BACKOFF_FACTOR`).
 pub(crate) const RETRY_MAX_FACTOR: u32 = 16;
 
+/// Délai de vie après lequel le programme lancé est dit « tenu » (au plus le délai de base).
+const HELD_GRACE: Duration = Duration::from_secs(1);
+
 /// Arguments de `caffeinate` : système et disque éveillés tant que `pid` vit.
 pub(crate) fn caffeinate_args(pid: u32) -> [String; 4] {
     ["-i".into(), "-s".into(), "-w".into(), pid.to_string()]
@@ -65,6 +68,7 @@ enum Wake {
     Changed,
     Exited(Option<std::process::ExitStatus>),
     Release,
+    Held,
 }
 
 /// Enfant en cours et son heure de lancement.
@@ -84,6 +88,10 @@ async fn run(
     let mut failures = 0u32;
     let mut retry_at: Option<Instant> = None;
     let mut release_at: Option<Instant> = None;
+    // « Tenu » n'est dit qu'après un court délai de vie : un programme qui sort aussitôt ne fait pas
+    // clignoter l'élément « Éveillé » (Orca : « a spawn proves nothing »).
+    let grace = timing.retry_base.min(HELD_GRACE);
+    let mut held_at: Option<Instant> = None;
     loop {
         let on = *enabled.borrow_and_update();
         let busy = *working.borrow_and_update();
@@ -91,7 +99,7 @@ async fn run(
         if !on {
             // Coupé : tout s'arrête aussitôt, rien n'est retenu.
             stop(&mut running, &held).await;
-            (failures, retry_at, release_at) = (0, None, None);
+            (failures, retry_at, release_at, held_at) = (0, None, None, None);
         } else if busy {
             release_at = None;
             if running.is_none() && retry_at.is_none_or(|at| now >= at) {
@@ -102,7 +110,7 @@ async fn run(
                             child,
                             started: now,
                         });
-                        held.send_replace(true);
+                        held_at = Some(now + grace);
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "éveil : lancement impossible");
@@ -114,7 +122,9 @@ async fn run(
         } else if running.is_some() && release_at.is_none() {
             release_at = Some(now + timing.release_after);
         } else if running.is_none() {
-            release_at = None;
+            // Plus d'agent qui travaille : un échec passé ne retarde plus le prochain lancement (Orca
+            // remet tout à zéro à l'arrêt).
+            (failures, retry_at, release_at) = (0, None, None);
         }
 
         let waiting_retry = running.is_none() && on && busy;
@@ -136,19 +146,33 @@ async fn run(
                 _ => std::future::pending().await,
             }
         };
+        let confirm = async {
+            match held_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         let woke = tokio::select! {
             changed = working.changed() => if changed.is_err() { break } else { Wake::Changed },
             changed = enabled.changed() => if changed.is_err() { break } else { Wake::Changed },
             status = exited => Wake::Exited(status),
             () = release => Wake::Release,
             () = retry => Wake::Changed,
+            () = confirm => Wake::Held,
         };
         match woke {
             Wake::Changed => {}
+            Wake::Held => {
+                held_at = None;
+                if running.is_some() {
+                    held.send_replace(true);
+                }
+            }
             Wake::Exited(status) => {
                 // Sortie non demandée : un échec ; l'enfant n'est rétabli que s'il a vécu le délai de
                 // base (Orca : « a spawn proves nothing »).
                 let lived = running.take().map(|r| r.started.elapsed());
+                held_at = None;
                 tracing::warn!(?status, "éveil : le programme est sorti");
                 held.send_replace(false);
                 if lived.is_some_and(|l| l >= timing.retry_base) {
@@ -159,7 +183,7 @@ async fn run(
             }
             Wake::Release => {
                 stop(&mut running, &held).await;
-                (failures, release_at) = (0, None);
+                (failures, release_at, held_at) = (0, None, None);
             }
         }
     }
@@ -266,8 +290,7 @@ mod process_tests {
         assert_eq!(calls(&file), [format!("-i -s -w {}", std::process::id())]);
         let released = std::time::Instant::now();
         working.send_replace(false);
-        // Encore tenu un moment, puis relâché.
-        assert!(*held.borrow());
+        // Encore tenu le délai de relâchement, puis relâché.
         held_is(&mut held, false).await;
         assert!(released.elapsed() >= FAST.release_after);
         assert_eq!(calls(&file).len(), 1);
@@ -276,19 +299,32 @@ mod process_tests {
     #[tokio::test]
     async fn failure_retries_with_backoff() {
         let dir = tempfile::tempdir().unwrap();
-        let (prog, file) = program(dir.path(), "exit 1");
+        // Chaque lancement note son heure (ms) : les écarts se mesurent au lancement, pas au sondage.
+        let stamps_file = dir.path().join("stamps");
+        let (prog, file) = program(
+            dir.path(),
+            &format!(
+                "perl -MTime::HiRes=time -e 'printf \"%d\\n\", time * 1000' >> '{}'; exit 1",
+                stamps_file.display()
+            ),
+        );
         let (working, working_rx) = watch::channel(false);
         let (_enabled, enabled_rx) = watch::channel(true);
         let (held, _task) = start(prog, FAST, working_rx, enabled_rx);
-        let mut stamps = Vec::new();
         working.send_replace(true);
-        for n in 1..=3 {
-            until("nouvel essai", || calls(&file).len() >= n).await;
-            stamps.push(std::time::Instant::now());
-        }
-        assert!(stamps[1] - stamps[0] >= Duration::from_millis(90));
-        assert!(stamps[2] - stamps[1] >= Duration::from_millis(190));
-        until("relâché", || !*held.borrow()).await;
+        let stamps = || -> Vec<u64> {
+            std::fs::read_to_string(&stamps_file)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.trim().parse().ok())
+                .collect()
+        };
+        until("trois essais", || stamps().len() >= 3).await;
+        let s = stamps();
+        assert!(s[1] - s[0] >= 90, "{s:?}");
+        assert!(s[2] - s[1] >= 190, "{s:?}");
+        assert!(calls(&file).len() >= 3);
+        assert!(!*held.borrow(), "jamais tenu : chaque essai sort aussitôt");
     }
 
     #[tokio::test]
@@ -299,11 +335,15 @@ mod process_tests {
         let (enabled, enabled_rx) = watch::channel(false);
         let (held, task) = start(prog, FAST, working_rx, enabled_rx);
         working.send_replace(true);
-        // Témoin : la tâche a vu `working` (elle s'arrête quand on lâche les émetteurs).
+        // Témoin : réactivé puis coupé, la tâche lance une fois ; coupée d'abord, jamais.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(calls(&file).is_empty());
+        enabled.send_replace(true);
+        until("lancé une fois réactivé", || !calls(&file).is_empty()).await;
         drop(working);
         drop(enabled);
         tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
-        assert!(calls(&file).is_empty());
+        assert_eq!(calls(&file).len(), 1);
         assert!(!*held.borrow());
     }
 
