@@ -3356,10 +3356,6 @@ mod cadence {
                 "head": { "ref": head, "sha": sha, "repo": { "full_name": "o/r" } } })
     }
 
-    fn pull9(sha: &str, state: &str, merged: bool) -> Value {
-        pull_at(9, "main", sha, state, merged)
-    }
-
     /// Règles du cycle de la PR `n` (tête `head`) : fusion d'abord, la PR, les listes ouverte et fermée,
     /// vérifications `checks` (GraphQL), puis la détection.
     fn cycle_rules_of(n: u32, head: &str, sha: &str, checks: &str, merged: bool) -> Value {
