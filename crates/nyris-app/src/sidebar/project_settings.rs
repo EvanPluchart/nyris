@@ -222,6 +222,8 @@ struct ProjectSettings {
     /// Réglages lus à l'ouverture, avec les changements d'ailleurs déjà dits.
     was: v1::ProjectSettings,
     base: Entity<InputState>,
+    /// Distant de l'hébergeur (`forge.remote`, J5d T10) ; vide : détecté.
+    remote: Entity<InputState>,
     setup: Entity<TextareaState>,
     archive: Entity<TextareaState>,
     policy: String,
@@ -244,6 +246,12 @@ impl ProjectSettings {
     ) -> Self {
         let base = was.base_ref.clone();
         let base = cx.new(|cx| InputState::new(window, cx).default_value(base));
+        let remote = was.forge_remote.clone();
+        let remote = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Détecté (origin)")
+                .default_value(remote)
+        });
         let mut script = |text: &str, cx: &mut Context<Self>| {
             let text = text.to_owned();
             cx.new(|cx| {
@@ -266,6 +274,7 @@ impl ProjectSettings {
             project_id: project.id.clone(),
             folder: project.kind == "folder",
             base,
+            remote,
             setup,
             archive,
             policy: was.setup_run_policy.clone(),
@@ -298,6 +307,10 @@ impl ProjectSettings {
             command_source: changed(self.source.clone(), &was.command_source),
             setup_invite_dismissed: None,
             always_trusted: (self.always != was.always_trusted).then_some(self.always),
+            forge_remote: changed(
+                self.remote.read(cx).value().trim().into(),
+                was.forge_remote.trim(),
+            ),
         }
     }
 
@@ -439,6 +452,8 @@ impl Render for ProjectSettings {
                         .child(format!("Détectée : {b}"))
                 }))
                 .children(self.results(cx))
+                .child(label("Distant de l'hébergeur"))
+                .child(Input::new(&self.remote).aria_label("Distant de l'hébergeur"))
                 .child(label("Script de setup"))
                 .child(Textarea::new(&self.setup).aria_label("Script de setup"))
                 .child(label("Script d'archive"))
@@ -727,6 +742,7 @@ mod tests {
             command_source: Some("run-both".into()),
             setup_invite_dismissed: None,
             always_trusted: Some(true),
+            forge_remote: None,
         };
         assert_eq!(saved(&asked), [expected.clone()]);
 

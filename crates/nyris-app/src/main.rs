@@ -18,6 +18,7 @@ mod palette;
 mod parking;
 mod ports_panel;
 mod regions;
+mod review;
 mod right_bar;
 mod settings;
 mod settings_window;

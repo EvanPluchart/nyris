@@ -336,6 +336,18 @@ mod tests {
         });
     }
 
+    /// Liens (Markdown de l'hébergeur) : couleur du texte, soulignés par le rendu ; jamais l'ambre,
+    /// réservé au focus, au non lu, au setup en cours et à la ligne de dépôt.
+    #[test]
+    fn links_are_neutral() {
+        for theme in [DARK_THEME, LIGHT_THEME] {
+            let fg = atelier_color(theme, "foreground");
+            for key in ["link", "link.hover", "link.active"] {
+                assert_eq!(atelier_color(theme, key), fg, "{theme} {key}");
+            }
+        }
+    }
+
     #[gpui::test]
     fn tokens_follow_theme(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();

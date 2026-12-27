@@ -16,6 +16,7 @@ use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::OwnedMutexGuard;
 
 use super::{err, path_key};
+use crate::detached::{Capture, RunError, run_detached};
 use crate::scm::admission::Permit;
 
 /// Délai de tout appel git.
@@ -162,7 +163,7 @@ pub(crate) async fn detached(
 
 /// Variables qui désignent un dépôt ailleurs que `cwd` (héritées d'un crochet git, par exemple) :
 /// toujours retirées, sinon git lirait et écrirait dans un autre dépôt.
-const LOCATION_VARS: &[&str] = &[
+pub(crate) const LOCATION_VARS: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -578,14 +579,12 @@ pub(crate) async fn run_lines(
     })
 }
 
-/// Relecture du fichier de sortie d'un git réseau qui vit encore.
-const NET_POLL: Duration = Duration::from_millis(100);
 /// Taille du fichier de sortie d'un git réseau au-delà de laquelle il est vidé.
 // ponytail: 8 Mio (la moitié d'une trame) ; plus long, le début du journal est perdu, seule sa fin sert à
 // un message. Borner par un fichier tournant si une tâche a besoin de tout.
-const NET_LOG_MAX: u64 = 8 * 1024 * 1024;
+pub(crate) const NET_LOG_MAX: u64 = 8 * 1024 * 1024;
 /// Marque ajoutée à la sortie d'un git réseau dont le fichier a été vidé.
-const NET_TRUNCATED: &str = "nyris: network output truncated";
+pub(crate) const NET_TRUNCATED: &str = "nyris: network output truncated";
 
 /// Dossier des sorties des git réseau, posé au démarrage du démon (`init_net_dir`).
 static NET_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -603,7 +602,7 @@ pub(crate) fn init_net_dir(data_dir: &Path) {
 /// visible ; effacé, il remplirait sans fin un fichier invisible).
 // ponytail: un git encore vivant est borné une fois par démarrage, son fichier vide part au démarrage
 // suivant ; sous Windows, toujours vidé (pas de sonde du PID).
-fn clear_net_logs(dir: &Path) {
+pub(crate) fn clear_net_logs(dir: &Path) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         if log_owner_dead(&path) && std::fs::remove_file(&path).is_ok() {
@@ -655,109 +654,39 @@ fn net_dir() -> PathBuf {
     dir.unwrap_or_else(|| std::env::temp_dir().join("nyris-git-net"))
 }
 
-/// Git réseau (fetch, pull, push), **jamais tué** : ni `SIGTERM`, ni `SIGKILL`, ni `TerminateProcess`, ni
-/// job `KILL_ON_JOB_CLOSE`. Coupé au milieu d'un push, il laisserait un distant à moitié écrit. Groupe de
-/// processus à part sous Unix (le `Ctrl+C` d'un terminal ne l'atteint pas), entrée nulle, stdout et stderr
-/// dans un même fichier `<données>/git/net/<pid>-<uuid>.log` (0600), relu toutes les `NET_POLL` pour `on_line` :
-/// aucun tube, donc ni `SIGPIPE` quand plus personne ne lit, ni quand le démon s'arrête. Rendu : stdout vide,
-/// les deux sorties mêlées dans `stderr` (`KEEP_STDERR` derniers octets).
+/// Git réseau (fetch, pull, push), **jamais tué** (`detached::run_detached`, `Capture::Merged`) : entrée
+/// nulle, stdout et stderr dans un même fichier `<données>/git/net/<pid>-<uuid>.log` (0600), relu pour
+/// `on_line`. Rendu : stdout vide, les deux sorties mêlées dans `stderr` (`KEEP_STDERR` derniers octets).
 ///
 /// Lâché avant sa fin : une tâche détachée (hors de `Operations.launches`) attend sa vraie fin, puis rend
 /// `lock` et `permit` et efface le fichier. Démon arrêté avant : git finit seul, le fichier part au démarrage
 /// suivant.
 pub(crate) async fn run_net(
-    #[cfg_attr(not(unix), allow(unused_mut))] mut cmd: Command,
+    cmd: Command,
     lock: Option<OwnedMutexGuard<()>>,
     permit: Permit,
-    mut on_line: impl FnMut(&str),
+    on_line: impl FnMut(&str),
 ) -> Result<Output, v1::Error> {
-    let dir = net_dir();
-    let path = dir.join(format!("{}.log", uuid::Uuid::now_v7()));
-    let io = |e: std::io::Error| err("git_failed", format!("git output file: {e}"));
-    std::fs::create_dir_all(&dir).map_err(io)?;
-    let opened = open_log(&path).and_then(|(out, log)| {
-        // Une seule description de fichier pour les deux sorties : une même position, rien d'écrasé.
-        Ok((out.try_clone()?, out, log, std::fs::File::open(&path)?))
-    });
-    let (stdout, out, log, mut reader) = match opened {
-        Ok(opened) => opened,
-        Err(e) => {
-            let _ = std::fs::remove_file(&path);
-            return Err(io(e));
-        }
-    };
-    cmd.stdin(Stdio::null())
-        .stdout(stdout)
-        .stderr(out)
-        .kill_on_drop(false);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let spawned = cmd.spawn();
-    // Les poignées du fichier que garde `cmd` : seul git écrit.
-    drop(cmd);
-    let child = match spawned {
-        Ok(child) => child,
-        Err(e) => {
-            let _ = std::fs::remove_file(&path);
-            return Err(launch_error(e));
-        }
-    };
-    // `<pid>-<uuid>.log` : le démarrage suivant efface la sortie d'un git mort (`clear_net_logs`). Les poignées
-    // ouvertes suivent le fichier renommé.
-    let path = match child.id() {
-        Some(pid) => {
-            let named = path.with_file_name(format!(
-                "{pid}-{}",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            ));
-            if std::fs::rename(&path, &named).is_ok() {
-                named
-            } else {
-                path
-            }
-        }
-        None => path,
-    };
-    let mut net = Net {
-        child: Some(child),
-        lock,
-        permit: Some(permit),
-        log: Some(log),
-        path,
-    };
-    let (mut all, mut start, mut truncated) = (Vec::new(), 0, false);
-    let status = loop {
-        let child = net.child.as_mut().expect("git lancé");
-        let ended = tokio::select! {
-            status = child.wait() => Some(status),
-            () = tokio::time::sleep(NET_POLL) => None,
-        };
-        // Lu après la fin : rien d'écrit par git n'est perdu.
-        drain(&mut reader, &mut all, &mut start, &mut on_line);
-        if net.log.as_ref().is_some_and(bound_log) {
-            truncated = true;
-            let _ = std::io::Seek::rewind(&mut reader);
-        }
-        if let Some(status) = ended {
-            break status;
-        }
-    };
-    net.child = None;
-    last_line(&all, start, &mut on_line);
-    if truncated {
-        all.extend_from_slice(format!("\n{NET_TRUNCATED}\n").as_bytes());
-        on_line(NET_TRUNCATED);
-    }
-    let status = status.map_err(|e| err("git_failed", format!("git: {e}")))?;
-    Ok(Output {
-        status,
-        stdout: Vec::new(),
-        stderr: all,
+    let ran = run_detached(
+        cmd,
+        &net_dir(),
+        Capture::Merged,
+        None,
+        None,
+        (lock, permit),
+        on_line,
+    )
+    .await;
+    ran.map_err(|e| match e {
+        RunError::Launch(e) => launch_error(e),
+        RunError::Io(e) => err("git_failed", format!("git output file: {e}")),
+        // Ni échéance ni plafond de stdout en `Merged`.
+        RunError::Abandoned | RunError::TooLarge => err("git_failed", "git output lost"),
     })
 }
 
 /// Ce que git a ajouté à `reader`, donné à `on_line` ligne à ligne (voir `split_lines`).
-fn drain(
+pub(crate) fn drain(
     reader: &mut std::fs::File,
     all: &mut Vec<u8>,
     start: &mut usize,
@@ -775,7 +704,7 @@ fn drain(
 }
 
 /// Crée `path` (0600) : la poignée de git, en ajout, et celle qui le vide (`bound_log`).
-fn open_log(path: &Path) -> std::io::Result<(std::fs::File, std::fs::File)> {
+pub(crate) fn open_log(path: &Path) -> std::io::Result<(std::fs::File, std::fs::File)> {
     let mut options = std::fs::OpenOptions::new();
     // En ajout : vidé par `bound_log`, le fichier repart de zéro au lieu d'un trou.
     options.append(true).create_new(true);
@@ -789,60 +718,26 @@ fn open_log(path: &Path) -> std::io::Result<(std::fs::File, std::fs::File)> {
 
 /// Vide `log` s'il dépasse `NET_LOG_MAX` ; git, en ajout (`O_APPEND`), y écrit alors depuis le début. Vrai
 /// s'il l'a été.
+#[cfg(test)]
 fn bound_log(log: &std::fs::File) -> bool {
-    if !log.metadata().is_ok_and(|m| m.len() > NET_LOG_MAX) {
+    bound_to(log, NET_LOG_MAX)
+}
+
+/// Vide `log` s'il dépasse `max` octets ; le processus, en ajout (`O_APPEND`), y écrit alors depuis le
+/// début. Vrai s'il l'a été.
+pub(crate) fn bound_to(log: &std::fs::File, max: u64) -> bool {
+    if !log.metadata().is_ok_and(|m| m.len() > max) {
         return false;
     }
     match log.set_len(0) {
         Ok(()) => {
-            tracing::warn!("sortie d'un git réseau au-delà de {NET_LOG_MAX} octets : vidée");
+            tracing::warn!("sortie d'un processus détaché au-delà de {max} octets : vidée");
             true
         }
         Err(e) => {
-            tracing::error!(error = %e, "sortie d'un git réseau trop grosse, impossible à vider");
+            tracing::error!(error = %e, "sortie d'un processus détaché trop grosse, impossible à vider");
             false
         }
-    }
-}
-
-/// Git réseau en cours (`run_net`) ; lâché avant sa fin, il n'est jamais tué.
-struct Net {
-    child: Option<Child>,
-    lock: Option<OwnedMutexGuard<()>>,
-    permit: Option<Permit>,
-    /// Le fichier de sortie, pour `bound_log`.
-    log: Option<std::fs::File>,
-    path: PathBuf,
-}
-
-impl Drop for Net {
-    fn drop(&mut self) {
-        let path = std::mem::take(&mut self.path);
-        let Some(mut child) = self.child.take() else {
-            let _ = std::fs::remove_file(&path);
-            return;
-        };
-        let (lock, permit, log) = (self.lock.take(), self.permit.take(), self.log.take());
-        // Sans runtime (démon qui s'arrête) : `kill_on_drop(false)`, git continue seul.
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        // `Child::wait`, jamais `spawn_blocking` : l'arrêt du runtime attendrait la fin de git.
-        runtime.spawn(async move {
-            // Personne ne lit plus : seul le fichier est borné.
-            loop {
-                tokio::select! {
-                    _ = child.wait() => break,
-                    () = tokio::time::sleep(NET_POLL) => {}
-                }
-                if let Some(log) = &log {
-                    bound_log(log);
-                }
-            }
-            drop(lock);
-            drop(permit);
-            let _ = std::fs::remove_file(&path);
-        });
     }
 }
 
@@ -923,7 +818,7 @@ fn split_lines(all: &mut Vec<u8>, start: &mut usize, on_line: &mut impl FnMut(&s
 }
 
 /// La dernière ligne, sans fin de ligne.
-fn last_line(all: &[u8], start: usize, on_line: &mut impl FnMut(&str)) {
+pub(crate) fn last_line(all: &[u8], start: usize, on_line: &mut impl FnMut(&str)) {
     if start < all.len() {
         on_line(&String::from_utf8_lossy(&all[start..]));
     }
@@ -1098,11 +993,77 @@ pub(crate) fn test_env(key: &str) -> Option<String> {
     })
 }
 
+/// Distants lus au plus.
+const REMOTES_MAX: usize = 64;
+
+/// `(nom, URL)` des distants de `root` (`remote.<n>.url`, la première valeur de chaque nom, dans l'ordre de
+/// git), lus en `-z` : une valeur à saut de ligne ne fabrique pas un second distant. Lecture de J3 (aucun
+/// transport). Aucun distant : vide. Les URL sont écrites par le dépôt : à valider (`forge::detect`).
+pub(crate) async fn remote_urls(root: &Path) -> Result<Vec<(String, String)>, v1::Error> {
+    let args = ["config", "-z", "--get-regexp", r"^remote\..*\.url$"];
+    let out = match git(root, &args, &[], Mode::Read).await {
+        Ok(out) => out,
+        // Aucune clé trouvée.
+        Err(e) if e.code == "git_failed" => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut remotes: Vec<(String, String)> = Vec::new();
+    for entry in out.split('\0') {
+        let Some((key, url)) = entry.split_once('\n') else {
+            continue;
+        };
+        let name = key
+            .strip_prefix("remote.")
+            .and_then(|k| k.strip_suffix(".url"));
+        let Some(name) = name else { continue };
+        if !remotes.iter().any(|(n, _)| n == name) {
+            remotes.push((name.to_owned(), url.to_owned()));
+        }
+        if remotes.len() == REMOTES_MAX {
+            break;
+        }
+    }
+    Ok(remotes)
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
 
     use super::*;
+
+    /// Distants lus en `-z` : une URL à saut de ligne ne fabrique pas un second distant ; la première URL
+    /// d'un nom vaut ; aucun distant : vide.
+    #[tokio::test]
+    async fn remote_urls_null_separated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = crate::projects::test_git::repo(tmp.path());
+        assert!(remote_urls(&repo).await.unwrap().is_empty());
+        let sh = |args: &[&str]| crate::projects::test_git::sh_git(&repo, args);
+        sh(&[
+            "config",
+            "remote.x.url",
+            "a\nremote.origin.url https://evil.com/o/r",
+        ]);
+        sh(&["config", "remote.origin.url", "https://github.com/o/r"]);
+        sh(&[
+            "config",
+            "--add",
+            "remote.origin.url",
+            "https://second.com/o/r",
+        ]);
+        let got = remote_urls(&repo).await.unwrap();
+        assert_eq!(
+            got,
+            [
+                (
+                    "x".to_owned(),
+                    "a\nremote.origin.url https://evil.com/o/r".to_owned()
+                ),
+                ("origin".to_owned(), "https://github.com/o/r".to_owned()),
+            ]
+        );
+    }
     use crate::projects::path_key;
     use crate::projects::test_git::{IDENTITY_VARS, isolated_env, repo, sh_git};
     use crate::scm::admission::Queue;

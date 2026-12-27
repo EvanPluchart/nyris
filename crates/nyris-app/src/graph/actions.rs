@@ -4,6 +4,7 @@
 
 use nyris_protocol::v1::{self, GitRefKind as K, GraphRefKind};
 
+use super::labels::Reviews;
 use crate::terminal::hyperlink::display;
 
 /// Mode d'une réinitialisation de la branche courante.
@@ -332,6 +333,8 @@ pub(crate) enum Act {
     Activate(String),
     /// Diff combiné de ce commit (un stash) contre son premier parent, en onglet.
     Diff(String),
+    /// Page de la PR (vue `review`) : numéro, titre (celui de l'onglet).
+    OpenReview(u32, String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -344,9 +347,24 @@ fn item(label: &str, act: Act) -> Entry {
     Entry::Item(label.into(), act)
 }
 
-/// Entrées d'une étiquette (spec §5.11) ; `sha` : la ligne qui la porte. « Ouvrir la PR » n'est pas là :
-/// sans forge (J5d) dans cette version.
-fn label_entries(r: &v1::GraphRef, sha: &str, ctx: &ExecCtx) -> Vec<Entry> {
+/// Entrées d'une étiquette (spec §5.11) ; `sha` : la ligne qui la porte. Branche de tête d'une PR ouverte
+/// (cache, `reviews`) : « Ouvrir la PR #412 » (« la MR !45 ») en premier.
+fn label_entries(r: &v1::GraphRef, sha: &str, ctx: &ExecCtx, reviews: &Reviews) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = (reviews.of(r).into_iter())
+        .map(|p| {
+            let label = format!(
+                "Ouvrir la {} {}",
+                crate::review::kind(&p.provider),
+                crate::review::number(p)
+            );
+            item(&label, Act::OpenReview(p.number, p.title.clone()))
+        })
+        .collect();
+    entries.extend(ref_entries(r, sha, ctx));
+    entries
+}
+
+fn ref_entries(r: &v1::GraphRef, sha: &str, ctx: &ExecCtx) -> Vec<Entry> {
     use GraphAction as A;
     let full = || r.name.clone();
     match r.kind() {
@@ -402,10 +420,15 @@ fn label_entries(r: &v1::GraphRef, sha: &str, ctx: &ExecCtx) -> Vec<Entry> {
 /// entrées du commit dans l'ordre de la spec §5.11, puis un sous-menu par étiquette. Une ligne de stash :
 /// les entrées du stash seules. « Comparer avec la copie de travail » est masqué (`DiffSource` n'a pas de
 /// source « sha contre le worktree », spec §5.1).
-pub(crate) fn row_menu(sha: &str, refs: &[&v1::GraphRef], ctx: &ExecCtx) -> Vec<Entry> {
+pub(crate) fn row_menu(
+    sha: &str,
+    refs: &[&v1::GraphRef],
+    ctx: &ExecCtx,
+    reviews: &Reviews,
+) -> Vec<Entry> {
     use GraphAction as A;
     if let Some(stash) = refs.iter().find(|r| r.kind() == GraphRefKind::Stash) {
-        return label_entries(stash, sha, ctx);
+        return ref_entries(stash, sha, ctx);
     }
     let s = || sha.to_owned();
     let reset = |mode| Act::Do(A::Reset { sha: s(), mode });
@@ -436,7 +459,7 @@ pub(crate) fn row_menu(sha: &str, refs: &[&v1::GraphRef], ctx: &ExecCtx) -> Vec<
         item("Copier le message", Act::CopyMessage(s())),
     ];
     for r in refs {
-        let sub = label_entries(r, sha, ctx);
+        let sub = label_entries(r, sha, ctx, reviews);
         if !sub.is_empty() {
             let name = if r.label.is_empty() {
                 shown(&r.name)
@@ -644,13 +667,29 @@ mod tests {
             gref("refs/remotes/origin/c\u{2066}d", GraphRefKind::Remote, ""),
             gref("refs/tags/v\u{200f}1", GraphRefKind::Tag, ""),
         ];
-        let entries = row_menu(SHA, &refs.iter().collect::<Vec<_>>(), &ctx);
+        // PR ouverte de la branche à caractères cachés : son entrée ne montre que son numéro.
+        let none = Reviews {
+            remote: "origin".into(),
+            open: vec![v1::ReviewSummary {
+                number: 1,
+                head_branch: "a\u{202e}b".into(),
+                title: "t\u{202e}x".into(),
+                state: "open".into(),
+                ..Default::default()
+            }],
+        };
+        let entries = row_menu(SHA, &refs.iter().collect::<Vec<_>>(), &ctx, &none);
+        assert!(
+            flat(&entries)
+                .iter()
+                .any(|e| e.ends_with("› Ouvrir la PR #1"))
+        );
         let stash = gref(
             "stash@{0}",
             GraphRefKind::Stash,
             "stash@{0}: On main: x\u{202e}y",
         );
-        let stashed = row_menu(SHA, &[&stash], &ctx);
+        let stashed = row_menu(SHA, &[&stash], &ctx, &none);
         let delete = GraphAction::BranchDelete {
             full: "refs/heads/a\u{202e}b".into(),
             force: true,
@@ -676,6 +715,76 @@ mod tests {
         assert_eq!(rename_initial("refs/heads/a\u{202e}b"), "");
     }
 
+    /// Branche de tête d'une PR ouverte du cache (locale, ou distante du distant de l'hébergeur) : « Ouvrir
+    /// la PR #412 » en tête de son sous-menu, vers la page de la PR ; GitLab : « Ouvrir la MR !45 ». Tête
+    /// d'un fork, ou aucune PR lue : rien.
+    #[test]
+    fn review_entry_on_head_branch() {
+        let ctx = ExecCtx::default();
+        let gref = |name: &str, kind: GraphRefKind| v1::GraphRef {
+            name: name.into(),
+            kind: kind as i32,
+            ..Default::default()
+        };
+        let pr = |provider: &str, number: u32, head: &str, fork: bool| v1::ReviewSummary {
+            provider: provider.into(),
+            number,
+            title: format!("PR {number}"),
+            state: "open".into(),
+            head_branch: head.into(),
+            fork,
+            ..Default::default()
+        };
+        let reviews = Reviews {
+            remote: "origin".into(),
+            open: vec![
+                pr("github", 412, "feat", false),
+                pr("github", 9, "topic", false),
+                pr("github", 77, "fx", true),
+            ],
+        };
+        let (feat, topic, fx) = (
+            gref("refs/heads/feat", GraphRefKind::Local),
+            gref("refs/remotes/origin/topic", GraphRefKind::Remote),
+            gref("refs/heads/fx", GraphRefKind::Local),
+        );
+        let entries = row_menu(SHA, &[&feat, &topic, &fx], &ctx, &reviews);
+        let flat = flat(&entries);
+        assert!(
+            flat.contains(&"⎇ feat › Ouvrir la PR #412".to_owned()),
+            "{flat:?}"
+        );
+        assert!(
+            flat.contains(&"☁ origin/topic › Ouvrir la PR #9".to_owned()),
+            "{flat:?}"
+        );
+        assert!(!flat.iter().any(|e| e.contains("#77")), "{flat:?}");
+        let Some(Entry::Sub(_, sub)) = entries
+            .iter()
+            .find(|e| matches!(e, Entry::Sub(l, _) if l == "⎇ feat"))
+        else {
+            panic!("{flat:?}");
+        };
+        assert_eq!(
+            sub[0],
+            Entry::Item(
+                "Ouvrir la PR #412".into(),
+                Act::OpenReview(412, "PR 412".into())
+            )
+        );
+        let gitlab = Reviews {
+            remote: "origin".into(),
+            open: vec![pr("gitlab", 45, "feat", false)],
+        };
+        let flat_gl = super::flat(&row_menu(SHA, &[&feat], &ctx, &gitlab));
+        assert!(
+            flat_gl.contains(&"⎇ feat › Ouvrir la MR !45".to_owned()),
+            "{flat_gl:?}"
+        );
+        let none = super::flat(&row_menu(SHA, &[&feat], &ctx, &Reviews::default()));
+        assert!(!none.iter().any(|e| e.contains("Ouvrir la")), "{none:?}");
+    }
+
     /// `origin/HEAD` (symbolique) : aucune entrée « suit » ; `origin/x` en a une.
     #[test]
     fn remote_head_not_tracked() {
@@ -689,7 +798,7 @@ mod tests {
             remote("refs/remotes/origin/HEAD"),
             remote("refs/remotes/origin/x"),
         );
-        let entries = flat(&row_menu(SHA, &[&head, &x], &ctx));
+        let entries = flat(&row_menu(SHA, &[&head, &x], &ctx, &Reviews::default()));
         assert!(
             !entries.iter().any(|e| e.contains("origin/HEAD")),
             "{entries:?}"

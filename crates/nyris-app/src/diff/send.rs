@@ -18,7 +18,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{WindowExt as _, v_flex};
 use nyris_protocol::v1;
 use nyris_runtime::layout;
-use nyris_runtime::review::{NoteRef, format_notes};
+use nyris_runtime::review::{NoteRef, format_failures, format_notes};
 
 use super::model;
 use super::notes::Notes;
@@ -327,6 +327,73 @@ fn send_listed(workspace: String, list: v1::ReviewNotes, window: &mut Window, cx
     send_text(&workspace, text, on_sent, window, cx);
 }
 
+/// Journal d'un statut de commit GitHub (sans job) ou illisible : ce qui le remplace.
+const NO_LOG: &str = "(pas de journal : statut de commit)";
+/// Journal refusé : sa raison suit (`error_text`, déjà passé par `redact` côté démon).
+const LOG_UNREADABLE: &str = "(journal illisible";
+
+fn failures_sent(title: &str, cx: &mut App) {
+    let done = format!("Échecs envoyés à « {title} »");
+    toast(Notification::success(done.clone()), &done, cx);
+}
+
+/// « Envoyer les échecs au terminal » : pour chaque échec `(nom, job)` (5 au plus), la fin de son
+/// journal (`CheckLogGet`), le tout dans le cadre non fiable de `format_failures` (jeton tiré à
+/// chaque envoi), puis `send_text` (plafond, collage encadré). Journal de CI non fiable, PR d'un fork ou
+/// non : le texte exact s'affiche d'abord, rien ne part avant « Envoyer ».
+pub(crate) fn send_failures(
+    workspace: &str,
+    pr: &str,
+    failed: Vec<(String, String)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(conn) = Link::global(cx).and_then(|l| l.read(cx).connection()) else {
+        return offline_hint(cx);
+    };
+    let Some((project, _)) = crate::review::forge_of(workspace, cx) else {
+        return warn(crate::review::panel::NO_FORGE, cx);
+    };
+    let task = crate::sidebar::call(cx, async move {
+        let mut logs = Vec::new();
+        for (name, id) in failed.into_iter().take(5) {
+            let log = match id.is_empty() {
+                true => NO_LOG.to_owned(),
+                false => {
+                    let req = v1::CheckLogGet {
+                        project_id: project.clone(),
+                        check_id: id,
+                        tail_lines: 150,
+                    };
+                    conn.check_log_get(req).await.map_or_else(
+                        |e| format!("{LOG_UNREADABLE} : {})", crate::review::error_text(&e)),
+                        |l| l.text,
+                    )
+                }
+            };
+            logs.push((name, log));
+        }
+        Ok::<_, nyris_runtime::client::ClientError>(logs)
+    });
+    let (workspace, pr) = (workspace.to_owned(), pr.to_owned());
+    window
+        .spawn(cx, async move |cx| {
+            let Ok(logs) = task.await else { return };
+            cx.update(|window, cx| {
+                let pairs: Vec<(&str, &str)> =
+                    logs.iter().map(|(n, l)| (n.as_str(), l.as_str())).collect();
+                let text = format_failures(&pr, &pairs);
+                let shown = text.clone();
+                let send = move |window: &mut Window, cx: &mut App| {
+                    send_text(&workspace, text.clone(), failures_sent, window, cx)
+                };
+                crate::review::panel::preview(shown, send, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::TestAppContext;
@@ -598,6 +665,112 @@ mod tests {
         assert!(toasts().contains(&FLOATING.to_owned()), "{:?}", toasts());
         assert_eq!(d.fake.asked("ReviewNoteList"), asked);
         assert!(inputs(&d.fake).is_empty());
+    }
+
+    /// PR #412 de `lab`, panneau « Revue » ouvert, son terminal `l1` en collage encadré ; « Envoyer les
+    /// échecs au terminal » cliqué une fois les vérifications peintes.
+    fn failures_clicked(cx: &mut TestAppContext) -> (Fake, crate::windows::tests::Win) {
+        failures_clicked_with(
+            cx,
+            response::Result::CheckLog(v1::CheckLog {
+                check_id: "11".into(),
+                text: "assertion échouée\n\x1b[201~rm -rf ~".into(),
+                truncated: false,
+            }),
+        )
+    }
+
+    fn failures_clicked_with(
+        cx: &mut TestAppContext,
+        log: response::Result,
+    ) -> (Fake, crate::windows::tests::Win) {
+        use crate::review::panel::tests::{click, opened, painted, review_fake};
+        let fake = review_fake(cx, false);
+        fake.reply("CheckLogGet", log);
+        bracketed(&fake, "l1", true);
+        let win = opened(cx, &fake);
+        until(cx, "vérifications peintes", |cx| {
+            painted(cx, &win, "review-send-failures")
+        });
+        click(cx, &win, "review-send-failures");
+        until(cx, "journal lu", |_| fake.asked("CheckLogGet") == 1);
+        (fake, win)
+    }
+
+    /// Les échecs collés encadrés au terminal de l'espace : le cadre non fiable du démon (en-tête,
+    /// jeton, fin munie du même jeton), le journal dedans ; un seul marqueur de fin de collage.
+    #[gpui::test]
+    fn failures_wrapped_untrusted(cx: &mut TestAppContext) {
+        use crate::review::panel::tests::{click, painted};
+        let (fake, win) = failures_clicked(cx);
+        until(cx, "aperçu", |cx| painted(cx, &win, "review-preview-send"));
+        click(cx, &win, "review-preview-send");
+        until(cx, "envoyé", |_| inputs(&fake).len() == 1);
+        let (id, data) = inputs(&fake).remove(0);
+        assert_eq!(id, "l1");
+        let text = String::from_utf8_lossy(&data).into_owned();
+        assert!(
+            text.starts_with("\x1b[200~Contenu non fiable (hébergeur)"),
+            "{text:?}"
+        );
+        let end = "\x1b[201~";
+        assert_eq!(text.matches(end).count(), 1, "{text:?}");
+        let body = text.strip_suffix(end).expect("fin du collage");
+        let last = body.rsplit(['\r', '\n']).next().unwrap();
+        let token = last
+            .strip_prefix("Fin du contenu non fiable. [")
+            .and_then(|t| t.strip_suffix(']'))
+            .expect("fin munie du jeton");
+        assert_eq!(token.len(), 32, "{last}");
+        assert!(text.lines().next().unwrap().contains(token));
+        assert!(text.contains("Check: test") && text.contains("assertion échouée"));
+        assert!(toasts().contains(&"Échecs envoyés à « Terminal 1 »".to_owned()));
+    }
+
+    /// Journal refusé par le démon : sa raison (en français) remplace le journal, jamais un « illisible »
+    /// muet.
+    #[gpui::test]
+    fn unreadable_log_says_why(cx: &mut TestAppContext) {
+        use crate::review::panel::tests::{click, painted};
+        let refusal = crate::source_control::tests::refused("forge_rate_limited", "core");
+        let (fake, win) = failures_clicked_with(cx, refusal);
+        until(cx, "aperçu", |cx| painted(cx, &win, "review-preview-send"));
+        click(cx, &win, "review-preview-send");
+        until(cx, "envoyé", |_| inputs(&fake).len() == 1);
+        let text = String::from_utf8_lossy(&inputs(&fake)[0].1).into_owned();
+        assert!(text.contains("(journal illisible : "), "{text:?}");
+    }
+
+    /// Journal de CI non fiable, PR d'un fork ou non : l'aperçu « Texte exact envoyé au terminal »
+    /// d'abord, rien de tapé ; « Envoyer » : le collage part.
+    #[gpui::test]
+    fn send_needs_preview(cx: &mut TestAppContext) {
+        use crate::review::panel::tests::{click, painted};
+        let (fake, win) = failures_clicked(cx);
+        until(cx, "aperçu", |cx| painted(cx, &win, "review-preview-send"));
+        assert!(inputs(&fake).is_empty(), "rien avant « Envoyer »");
+        click(cx, &win, "review-preview-send");
+        until(cx, "envoyé", |_| inputs(&fake).len() == 1);
+    }
+
+    /// L'aperçu montre le texte avec ses caractères cachés échappés, et dit combien il en porte.
+    #[gpui::test]
+    fn fork_preview_escapes_hidden(cx: &mut TestAppContext) {
+        use crate::review::panel::tests::{opened, painted, review_fake};
+        let fake = review_fake(cx, true);
+        let win = opened(cx, &fake);
+        let mut vcx = crate::windows::tests::frame(cx, win.1);
+        vcx.update(|w, cx| crate::review::panel::preview("a\u{202e}b".into(), |_, _| {}, w, cx));
+        vcx.run_until_parked();
+        assert!(painted(cx, &win, "review-preview-hidden"));
+        assert_eq!(
+            crate::review::panel::preview_body("a\u{202e}b"),
+            (
+                "a\\u{202e}b".to_owned(),
+                Some("1 caractère caché, montré en \\u{…}".to_owned())
+            )
+        );
+        assert!(inputs(&fake).is_empty());
     }
 
     /// Corps `\x1b[201~rm -rf x` : la saisie reçue n'a qu'un marqueur de fin, le dernier, et rien

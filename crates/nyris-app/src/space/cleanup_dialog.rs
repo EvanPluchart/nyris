@@ -153,7 +153,7 @@ pub(crate) fn cause_text(c: &v1::CleanupCandidate) -> String {
         "bot-work-active" => "Un bot y travaille",
         "bot-workspace-shared" => "Espace de bot partagé",
         "bot-storage-unverified" => "Stockage du bot non vérifié",
-        "open-pr" => "Une PR est ouverte",
+        "open-pr" => "Une PR ou une MR est ouverte",
         "terminal-running" => "Un terminal ou un processus y tourne",
         "terminal-unknown" => "État d'un terminal inconnu",
         "unsaved-editor-changes" => "Modifications non enregistrées dans l'éditeur",
@@ -216,6 +216,19 @@ fn lower_first(text: &str) -> String {
     chars
         .next()
         .map_or_else(String::new, |c| c.to_lowercase().chain(chars).collect())
+}
+
+/// Cause d'un espace gardé `ws` : sa PR (ou MR) en cache nommée quand c'est elle qui le garde.
+pub(crate) fn kept_cause(c: &v1::CleanupCandidate, ws: Option<&v1::Workspace>) -> String {
+    let review = ws.and_then(|w| w.review.as_ref());
+    match review.filter(|r| c.keep_cause == "open-pr" && crate::review::is_open(r)) {
+        Some(r) => format!(
+            "La {} {} est ouverte",
+            crate::review::kind(&r.provider),
+            crate::review::number(r)
+        ),
+        None => cause_text(c),
+    }
 }
 
 /// Cause d'une issue du démon, en minuscule d'abord ; sans la liste des fichiers ignorés, que l'issue ne
@@ -534,11 +547,15 @@ impl CleanupView {
             )))
             .role(Role::ListItem)
             .aria_label(format!(
-                "{}, {}, {}, {}{}",
+                "{}, {}, {}, {}{}{}",
                 lines.name,
                 lines.place,
                 lines.why,
                 lines.size,
+                lines
+                    .pr
+                    .as_ref()
+                    .map_or(String::new(), |p| format!(", {p}")),
                 lines
                     .branch
                     .as_ref()
@@ -562,6 +579,13 @@ impl CleanupView {
                             .child(lines.place),
                     )
                     .child(div().text_xs().text_color(muted).child(lines.why))
+                    .children(lines.pr.map(|t| {
+                        let color = match lines.open_pr {
+                            true => cx.theme().danger,
+                            false => muted,
+                        };
+                        div().text_xs().text_color(color).child(t)
+                    }))
                     .children(
                         (lines.branch.clone()).map(|t| div().text_xs().text_color(muted).child(t)),
                     )
@@ -582,7 +606,7 @@ impl CleanupView {
     ) -> impl IntoElement + use<> {
         let ws = snap.and_then(|s| s.workspaces.iter().find(|w| w.id == c.workspace_id));
         let name = ws.map_or_else(|| shown(&c.workspace_id), |w| shown(&plan::label(w)));
-        let cause = cause_text(c);
+        let cause = kept_cause(c, ws);
         let id = c.workspace_id.clone();
         let open = format!("cleanup-open-{}", c.workspace_id);
         h_flex()
@@ -631,6 +655,9 @@ pub(crate) struct TargetLines {
     pub(crate) lost: Option<String>,
     /// Sort de sa branche : supprimée avec lui si elle est fusionnée, hors du journal.
     pub(crate) branch: Option<String>,
+    /// Sa PR (ou MR) en cache (J5d) : numéro et état ; ouverte, l'avertissement.
+    pub(crate) pr: Option<String>,
+    pub(crate) open_pr: bool,
 }
 
 pub(crate) fn target_lines(
@@ -662,7 +689,19 @@ pub(crate) fn target_lines(
             shown(&w.branch)
         )
     });
+    // Le démon garde l'espace d'une PR ouverte ; un plan d'avant sa lecture peut encore le proposer.
+    let review = ws.and_then(|w| w.review.as_ref());
+    let open_pr = review.is_some_and(crate::review::is_open);
+    let pr = review.map(|r| {
+        let text = crate::review::summary_text(r);
+        match open_pr {
+            true => format!("{text} : encore ouverte, elle perdrait son espace"),
+            false => text,
+        }
+    });
     TargetLines {
+        pr,
+        open_pr,
         name,
         place: place.join(" · "),
         why: reason_text(&c.reason, ws, evaluated_at),
@@ -1245,6 +1284,45 @@ mod tests {
             c.keep_cause = k.clone();
             assert!(!cause_text(&c).starts_with("Gardé ("), "{k}");
         }
+    }
+
+    /// J5d : la PR en cache de l'espace (numéro, état) sur sa ligne ; ouverte, signalée ; gardé pour elle,
+    /// « MR » sur GitLab.
+    #[test]
+    fn cleanup_rows_name_the_review() {
+        let mut ws = v1::Workspace {
+            id: "a".into(),
+            review: Some(v1::ReviewSummary {
+                provider: "github".into(),
+                number: 412,
+                state: "merged".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let c = candidate("a", "delete");
+        let l = target_lines(&c, Some(&ws), None, 0);
+        assert_eq!(l.pr.as_deref(), Some("PR #412 fusionnée"));
+        assert!(!l.open_pr);
+        ws.review.as_mut().unwrap().state = "draft".into();
+        let l = target_lines(&c, Some(&ws), None, 0);
+        assert_eq!(
+            l.pr.as_deref(),
+            Some("PR #412 brouillon : encore ouverte, elle perdrait son espace")
+        );
+        assert!(l.open_pr);
+        ws.review = None;
+        assert_eq!(target_lines(&c, Some(&ws), None, 0).pr, None);
+        let mut kept = candidate("a", "keep");
+        kept.keep_cause = "open-pr".into();
+        assert_eq!(kept_cause(&kept, None), "Une PR ou une MR est ouverte");
+        ws.review = Some(v1::ReviewSummary {
+            provider: "gitlab".into(),
+            number: 45,
+            state: "open".into(),
+            ..Default::default()
+        });
+        assert_eq!(kept_cause(&kept, Some(&ws)), "La MR !45 est ouverte");
     }
 
     /// Nom, chemin, branche et fichiers ignorés viennent du dépôt : échappés, une ligne, coupés.

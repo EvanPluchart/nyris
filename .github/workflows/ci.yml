@@ -51,6 +51,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # Faux gh et glab des tests du démon (`target/<profil>/`), jamais livré.
+      - name: Faux gh et glab
+        run: cargo build -p nyris-fake-forge
+
       - name: Tests
         run: cargo test --workspace
         env:

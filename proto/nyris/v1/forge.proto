@@ -1,0 +1,253 @@
+syntax = "proto3";
+package nyris.v1;
+
+// Hébergeurs GitHub et GitLab, par les CLI `gh` et `glab` (capacité `forge.v1`) : état des hôtes, PR et
+// tickets liés aux espaces, page de PR, vérifications, création. Fichier feuille, sans import :
+// `daemon.proto` et `project.proto` l'importent tous deux. Chaînes vides : absent. Tout texte venu de
+// l'hébergeur (titres, corps, noms, URL) est non fiable.
+
+// Hébergeur du dépôt d'un projet. `provider` : `github` | `gitlab`. `state` : `ok`, `cli_missing`,
+// `unauthenticated`, `offline`, `rate_limited` ou `error`. `budget` : `ok`, `low` (< 25 %) ou
+// `critical` (< 10 %).
+message ForgeRef {
+  string provider = 1;
+  string host = 2;
+  string repo = 3;
+  string remote = 4;
+  string state = 5;
+  string budget = 6;
+}
+
+// Résumé d'une PR (GitHub) ou d'une MR (GitLab), figé ici : J5e le lit. `state` : `draft`, `open`,
+// `merged` ou `closed`. `checks` : `none`, `pending`, `success` ou `failure`. `decision` : vide,
+// `approved`, `changes_requested` ou `review_required`. `stale` : hors ligne, dernier état connu, daté
+// par `fetched_at`. Absent : inconnu (J5e ne nettoie jamais sur un inconnu).
+message ReviewSummary {
+  string provider = 1;
+  uint32 number = 2;
+  string title = 3;
+  string state = 4;
+  string checks = 5;
+  string decision = 6;
+  string url = 7;
+  int64 fetched_at = 8;
+  bool stale = 9;
+  string head_branch = 10;
+  bool fork = 11;
+  // Tête de la PR (sha) à la lecture ; vide : inconnue. Le nettoyage (règle « PR fusionnée ») ne
+  // compte une PR fusionnée que si cette tête est le HEAD de l'espace.
+  string head_sha = 12;
+}
+
+message IssueSummary {
+  string provider = 1;
+  uint32 number = 2;
+  string title = 3;
+  string state = 4;
+  string url = 5;
+  int64 fetched_at = 6;
+  bool stale = 7;
+}
+
+// Requêtes.
+
+// `cached` (J5d T12) : les PR ouvertes du cache seules (`open_reviews`, sans `hosts`) ; ni détection, ni
+// sonde, ni réseau : lisible hors d'un geste (étiquettes du graphe). Emplacement à approuver : aucune.
+message ForgeStatus { string project_id = 1; bool cached = 2; }
+// `workspace_id` : sa PR (`Workspace.review`) ; sinon `project_id` + `number`. `refresh` : relecture
+// sur événement (page ou panneau déjà lus), en lecture de fond (plancher du budget), pas de geste.
+message ReviewGet {
+  string workspace_id = 1;
+  string project_id = 2;
+  uint32 number = 3;
+  bool refresh = 4;
+}
+enum ReviewActionKind {
+  REVIEW_ACTION_KIND_UNSPECIFIED = 0;
+  REVIEW_ACTION_KIND_COMMENT = 1;
+  REVIEW_ACTION_KIND_REPLY = 2;
+  REVIEW_ACTION_KIND_RESOLVE_THREAD = 3;
+  REVIEW_ACTION_KIND_UNRESOLVE_THREAD = 4;
+  REVIEW_ACTION_KIND_EDIT = 5;
+  REVIEW_ACTION_KIND_REVIEWERS = 6;
+  REVIEW_ACTION_KIND_READY = 7;
+  REVIEW_ACTION_KIND_APPROVE = 8;
+  REVIEW_ACTION_KIND_REQUEST_CHANGES = 9;
+  REVIEW_ACTION_KIND_MERGE = 10;
+  REVIEW_ACTION_KIND_AUTO_MERGE = 11;
+  REVIEW_ACTION_KIND_CLOSE = 12;
+  REVIEW_ACTION_KIND_REOPEN = 13;
+  REVIEW_ACTION_KIND_RERUN_FAILED = 14;
+  REVIEW_ACTION_KIND_LINE_COMMENT = 15;
+  // GitLab : rebaser la branche source sur sa cible (`Review.needs_rebase`), liée à `expected_head`. La
+  // fusion qui suit se confirme à nouveau sur la nouvelle tête.
+  REVIEW_ACTION_KIND_REBASE = 16;
+}
+// Réponse : `Empty`.
+message ReviewAction {
+  string project_id = 1;
+  uint32 number = 2;
+  ReviewActionKind kind = 3;
+  string body = 4;
+  string thread_id = 5;
+  string title = 6;
+  repeated string add_reviewers = 7;
+  repeated string remove_reviewers = 8;
+  string merge_method = 9;
+  string expected_head = 10;
+  string path = 11;
+  uint32 line = 12;
+  string side = 13;
+  // EDIT : champs modifiés par l'utilisateur, `title` et/ou `body` ; seuls ceux-là sont envoyés (un titre
+  // seul ne renvoie jamais la description, que d'autres ont pu changer). Vide : refusé.
+  repeated string edit_fields = 14;
+  // RERUN_FAILED : vérifications en échec que l'utilisateur a vues (`Check.id`) ; seules celles encore en
+  // échec sur `expected_head` sont relancées (GitHub : leur run, une fois ; GitLab : chaque job).
+  repeated string check_ids = 15;
+  // LINE_COMMENT, GitLab : ligne de contexte (des deux côtés) commentée côté `RIGHT` : son numéro côté ancien
+  // (GitLab exige alors `old_line` et `new_line`) ; 0 : ligne ajoutée. Ignoré sur GitHub.
+  uint32 old_line = 16;
+  // LINE_COMMENT : ancien chemin d'un fichier renommé (GitLab `old_path`) ; vide : `path`.
+  string old_path = 17;
+  // APPROVE, MERGE, AUTO_MERGE : branche de base vue par l'utilisateur (GitHub `base.ref`, GitLab
+  // `target_branch`), exigée ; la PR relue sur une autre base (reciblée) : refus « base moved ».
+  string expected_base = 18;
+}
+// `dry_run` : réponse `ReviewDraft` ; sinon `OperationStarted`.
+message ReviewCreate {
+  string workspace_id = 1;
+  string title = 2;
+  string body = 3;
+  string base = 4;
+  bool draft = 5;
+  bool dry_run = 6;
+  // T10 : ce que la confirmation a montré (`ReviewDraft.head`, `head_sha`, `repo`, et la base envoyée).
+  // Exigés hors `dry_run` ; un écart avec l'état relu : `forge_moved`, rien poussé ni créé.
+  string expected_head = 7;
+  string expected_head_sha = 8;
+  string expected_repo = 9;
+  string expected_base = 10;
+  // T10 tour 1 : dépôt de tête confirmé (`ReviewDraft.head_repo`), exigé hors `dry_run`.
+  string expected_head_repo = 11;
+}
+// `refresh` : comme `ReviewGet.refresh`, relecture sur événement en lecture de fond.
+message ChecksGet { string project_id = 1; uint32 number = 2; bool refresh = 3; }
+message CheckLogGet { string project_id = 1; string check_id = 2; uint32 tail_lines = 3; }
+// `kinds` : `pr`, `issue`.
+message WorkItemSearch { string project_id = 1; string query = 2; repeated string kinds = 3; }
+// Réponse : `Empty`, aussitôt ; la lecture se fait hors de la requête.
+message ForgeRefresh { string workspace_id = 1; string project_id = 2; }
+
+// Réponses.
+
+message ForgeHost {
+  string provider = 1;
+  string host = 2;
+  string state = 3;
+  bool cli_present = 4;
+  string cli_version = 5;
+  string account = 6;
+  uint32 core_remaining = 7;
+  uint32 core_limit = 8;
+  uint32 graphql_remaining = 9;
+  uint32 search_remaining = 10;
+  int64 reset_at = 11;
+  int64 breaker_until = 12;
+}
+// `open_reviews` : PR ouvertes du dépôt du projet, depuis le cache.
+message ForgeState {
+  repeated ForgeHost hosts = 1;
+  repeated ReviewSummary open_reviews = 2;
+}
+message ReviewComment {
+  string id = 1;
+  string author = 2;
+  string body = 3;
+  int64 created_at = 4;
+  string url = 5;
+}
+message ReviewThread {
+  string id = 1;
+  string path = 2;
+  uint32 line = 3;
+  string side = 4;
+  bool outdated = 5;
+  bool resolved = 6;
+  repeated ReviewComment comments = 7;
+}
+message Reviewer { string login = 1; string state = 2; }
+// `truncated` : listes ou corps coupés à leur plafond.
+message Review {
+  ReviewSummary summary = 1;
+  string body = 2;
+  string base = 3;
+  string head = 4;
+  string base_sha = 5;
+  string head_sha = 6;
+  string head_ref = 7;
+  string base_ref = 8;
+  repeated ReviewComment comments = 9;
+  repeated ReviewThread threads = 10;
+  repeated Reviewer reviewers = 11;
+  repeated string merge_methods = 12;
+  bool auto_merge = 13;
+  bool mergeable = 14;
+  string author = 15;
+  repeated string participants = 16;
+  bool can_merge = 17;
+  bool truncated = 18;
+  // GitLab : la MR doit être rebasée avant de fusionner (`detailed_merge_status` `need_rebase`).
+  bool needs_rebase = 19;
+  // Sha de `base_ref` au moment de la lecture (vide sans `base_ref`) : l'app diffe
+  // `base_ref_sha...head_sha`, des shas immuables, jamais des noms de référence qui bougent.
+  string base_ref_sha = 20;
+  // Base non vérifiable ici (nom de branche refusé, ou branche récupérée qui ne contient pas la base de la
+  // PR) : ni `head_ref` ni `base_ref`, l'app le dit au lieu d'attendre la récupération.
+  bool base_unverified = 21;
+}
+message ReviewDraft {
+  string title = 1;
+  string body = 2;
+  string base = 3;
+  string template = 4;
+  bool needs_push = 5;
+  string closes = 6;
+  // T10 : tête telle que l'hébergeur la recevra (`branche`, ou `propriétaire:branche` d'un fork).
+  string head = 7;
+  // T10 : commit de tête (sha complet) et dépôt cible (`<hôte>/<chemin>`), à renvoyer en `expected_*`.
+  string head_sha = 8;
+  string repo = 9;
+  // T10 tour 1 : dépôt où la branche est poussée (`<hôte>/<chemin>`, seule URL d'envoi du distant) ; égal
+  // à `repo` hors fork. À renvoyer en `expected_head_repo`.
+  string head_repo = 10;
+}
+// `state` : `queued`, `running`, `success`, `failure`, `cancelled`, `timed_out` ou `skipped`. `id` : job
+// GitHub Actions ou GitLab (journal, relance) ; vide pour un statut de commit GitHub (sans journal). Dates
+// en ms depuis l'époque, 0 si inconnues ; `url` en https vers l'hôte, sinon vide.
+message Check {
+  string id = 1;
+  string name = 2;
+  string state = 3;
+  string stage = 4;
+  int64 started_at = 5;
+  int64 finished_at = 6;
+  string url = 7;
+}
+// `truncated` : plus de vérifications que les pages lues (`CHECK_PAGES` de 100) ; l'état d'ensemble n'est
+// alors jamais « réussi ».
+message Checks { repeated Check checks = 1; string head_sha = 2; bool truncated = 3; }
+// `text` : les `tail_lines` (défaut et maximum 150) dernières lignes des 256 derniers Kio, séquences de
+// terminal retirées, jetons masqués, jamais écrit en base ; `truncated` : début manquant.
+message CheckLog { string check_id = 1; string text = 2; bool truncated = 3; }
+message WorkItem {
+  string provider = 1;
+  string kind = 2;
+  uint32 number = 3;
+  string title = 4;
+  string state = 5;
+  string url = 6;
+  string head_branch = 7;
+  bool fork = 8;
+  string author = 9;
+}
+message WorkItems { repeated WorkItem items = 1; }

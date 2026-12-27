@@ -37,8 +37,8 @@ impl Reason {
     }
 }
 
-/// Ce qui empêche ou masque un retrait. Les valeurs marquées d'un jalon (agents, bots, revues, SSH,
-/// tampons de l'éditeur) ne se produisent pas avant lui ; elles gardent la liste d'Orca.
+/// Ce qui empêche ou masque un retrait. Celles d'un jalon à venir (agents, bots, SSH, tampons de
+/// l'éditeur) ne se produisent pas avant lui ; elles gardent la liste d'Orca. `OpenPr` vient de J5d.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Blocker {
     MainWorktree,
@@ -189,8 +189,8 @@ const BOT_HOLDS: [(Blocker, KeepCause); 3] = [
     ),
 ];
 
-/// Ce que HEAD porte au-delà de la base. `merged_review` : (numéro, contient HEAD) ; aucune lecture de
-/// revue avant la tâche 8.
+/// Ce que HEAD porte au-delà de la base. `merged_review` : (numéro, contient HEAD), posé (J5d) seulement
+/// quand la tête de la PR fusionnée retenue par la cadence est HEAD.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MergeEvidence {
     pub head_in_base: bool,

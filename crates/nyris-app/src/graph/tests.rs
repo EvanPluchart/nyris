@@ -38,6 +38,18 @@ fn graph_fake_held(
     replies: Vec<(&str, response::Result)>,
     held: &[&str],
 ) -> G {
+    graph_fake_caps(cx, &CAPS, leaf, replies, held, |_| {})
+}
+
+/// `graph_fake_held` sur un démon aux capacités `caps`, `setup` fait sur le faux avant le lancement.
+fn graph_fake_caps(
+    cx: &mut TestAppContext,
+    caps: &[&str],
+    leaf: Option<&str>,
+    replies: Vec<(&str, response::Result)>,
+    held: &[&str],
+    setup: impl FnOnce(&Fake),
+) -> G {
     crate::source_control::TOASTS.with(|t| t.borrow_mut().clear());
     let lab: String = match leaf {
         Some(leaf) => format!(
@@ -49,10 +61,11 @@ fn graph_fake_held(
     let api = tabs_json(&["a1"]);
     let fake = Fake::with(
         cx,
-        &CAPS,
+        caps,
         &[("ws:lab", &lab), ("ws:api", &api)],
         vec![in_space("l1", "lab"), in_space("a1", "api")],
     );
+    setup(&fake);
     for (method, r) in replies {
         fake.reply(method, r);
     }
@@ -2532,6 +2545,7 @@ fn graph_daily_use(cx: &mut TestAppContext) {
             &v.cache.get(row).unwrap().refs,
             table,
             &v.space,
+            &v.reviews,
             labels::MAX,
         );
         let k = shown.iter().position(|l| l.text == "topic").unwrap();
@@ -2661,4 +2675,160 @@ fn reconnect_reopens_ready_graph(cx: &mut TestAppContext) {
     g.link
         .update(cx, |_, cx| cx.emit(LinkEvent::Connected { focus: false }));
     until(cx, "rouvert", |_| opens(&g.fake) > before);
+}
+
+// J5d tâche 12 : PR sur le graphe.
+
+/// Graphe restauré de `lab` (projet `p-lab`, GitHub, distant `origin`) chez un démon `forge.v1` : la
+/// ligne 0 porte `feat`, tête de la PR #412 du cache ; la 1, `fx`, tête d'une PR de fork (#77).
+fn pr_fake(cx: &mut TestAppContext) -> (G, Entity<GraphView>) {
+    use v1::GraphRefKind as K;
+    let mut p = page("g1", 0, 3, 3);
+    p.rows[0].refs = vec![0];
+    p.rows[1].refs = vec![1];
+    let local = |name: &str| v1::GraphRef {
+        name: name.into(),
+        kind: K::Local.into(),
+        ..Default::default()
+    };
+    let pr = |number: u32, head: &str, fork: bool| v1::ReviewSummary {
+        provider: "github".into(),
+        number,
+        title: format!("Titre\u{202e} {number}"),
+        state: "open".into(),
+        head_branch: head.into(),
+        fork,
+        ..Default::default()
+    };
+    let state = v1::ForgeState {
+        open_reviews: vec![pr(412, "feat", false), pr(77, "fx", true)],
+        ..Default::default()
+    };
+    let replies = vec![
+        (
+            "GitGraphOpen",
+            info_with(|i| i.refs = vec![local("refs/heads/feat"), local("refs/heads/fx")]),
+        ),
+        ("GitGraphRows", response::Result::GraphRows(p)),
+        ("ForgeStatus", response::Result::ForgeState(state)),
+    ];
+    let g = graph_fake_caps(
+        cx,
+        &crate::review::tests::FORGE_CAPS,
+        Some(LEAF),
+        replies,
+        &[],
+        |fake| crate::review::tests::set_forges(fake, "ok", "ok"),
+    );
+    let v = view(cx, &g);
+    loaded(cx, &v, 1);
+    painted(cx, &g);
+    until(cx, "PR lues", |cx| {
+        v.read_with(cx, |v, _| !v.reviews.open.is_empty())
+    });
+    (g, v)
+}
+
+/// PR du cache, lues une fois (`ForgeStatus { cached }`, jamais la forme qui détecte ou sonde) pour toute
+/// la vue : « #412 » sur `feat`, rien sur la tête du fork ; la ligne lue la dit. `GitChanged{review}` de
+/// l'emplacement : relues une fois ; d'un autre emplacement : non.
+#[gpui::test]
+fn pr_badge_from_cached_list(cx: &mut TestAppContext) {
+    let (g, v) = pr_fake(cx);
+    let asked = || {
+        g.fake.sent(|m| match m {
+            Method::ForgeStatus(s) => Some((s.project_id.clone(), s.cached)),
+            _ => None,
+        })
+    };
+    assert_eq!(asked(), [("p-lab".to_owned(), true)]);
+    let mut vcx = painted(cx, &g);
+    assert!(
+        vcx.debug_bounds("graph-pr-0-0").is_some(),
+        "pastille de feat"
+    );
+    assert!(vcx.debug_bounds("graph-pr-1-0").is_none(), "tête de fork");
+    assert_eq!(asked().len(), 1, "jamais par ligne ni par image");
+    let checkout = v.read_with(cx, |v, cx| v.checkout(cx)).unwrap();
+    for (id, more) in [("autre", 0), (checkout.as_str(), 1)] {
+        let event = v1::Event {
+            kind: Some(v1::event::Kind::GitChanged(v1::GitChanged {
+                workspace_id: "lab".into(),
+                checkout_id: id.into(),
+                kinds: vec!["review".into()],
+            })),
+        };
+        g.link.update(cx, |_, cx| cx.emit(LinkEvent::Event(event)));
+        painted(cx, &g);
+        cx.run_until_parked();
+        assert_eq!(asked().len(), 1 + more, "{id}");
+    }
+    assert_eq!(g.fake.asked("ForgeStatus"), 2);
+}
+
+/// Lecture des PR refusée (démon relancé…) : les pastilles d'avant restent, et une relecture repart
+/// après `REVIEWS_RETRY` (jamais en boucle à chaque image).
+#[gpui::test]
+fn refused_reviews_read_retried(cx: &mut TestAppContext) {
+    let (g, v) = pr_fake(cx);
+    g.fake.reply(
+        "ForgeStatus",
+        crate::source_control::tests::refused("db", "busy"),
+    );
+    let checkout = v.read_with(cx, |v, cx| v.checkout(cx)).unwrap();
+    let event = v1::Event {
+        kind: Some(v1::event::Kind::GitChanged(v1::GitChanged {
+            workspace_id: "lab".into(),
+            checkout_id: checkout,
+            kinds: vec!["review".into()],
+        })),
+    };
+    g.link.update(cx, |_, cx| cx.emit(LinkEvent::Event(event)));
+    painted(cx, &g);
+    cx.run_until_parked();
+    painted(cx, &g);
+    assert_eq!(
+        g.fake.asked("ForgeStatus"),
+        2,
+        "refusée, pas relancée aussitôt"
+    );
+    assert!(
+        v.read_with(cx, |v, _| !v.reviews.open.is_empty()),
+        "pastilles gardées"
+    );
+    cx.executor().advance_clock(super::REVIEWS_RETRY);
+    cx.run_until_parked();
+    painted(cx, &g);
+    cx.run_until_parked();
+    assert_eq!(g.fake.asked("ForgeStatus"), 3, "relue");
+}
+
+/// Pastille à 200 % : sa hauteur doublée (`zoom::scaled`).
+#[gpui::test]
+fn pr_badge_scales_with_zoom(cx: &mut TestAppContext) {
+    let (g, _v) = pr_fake(cx);
+    let mut vcx = painted(cx, &g);
+    let at_100 = vcx.debug_bounds("graph-pr-0-0").expect("pastille").size;
+    cx.update(|cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
+    let mut vcx = painted(cx, &g);
+    let at_200 = vcx.debug_bounds("graph-pr-0-0").unwrap().size;
+    assert_eq!(at_100.height, px(PR_BADGE_H));
+    assert_eq!(at_200.height, at_100.height * 2.);
+}
+
+/// « Ouvrir la PR #412 » du menu de l'étiquette : la page de la PR (vue `review`) dans le document de
+/// l'espace, lue aussitôt (un geste).
+#[gpui::test]
+fn label_menu_opens_review_page(cx: &mut TestAppContext) {
+    let (g, v) = pr_fake(cx);
+    v.update(cx, |v, cx| {
+        v.select(0, cx);
+    });
+    let act = act_of(cx, &v, "⎇ feat › Ouvrir la PR #412");
+    run_act(cx, &g, &v, act);
+    until(cx, "page de PR", |cx| {
+        leaves_of(cx, &g, "review")
+            .iter()
+            .any(|e| e.get("number") == Some(&Value::from(412)))
+    });
 }

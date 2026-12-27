@@ -430,7 +430,7 @@ async fn run(
 }
 
 /// Checkout principal de l'espace (processus `cat-file` de l'emplacement) et son projet.
-pub(super) fn checkout_of(ctx: &OpCtx, checkout_id: &str) -> Result<(PathBuf, String), v1::Error> {
+pub(crate) fn checkout_of(ctx: &OpCtx, checkout_id: &str) -> Result<(PathBuf, String), v1::Error> {
     let checkouts = ctx.projects.db().checkouts().map_err(db_err)?;
     let c = checkouts.into_iter().find(|c| c.id == checkout_id);
     let c = c.ok_or_else(|| err("unknown_workspace", format!("no checkout {checkout_id}")))?;
