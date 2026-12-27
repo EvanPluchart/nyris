@@ -134,6 +134,8 @@ mod tests {
         // `primary`, neutre : case cochée, interrupteur, bouton principal (élément graphique).
         ("primary.background", "background", 3.0),
         ("primary.background", "popover.background", 3.0),
+        // Pouce de l'interrupteur activé, posé sur `primary`.
+        ("switch.thumb.background", "primary.background", 3.0),
         ("primary.foreground", "primary.background", 4.5),
         ("danger.background", "sidebar.background", 4.5),
         ("danger.background", "list.active.background", 4.5),
