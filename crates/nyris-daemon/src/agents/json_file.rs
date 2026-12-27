@@ -5,6 +5,9 @@
 //! première écriture, fichier voisin puis `rename`, octets relus et comparés juste avant ; un fichier
 //! illisible n'est jamais réécrit. `serde_json` avec `preserve_order` : ordre des clés gardé.
 //!
+//! Attention : avec `preserve_order`, `Map::remove` est un `swap_remove` (la dernière clé prend la place de
+//! la clé retirée). Pour retirer une clé, les appelants utilisent `shift_remove`, qui garde l'ordre.
+//!
 //! Règle reprise d'Orca (MIT, « Copyright (c) 2026 Lovecast Inc. », commit `aa011193`) :
 //! `managed-hook-command-ownership.ts` (une entrée d'Orca se reconnaît au chemin `~/.orca/agent-hooks/` de sa
 //! commande).
@@ -135,6 +138,21 @@ fn create_with(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
     set_mode(path, mode)
 }
 
+/// Crée le dossier parent d'un fichier absent (0700 sous unix).
+fn create_parent(dir: &Path) -> io::Result<()> {
+    let mut b = fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)
+}
+
+/// Sérialise les `update` du démon : le fichier voisin a un nom fixe.
+static UPDATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Les octets de la cible sont-ils encore ceux lus ? (`None` : fichier absent à la lecture.)
 fn unchanged(target: &Path, bytes: Option<&[u8]>) -> io::Result<bool> {
     match (fs::read(target), bytes) {
@@ -159,6 +177,9 @@ fn changed() -> io::Error {
 /// Écrit `new` à la place de ce que `read` a lu de `path` : sauvegarde `<cible>.nyris-bak` (0600) à la
 /// première écriture, fichier voisin `.<nom>.nyris-tmp` au mode d'origine (0600 si absent) puis `rename`.
 /// Octets changés depuis la lecture → `WouldBlock`, rien d'écrit. `Unreadable` → refusé.
+///
+/// Le fichier voisin a un nom fixe : `write` seul suppose un appelant unique ; sinon passer par `update`, qui
+/// prend le verrou du module.
 pub(crate) fn write(read: &Read, path: &Path, new: &serde_json::Value) -> io::Result<()> {
     let (target, bytes, mode) = match read {
         Read::Unreadable(why) => {
@@ -186,7 +207,7 @@ pub(crate) fn write(read: &Read, path: &Path, new: &serde_json::Value) -> io::Re
         return Err(changed());
     }
     if bytes.is_none() {
-        fs::create_dir_all(dir)?;
+        create_parent(dir)?;
     }
     if let Some(bytes) = bytes {
         let bak = dir.join(format!("{name}.nyris-bak"));
@@ -223,10 +244,11 @@ pub(crate) fn update(
     path: &Path,
     mut edit: impl FnMut(&mut serde_json::Value) -> bool,
 ) -> Result<bool, v1::Error> {
+    let _guard = UPDATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut retried = false;
     loop {
         let r = read(path);
-        let mut value = match &r {
+        let start = match &r {
             Read::Unreadable(why) => {
                 return Err(projects::err(
                     "integration_unreadable",
@@ -239,12 +261,9 @@ pub(crate) fn update(
             Read::Missing => serde_json::Value::Object(Default::default()),
             Read::Json { value, .. } => value.clone(),
         };
-        if !edit(&mut value) {
-            return Ok(false);
-        }
-        if let Read::Json { value: old, .. } = &r
-            && *old == value
-        {
+        let mut value = start.clone();
+        // Rien de changé (fichier absent compris) : rien d'écrit, rien de créé.
+        if !edit(&mut value) || value == start {
             return Ok(false);
         }
         match write(&r, path, &value) {
@@ -452,5 +471,108 @@ mod tests {
         assert!(!update(&path, |_| false).unwrap());
         assert!(!update(&path, |_| true).unwrap());
         assert_eq!(fs::read(&path).unwrap(), b"{\"a\":1}");
+        assert!(!dir.path().join("settings.json.nyris-bak").exists());
+    }
+
+    #[test]
+    fn missing_unchanged_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        let path = sub.join("settings.json");
+        assert!(!update(&path, |_| true).unwrap());
+        assert!(!update(&path, |_| false).unwrap());
+        assert!(!sub.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_created_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("a/b");
+        assert!(update(&sub.join("hooks.json"), add_key).unwrap());
+        for d in [dir.path().join("a"), sub] {
+            let mode = fs::metadata(&d).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o700, "{}", d.display());
+        }
+    }
+
+    #[test]
+    fn retried_once_then_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, b"{\"a\":1}").unwrap();
+        let mut calls = 0;
+        let ok = update(&path, |v| {
+            calls += 1;
+            if calls == 1 {
+                // Un autre programme écrit pendant la première tentative.
+                fs::write(&path, b"{\"a\":2}").unwrap();
+            }
+            add_key(v)
+        })
+        .unwrap();
+        assert!(ok);
+        assert_eq!(calls, 2);
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v, json!({"a": 2, "nyris": true}));
+    }
+
+    #[test]
+    fn retried_once_then_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, b"{}").unwrap();
+        let mut calls = 0;
+        let err = update(&path, |v| {
+            calls += 1;
+            fs::write(&path, format!("{{\"n\":{calls}}}")).unwrap();
+            add_key(v)
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "io");
+        assert_eq!(calls, 2);
+        assert_eq!(fs::read(&path).unwrap(), b"{\"n\":2}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_link_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("settings.json");
+        std::os::unix::fs::symlink(dir.path().join("absent.json"), &link).unwrap();
+        assert!(matches!(read(&link), Read::Unreadable(_)));
+        assert_eq!(
+            update(&link, add_key).unwrap_err().code,
+            "integration_unreadable"
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!dir.path().join("absent.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_tmp_link_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, b"{}").unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, b"intact").unwrap();
+        let tmp = dir.path().join(".settings.json.nyris-tmp");
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        assert!(update(&path, add_key).unwrap());
+        assert!(fs::symlink_metadata(&tmp).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"intact");
+        assert!(
+            !fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 }
