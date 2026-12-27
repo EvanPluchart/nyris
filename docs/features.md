@@ -252,55 +252,55 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 
 ### Orca : fournisseurs d’agents et lancement
 
-- [ ] Agent catalog of 47 CLI agents with detect/launch commands, prompt injection mode — orca:src/shared/agent-launch/catalog/tui-agent-config.ts
-- [ ] Installed-agent detection (local, WSL, remote), enable/disable agents, default agent — orca:src/main/preflight
-- [ ] Per-agent launch overrides: binary path, command, args, env — orca:src/main/agent-launch
+- [x] Agent catalog of 47 CLI agents with detect/launch commands, prompt injection mode — orca:src/shared/agent-launch/catalog/tui-agent-config.ts — J6a : catalogue de 47 agents dans `nyris-runtime` (détection, lancement, reprise, processus attendu, mode d'invite)
+- [~] Installed-agent detection (local, WSL, remote), enable/disable agents, default agent — orca:src/main/preflight — J6a, sans WSL ni variables d'environnement : détection locale (`AgentDetect`, chemin de connexion), `agents.default` et `agents.disabled` ; distant → J11
+- [~] Per-agent launch overrides: binary path, command, args, env — orca:src/main/agent-launch — J6a, sans WSL ni variables d'environnement : `agents.<id>.command` et `agents.<id>.args` ; lancement → J6b
 - [ ] Launch agent into a workspace/pane with prompt, model, effort; launch modes and refusal surfaces — orca:src/main/agent-launch
-- [ ] Agent status hooks (working / waiting / done) installed into each agent CLI, toggle on/off — orca:src/main/agent-hooks
-- [ ] Agent state detection rules (bundled rules file updated by download, local agent-state-rules.json override with live reload) — orca:src/shared/agent-status
+- [~] Agent status hooks (working / waiting / done) installed into each agent CLI, toggle on/off — orca:src/main/agent-hooks — J6a : réception (`nyris hook`, jeton par terminal, ordre, dossier d'attente) ; pose dans les CLI et bascule → J6b
+- [~] Agent state detection rules (bundled rules file updated by download, local agent-state-rules.json override with live reload) — orca:src/shared/agent-status — J6a : règles intégrées (hooks, OSC 7501, titre, processus au premier plan) ; fichier de règles téléchargé → abandonné
 - [ ] Agent CLI update checks and auto-update for agent CLIs — orca:src/main/agent-cli-update
 - [ ] Managed agent CLI registry (Orca-installed agent CLIs) — orca:src/main/managed-agent-cli
 - [ ] Agent hibernation: pause idle done agents, auto-resume session on return — orca:src/main/memory
-- [ ] Workspace-level agent detection and background revalidation — orca:src/main/preflight
+- [x] Workspace-level agent detection and background revalidation — orca:src/main/preflight — J6a : détection relancée après 5 min, à la connexion d'une app et sur demande
 - [ ] Provider process supervision (spawn, stdio drain, orphan guard, timeouts) — orca:src/main/provider-process
 - [ ] Provider relay through daemon (agents keep running when app closes; relayed JSON-RPC) — orca:src/main/provider-relay
-- [ ] Claude Code: auto ~/.claude setup, hooks, stream-json, Agent SDK loader, subagents/teams, goal journaling, theme sync — orca:src/main/claude
+- [ ] Claude Code: auto ~/.claude setup, hooks, stream-json, Agent SDK loader, subagents/teams, goal journaling, theme sync — orca:src/main/claude — état J6a : au catalogue, réception des hooks (commande figée, sans pose), état par hooks, OSC 7501, titre et processus ; pose des hooks et reprise → J6b
 - [ ] Claude Code Agent Teams in native Orca splits (`orca claude-teams`) — orca:src/main/claude
-- [ ] Codex: app-server per terminal, fork history, managed runtime, hooks, conversation copy — orca:src/main/codex
+- [ ] Codex: app-server per terminal, fork history, managed runtime, hooks, conversation copy — orca:src/main/codex — état J6a : au catalogue, réception des hooks (commande figée, sans pose), état par hooks, OSC 7501, titre et processus ; pose des hooks et reprise → J6b
 - [ ] Codex CLI wrapper (WSL codex, Windows-only CLI, home lock) — orca:src/main/codex-cli
-- [ ] Gemini CLI (hooks, ACP launch) — orca:src/main/gemini
-- [ ] Antigravity `agy` CLI (hooks, ACP host, transcripts, API key store, Google sign-in) — orca:src/main/antigravity
-- [ ] GitHub Copilot CLI (managed runtime, hooks, transcript import, ACP) — orca:src/main/copilot
-- [ ] Cursor CLI (hooks, ACP, model selection) — orca:src/main/cursor
-- [ ] Grok CLI (hooks, managed runtime, transcripts) — orca:src/main/grok
-- [ ] OpenCode (private server, session binder, status plugin, transcripts) — orca:src/main/opencode
-- [ ] OpenCode v2 TUI status plugin — orca:src/main/opencode2
-- [ ] Amp (status plugin) — orca:src/main/amp
-- [ ] Auggie (ACP) — orca:src/main/auggie
-- [ ] Cline (ACP) — orca:src/main/cline
-- [ ] CodeBuddy (hooks, ACP) — orca:src/main/codebuddy
-- [ ] Command Code (hooks) — orca:src/main/command-code
-- [ ] DeepSeek Harness `dsh` (hooks, ACP, transcripts, model config) — orca:src/main/dsh
-- [ ] DeepSeek API key store / credential commands — orca:src/main/deepseek
-- [ ] Devin CLI (hooks, ACP account binding) — orca:src/main/devin
-- [ ] Factory Droid (hooks, ACP, transcript import, compaction) — orca:src/main/droid
-- [ ] Goose (ACP) — orca:src/main/goose
-- [ ] Hermes Agent (gateway plugin, config yaml, ACP, transcripts) — orca:src/main/hermes
-- [ ] Jcode (hooks) — orca:src/main/jcode
-- [ ] Kilo Code (ACP) — orca:src/main/kilo
-- [ ] Kimi CLI (hooks, managed runtime, transcripts) — orca:src/main/kimi
-- [ ] Kiro (hooks, model listing, ACP) — orca:src/main/kiro
-- [ ] MiMo Code (hooks, ACP) — orca:src/main/mimo
-- [ ] MiniMax CLI (API key, cookie store) — orca:src/main/minimax [undocumented]
-- [ ] Muse Code (Meta) (hooks) — orca:src/main/muse
-- [ ] oh-my-pi `omp` (managed runtime, MCP servers, transcripts) — orca:src/main/omp
-- [ ] OpenClaude (hooks) — orca:src/main/openclaude
-- [ ] Pi (RPC runtime, managed extensions: titlebar, prefill) — orca:src/main/pi
-- [ ] Qoder (workspace trust, hooks) — orca:src/main/qoder
-- [ ] Qoder CN (ACP) — orca:src/main/qoder-cn
-- [ ] Qwen Code (hooks, model listing, ACP) — orca:src/main/qwen-code
-- [ ] ZCode / GLM Coding Plan (hooks, plan credentials) — orca:src/main/zcode
-- [ ] Catalog-only agents (launch + status by process): aider, ante, autohand, codebuff, continue, crush, freebuff, minimax-code, mistral-vibe, openclaw, prime-agent, reasonix, rovo, trae — orca:src/shared/agent-launch/catalog/tui-agent-config.ts
+- [ ] Gemini CLI (hooks, ACP launch) — orca:src/main/gemini — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Antigravity `agy` CLI (hooks, ACP host, transcripts, API key store, Google sign-in) — orca:src/main/antigravity — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] GitHub Copilot CLI (managed runtime, hooks, transcript import, ACP) — orca:src/main/copilot — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Cursor CLI (hooks, ACP, model selection) — orca:src/main/cursor — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Grok CLI (hooks, managed runtime, transcripts) — orca:src/main/grok — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] OpenCode (private server, session binder, status plugin, transcripts) — orca:src/main/opencode — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] OpenCode v2 TUI status plugin — orca:src/main/opencode2 — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Amp (status plugin) — orca:src/main/amp — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Auggie (ACP) — orca:src/main/auggie — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Cline (ACP) — orca:src/main/cline — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] CodeBuddy (hooks, ACP) — orca:src/main/codebuddy — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Command Code (hooks) — orca:src/main/command-code — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] DeepSeek Harness `dsh` (hooks, ACP, transcripts, model config) — orca:src/main/dsh — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] DeepSeek API key store / credential commands — orca:src/main/deepseek — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Devin CLI (hooks, ACP account binding) — orca:src/main/devin — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Factory Droid (hooks, ACP, transcript import, compaction) — orca:src/main/droid — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Goose (ACP) — orca:src/main/goose — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Hermes Agent (gateway plugin, config yaml, ACP, transcripts) — orca:src/main/hermes — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Jcode (hooks) — orca:src/main/jcode — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Kilo Code (ACP) — orca:src/main/kilo — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Kimi CLI (hooks, managed runtime, transcripts) — orca:src/main/kimi — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Kiro (hooks, model listing, ACP) — orca:src/main/kiro — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] MiMo Code (hooks, ACP) — orca:src/main/mimo — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] MiniMax CLI (API key, cookie store) — orca:src/main/minimax [undocumented] — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Muse Code (Meta) (hooks) — orca:src/main/muse — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] oh-my-pi `omp` (managed runtime, MCP servers, transcripts) — orca:src/main/omp — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] OpenClaude (hooks) — orca:src/main/openclaude — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Pi (RPC runtime, managed extensions: titlebar, prefill) — orca:src/main/pi — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Qoder (workspace trust, hooks) — orca:src/main/qoder — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Qoder CN (ACP) — orca:src/main/qoder-cn — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] Qwen Code (hooks, model listing, ACP) — orca:src/main/qwen-code — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [ ] ZCode / GLM Coding Plan (hooks, plan credentials) — orca:src/main/zcode — état J6a : au catalogue, état par processus au premier plan et OSC 7501 ; hooks, ACP et transcriptions → J6b et suivants
+- [~] Catalog-only agents (launch + status by process): aider, ante, autohand, codebuff, continue, crush, freebuff, minimax-code, mistral-vibe, openclaw, prime-agent, reasonix, rovo, trae — orca:src/shared/agent-launch/catalog/tui-agent-config.ts — J6a : au catalogue, état par processus au premier plan et OSC 7501 ; lancement → J6b
 - [ ] Agent awake service: keep computer awake while agents run (Caffeinate) — orca:src/main/power
 - [ ] Agent avatar image generation for bots (agent-run) — orca:src/main/avatar-generation
 
@@ -339,7 +339,7 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 - [ ] Per-workspace mute, per-machine filters, persistent bell, mark unread — orca:src/renderer/src/components/notifications
 - [ ] Dock unread badge / Linux launcher badge — orca:src/main/dock [platform]
 - [ ] System tray / macOS menu-bar item with attention icon, minimize to tray — orca:src/main/tray [platform]
-- [ ] Attention indicators (needs-you) across UI — orca:src/renderer/src/components/attention
+- [~] Attention indicators (needs-you) across UI — orca:src/renderer/src/components/attention — J6a : pastille d'état sur les onglets (travaille, attend votre permission / réponse / une connexion, a fini, au repos, tour en échec), libellé lu et info-bulle ; cartes, titre de fenêtre, section Agents et ⌘J → J6c
 - [ ] Voice dictation: on-device models (Parakeet, Nemotron, Zipformer, SenseVoice, Whisper), mic choice, VAD, hold/toggle/auto — orca:src/main/speech
 - [ ] Cloud dictation via OpenAI / OpenAI-compatible transcription; AI cleanup of dictated text — orca:src/main/speech
 - [ ] Dictation pill UI into any pane — orca:src/renderer/src/components/dictation

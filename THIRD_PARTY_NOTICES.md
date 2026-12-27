@@ -565,6 +565,28 @@ plus `streaming-iterator` 0.1.9 (MIT ou Apache-2.0).
     `src/main/git/worktrees/removal/regenerable-local-paths.ts` et
     `src/shared/worktree/removal/at-risk-local-files.ts` : fichiers ignorés à risque, liste du régénérable,
     plafonds, tri `.env*` d'abord, dans `crates/nyris-daemon/src/upkeep/cleanup/at_risk.rs`.
+- Agents (J6a), même commit ; valeurs, listes et règles reprises, code écrit pour Nyris :
+  - `src/shared/agent-launch/catalog/{tui-agent-config,tui-agent-config-types,tui-agent-display-names,
+    tui-agent-selection}.ts`, `src/shared/agent-launch/startup/{agent-resume-argv,tui-agent-startup,
+    flag-prompt-startup}.ts` et `src/shared/program-status/agent-status-projector.ts` : catalogue des agents
+    (identifiants, noms, détection, lancement, reprise, processus attendu), dans
+    `crates/nyris-runtime/src/agents.rs` ;
+  - `src/shared/program-status/protocol.ts` et `query-responder.ts` : grammaire et bornes d'OSC 7501, réponse
+    exacte à la sonde, placée avant celle à DA1 et jamais au rejeu, dans
+    `crates/nyris-daemon/src/agents/status_osc.rs` et `crates/nyris-daemon/src/terminals/osc.rs` ;
+    `src/shared/agent-status/contracts/agent-status-types.ts` : états et motifs de blocage, ramenés à cinq
+    états, dans `proto/nyris/v1/agent.proto` ;
+  - `src/main/agent-hooks/server/server-claude-status-rules.ts`,
+    `src/main/agent-hooks/server/program-status/hook-precedence.ts` et
+    `src/shared/agent-status/title/agent-title-status.ts` : événements de hooks → états, précédence des
+    sources (2 min), états lus dans le titre, dans `crates/nyris-daemon/src/agents/state.rs` ;
+  - `src/shared/agent-status/presentation/agent-list-status.ts` (`AGENT_LIST_STATUS_RANK`) : ordre d'urgence
+    des états d'un onglet à plusieurs panneaux, dans `crates/nyris-app/src/agent_badge.rs` ;
+  - `src/shared/settings/default-global-settings.ts` (clés d'agent) et
+    `src/shared/notifications/notification-settings-defaults.ts` : clés d'agent importées du profil d'Orca
+    (`defaultTuiAgent`, `disabledTuiAgents`, `agentCmdOverrides`, `agentDefaultArgs`, `agentStatusHooksEnabled`,
+    notifications, éveil, renommage ; de `agentDefaultEnv`, les noms seulement), dans
+    `crates/nyris-daemon/src/projects/orca_import.rs`.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

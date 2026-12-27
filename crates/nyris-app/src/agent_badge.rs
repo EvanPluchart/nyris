@@ -3,7 +3,8 @@
 //! `AgentStatesGet` à la connexion et à chaque `AgentChanged`.
 //!
 //! Ordre d'urgence des états d'un onglet à plusieurs panneaux repris d'Orca (MIT, « Copyright (c)
-//! 2026 Lovecast Inc. », commit `aa011193`) : `AGENT_LIST_STATUS_RANK` (besoin de vous, en échec,
+//! 2026 Lovecast Inc. », commit `aa011193`) : `AGENT_LIST_STATUS_RANK` de
+//! `src/shared/agent-status/presentation/agent-list-status.ts` (besoin de vous, en échec,
 //! travaille, fini, au repos). Valeurs seulement, code écrit pour Nyris.
 
 use std::collections::HashMap;
