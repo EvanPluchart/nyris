@@ -121,16 +121,36 @@ fn wrap_with(text: &str, mut token: impl FnMut() -> String) -> String {
 /// Vérifications en échec d'une PR pour un agent : `PR: <pr>`, puis pour chacune des 5 premières `Check:
 /// <nom>` et la fin de son journal dans une clôture (rien n'y forge une ligne `Check:`) ; le tout dans
 /// [`wrap_untrusted`]. Journal : séquences de terminal retirées avant l'échappement, puis sa fin seule
-/// gardée au-delà de `LOG_MAX` octets (« [début coupé] »).
+/// gardée pour que clôture comprise il tienne en `LOG_MAX` octets (« [début coupé] »).
 pub fn format_failures(pr: &str, failures: &[(&str, &str)]) -> String {
     let mut text = format!("PR: {}", escape(pr, true));
     for (name, log) in failures.iter().take(5) {
         let log = crate::hidden::strip_ansi(log).replace("\r\n", "\n");
-        let log = fenced(&tail_bytes(&escape_block(&log), LOG_MAX));
+        let log = fenced_within(&escape_block(&log), LOG_MAX);
         let name: String = escape(name, true).chars().take(512).collect();
         text.push_str(&format!("\n\nCheck: {name}\n{log}"));
     }
     wrap_untrusted(&text)
+}
+
+/// Suite d'accents graves la plus longue gardée dans un journal : sa clôture en a un de plus.
+const RUN_MAX: usize = 15;
+
+/// `text` (sa fin seule si besoin, « [début coupé] ») dans sa clôture, le tout en `max` octets au plus. Une
+/// suite de plus de `RUN_MAX` accents graves est réduite à `RUN_MAX` suivis de « […] » : la clôture ne
+/// dépasse jamais `RUN_MAX + 1` et ne fait pas déborder le plafond.
+fn fenced_within(text: &str, max: usize) -> String {
+    let mut short = String::with_capacity(text.len());
+    let mut run = 0;
+    for c in text.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        match run {
+            r if r <= RUN_MAX => short.push(c),
+            r if r == RUN_MAX + 1 => short.push_str("[…]"),
+            _ => {}
+        }
+    }
+    fenced(&tail_bytes(&short, max.saturating_sub(2 * (RUN_MAX + 2))))
 }
 
 /// Les `max` derniers octets de `text` (coupés à une ligne), précédés de « [début coupé] » ; tel quel
@@ -346,6 +366,28 @@ mod tests {
         assert!(out.len() < 1 << 20, "{}", out.len());
         assert_eq!(out.matches("[début coupé]").count(), 5);
         assert_eq!(out.matches("fin-du-journal").count(), 5);
+    }
+
+    /// Suites d'accents graves hostiles : la clôture ne fait pas déborder le plafond (T7 tour 2, N1) ;
+    /// chaque journal dit qu'il est coupé et garde sa fin.
+    #[test]
+    fn backtick_logs_fit_under_send_cap() {
+        let ticks = "`".repeat(180 * 1024);
+        let log = format!("{ticks}\n{}{ticks}fin-du-journal", "a\n".repeat(100 * 1024));
+        let failures: Vec<(&str, &str)> = (0..5).map(|_| ("ci", log.as_str())).collect();
+        let out = format_failures("#1", &failures);
+        assert!(out.len() < 1 << 20, "{}", out.len());
+        assert_eq!(out.matches("[début coupé]").count(), 5);
+        assert_eq!(out.matches("[…]fin-du-journal").count(), 5);
+        let one = fenced_within(&format!("{ticks}fin"), LOG_MAX);
+        assert_eq!(
+            one,
+            format!(
+                "{f}\n{t}[…]fin\n{f}",
+                f = "`".repeat(16),
+                t = "`".repeat(15)
+            )
+        );
     }
 
     /// Couleurs retirées du journal avant l'échappement ; nom à une ligne, caractères cachés échappés ; un
