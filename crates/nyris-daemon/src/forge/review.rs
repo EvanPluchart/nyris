@@ -66,6 +66,7 @@ pub(crate) async fn get(ctx: &Ctx, req: v1::ReviewGet) -> Result<v1::Review, v1:
         Cli::Glab => gitlab_page(ctx, &bin, &key, number).await?,
     };
     let mut review = review;
+    assignables(ctx, &bin, &key, &mut review).await;
     let ids = review.threads.iter().map(|t| t.id.clone()).collect();
     ctx.forge.threads_fetched(&key, number, ids);
     let summary = review
@@ -75,6 +76,36 @@ pub(crate) async fn get(ctx: &Ctx, req: v1::ReviewGet) -> Result<v1::Review, v1:
     store(ctx, &key, &full, &summary).await;
     refs(ctx, &mut review, place, &remote, &key, &full).await;
     Ok(review)
+}
+
+/// Personnes assignables du dépôt (GitHub `assignees`, GitLab membres du projet ; une page de 100), pour
+/// les mentions : ajoutées après les participants, sans doublon (casse ignorée), `ITEMS_MAX` en tout. Leur
+/// lecture refusée se tait : la page reste.
+async fn assignables(ctx: &Ctx, bin: &Path, key: &RepoKey, review: &mut v1::Review) {
+    let path = match cli_of(key) {
+        Cli::Gh => github::assignees_path(&key.repo),
+        Cli::Glab => gitlab::members_path(&key.repo),
+    };
+    let Ok(out) = read(ctx, bin, key, vec!["api".into(), path], Bucket::Core).await else {
+        return;
+    };
+    let users: Vec<serde_json::Value> = serde_json::from_slice(&out.body).unwrap_or_default();
+    let logins = users.iter().filter_map(|u| {
+        let login = u.get("login").or_else(|| u.get("username"))?.as_str()?;
+        Some(github::short(login))
+    });
+    for login in logins {
+        let known = review
+            .participants
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&login));
+        if review.participants.len() >= ITEMS_MAX {
+            break;
+        }
+        if !login.is_empty() && !known {
+            review.participants.push(login);
+        }
+    }
 }
 
 /// Page GitHub : `pulls/N`, GraphQL paginée (fils, réglages, revues), commentaires.
@@ -477,7 +508,8 @@ fn check(a: &v1::ReviewAction, cli: Cli) -> Result<(), v1::Error> {
             if !matches!(a.side.as_str(), "LEFT" | "RIGHT") {
                 return bad("side: LEFT | RIGHT");
             }
-            match a.line >= 1 && path_ok(&a.path) {
+            let old_ok = a.old_path.is_empty() || path_ok(&a.old_path);
+            match a.line >= 1 && path_ok(&a.path) && old_ok {
                 true => Ok(()),
                 false => bad("path and line"),
             }
@@ -1069,6 +1101,48 @@ pub(crate) mod tests {
         action(&ctx, reply()).await.unwrap();
     }
 
+    /// Personnes assignables (`repos/o/r/assignees`, une page) ajoutées après les participants de la page,
+    /// sans doublon (casse ignorée) ; leur lecture refusée ne fait pas échouer la page.
+    #[tokio::test]
+    async fn assignables_follow_participants() {
+        let e = ready(json!({})).await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        let page = json!({ "data": { "repository": { "pullRequest": {
+            "participants": { "nodes": [{ "login": "octo" }, { "login": "rev" }] },
+            "reviewThreads": { "pageInfo": { "hasNextPage": false }, "nodes": [] } } } } });
+        let assignees = json!([{ "login": "Octo" }, { "login": "zoe" }]);
+        let base = rules(json!({}));
+        let with = |assignees: Value| {
+            let mut r = base.as_array().cloned().unwrap();
+            r.insert(
+                0,
+                json!({ "args": ["reviewThreads"], "status": 200, "stdout": page.to_string() }),
+            );
+            r.insert(
+                0,
+                json!({ "args": ["issues/7/comments?"], "status": 200, "stdout": "[]" }),
+            );
+            r.insert(0, assignees);
+            Value::Array(r)
+        };
+        e.rules(with(
+            json!({ "args": ["repos/o/r/assignees?per_page=100"], "status": 200,
+                             "stdout": assignees.to_string() }),
+        ));
+        let req = || v1::ReviewGet {
+            workspace_id: "w0".into(),
+            ..Default::default()
+        };
+        let r = get(&ctx, req()).await.unwrap();
+        assert_eq!(r.participants, ["octo", "rev", "zoe"]);
+        e.rules(with(
+            json!({ "args": ["repos/o/r/assignees?per_page=100"], "status": 403,
+                             "stdout": "{}" }),
+        ));
+        let r = get(&ctx, req()).await.unwrap();
+        assert_eq!(r.participants, ["octo", "rev"]);
+    }
+
     /// `Edit` n'envoie jamais une description coupée : copie de la page inchangée → le titre seul ;
     /// description changée alors que la page l'a coupée (> 64 Kio) → refus, rien d'écrit.
     #[tokio::test]
@@ -1596,6 +1670,15 @@ pub(crate) mod tests {
                 side: "UP".into(),
                 ..act_req(K::LineComment)
             },
+            v1::ReviewAction {
+                body: "x".into(),
+                path: "a".into(),
+                old_path: "../etc".into(),
+                line: 1,
+                side: "RIGHT".into(),
+                expected_head: "a".repeat(40),
+                ..act_req(K::LineComment)
+            },
             act_req(K::Unspecified),
         ] {
             assert!(action(&ctx, bad.clone()).await.is_err(), "{bad:?}");
@@ -1675,6 +1758,8 @@ pub(crate) mod tests {
               "stdout": json!([{ "id": 42, "username": "alice" }]).to_string() },
             { "args": ["users?username="], "status": 200, "stdout": "[]" },
             { "args": ["/discussions"], "status": 200, "stdout": discussion.to_string() },
+            { "args": ["/users?per_page=100"], "status": 200,
+              "stdout": json!([{ "username": "Ana" }, { "username": "zed" }]).to_string() },
             { "args": ["/approvals"], "status": 200, "stdout": approvals.to_string() },
             { "args": ["merge_requests/7"], "status": 200, "stdout": mr_json(7, "feat").to_string() },
             { "args": ["merge_requests/8"], "status": 200, "stdout": mr_json(8, "main").to_string() },
@@ -1746,7 +1831,8 @@ pub(crate) mod tests {
             "https://gitlab.example.com/g/p0/-/merge_requests/7#note_11"
         );
         assert_eq!(r.comments.len(), 1);
-        assert_eq!(r.participants, ["ana", "bob"]);
+        // Puis les membres du projet (une page), sans doublon.
+        assert_eq!(r.participants, ["ana", "bob", "zed"]);
         let calls = e.calls()[before..].to_vec();
         assert!(calls.len() >= 3);
         for c in &calls {
@@ -1883,6 +1969,29 @@ pub(crate) mod tests {
                         "\"start_sha\":\"dddd",
                         "\"base_sha\":\"cccc",
                         "\"head_sha\":\"aaaa",
+                        "\"new_path\":\"src/a.rs",
+                    ],
+                )],
+            ),
+            // Ligne de contexte d'un fichier renommé : les deux numéros et les deux chemins.
+            (
+                v1::ReviewAction {
+                    body: "CORPS-13".into(),
+                    path: "src/a.rs".into(),
+                    old_path: "src/old.rs".into(),
+                    line: 4,
+                    old_line: 2,
+                    side: "RIGHT".into(),
+                    expected_head: A.into(),
+                    ..act_req(K::LineComment)
+                },
+                vec![(
+                    &["/merge_requests/7/discussions", "--method=POST"],
+                    &[
+                        "CORPS-13",
+                        "\"new_line\":4",
+                        "\"old_line\":2",
+                        "\"old_path\":\"src/old.rs",
                         "\"new_path\":\"src/a.rs",
                     ],
                 )],

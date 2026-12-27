@@ -115,7 +115,7 @@ impl Hosts {
                 cx.refresh_windows();
                 Ok(state)
             }
-            Err(e) => Err(super::error_text(&e, cx)),
+            Err(e) => Err(super::error_text(&e)),
         });
         cx.notify();
     }

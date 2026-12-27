@@ -20,6 +20,7 @@ use crate::commands::ClosePane;
 use crate::conflict::ConflictTab;
 use crate::diff::DiffTab;
 use crate::graph::GraphView;
+use crate::review::page::ReviewPage;
 use crate::space_doc::SpaceDoc;
 use crate::tab_area::TabArea;
 use crate::tab_drag::{DraggedPane, Pressed, Preview, press_pane};
@@ -33,6 +34,7 @@ pub(crate) fn kind_label(kind: &str) -> String {
         "diff" => "Diff",
         "graph" => "Graphe",
         "conflict" => "Conflit",
+        "review" => "Revue",
         "pr" => "PR",
         "browser" => "Navigateur",
         "plugin" => "Plugin",
@@ -85,6 +87,13 @@ pub(crate) fn make_view(
                     .into(),
             )
         }
+        "review" => {
+            let (leaf, extra, doc) = (id.to_owned(), extra.clone(), doc.clone());
+            Some(
+                cx.new(|cx| ReviewPage::new(leaf, &extra, doc, window, cx))
+                    .into(),
+            )
+        }
         _ => None,
     }
 }
@@ -94,6 +103,9 @@ pub(crate) fn make_view(
 pub(crate) fn view_focus(view: &AnyView, cx: &App) -> Option<FocusHandle> {
     if let Ok(conflict) = view.clone().downcast::<ConflictTab>() {
         return Some(conflict.read(cx).focus_target(cx));
+    }
+    if let Ok(page) = view.clone().downcast::<ReviewPage>() {
+        return Some(page.read(cx).focus_target());
     }
     let diff = view.clone().downcast::<DiffTab>().ok()?;
     Some(diff.read(cx).focus_target(cx))
@@ -120,6 +132,7 @@ pub(crate) fn view_title(kind: &str, extra: &Map<String, Value>) -> Option<Strin
                 crate::terminal::hyperlink::display(name)
             ))
         }
+        "review" => crate::review::page::title(extra),
         _ => None,
     }
 }
@@ -252,6 +265,39 @@ mod tests {
         );
         assert_eq!(view_title("conflict", &Map::new()), None);
         assert_eq!(kind_label("conflict"), "Conflit");
+    }
+
+    /// « #412 Titre » (GitHub), « !45 » (GitLab, sans `pr_title`), titre échappé et coupé à 80 ; un titre
+    /// posé par l'utilisateur passe avant (`tab_title::titles`).
+    #[test]
+    fn review_titled_from_leaf() {
+        let extra = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let gh = extra(serde_json::json!({"project": "p-lab", "provider": "github",
+            "host": "github.com", "repo": "o/r", "number": 412, "pr_title": "Titre\u{202e}"}));
+        assert_eq!(
+            view_title("review", &gh).as_deref(),
+            Some("#412 Titre\\u{202e}")
+        );
+        let gl = extra(serde_json::json!({"project": "p-api", "provider": "gitlab",
+            "host": "gitlab.com", "repo": "o/r", "number": 45}));
+        assert_eq!(view_title("review", &gl).as_deref(), Some("!45"));
+        let long = extra(serde_json::json!({"provider": "github", "number": 1,
+            "pr_title": "x".repeat(200)}));
+        assert_eq!(view_title("review", &long).unwrap().chars().count(), 3 + 80);
+        assert_eq!(view_title("review", &Map::new()), None);
+        assert_eq!(kind_label("review"), "Revue");
+        let input = |title| crate::tab_title::TitleInput {
+            title,
+            label: None,
+            view: Some("review"),
+            view_title: view_title("review", &gh),
+            osc: None,
+            cwd: None,
+        };
+        assert_eq!(
+            crate::tab_title::titles(&[input(Some("Ma revue")), input(None)]),
+            ["Ma revue", "#412 Titre\\u{202e}"]
+        );
     }
 
     #[test]

@@ -240,6 +240,11 @@ pub(crate) fn comments_path(repo: &str, number: u32, page: usize) -> String {
     format!("repos/{repo}/issues/{number}/comments?per_page=100&page={page}")
 }
 
+/// Personnes assignables du dépôt, une page de 100.
+pub(crate) fn assignees_path(repo: &str) -> String {
+    format!("repos/{repo}/assignees?per_page=100")
+}
+
 /// Requête de la page : réglages de fusion du dépôt, droit du lecteur, vérifications et décision, revues,
 /// participants, fils de revue (100 par page, `after` : curseur rendu par la page d'avant, vérifié).
 pub(crate) fn review_query(repo: &str, number: u32, after: Option<&str>) -> Option<String> {

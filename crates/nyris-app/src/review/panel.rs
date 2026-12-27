@@ -6,6 +6,8 @@
 //! « Rafraîchir » et sur `GitChanged{review|checks}` de l'espace ; jamais tant qu'il est caché (un
 //! événement le marque à relire, son prochain rendu relit).
 
+use std::rc::Rc;
+
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Hsla, IntoElement, ParentElement, Render,
     Role, SharedString, Styled, Subscription, Task, WeakEntity, Window, div, prelude::*,
@@ -254,8 +256,8 @@ impl ReviewPanel {
                 return;
             };
             this.update(cx, |p, cx| {
-                let review = review.map_err(|e| error_text(&e, cx));
-                let checks = checks.map_err(|e| error_text(&e, cx));
+                let review = review.map_err(|e| error_text(&e));
+                let checks = checks.map_err(|e| error_text(&e));
                 if let Some(r) = p
                     .read
                     .as_mut()
@@ -289,7 +291,7 @@ impl ReviewPanel {
             let got = task.await;
             this.update(cx, |p, cx| {
                 if let Err(e) = got {
-                    let text = error_text(&e, cx);
+                    let text = error_text(&e);
                     toast(Notification::error(text.clone()), &text, cx);
                 }
                 p.stale = true;
@@ -299,51 +301,50 @@ impl ReviewPanel {
         })
         .detach();
     }
+}
 
-    /// « Relancer les échecs » : les jobs en échec (avec un identifiant), liés à la tête lue.
-    fn rerun(&mut self, cx: &mut Context<Self>) {
-        let Some(r) = &self.read else { return };
-        let Some(Ok(checks)) = &r.checks else { return };
-        let ids: Vec<String> = checks
-            .checks
-            .iter()
-            .filter(|c| failed(&c.state) && !c.id.is_empty())
-            .map(|c| c.id.clone())
-            .collect();
-        let conn = Link::global(cx).and_then(|l| l.read(cx).connection());
-        let (Some(conn), Some((project, _))) = (conn, forge_of(&r.space, cx)) else {
-            return crate::terminal::view::offline_hint(cx);
-        };
-        let req = v1::ReviewAction {
-            project_id: project,
-            number: r.number,
-            kind: v1::ReviewActionKind::RerunFailed.into(),
-            expected_head: checks.head_sha.clone(),
-            check_ids: ids,
-            ..Default::default()
-        };
-        let task = crate::sidebar::call(cx, async move { conn.review_action(req).await });
-        cx.spawn(async move |this, cx| {
-            let got = task.await;
-            this.update(cx, |p, cx| {
-                let (note, text) = match got {
-                    Ok(()) => {
-                        p.stale = true;
-                        let text = "Relance des échecs demandée".to_owned();
-                        (Notification::success(text.clone()), text)
-                    }
-                    Err(e) => {
-                        let text = error_text(&e, cx);
-                        (Notification::error(text.clone()), text)
-                    }
-                };
-                toast(note, &text, cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
+/// Après un geste réussi (« Relancer les échecs ») : la vue relit.
+pub(crate) type Done = Rc<dyn Fn(&mut App)>;
+
+/// « Relancer les échecs » : les jobs en échec (avec un identifiant) de la PR `number` de `project`,
+/// liés à la tête lue (`Checks.head_sha`) ; `done` ensuite si la relance est demandée.
+pub(crate) fn rerun(project: &str, number: u32, checks: &v1::Checks, done: Done, cx: &mut App) {
+    let ids: Vec<String> = checks
+        .checks
+        .iter()
+        .filter(|c| failed(&c.state) && !c.id.is_empty())
+        .map(|c| c.id.clone())
+        .collect();
+    let Some(conn) = Link::global(cx).and_then(|l| l.read(cx).connection()) else {
+        return crate::terminal::view::offline_hint(cx);
+    };
+    let req = v1::ReviewAction {
+        project_id: project.to_owned(),
+        number,
+        kind: v1::ReviewActionKind::RerunFailed.into(),
+        expected_head: checks.head_sha.clone(),
+        check_ids: ids,
+        ..Default::default()
+    };
+    let task = crate::sidebar::call(cx, async move { conn.review_action(req).await });
+    cx.spawn(async move |cx| {
+        let got = task.await;
+        cx.update(|cx| {
+            let (note, text) = match got {
+                Ok(()) => {
+                    done(cx);
+                    let text = "Relance des échecs demandée".to_owned();
+                    (Notification::success(text.clone()), text)
+                }
+                Err(e) => {
+                    let text = error_text(&e);
+                    (Notification::error(text.clone()), text)
+                }
+            };
+            toast(note, &text, cx);
+        });
+    })
+    .detach();
 }
 
 /// Une ligne de texte discret, à sélecteur.
@@ -384,7 +385,7 @@ impl Render for ReviewPanel {
                 cx,
             ));
         };
-        let Some((_, forge)) = forge_of(&space, cx) else {
+        let Some((project, forge)) = forge_of(&space, cx) else {
             return root.child(note("review-no-forge", NO_FORGE, cx));
         };
         if forge.state == "git_trust_required" {
@@ -418,7 +419,7 @@ impl Render for ReviewPanel {
             .pb(scaled(12., cx))
             .text_sm()
             .when(offline, |b| b.opacity(0.6));
-        body = body.child(self.header(&summary, &forge.host, cx));
+        body = body.child(self.header(&space, &project, &forge, &summary, cx));
         if offline {
             let seen = ago(summary.fetched_at, now_ms());
             body = body.child(
@@ -431,7 +432,23 @@ impl Render for ReviewPanel {
             );
         }
         let read = self.read.as_ref();
-        body = body.child(self.checks_el(read, &summary, cx));
+        let this = cx.entity().downgrade();
+        let done: Done = Rc::new(move |cx| {
+            this.update(cx, |p, cx| {
+                p.stale = true;
+                cx.notify();
+            })
+            .ok();
+        });
+        let checks = read.and_then(|r| r.checks.as_ref());
+        body = body.child(checks_list(
+            &project,
+            Some(&space),
+            checks,
+            &summary,
+            done,
+            cx,
+        ));
         body = body.child(threads_el(read, cx));
         root.child(body)
     }
@@ -440,10 +457,20 @@ impl Render for ReviewPanel {
 impl ReviewPanel {
     fn header(
         &self,
+        space: &str,
+        project: &str,
+        forge: &v1::ForgeRef,
         s: &v1::ReviewSummary,
-        host: &str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let host = forge.host.as_str();
+        let page = {
+            let (space, project, forge) = (space.to_owned(), project.to_owned(), forge.clone());
+            let (n, title) = (s.number, s.title.clone());
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                super::page::open_page(&space, &project, &forge, n, &title, cx)
+            }
+        };
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let review = self
@@ -503,6 +530,13 @@ impl ReviewPanel {
                             }),
                     )
                     .child(
+                        Button::new("review-open-page")
+                            .debug_selector(|| "review-open-page".into())
+                            .label("Ouvrir la page")
+                            .xsmall()
+                            .on_click(page),
+                    )
+                    .child(
                         Button::new("review-refresh")
                             .debug_selector(|| "review-refresh".into())
                             .label("Rafraîchir")
@@ -512,172 +546,172 @@ impl ReviewPanel {
                     ),
             )
     }
+}
 
-    fn checks_el(
-        &self,
-        read: Option<&Read>,
-        s: &v1::ReviewSummary,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let mut list = v_flex()
-            .id("review-checks")
-            .debug_selector(|| "review-checks".into())
-            .role(Role::List)
-            .aria_label("Vérifications");
-        let checks = match read.and_then(|r| r.checks.as_ref()) {
-            None => return list.child(section("Vérifications : lecture…".into(), cx)),
-            Some(Err(text)) => {
-                return list
-                    .child(section("Vérifications".into(), cx))
-                    .child(div().text_color(cx.theme().danger).child(text.clone()));
+/// Vérifications de la PR `number` de `project` (lues : `checks`), groupées par étape sur GitLab ;
+/// « Envoyer les échecs au terminal » vers l'espace `space` (aucun : pas d'envoi) et « Relancer les
+/// échecs » (`done` ensuite). Panneau « Revue » et onglet « Vérifications » de la page.
+pub(crate) fn checks_list(
+    project: &str,
+    space: Option<&str>,
+    checks: Option<&Result<v1::Checks, String>>,
+    s: &v1::ReviewSummary,
+    done: Done,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let mut list = v_flex()
+        .id("review-checks")
+        .debug_selector(|| "review-checks".into())
+        .role(Role::List)
+        .aria_label("Vérifications");
+    let checks = match checks {
+        None => return list.child(section("Vérifications : lecture…".into(), cx)),
+        Some(Err(text)) => {
+            return list
+                .child(section("Vérifications".into(), cx))
+                .child(div().text_color(cx.theme().danger).child(text.clone()));
+        }
+        Some(Ok(checks)) => checks,
+    };
+    let worst = worst(checks);
+    list = list.child(section(
+        format!("Vérifications : {}", worst_word(worst)),
+        cx,
+    ));
+    let gitlab = s.provider == "gitlab";
+    // GitLab : par étape, dans l'ordre où les étapes apparaissent.
+    let mut order: Vec<&v1::Check> = checks.checks.iter().collect();
+    if gitlab {
+        let mut stages: Vec<&str> = Vec::new();
+        for c in &checks.checks {
+            if !stages.contains(&c.stage.as_str()) {
+                stages.push(c.stage.as_str());
             }
-            Some(Ok(checks)) => checks,
-        };
-        let worst = worst(checks);
-        list = list.child(section(
-            format!("Vérifications : {}", worst_word(worst)),
-            cx,
-        ));
-        let gitlab = s.provider == "gitlab";
-        // GitLab : par étape, dans l'ordre où les étapes apparaissent.
-        let mut order: Vec<&v1::Check> = checks.checks.iter().collect();
-        if gitlab {
-            let stages: Vec<&str> = {
-                let mut seen = Vec::new();
-                for c in &checks.checks {
-                    if !seen.contains(&c.stage.as_str()) {
-                        seen.push(c.stage.as_str());
-                    }
-                }
-                seen
+        }
+        order.sort_by_key(|c| stages.iter().position(|s| *s == c.stage));
+    }
+    let mut stage: Option<&str> = None;
+    for (i, c) in order.iter().enumerate() {
+        if gitlab && stage != Some(c.stage.as_str()) {
+            stage = Some(c.stage.as_str());
+            let name = if c.stage.is_empty() {
+                "Sans étape".to_owned()
+            } else {
+                one_line(&c.stage, 60)
             };
-            order.sort_by_key(|c| stages.iter().position(|s| *s == c.stage));
-        }
-        let mut stage: Option<&str> = None;
-        for (i, c) in order.iter().enumerate() {
-            if gitlab && stage != Some(c.stage.as_str()) {
-                stage = Some(c.stage.as_str());
-                let name = if c.stage.is_empty() {
-                    "Sans étape".to_owned()
-                } else {
-                    one_line(&c.stage, 60)
-                };
-                list = list.child(
-                    div()
-                        .pt(scaled(4., cx))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(name),
-                );
-            }
-            list = list.child(self.check_row(i, c, cx));
-        }
-        if checks.truncated {
             list = list.child(
                 div()
+                    .pt(scaled(4., cx))
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Liste incomplète : d'autres vérifications existent"),
+                    .child(name),
             );
         }
-        let failures: Vec<&v1::Check> = checks.checks.iter().filter(|c| failed(&c.state)).collect();
-        if !failures.is_empty() {
-            let space = read.map(|r| r.space.clone()).unwrap_or_default();
-            let (label, fork) = (number(s), s.fork);
-            let sent: Vec<(String, String)> = failures
-                .iter()
-                .take(SENT_MAX)
-                .map(|c| (c.name.clone(), c.id.clone()))
-                .collect();
-            let rerun = failures.iter().any(|c| !c.id.is_empty());
-            list = list.child(
-                h_flex()
-                    .pt(scaled(8., cx))
-                    .gap(scaled(6., cx))
-                    .flex_wrap()
-                    .child(
-                        Button::new("review-send-failures")
-                            .debug_selector(|| "review-send-failures".into())
-                            .label("Envoyer les échecs au terminal")
-                            .xsmall()
-                            .on_click(move |_, window, cx| {
-                                crate::diff::send::send_failures(
-                                    &space,
-                                    &label,
-                                    fork,
-                                    sent.clone(),
-                                    window,
-                                    cx,
-                                )
-                            }),
-                    )
-                    .when(rerun, |row| {
-                        row.child(
-                            Button::new("review-rerun")
-                                .debug_selector(|| "review-rerun".into())
-                                .label("Relancer les échecs")
-                                .ghost()
-                                .xsmall()
-                                .on_click(cx.listener(|p, _, _, cx| p.rerun(cx))),
-                        )
-                    }),
-            );
-        }
-        list
+        list = list.child(check_row(project, i, c, cx));
     }
-
-    fn check_row(&self, i: usize, c: &v1::Check, cx: &mut Context<Self>) -> impl IntoElement {
-        let name = one_line(&c.name, 80);
-        let word = check_word(&c.state);
-        let took = duration(c);
-        let label = match took.is_empty() {
-            true => format!("{name}, {word}"),
-            false => format!("{name}, {word}, {took}"),
-        };
-        let sel = format!("review-check-{i}");
-        let log = (!c.id.is_empty()).then(|| (c.id.clone(), name.clone()));
-        let space = self
-            .read
-            .as_ref()
-            .map(|r| r.space.clone())
-            .unwrap_or_default();
-        let (ring, hover) = (cx.theme().ring, cx.theme().secondary_hover);
+    if checks.truncated {
+        list = list.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("Liste incomplète : d'autres vérifications existent"),
+        );
+    }
+    let failures: Vec<&v1::Check> = checks.checks.iter().filter(|c| failed(&c.state)).collect();
+    if failures.is_empty() {
+        return list;
+    }
+    let (label, fork) = (number(s), s.fork);
+    let sent: Vec<(String, String)> = failures
+        .iter()
+        .take(SENT_MAX)
+        .map(|c| (c.name.clone(), c.id.clone()))
+        .collect();
+    let rerun_ok = failures.iter().any(|c| !c.id.is_empty());
+    let (project, n, seen) = (project.to_owned(), s.number, checks.clone());
+    list.child(
         h_flex()
-            .id(SharedString::from(sel.clone()))
-            .debug_selector(move || sel)
-            .role(Role::ListItem)
-            .aria_label(label)
+            .pt(scaled(8., cx))
             .gap(scaled(6., cx))
-            .py(scaled(2., cx))
-            .rounded_sm()
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(tone(&c.state, cx))
-                    .child(check_glyph(&c.state)),
-            )
-            .child(div().flex_1().min_w_0().truncate().child(name))
-            .child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if took.is_empty() {
-                        word.to_owned()
-                    } else {
-                        format!("{word} · {took}")
-                    }),
-            )
-            .when_some(log, |row, (id, name)| {
-                row.tab_index(0)
-                    .cursor_pointer()
-                    .focus_visible(move |r| r.border_color(ring))
-                    .hover(move |r| r.bg(hover))
-                    .on_click(move |_, window, cx| open_log(&space, &id, &name, window, cx))
+            .flex_wrap()
+            .when_some(space.map(str::to_owned), |row, space| {
+                row.child(
+                    Button::new("review-send-failures")
+                        .debug_selector(|| "review-send-failures".into())
+                        .label("Envoyer les échecs au terminal")
+                        .xsmall()
+                        .on_click(move |_, window, cx| {
+                            crate::diff::send::send_failures(
+                                &space,
+                                &label,
+                                fork,
+                                sent.clone(),
+                                window,
+                                cx,
+                            )
+                        }),
+                )
             })
-    }
+            .when(rerun_ok, |row| {
+                row.child(
+                    Button::new("review-rerun")
+                        .debug_selector(|| "review-rerun".into())
+                        .label("Relancer les échecs")
+                        .ghost()
+                        .xsmall()
+                        .on_click(move |_, _, cx| rerun(&project, n, &seen, done.clone(), cx)),
+                )
+            }),
+    )
+}
+
+fn check_row(project: &str, i: usize, c: &v1::Check, cx: &App) -> impl IntoElement {
+    let name = one_line(&c.name, 80);
+    let word = check_word(&c.state);
+    let took = duration(c);
+    let label = match took.is_empty() {
+        true => format!("{name}, {word}"),
+        false => format!("{name}, {word}, {took}"),
+    };
+    let sel = format!("review-check-{i}");
+    let log = (!c.id.is_empty()).then(|| (c.id.clone(), name.clone()));
+    let project = project.to_owned();
+    let (ring, hover) = (cx.theme().ring, cx.theme().secondary_hover);
+    h_flex()
+        .id(SharedString::from(sel.clone()))
+        .debug_selector(move || sel)
+        .role(Role::ListItem)
+        .aria_label(label)
+        .gap(scaled(6., cx))
+        .py(scaled(2., cx))
+        .rounded_sm()
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .child(
+            div()
+                .flex_none()
+                .text_color(tone(&c.state, cx))
+                .child(check_glyph(&c.state)),
+        )
+        .child(div().flex_1().min_w_0().truncate().child(name))
+        .child(
+            div()
+                .flex_none()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(if took.is_empty() {
+                    word.to_owned()
+                } else {
+                    format!("{word} · {took}")
+                }),
+        )
+        .when_some(log, |row, (id, name)| {
+            row.tab_index(0)
+                .cursor_pointer()
+                .focus_visible(move |r| r.border_color(ring))
+                .hover(move |r| r.bg(hover))
+                .on_click(move |_, window, cx| open_log(&project, &id, &name, window, cx))
+        })
 }
 
 fn threads_el(read: Option<&Read>, cx: &App) -> impl IntoElement {
@@ -758,14 +792,13 @@ impl Render for LogView {
     }
 }
 
-/// Fin du journal du job `id` (vérification `name`) de l'espace `space`, dans un dialogue.
-fn open_log(space: &str, id: &str, name: &str, window: &mut Window, cx: &mut App) {
-    let conn = Link::global(cx).and_then(|l| l.read(cx).connection());
-    let (Some(conn), Some((project, _))) = (conn, forge_of(space, cx)) else {
+/// Fin du journal du job `id` (vérification `name`) du projet `project`, dans un dialogue.
+fn open_log(project: &str, id: &str, name: &str, window: &mut Window, cx: &mut App) {
+    let Some(conn) = Link::global(cx).and_then(|l| l.read(cx).connection()) else {
         return crate::terminal::view::offline_hint(cx);
     };
     let req = v1::CheckLogGet {
-        project_id: project,
+        project_id: project.to_owned(),
         check_id: id.to_owned(),
         tail_lines: LOG_LINES,
     };
@@ -776,7 +809,7 @@ fn open_log(space: &str, id: &str, name: &str, window: &mut Window, cx: &mut App
             _read: cx.spawn(async move |this, cx| {
                 let got = task.await;
                 this.update(cx, |v: &mut LogView, cx| {
-                    v.log = Some(got.map_err(|e| error_text(&e, cx)));
+                    v.log = Some(got.map_err(|e| error_text(&e)));
                     cx.notify();
                 })
                 .ok();

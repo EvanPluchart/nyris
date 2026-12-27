@@ -6,18 +6,21 @@
 //! par `hyperlink::display` (caractères cachés en `\u{…}`) puis est coupée (`one_line`) ; plusieurs
 //! lignes, par `trust::escape_hidden`. Les deux lisent la table unique `nyris_runtime::hidden`.
 
+pub(crate) mod conversation;
 pub(crate) mod hosts;
+pub(crate) mod mentions;
+pub(crate) mod page;
 pub(crate) mod panel;
 
 use gpui::App;
 use nyris_protocol::v1;
 use nyris_runtime::client::ClientError;
 
-use crate::daemon_link::{Link, old_daemon_toast};
+use crate::daemon_link::Link;
 use crate::terminal::hyperlink::display;
 
-/// Toast d'un démon sans `forge.v1` (même identifiant `OldDaemon` que J5a).
-pub(crate) const OLD_DAEMON: &str = "Démon trop ancien : hébergeurs indisponibles";
+/// État des hébergeurs chez un démon sans `forge.v1` (dit sans toast : rien n'y est demandé de lui-même).
+pub(crate) const OLD_DAEMON: &str = "Hébergeurs : indisponible (démon trop ancien)";
 
 /// Le démon connecté sait les hébergeurs (`forge.v1`) ; sinon pastilles, panneau « Revue » et
 /// élément de la barre d'état se masquent.
@@ -123,11 +126,10 @@ pub(crate) fn workspace_of(space: &str, cx: &App) -> Option<v1::Workspace> {
     snap.workspaces.iter().find(|w| w.id == space).cloned()
 }
 
-/// Refus d'une requête d'hébergeur en français. Démon sans `forge.v1` (`unknown_method`, rien
-/// d'envoyé) : le toast « Démon trop ancien : hébergeurs indisponibles ».
-pub(crate) fn error_text(e: &ClientError, cx: &mut App) -> String {
+/// Refus d'une requête d'hébergeur en français. Démon sans `forge.v1` (`unknown_method`) :
+/// « Hébergeurs : indisponible (démon trop ancien) », sans toast.
+pub(crate) fn error_text(e: &ClientError) -> String {
     if matches!(e, ClientError::Daemon(d) if d.code == "unknown_method") {
-        old_daemon_toast(OLD_DAEMON, cx);
         return OLD_DAEMON.into();
     }
     crate::sidebar::error_text(e)

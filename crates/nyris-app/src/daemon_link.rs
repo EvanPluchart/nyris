@@ -97,7 +97,7 @@ fn serves(conn: &Connection, name: &str) -> bool {
 /// Sortes de vue dont une feuille, onglet caché compris, rend son espace « montré » pour la veille git
 /// (`GitWatch`, spec J5 §5.3), dans toute fenêtre ouverte (`Link::git_watch_union`), en plus du panneau
 /// « Modifications » ouvert.
-pub(crate) const WATCHED_VIEWS: &[&str] = &["diff", "conflict", "graph"];
+pub(crate) const WATCHED_VIEWS: &[&str] = &["diff", "conflict", "graph", "review"];
 
 /// Texte du toast « Démon trop ancien » d'un démon sans `git.v1` (barre de droite absente).
 pub(crate) const NO_GIT: &str = "Démon trop ancien : git indisponible";

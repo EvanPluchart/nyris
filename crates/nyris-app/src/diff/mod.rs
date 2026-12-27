@@ -202,6 +202,8 @@ pub(crate) struct DiffTab {
     notes: Entity<Notes>,
     composer: Option<notes::Composer>,
     last_line: Option<DiffLinePosition>,
+    /// Diff de la page d'une PR (onglet « Fichiers ») : ses fils, « Commenter sur la PR ».
+    pub(crate) pr: Option<notes::PrLink>,
     _notes: Subscription,
     /// Coloration syntaxique mise en cache par bloc ; reposée à chaque changement de thème.
     pub(crate) syntax: Arc<syntax::SyntaxCache>,
@@ -366,6 +368,7 @@ impl DiffTab {
             notes,
             composer: None,
             last_line: None,
+            pr: None,
             _notes: notes_changed,
             syntax: Arc::default(),
             _theme: theme,

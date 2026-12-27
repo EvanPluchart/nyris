@@ -195,6 +195,11 @@ pub(crate) fn discussions_path(repo: &str, iid: u32, page: usize) -> String {
     )
 }
 
+/// Membres du projet (hérités compris), une page de 100.
+pub(crate) fn members_path(repo: &str) -> String {
+    format!("{}/users?per_page=100", project(repo))
+}
+
 /// Compte GitLab de nom `login` (valeur encodée).
 pub(crate) fn users_path(login: &str) -> String {
     format!("users?username={}", encode(login))
@@ -543,12 +548,23 @@ pub(crate) fn writes_of(
         K::Close => vec![api(mr, "PUT", &json!({ "state_event": "close" }))],
         K::Reopen => vec![api(mr, "PUT", &json!({ "state_event": "reopen" }))],
         K::LineComment => {
+            let old_path = if a.old_path.is_empty() {
+                &a.path
+            } else {
+                &a.old_path
+            };
             let mut position = json!({ "position_type": "text", "base_sha": d.full.base_sha,
                 "start_sha": d.start_sha, "head_sha": a.expected_head,
-                "old_path": a.path, "new_path": a.path });
+                "old_path": old_path, "new_path": a.path });
             match a.side.as_str() {
                 "LEFT" => position["old_line"] = json!(a.line),
-                _ => position["new_line"] = json!(a.line),
+                _ => {
+                    position["new_line"] = json!(a.line);
+                    // Ligne de contexte : GitLab veut ses deux numéros.
+                    if a.old_line > 0 {
+                        position["old_line"] = json!(a.old_line);
+                    }
+                }
             }
             vec![api(
                 format!("{mr}/discussions"),

@@ -93,6 +93,11 @@ message ReviewAction {
   // RERUN_FAILED : vérifications en échec que l'utilisateur a vues (`Check.id`) ; seules celles encore en
   // échec sur `expected_head` sont relancées (GitHub : leur run, une fois ; GitLab : chaque job).
   repeated string check_ids = 15;
+  // LINE_COMMENT, GitLab : ligne de contexte (des deux côtés) commentée côté `RIGHT` : son numéro côté ancien
+  // (GitLab exige alors `old_line` et `new_line`) ; 0 : ligne ajoutée. Ignoré sur GitHub.
+  uint32 old_line = 16;
+  // LINE_COMMENT : ancien chemin d'un fichier renommé (GitLab `old_path`) ; vide : `path`.
+  string old_path = 17;
 }
 // `dry_run` : réponse `ReviewDraft` ; sinon `OperationStarted`.
 message ReviewCreate {
