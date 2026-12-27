@@ -315,6 +315,11 @@ pub(crate) mod daemon_tests {
         /// Octets reçus par les terminaux (`TerminalInput`), à part : `noted` reste aux dispositions.
         inputs: Noted,
         pub(crate) cx: &'a mut VisualTestContext,
+        /// Connexion au faux démon.
+        pub(crate) conn: Arc<nyris_runtime::client::Connection>,
+        /// États rendus par `AgentStatesGet`, et le nombre de ces requêtes reçues.
+        pub(crate) agents: Arc<Mutex<Vec<v1::TerminalAgent>>>,
+        pub(crate) agent_reads: Arc<std::sync::atomic::AtomicUsize>,
         _dir: tempfile::TempDir,
     }
 
@@ -355,6 +360,9 @@ pub(crate) mod daemon_tests {
         let log = noted.clone();
         let inputs = Noted::default();
         let typed = inputs.clone();
+        let agents: Arc<Mutex<Vec<v1::TerminalAgent>>> = Arc::default();
+        let agent_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (states, reads) = (agents.clone(), agent_reads.clone());
         let conn =
             cx.update(|cx| Tokio::handle(cx))
                 .block_on(crate::test_support::fake_daemon_answering(
@@ -405,6 +413,15 @@ pub(crate) mod daemon_tests {
                                 log.lock().unwrap().push("create".into());
                                 response::Result::Ok(v1::Empty {})
                             }
+                            Some(Method::AgentStatesGet(_)) => {
+                                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let items = states.lock().unwrap().clone();
+                                response::Result::AgentReply(v1::AgentReply {
+                                    kind: Some(v1::agent_reply::Kind::States(v1::AgentStates {
+                                        items,
+                                    })),
+                                })
+                            }
                             _ => response::Result::Ok(v1::Empty {}),
                         }
                     },
@@ -414,7 +431,8 @@ pub(crate) mod daemon_tests {
         let area = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let load = area.update(cx, |a, cx| {
             a.set_connection(conn.clone(), cx);
-            a.doc.update(cx, |doc, cx| doc.connected(conn, true, cx))
+            a.doc
+                .update(cx, |doc, cx| doc.connected(conn.clone(), true, cx))
         });
         load.detach();
         Fake {
@@ -423,6 +441,9 @@ pub(crate) mod daemon_tests {
             noted,
             inputs,
             cx,
+            conn,
+            agents,
+            agent_reads,
             _dir: dir,
         }
     }

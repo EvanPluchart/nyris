@@ -116,6 +116,8 @@ pub struct TabArea {
     /// Le reste du glisser : appui, feuille visée, survol de la barre.
     pub(crate) drag: DragState,
     _doc: [Subscription; 2],
+    /// États des agents : la barre redessine ses pastilles.
+    _agents: Subscription,
 }
 
 /// Dernier panneau retiré (fermé, sorti, oublié) : le terminal flottant se cache.
@@ -267,6 +269,8 @@ impl TabArea {
             }
         });
         let layout = doc.read(cx).name.clone();
+        let agents = crate::agent_badge::AgentStates::install(cx);
+        let _agents = cx.observe(&agents, |_, _, cx| cx.notify());
         Self {
             doc,
             scope,
@@ -293,6 +297,7 @@ impl TabArea {
             drop: None,
             drag: DragState::default(),
             _doc: [observe, events],
+            _agents,
         }
     }
 

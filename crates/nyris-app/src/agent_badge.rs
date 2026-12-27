@@ -1,0 +1,353 @@
+//! Pastille d'état des agents sur les onglets (J6a) : couleur, icône du motif et libellé lu d'un
+//! `AgentState`, et le modèle `AgentStates` qui tient l'état de chaque terminal, relu par
+//! `AgentStatesGet` à la connexion et à chaque `AgentChanged`.
+//!
+//! Ordre d'urgence des états d'un onglet à plusieurs panneaux repris d'Orca (MIT, « Copyright (c)
+//! 2026 Lovecast Inc. », commit `aa011193`) : `AGENT_LIST_STATUS_RANK` (besoin de vous, en échec,
+//! travaille, fini, au repos). Valeurs seulement, code écrit pour Nyris.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gpui::{App, AppContext as _, Context, Entity, Global, Hsla, SharedString, Task};
+use gpui_kit::assets::IconName;
+use nyris_protocol::v1;
+use nyris_runtime::client::Connection;
+use nyris_ui::NyrisTokens;
+
+use crate::gpui_tokio::Tokio;
+
+/// Ce que l'onglet montre de l'agent de son terminal.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Badge {
+    pub color: Hsla,
+    /// Icône du motif d'un `blocked`, ou d'un tour en échec.
+    pub icon: Option<IconName>,
+    /// Lu après le titre de l'onglet : « api, Claude travaille ».
+    pub label: SharedString,
+}
+
+/// Nom de l'agent `id` au catalogue ; un identifiant inconnu (démon plus récent) se montre tel quel.
+fn agent_name(id: &str) -> &str {
+    nyris_runtime::agents::find(id).map_or(id, |def| def.name)
+}
+
+/// Pastille de `state` ; `None` sans agent reconnu (seulement un `notice`) ou sans état.
+pub(crate) fn badge(state: &v1::AgentState, tokens: &NyrisTokens) -> Option<Badge> {
+    if state.agent.is_empty() {
+        return None;
+    }
+    let name = agent_name(&state.agent);
+    let (color, icon, what) = match state.status() {
+        v1::AgentStatus::Unspecified => return None,
+        v1::AgentStatus::Working => (tokens.agent_working, None, "travaille"),
+        v1::AgentStatus::Blocked => match state.kind() {
+            v1::BlockKind::Question => (
+                tokens.agent_waiting,
+                Some(IconName::CircleQuestionMark),
+                "attend votre réponse",
+            ),
+            v1::BlockKind::Auth => (
+                tokens.agent_waiting,
+                Some(IconName::Key),
+                "attend une connexion",
+            ),
+            // Motif absent : une permission, le cas le plus courant (Orca : `permission` par défaut).
+            v1::BlockKind::Permission | v1::BlockKind::None => (
+                tokens.agent_waiting,
+                Some(IconName::Lock),
+                "attend votre permission",
+            ),
+        },
+        v1::AgentStatus::Done if !state.seen => (tokens.agent_done, None, "a fini"),
+        v1::AgentStatus::Done | v1::AgentStatus::Idle => (tokens.agent_idle, None, "au repos"),
+        v1::AgentStatus::Error => {
+            return Some(Badge {
+                color: tokens.agent_idle,
+                icon: Some(IconName::TriangleAlert),
+                label: format!("{name} : tour en échec").into(),
+            });
+        }
+    };
+    Some(Badge {
+        color,
+        icon,
+        label: format!("{name} {what}").into(),
+    })
+}
+
+/// Rang d'urgence (plus petit : plus urgent), `AGENT_LIST_STATUS_RANK` d'Orca ; un `done` vu compte
+/// comme un repos.
+fn rank(state: &v1::AgentState) -> u8 {
+    match state.status() {
+        v1::AgentStatus::Blocked => 0,
+        v1::AgentStatus::Error => 1,
+        v1::AgentStatus::Working => 2,
+        v1::AgentStatus::Done if !state.seen => 3,
+        v1::AgentStatus::Done | v1::AgentStatus::Idle => 4,
+        v1::AgentStatus::Unspecified => 5,
+    }
+}
+
+/// États des agents de l'app, par terminal ; vide si le démon n'annonce pas `agent.v1` ou hors
+/// ligne. Une relecture en vol à la fois : un `AgentChanged` reçu pendant ce temps en demande une
+/// seule autre, à la fin de celle-ci.
+pub(crate) struct AgentStates {
+    conn: Option<Arc<Connection>>,
+    states: HashMap<String, v1::AgentState>,
+    reading: Option<Task<()>>,
+    again: bool,
+}
+
+struct AgentStatesHandle(Entity<AgentStates>);
+
+impl Global for AgentStatesHandle {}
+
+impl AgentStates {
+    /// Le modèle de l'app, créé au premier appel.
+    pub(crate) fn install(cx: &mut App) -> Entity<AgentStates> {
+        if let Some(states) = Self::global(cx) {
+            return states;
+        }
+        let states = cx.new(|_| AgentStates {
+            conn: None,
+            states: HashMap::new(),
+            reading: None,
+            again: false,
+        });
+        cx.set_global(AgentStatesHandle(states.clone()));
+        states
+    }
+
+    /// Le modèle de l'app ; `None` avant `install` (tests sans liaison).
+    pub(crate) fn global(cx: &App) -> Option<Entity<AgentStates>> {
+        cx.try_global::<AgentStatesHandle>().map(|h| h.0.clone())
+    }
+
+    /// État de l'agent du terminal `id`.
+    #[cfg(test)]
+    pub(crate) fn get(&self, id: &str) -> Option<&v1::AgentState> {
+        self.states.get(id)
+    }
+
+    /// État le plus urgent parmi les terminaux `ids` (les panneaux d'un onglet) qui ont un agent.
+    pub(crate) fn most_urgent<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Option<&v1::AgentState> {
+        ids.into_iter()
+            .filter_map(|id| self.states.get(id))
+            .filter(|s| !s.agent.is_empty())
+            .min_by_key(|s| rank(s))
+    }
+
+    /// Nouvelle connexion : relue si elle annonce `agent.v1`, sinon tout s'efface et rien n'est
+    /// demandé.
+    pub(crate) fn connected(&mut self, conn: Arc<Connection>, cx: &mut Context<Self>) {
+        self.disconnected(cx);
+        if conn.supports(nyris_protocol::CAP_AGENT) {
+            self.conn = Some(conn);
+            self.refresh(cx);
+        }
+    }
+
+    /// Connexion perdue : plus de pastille (un état gardé mentirait), relecture en vol lâchée.
+    pub(crate) fn disconnected(&mut self, cx: &mut Context<Self>) {
+        self.conn = None;
+        self.reading = None;
+        self.again = false;
+        if !self.states.is_empty() {
+            self.states.clear();
+            cx.notify();
+        }
+    }
+
+    /// `AgentChanged` relu ; tout autre événement ignoré.
+    pub(crate) fn on_event(&mut self, event: &v1::Event, cx: &mut Context<Self>) {
+        if matches!(event.kind, Some(v1::event::Kind::AgentChanged(_))) {
+            self.refresh(cx);
+        }
+    }
+
+    /// Relecture de tous les états (`AgentStatesGet`).
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(conn) = self.conn.clone() else {
+            return;
+        };
+        if self.reading.is_some() {
+            self.again = true;
+            return;
+        }
+        let read = {
+            let conn = conn.clone();
+            Tokio::spawn(cx, async move { conn.agent_states().await })
+        };
+        self.reading = Some(cx.spawn(async move |this, cx| {
+            let read = read.await;
+            this.update(cx, |me, cx| {
+                // Connexion remplacée entre-temps : sa réponse ne vaut plus.
+                if !me.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn)) {
+                    return;
+                }
+                me.reading = None;
+                match read {
+                    Ok(Ok(items)) => {
+                        let states: HashMap<_, _> = items
+                            .into_iter()
+                            .filter_map(|t| Some((t.terminal_id, t.state?)))
+                            .collect();
+                        if states != me.states {
+                            me.states = states;
+                            cx.notify();
+                        }
+                    }
+                    Ok(Err(e)) => tracing::warn!("états des agents : {e}"),
+                    Err(e) => tracing::warn!("états des agents : {e}"),
+                }
+                if std::mem::take(&mut me.again) {
+                    me.refresh(cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// États posés sans démon (tests).
+    #[cfg(test)]
+    pub(crate) fn set(&mut self, id: &str, state: v1::AgentState, cx: &mut Context<Self>) {
+        self.states.insert(id.to_owned(), state);
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use nyris_ui::ThemeChoice;
+
+    fn state(status: v1::AgentStatus, kind: v1::BlockKind, seen: bool) -> v1::AgentState {
+        v1::AgentState {
+            agent: "claude".into(),
+            status: status as i32,
+            kind: kind as i32,
+            seen,
+            ..Default::default()
+        }
+    }
+
+    /// Chaque statut et motif : couleur, icône, libellé exact.
+    #[gpui::test]
+    fn badge_mapping(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = cx.update(|cx| {
+            nyris_ui::init(cx, ThemeChoice::Dark, &dir.path().join("themes"));
+            nyris_ui::tokens(cx).clone()
+        });
+        use v1::AgentStatus as S;
+        use v1::BlockKind as K;
+        let cases = [
+            (
+                S::Working,
+                K::None,
+                false,
+                t.agent_working,
+                None,
+                "Claude travaille",
+            ),
+            (
+                S::Blocked,
+                K::Permission,
+                false,
+                t.agent_waiting,
+                Some(IconName::Lock),
+                "Claude attend votre permission",
+            ),
+            (
+                S::Blocked,
+                K::Question,
+                false,
+                t.agent_waiting,
+                Some(IconName::CircleQuestionMark),
+                "Claude attend votre réponse",
+            ),
+            (
+                S::Blocked,
+                K::Auth,
+                false,
+                t.agent_waiting,
+                Some(IconName::Key),
+                "Claude attend une connexion",
+            ),
+            (S::Done, K::None, false, t.agent_done, None, "Claude a fini"),
+            (
+                S::Done,
+                K::None,
+                true,
+                t.agent_idle,
+                None,
+                "Claude au repos",
+            ),
+            (
+                S::Idle,
+                K::None,
+                false,
+                t.agent_idle,
+                None,
+                "Claude au repos",
+            ),
+            (
+                S::Error,
+                K::None,
+                false,
+                t.agent_idle,
+                Some(IconName::TriangleAlert),
+                "Claude : tour en échec",
+            ),
+        ];
+        for (status, kind, seen, color, icon, label) in cases {
+            let b = badge(&state(status, kind, seen), &t).unwrap();
+            assert_eq!(b.color, color, "{label}");
+            assert_eq!(b.icon, icon, "{label}");
+            assert_eq!(b.label.as_ref(), label);
+        }
+        let mut codex = state(S::Working, K::None, false);
+        codex.agent = "codex".into();
+        assert_eq!(badge(&codex, &t).unwrap().label.as_ref(), "Codex travaille");
+        // Notice seule (aucun agent), état absent : aucune pastille.
+        let notice = v1::AgentState {
+            notice: "build fini".into(),
+            ..Default::default()
+        };
+        assert_eq!(badge(&notice, &t), None);
+        assert_eq!(badge(&state(S::Unspecified, K::None, false), &t), None);
+    }
+
+    /// Onglet à plusieurs panneaux : le plus urgent l'emporte ; un terminal sans agent ne compte pas.
+    #[gpui::test]
+    fn most_urgent_pane_wins(cx: &mut TestAppContext) {
+        let states = cx.update(AgentStates::install);
+        states.update(cx, |s, cx| {
+            s.set(
+                "a",
+                state(v1::AgentStatus::Working, v1::BlockKind::None, false),
+                cx,
+            );
+            s.set(
+                "b",
+                state(v1::AgentStatus::Blocked, v1::BlockKind::Question, false),
+                cx,
+            );
+            s.set("c", v1::AgentState::default(), cx);
+        });
+        states.read_with(cx, |s, _| {
+            let ab = s.most_urgent(["a", "b"]).unwrap();
+            assert_eq!(ab.status(), v1::AgentStatus::Blocked);
+            assert_eq!(
+                s.most_urgent(["c", "a"]).unwrap().status(),
+                v1::AgentStatus::Working
+            );
+            assert!(s.most_urgent(["c", "z"]).is_none());
+        });
+    }
+}

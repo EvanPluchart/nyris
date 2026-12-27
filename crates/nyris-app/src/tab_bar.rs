@@ -25,12 +25,14 @@ use gpui_kit::component::hover_card::HoverCard;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, ThemeStyled as _, h_flex, v_flex};
 use nyris_protocol::v1;
 use nyris_runtime::layout::{self, Axis};
 use nyris_runtime::tabs::Side;
 use nyris_ui::TAB_TONES;
 
+use crate::agent_badge::{AgentStates, Badge, badge};
 use crate::commands::{NewTerminal, OpenQuickCommands};
 use crate::space_doc::Scope;
 use crate::tab_area::{TabArea, zoomed_leaf};
@@ -50,6 +52,9 @@ const MIN_WIDTH: f32 = 88.;
 const MAX_WIDTH: f32 = 220.;
 /// Autour du titre : marges intérieures, pastille ✕, écart.
 const CHROME: f32 = 24. + 20. + 4.;
+/// Pastille d'agent : point de 6 px et son écart ; icône du motif en plus.
+const BADGE_WIDTH: f32 = 10.;
+const ICON_WIDTH: f32 = 14.;
 
 /// Ton de la couleur `name` pour le thème courant.
 fn tone(name: &str, cx: &App) -> Option<Hsla> {
@@ -225,6 +230,10 @@ pub(crate) fn tab_widths(natural: &[f32], available: f32, zoom: f32) -> Vec<f32>
 /// est aussi (spec §5.14).
 fn bar_label(t: &Shown) -> String {
     let mut label = t.title.clone();
+    if let Some(agent) = &t.agent {
+        label.push_str(", ");
+        label.push_str(&agent.label);
+    }
     if t.pinned {
         label.push_str(", épinglé");
     }
@@ -720,6 +729,8 @@ struct Shown {
     zoomed: bool,
     /// Titre coupé : la carte au survol le montre en entier.
     truncated: bool,
+    /// Pastille de l'agent le plus urgent de ses panneaux (J6a).
+    agent: Option<Badge>,
 }
 
 /// Largeur naturelle de chaque titre (texte mesuré, plus les marges et la pastille ✕). Mise en
@@ -787,6 +798,9 @@ pub(crate) fn render_bar(
     };
     // Le document entier d'abord (titres dédupliqués sur lui, même longueur), puis la portée.
     let titles = doc.tab_titles();
+    let agents = AgentStates::global(cx);
+    let agents = agents.as_ref().map(|a| a.read(cx));
+    let tokens = nyris_ui::tokens(cx);
     let tabs: Vec<Shown> = d
         .tabs
         .iter()
@@ -808,6 +822,9 @@ pub(crate) fn render_bar(
             busy: area.bar.busy.contains(&t.id),
             zoomed: zoomed_leaf(t).is_some(),
             truncated: false,
+            agent: agents
+                .and_then(|a| a.most_urgent(t.tree.leaf_ids()))
+                .and_then(|s| badge(s, tokens)),
         })
         .collect();
     let shown = doc.shown(&area.scope).map(|t| t.id.clone());
@@ -822,7 +839,12 @@ pub(crate) fn render_bar(
         .into_iter()
         .zip(&tabs)
         .map(|(w, t)| {
-            w + zoom * (if t.pinned { 16. } else { 0. } + if t.unread { 10. } else { 0. })
+            let agent = match &t.agent {
+                Some(Badge { icon: Some(_), .. }) => BADGE_WIDTH + ICON_WIDTH,
+                Some(_) => BADGE_WIDTH,
+                None => 0.,
+            };
+            w + zoom * (if t.pinned { 16. } else { 0. } + if t.unread { 10. } else { 0. } + agent)
         })
         .collect();
     // Viewport de la dernière image ; aucune encore : largeurs naturelles, bornées.
@@ -1111,6 +1133,22 @@ fn tab(
             .rounded_full()
             .bg(cx.theme().ring)
     });
+    // Point de 6 px à gauche du titre, icône du motif à sa droite ; lus par le libellé de l'onglet.
+    // Info-bulle : le libellé de l'état, déjà lu avec celui de l'onglet.
+    let agent = t.agent.as_ref().map(|b| {
+        let tip = b.label.clone();
+        h_flex()
+            .id(SharedString::from(format!("tab-agent-{ix}")))
+            .debug_selector(move || format!("tab-agent-{ix}"))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .flex_shrink_0()
+            .gap_0p5()
+            .child(div().size(px(6.)).rounded_full().bg(b.color))
+            .children(
+                b.icon
+                    .map(|icon| Icon::new(icon).xsmall().text_color(b.color)),
+            )
+    });
     let close = {
         let id = t.id.clone();
         div()
@@ -1151,6 +1189,7 @@ fn tab(
         .w(px(width))
         .children(stripe)
         .children(unread)
+        .children(agent)
         .when(t.pinned, |tab| {
             tab.prefix(
                 Icon::new(IconName::Pin)
@@ -1412,6 +1451,7 @@ mod tests {
             // Agrandi avec la commande en cours : dit en dernier.
             zoomed: busy,
             truncated: false,
+            agent: None,
         };
         assert_eq!(
             bar_label(&shown(true, None, false)),
@@ -1421,6 +1461,16 @@ mod tests {
         assert_eq!(
             bar_label(&shown(false, Some("/code/api"), true)),
             "Serveur, dossier /code/api, commande en cours, panneau agrandi"
+        );
+        let mut agent = shown(true, None, false);
+        agent.agent = Some(Badge {
+            color: gpui::black(),
+            icon: None,
+            label: "Claude travaille".into(),
+        });
+        assert_eq!(
+            bar_label(&agent),
+            "Serveur, Claude travaille, épinglé, non lu, 2 panneaux"
         );
     }
 
@@ -1479,7 +1529,10 @@ mod tests {
 #[cfg(test)]
 mod menu_tests {
     use gpui::{Modifiers, MouseButton, TestAppContext};
+    use nyris_protocol::v1;
     use nyris_runtime::tabs;
+
+    use crate::agent_badge::AgentStates;
 
     use crate::view_slot::daemon_tests::{Fake, fake};
 
@@ -1630,6 +1683,106 @@ mod menu_tests {
             .collect();
         assert_eq!(chips.len(), 1, "{want}");
         assert!(f.cx.debug_bounds("tab-2").is_none(), "B hors de la barre");
+    }
+
+    /// État d'agent du terminal `id`.
+    fn agent(id: &str, status: v1::AgentStatus, kind: v1::BlockKind) -> v1::TerminalAgent {
+        v1::TerminalAgent {
+            terminal_id: id.into(),
+            state: Some(v1::AgentState {
+                agent: "claude".into(),
+                status: status as i32,
+                kind: kind as i32,
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Libellé lu de l'onglet de rang 0.
+    fn first_tab_label(f: &mut Fake) -> String {
+        use crate::test_support::{a11y_role, a11y_tree};
+        f.frame();
+        let (nodes, _) = a11y_tree(f.cx);
+        let tabs = a11y_role(&nodes, "Tab");
+        let title = f
+            .area
+            .read_with(f.cx, |a, cx| a.doc.read(cx).tab_titles()[0].clone());
+        tabs.iter()
+            .filter_map(|t| t["label"].as_str())
+            .find(|l| l.starts_with(title.as_str()))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// Faux démon avec `agent.v1` : états relus à la connexion (`working` : point ambre, libellé
+    /// « <titre>, Claude travaille »), puis à chaque `AgentChanged` (`blocked{permission}`).
+    #[gpui::test]
+    fn tab_shows_agent_badge(cx: &mut TestAppContext) {
+        use crate::view_slot::daemon_tests::fake_with;
+        use std::sync::atomic::Ordering::SeqCst;
+        let caps = [
+            "mux.v1",
+            nyris_protocol::CAP_LAYOUT_TABS,
+            nyris_protocol::CAP_AGENT,
+        ];
+        let mut f = fake_with(cx, ABC, &["a", "b", "c"], &caps);
+        f.wait("onglets montrés", |f| f.cx.debug_bounds("tab-2").is_some());
+        f.cx.simulate_accessibility_activation();
+        *f.agents.lock().unwrap() = vec![agent("a", v1::AgentStatus::Working, v1::BlockKind::None)];
+        let states = f.cx.update(|_, cx| AgentStates::global(cx).unwrap());
+        let conn = f.conn.clone();
+        states.update(f.cx, |s, cx| s.connected(conn, cx));
+        f.wait("pastille", |f| f.cx.debug_bounds("tab-agent-0").is_some());
+        assert!(f.cx.debug_bounds("tab-agent-1").is_none(), "B sans agent");
+        let title = f
+            .area
+            .read_with(f.cx, |a, cx| a.doc.read(cx).tab_titles()[0].clone());
+        assert_eq!(
+            first_tab_label(&mut f),
+            format!("{title}, Claude travaille")
+        );
+        let color = states.read_with(f.cx, |s, cx| {
+            crate::agent_badge::badge(s.get("a").unwrap(), nyris_ui::tokens(cx))
+                .unwrap()
+                .color
+        });
+        let amber = f.cx.update(|_, cx| nyris_ui::tokens(cx).agent_working);
+        assert_eq!(color, amber);
+        *f.agents.lock().unwrap() = vec![agent(
+            "a",
+            v1::AgentStatus::Blocked,
+            v1::BlockKind::Permission,
+        )];
+        let changed = v1::Event {
+            kind: Some(v1::event::Kind::AgentChanged(v1::AgentChanged {
+                terminal_ids: vec!["a".into()],
+            })),
+        };
+        states.update(f.cx, |s, cx| s.on_event(&changed, cx));
+        f.wait("permission", |f| {
+            first_tab_label(f) == format!("{title}, Claude attend votre permission")
+        });
+        assert_eq!(f.agent_reads.load(SeqCst), 2);
+    }
+
+    /// Faux démon sans `agent.v1` : aucune requête 87, aucun point.
+    #[gpui::test]
+    fn no_badge_without_capability(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut f = setup(cx, ABC, 3);
+        *f.agents.lock().unwrap() = vec![agent("a", v1::AgentStatus::Working, v1::BlockKind::None)];
+        let states = f.cx.update(|_, cx| AgentStates::global(cx).unwrap());
+        let conn = f.conn.clone();
+        states.update(f.cx, |s, cx| {
+            s.connected(conn, cx);
+            s.refresh(cx);
+        });
+        for _ in 0..5 {
+            f.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(f.cx.debug_bounds("tab-agent-0").is_none());
+        assert_eq!(f.agent_reads.load(SeqCst), 0);
     }
 
     /// Avec une puce, un clic sur l'onglet de rang 1 (C) active toujours C.

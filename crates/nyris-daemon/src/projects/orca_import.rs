@@ -421,6 +421,10 @@ fn object_json(v: &Value) -> Option<String> {
     v.is_object().then(|| v.to_string())
 }
 
+/// `orca_id` de l'élément « Réglages des agents » du rapport : jamais celui d'un dépôt ni d'un groupe
+/// d'Orca (des identifiants générés).
+pub(crate) const AGENT_SETTINGS_ID: &str = "agents";
+
 /// Réglages d'agent d'Orca (J6a, spec §5.19), dans la forme que lit `agents::settings::read` :
 /// `defaultTuiAgent` → `default`, `disabledTuiAgents` → `disabled`, `agentCmdOverrides` → `commands`,
 /// `agentDefaultArgs` → `args` ; rangés pour J6b et J6c, sans code ici : `agentStatusHooksEnabled`,
@@ -1112,18 +1116,19 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
         }
     }
     plan.groups = groups.rows;
-    // Réglages d'agent : ajout seul, quel que soit le choix des dépôts ; jamais d'écrasement.
+    // Réglages d'agent : un élément à part (`orca_id` `AGENT_SETTINGS_ID`), importé avec la sélection
+    // par défaut ou nommé dans une liste explicite, comme un projet ; ajout seul, jamais d'écrasement.
     let (agents, env_names) = agent_settings(domains.get("settings"));
     if let Some(agents) = agents {
         let bucket = if nyris.agent_settings { KNOWN } else { NEW };
         plan.items.push(item(
             "agent_settings",
-            "agents",
+            AGENT_SETTINGS_ID,
             "Réglages des agents",
             "",
             bucket,
         ));
-        if !nyris.agent_settings {
+        if imported(bucket, AGENT_SETTINGS_ID) {
             plan.agent_settings = Some(agents);
         }
     }
@@ -2101,6 +2106,27 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(kept["default"], "codex");
+    }
+
+    /// Liste explicite : les réglages d'agent ne s'importent que nommés (`agents`), comme un projet.
+    #[test]
+    fn agent_settings_follow_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_data = tmp.path().join("orca");
+        let profile = orca_profile(&user_data, "p");
+        profile.put_document("settings", &json!({"defaultTuiAgent": "codex"}), 1);
+        let projects = nyris(tmp.path());
+        let stored = || {
+            projects
+                .db()
+                .setting_get(crate::agents::ORCA_SETTINGS_KEY)
+                .unwrap()
+        };
+        run(&projects, &user_data, false, &["autre"]);
+        assert!(stored().is_none(), "non nommés : rien d'écrit");
+        let (report, _, _) = run(&projects, &user_data, false, &[AGENT_SETTINGS_ID]);
+        assert_eq!(agent_item(&report), Some(New));
+        assert_eq!(stored().unwrap()["default"], "codex");
     }
 
     /// Sans réglage d'agent dans le profil : aucun élément, rien d'écrit.

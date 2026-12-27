@@ -22,6 +22,7 @@ use nyris_runtime::layout;
 use tokio::sync::broadcast;
 use tokio::time::timeout;
 
+use crate::agent_badge::AgentStates;
 use crate::daemon_state::{DaemonState, reconnects_after, set_pty_host_alive};
 use crate::gpui_tokio::Tokio;
 use crate::menus::show_toast;
@@ -178,6 +179,8 @@ pub(crate) struct Link {
     /// « Redémarrer le démon » : l'arrêt annoncé qui suit est suivi d'une reconnexion.
     restarting: bool,
     pub(crate) projects: Entity<ProjectsModel>,
+    /// États des agents (J6a), relus à la connexion et à chaque `AgentChanged`.
+    pub(crate) agents: Entity<AgentStates>,
     /// Documents des espaces, par disposition, gardés une fois créés.
     docs: HashMap<SharedString, Entity<SpaceDoc>>,
     /// Chargements lancés hors de la boucle (document demandé, connecté), attendus avant l'événement
@@ -227,6 +230,7 @@ impl Link {
         let link = cx.new(|cx| {
             let projects = cx.new(|_| ProjectsModel::new());
             model::set_current(&projects, cx);
+            let agents = AgentStates::install(cx);
             Link {
                 paths,
                 daemon: DaemonState::Connecting,
@@ -238,6 +242,7 @@ impl Link {
                 stable: Task::ready(()),
                 restarting: false,
                 projects,
+                agents,
                 docs: HashMap::new(),
                 pending: Vec::new(),
                 offered: Ok(None),
@@ -598,6 +603,8 @@ impl Link {
         for model in self.scm.values() {
             model.update(cx, |m, cx| m.reconnected(cx));
         }
+        let agents_conn = conn.clone();
+        self.agents.update(cx, |m, cx| m.connected(agents_conn, cx));
         // Chaque connexion reçoit son `GitWatch`, même vide (sa réponse dit un git trop ancien) ;
         // chaque espace suivi est relu.
         self.git_watched = None;
@@ -675,6 +682,7 @@ impl Link {
             }
             Pumped::Event(event) => {
                 self.git_changed(&event, conn, cx);
+                self.agents.update(cx, |m, cx| m.on_event(&event, cx));
                 let mut loads: Vec<Task<()>> = docs
                     .iter()
                     .filter_map(|doc| doc.update(cx, |doc, cx| doc.on_event(&event, cx)))
@@ -689,6 +697,8 @@ impl Link {
                     .map(|doc| doc.update(cx, |doc, cx| doc.resync(cx)))
                     .collect();
                 loads.push(self.projects.update(cx, |m, cx| m.resync(cx)));
+                // Des `AgentChanged` ont pu se perdre.
+                self.agents.update(cx, |m, cx| m.refresh(cx));
                 let conn = conn.clone();
                 let status = Tokio::spawn(cx, async move { conn.status().await });
                 vec![cx.spawn(async move |this, cx| {
@@ -754,6 +764,7 @@ impl Link {
             doc.update(cx, |doc, cx| doc.disconnected(cx));
         }
         self.projects.update(cx, |m, cx| m.disconnected(cx));
+        self.agents.update(cx, |m, cx| m.disconnected(cx));
         self.stable = Task::ready(());
         let reconnect = reconnect || std::mem::take(&mut self.restarting);
         self.reconnecting = reconnect;
