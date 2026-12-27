@@ -1,10 +1,9 @@
 use std::process::ExitCode;
 
-use nyris_daemon::{DaemonError, logging, pty_host, run};
+use nyris_daemon::{DaemonError, block_on_bounded, logging, pty_host, run};
 use nyris_runtime::Paths;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let paths = match Paths::resolve() {
         Ok(paths) => paths,
         Err(e) => {
@@ -20,7 +19,16 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match run(paths, pty_host::default_binary()).await {
+    // Runtime arrêté sous un délai : une tâche bloquante figée ne retient pas la sortie ; le journal est
+    // vidé ensuite, à la fin de `main`.
+    let ran = match block_on_bounded(run(paths, pty_host::default_binary())) {
+        Ok(ran) => ran,
+        Err(e) => {
+            eprintln!("nyris-daemon : runtime : {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match ran {
         Ok(()) => ExitCode::SUCCESS,
         Err(DaemonError::AlreadyRunning) => {
             println!("daemon déjà lancé");
