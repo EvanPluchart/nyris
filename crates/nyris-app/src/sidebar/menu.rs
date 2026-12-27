@@ -353,12 +353,14 @@ pub fn enable_hooks(shell: &mut Shell, window: &mut Window, cx: &mut Context<She
             .map(|f| format!("• {}", crate::terminal::hyperlink::display(f)))
             .collect();
         let listed = match files.is_empty() {
-            true => "Aucun crochet pour l'instant ; ceux que la PR ajoutera tourneront aussi.".into(),
+            true => "Aucun fichier de crochet pour l'instant.".into(),
             false => files.join("\n"),
         };
         let description = format!(
-            "Ces crochets viennent de la PR d'un fork. Ils tourneront à chaque commit, poussée, fusion \
-             ou rebase de Nyris dans cet espace :\n{listed}"
+            "Ces crochets viennent de la PR d'un fork. Un crochet peut lancer n'importe quel code de \
+             cet espace. L'approbation ne vaut que tant que ce code reste celui montré : un commit ou un \
+             changement du dossier des crochets la retire. Ils tourneront aux commits et poussées de \
+             Nyris dans cet espace :\n{listed}"
         );
         let (id, hash) = (ws.id.clone(), info.hash.clone());
         let run = move |_: &mut Window, cx: &mut App| {

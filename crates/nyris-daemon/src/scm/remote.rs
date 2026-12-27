@@ -425,7 +425,7 @@ async fn rebase_flag(ws: &Path, n: &Neutral, branch: &str) -> &'static str {
 
 /// `fetch --prune` du distant, sans `write_lock` (seules les références distantes bougent).
 async fn fetch(op: &OpHandle, g: &Gesture, wanted: &str) -> Result<(), v1::Error> {
-    let n = g.writes();
+    let n = g.writes_no_fork_hooks();
     let t = target(&g.path, &n, wanted).await?;
     let args = ["fetch", "--prune", "--no-recurse-submodules"];
     let mut cmd = GitCmd::new(&g.path, Queue::Interactive, Kind::Net, &args);
@@ -526,10 +526,7 @@ async fn pull(
 /// automatique, moteur `merge` du rebase sans fusion recréée ni autre branche déplacée, ni `gc`, ni
 /// maintenance, ni `fsmonitor`. Espace de la PR d'un fork : crochets coupés même réactivés (`fork_review`).
 pub(crate) fn tree_moving(g: &Gesture) -> Neutral {
-    let mut n = g.writes();
-    if g.fork_review && !g.hooks_off {
-        n.config.extend(super::config::hooks_off(&g.classified));
-    }
+    let mut n = g.writes_no_fork_hooks();
     n.config.extend(tree_set());
     n
 }

@@ -173,6 +173,11 @@ impl Init {
     }
 }
 
+/// Identité d'une PR ou d'une issue : (hébergeur, sorte, numéro).
+fn item_key(i: &v1::WorkItem) -> String {
+    format!("{}:{}:{}", i.provider, i.kind, i.number)
+}
+
 /// Un emplacement local présent sur le disque.
 fn has_location(p: &v1::Project) -> bool {
     p.checkouts.iter().any(|c| !c.missing)
@@ -541,9 +546,9 @@ pub(crate) struct NewWorkspace {
     /// Résultats de la dernière recherche de PR ou d'issues, et celui choisi.
     pub(crate) items: Vec<v1::WorkItem>,
     pub(crate) chosen: Option<v1::WorkItem>,
-    /// `issueCommand` de l'aperçu lancée à la création (une PR ou une issue choisie) : l'empreinte
-    /// approuvée par la case, qui ne vaut que tant que l'aperçu montre cette empreinte-là.
-    pub(crate) issue_approved: Option<String>,
+    /// `issueCommand` de l'aperçu lancée à la création : (PR ou issue choisie, empreinte) approuvés par
+    /// la case, qui ne valent que pour cet élément-là et tant que l'aperçu montre cette empreinte-là.
+    issue_approved: Option<(String, String)>,
     /// Résultats de la dernière recherche de références, et le champ qui les a demandés.
     refs: Vec<v1::Ref>,
     searching: Option<Field>,
@@ -757,6 +762,7 @@ impl NewWorkspace {
     /// Une PR, une MR ou une issue choisie : l'espace partira d'elle.
     fn choose_item(&mut self, item: v1::WorkItem, cx: &mut Context<Self>) {
         self.chosen = Some(item);
+        self.issue_approved = None;
         self.items.clear();
         self.clear_errors();
         cx.notify();
@@ -786,6 +792,20 @@ impl NewWorkspace {
         Some((info, expanded))
     }
 
+    /// Case de la commande d'issue cochée (`Some(empreinte)`) ou non, pour l'élément choisi.
+    pub(crate) fn approve_issue(&mut self, hash: Option<String>) {
+        let key = self.chosen.as_ref().map(item_key);
+        self.issue_approved = hash.zip(key).map(|(h, k)| (k, h));
+    }
+
+    /// La commande d'issue `info` approuvée pour l'élément choisi et cette empreinte.
+    fn issue_approved_for(&self, info: &v1::SetupInfo) -> bool {
+        let chosen = self.chosen.as_ref().map(item_key);
+        self.issue_approved
+            .as_ref()
+            .is_some_and(|(k, h)| Some(k) == chosen.as_ref() && *h == info.hash)
+    }
+
     /// La commande d'issue part sans case à cocher : approuvée avant pour ce projet, et pas pour une PR (elle
     /// tournerait sur le contenu de la PR : le démon ne prend que l'approbation de cette création).
     pub(crate) fn issue_trusted(&self, info: &v1::SetupInfo) -> bool {
@@ -807,9 +827,7 @@ impl NewWorkspace {
             let review = chosen.filter(|i| i.kind == "pr").map(link);
             let issue = chosen.filter(|i| i.kind == "issue").map(link);
             let approved_issue_hash = match self.issue_command() {
-                Some((info, Some(_))) if self.issue_approved.as_ref() == Some(&info.hash) => {
-                    info.hash
-                }
+                Some((info, Some(_))) if self.issue_approved_for(&info) => info.hash,
                 _ => String::new(),
             };
             return v1::WorkspaceCreate {
@@ -1448,9 +1466,9 @@ impl Render for NewWorkspace {
                     (true, false) => row.child(
                         Checkbox::new("new-workspace-issue-run")
                             .label(label)
-                            .checked(self.issue_approved.as_ref() == Some(&info.hash))
+                            .checked(self.issue_approved_for(&info))
                             .on_click(cx.listener(move |v, checked: &bool, _, cx| {
-                                v.issue_approved = checked.then(|| info.hash.clone());
+                                v.approve_issue(checked.then(|| info.hash.clone()));
                                 cx.notify();
                             })),
                     ),
@@ -3211,7 +3229,7 @@ pub(crate) mod tests {
             Some("claude https://github.com/o/r/issues/5")
         );
         assert!(cx.debug_bounds("new-workspace-issue-command").is_some());
-        view.update(cx, |v, _| v.issue_approved = Some("h1".into()));
+        view.update(cx, |v, _| v.approve_issue(Some("h1".into())));
         click(cx, "new-workspace-create");
         let sent = sent.borrow();
         let req = &sent[0].0;
@@ -3243,9 +3261,21 @@ pub(crate) mod tests {
             v.set_tab(Tab::Smart, window, cx);
             v.choose_item(issue_item(), cx);
         });
-        view.update(cx, |v, _| v.issue_approved = Some("h1".into()));
+        view.update(cx, |v, _| v.approve_issue(Some("h1".into())));
         let sent =
             |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.request().approved_issue_hash);
+        assert_eq!(sent(cx), "h1");
+        // Une autre issue (même commande, même empreinte) : l'approbation ne la suit pas, ni au retour.
+        let other = v1::WorkItem {
+            number: 6,
+            url: "https://github.com/o/r/issues/6".into(),
+            ..issue_item()
+        };
+        view.update(cx, |v, cx| v.choose_item(other, cx));
+        assert_eq!(sent(cx), "", "autre issue : non approuvée");
+        view.update(cx, |v, cx| v.choose_item(issue_item(), cx));
+        assert_eq!(sent(cx), "", "approbation effacée au changement");
+        view.update(cx, |v, _| v.approve_issue(Some("h1".into())));
         assert_eq!(sent(cx), "h1");
         view.update(cx, |v, _| {
             v.preview.issue_command.as_mut().unwrap().hash = "h2".into();

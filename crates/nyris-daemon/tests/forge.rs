@@ -2064,6 +2064,141 @@ mod cadence {
         assert_eq!(w.review_hooks, "off");
     }
 
+    /// Fin d'une opération `op` de `f` : son issue.
+    async fn op_done(
+        events: &mut tokio::sync::broadcast::Receiver<v1::Event>,
+        op: &str,
+    ) -> v1::operation_done::Outcome {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(v1::event::Kind::OperationDone(d)) = events.recv().await.unwrap().kind
+                    && d.op_id == op
+                {
+                    return d.outcome.expect("issue");
+                }
+            }
+        })
+        .await
+        .expect("jamais fini")
+    }
+
+    /// Réactive les crochets de l'espace `w` sur la liste montrée.
+    async fn enable_hooks(f: &Forged, w: &v1::Workspace) {
+        let ask = |enable: bool, hash: &str| v1::WorkspaceHooks {
+            workspace_id: w.id.clone(),
+            enable,
+            hash: hash.into(),
+        };
+        let shown = f.conn.workspace_hooks(ask(false, "")).await.unwrap();
+        f.conn
+            .workspace_hooks(ask(true, &shown.hash))
+            .await
+            .unwrap();
+        let w = workspace(&snapshot(&f.conn).await, &w.id);
+        assert_eq!(w.review_hooks, "on");
+    }
+
+    /// L'approbation des crochets d'un fork tient à l'arbre de HEAD et au dossier des crochets (non suivis
+    /// compris) : un script suivi qu'ils lancent changé et validé, ou un fichier ajouté au dossier, les
+    /// recoupe (husky délègue à des scripts hors du dossier, jamais suivis un à un).
+    #[tokio::test]
+    async fn fork_review_hooks_follow_the_code() {
+        let f = forged(gh_rules(json!([]))).await;
+        let marker = f.root.join("script-change");
+        let hooks = [
+            (".hooks/pre-commit", "#!/bin/sh\nsh ./run.sh\n"),
+            ("run.sh", "#!/bin/sh\ntrue\n"),
+        ];
+        let fetch = "+refs/heads/*:refs/remotes/origin/*";
+        let config = [("core.hooksPath", ".hooks")];
+        let (p, sha) = review_project_with(&f, None, fetch, &config, &hooks).await;
+        f.rules(with_first(pull7("pirate/r", &sha)));
+        let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
+        let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
+        enable_hooks(&f, &w).await;
+        let script = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+        std::fs::write(Path::new(&w.path).join("run.sh"), script).unwrap();
+        in_ws(&w, &["commit", "-q", "--no-verify", "-am", "script"]).expect("validé");
+        let done = nyris_commit(&f, &w, "un").await;
+        assert!(
+            matches!(done, v1::operation_done::Outcome::Result(_)),
+            "{done:?}"
+        );
+        assert!(!marker.exists(), "script changé lancé sans revue");
+        assert_eq!(
+            workspace(&snapshot(&f.conn).await, &w.id).review_hooks,
+            "off"
+        );
+        // Réactivés, puis un fichier non suivi ajouté au dossier des crochets : recoupés.
+        enable_hooks(&f, &w).await;
+        let helper = Path::new(&w.path).join(".hooks/_/helper");
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::write(&helper, "x").unwrap();
+        let done = nyris_commit(&f, &w, "deux").await;
+        assert!(
+            matches!(done, v1::operation_done::Outcome::Result(_)),
+            "{done:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "dossier des crochets changé : lancés sans revue"
+        );
+        assert_eq!(
+            workspace(&snapshot(&f.conn).await, &w.id).review_hooks,
+            "off"
+        );
+    }
+
+    /// Crochets réactivés : une récupération (hors verrou d'écriture) n'en lance aucun
+    /// (`reference-transaction` à la mise à jour des références distantes).
+    #[tokio::test]
+    async fn fork_review_fetch_runs_no_hooks() {
+        let f = forged(gh_rules(json!([]))).await;
+        let marker = f.root.join("transaction");
+        let hook = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+        let hooks = [(".hooks/reference-transaction", hook.as_str())];
+        let fetch = "+refs/heads/*:refs/remotes/origin/*";
+        let config = [("core.hooksPath", ".hooks")];
+        let (p, sha) = review_project_with(&f, None, fetch, &config, &hooks).await;
+        f.rules(with_first(pull7("pirate/r", &sha)));
+        let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
+        let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
+        enable_hooks(&f, &w).await;
+        let _ = std::fs::remove_file(&marker);
+        // Une branche de plus au distant : la récupération écrit une référence.
+        let bare = f.root.join("distant.git");
+        common::git(&bare, &["branch", "nouvelle", &sha]);
+        let mut events = f.conn.events();
+        let req = v1::GitRemoteOp {
+            workspace_id: w.id.clone(),
+            kind: v1::GitRemoteKind::Fetch.into(),
+            ..Default::default()
+        };
+        let op = f.conn.git_remote_op(req).await.unwrap();
+        let done = op_done(&mut events, &op).await;
+        assert!(
+            matches!(done, v1::operation_done::Outcome::Result(_)),
+            "{done:?}"
+        );
+        assert!(
+            in_ws(
+                &w,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "-q",
+                    "refs/remotes/origin/nouvelle"
+                ]
+            )
+            .is_some(),
+            "récupérée"
+        );
+        assert!(
+            !marker.exists(),
+            "crochet du fork lancé par la récupération"
+        );
+    }
+
     /// Crochets réactivés : un geste qui change l'arbre (passer sur une branche) les coupe quand même,
     /// l'arbre pouvant les changer en route (`post-checkout` lancé après l'arbre changé).
     #[tokio::test]

@@ -598,6 +598,16 @@ impl Gesture {
         n.config.extend(config::hooks_off(&self.classified));
         n
     }
+
+    /// `writes`, crochets coupés aussi dans l'espace de la PR d'un fork même réactivés : geste qui change
+    /// l'arbre en route (`remote::tree_moving`), ou récupération hors verrou d'écriture (aucun crochet utile).
+    pub(crate) fn writes_no_fork_hooks(&self) -> Neutral {
+        let mut n = self.writes();
+        if self.fork_review && !self.hooks_off {
+            n.config.extend(config::hooks_off(&self.classified));
+        }
+        n
+    }
 }
 
 /// Fichiers de crochets montrés par `WorkspaceHooks`, au plus.
@@ -654,10 +664,15 @@ pub(crate) async fn workspace_hooks(
     Ok(v1::WorkspaceHooksInfo { files, hash })
 }
 
+/// Plafond de fichiers lus dans le dossier des crochets (au-delà, l'empreinte ne peut correspondre).
+const HOOKS_WALK_MAX: usize = 4096;
+
 /// Crochets que git lancerait dans l'espace `path` : fichiers du dossier `--git-path hooks` (qui suit
-/// `core.hooksPath`) hors `*.sample`, relatifs à l'espace s'ils y sont, puis `hook.<n>.command = <v>` du
-/// relevé `classified` ; et l'empreinte de toute la liste et des contenus (l'appelant refuse d'en approuver
-/// plus qu'il n'en montre).
+/// `core.hooksPath`), sous-dossiers et non suivis compris, hors `*.sample`, relatifs à l'espace s'ils y sont,
+/// puis `hook.<n>.command = <v>` du relevé `classified` ; et l'empreinte de l'arbre de HEAD, de toute la
+/// liste et des contenus. Un crochet délègue souvent à des scripts suivis (husky) : l'arbre de HEAD les
+/// couvre sans suivre la chaîne ; tout commit retire donc l'approbation. L'appelant refuse d'en approuver
+/// plus qu'il n'en montre.
 async fn hook_files(
     path: &Path,
     classified: &Classified,
@@ -665,20 +680,39 @@ async fn hook_files(
     let args = ["rev-parse", "--git-path", "hooks"];
     let dir = git::git(path, &args, &[], git::Mode::Read).await?;
     let dir = path.join(dir.trim_end_matches(['\r', '\n']));
+    // Sans commit (dépôt vide) : arbre vide.
+    let tree = git::git(
+        path,
+        &["rev-parse", "-q", "--verify", "HEAD^{tree}"],
+        &[],
+        git::Mode::Read,
+    )
+    .await
+    .unwrap_or_default();
     let root = path.to_owned();
     let listed = tokio::task::spawn_blocking(move || {
-        let mut found: Vec<(String, String)> = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().is_none_or(|x| x != "sample"))
-            .map(|p| {
+        let mut found: Vec<(String, String)> = Vec::new();
+        let mut dirs = vec![dir];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                if found.len() > HOOKS_WALK_MAX {
+                    break;
+                }
+                let p = e.path();
+                // Lien vers un dossier : pas suivi (boucle), compté comme un fichier illisible.
+                let kind = e.file_type().ok();
+                if kind.is_some_and(|k| k.is_dir()) {
+                    dirs.push(p);
+                    continue;
+                }
+                if p.extension().is_some_and(|x| x == "sample") {
+                    continue;
+                }
                 let shown = p.strip_prefix(&root).unwrap_or(&p).display().to_string();
                 let content = std::fs::read(&p).unwrap_or_default();
-                (shown, trust::hash(&String::from_utf8_lossy(&content)))
-            })
-            .collect();
+                found.push((shown, trust::hash(&String::from_utf8_lossy(&content))));
+            }
+        }
         found.sort();
         found
     });
@@ -691,7 +725,7 @@ async fn hook_files(
         }
     }
     let text: Vec<String> = listed.iter().map(|(f, h)| format!("{f}\0{h}")).collect();
-    let hash = trust::hash(&text.join("\n"));
+    let hash = trust::hash(&format!("{}\n{}", tree.trim(), text.join("\n")));
     let files = listed.into_iter().map(|(f, _)| f).collect();
     Ok((files, hash))
 }
