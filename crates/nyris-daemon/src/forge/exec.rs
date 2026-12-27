@@ -6,17 +6,18 @@
 //! erreur, aucun en-tête brut ni corps ne va dans `tracing`, seuls quelques en-têtes sont gardés. Hôte et
 //! dépôt viennent de `remote.<n>.url`, que le dépôt écrit : validés, puis passés en `--flag=valeur`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use nyris_protocol::v1;
 use regex::Regex;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
-use super::budget::{Bucket, Budget};
+use super::budget::{Bucket, Budget, Etags};
 use super::detect::Hosts;
 use crate::db::now_ms;
 use crate::detached::{Capture, RunError, run_detached};
@@ -123,9 +124,26 @@ pub(crate) struct Forge {
     budgets: Mutex<HashMap<String, Budget>>,
     /// Hôtes connus de `gh` et `glab`, alias SSH, versions (`detect.rs`).
     hosts: Mutex<Hosts>,
+    /// Réponses à ETag des lectures de la cadence (`If-None-Match`).
+    etags: Mutex<Etags>,
+    /// Relectures demandées à la cadence (`refresh_project`, `after_push`).
+    requests: Mutex<Requests>,
+    /// Réveille la cadence : une demande est arrivée.
+    pub(crate) wake: Notify,
+    /// Avance de l'horloge (tests : l'horloge du test, budgets et cadence compris).
+    skew: AtomicI64,
     /// Environnement hérité ajouté (tests : `FAKE_FORGE_DIR`, variables à retirer).
     #[cfg(test)]
-    env: Vec<(String, String)>,
+    pub(crate) env: Vec<(String, String)>,
+}
+
+/// Relectures demandées à la cadence, prises à son tour suivant.
+#[derive(Debug, Default)]
+pub(crate) struct Requests {
+    /// Projets à relire aussitôt (`ForgeRefresh`, J5e) : passe l'attente, jamais le disjoncteur.
+    pub projects: HashSet<String>,
+    /// Poussées réussies : (projet, instant en ms).
+    pub pushed: Vec<(String, i64)>,
 }
 
 static FORGE: OnceLock<Forge> = OnceLock::new();
@@ -156,9 +174,53 @@ impl Forge {
             dir,
             budgets: Mutex::default(),
             hosts: Mutex::default(),
+            etags: Mutex::default(),
+            requests: Mutex::default(),
+            wake: Notify::new(),
+            skew: AtomicI64::new(0),
             #[cfg(test)]
             env: Vec::new(),
         }
+    }
+
+    /// Heure de l'exécuteur, en ms depuis l'époque (budgets, disjoncteur, recul, cadence).
+    pub(crate) fn now(&self) -> i64 {
+        now_ms().saturating_add(self.skew.load(Ordering::Relaxed))
+    }
+
+    /// Tests : avance l'horloge de l'exécuteur de `ms`.
+    #[cfg(test)]
+    pub(crate) fn advance(&self, ms: i64) {
+        self.skew.fetch_add(ms, Ordering::Relaxed);
+    }
+
+    /// Réponses à ETag. Jamais tenu à travers un `await`.
+    pub(crate) fn etags(&self) -> MutexGuard<'_, Etags> {
+        self.etags.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Relit le projet `project_id` aussitôt, **sans attendre** : la demande est posée, la cadence réveillée,
+    /// la lecture se fait dans sa tâche (hors de `mutates()`). Passe l'intervalle, le répit, le plafond et le
+    /// recul hors ligne ; jamais le disjoncteur. Point d'entrée de J5e (nettoyage) : un état inconnu ou
+    /// `stale` n'est jamais « fusionné ».
+    pub(crate) fn refresh_project(&self, project_id: &str) {
+        self.requests().projects.insert(project_id.to_owned());
+        self.wake.notify_one();
+    }
+
+    /// Poussée réussie dans le projet `project_id` : son dépôt est relu 2,5 s après.
+    pub(crate) fn after_push(&self, project_id: &str, now: i64) {
+        self.requests().pushed.push((project_id.to_owned(), now));
+        self.wake.notify_one();
+    }
+
+    /// Demandes en attente, vidées.
+    pub(crate) fn take_requests(&self) -> Requests {
+        std::mem::take(&mut *self.requests())
+    }
+
+    fn requests(&self) -> MutexGuard<'_, Requests> {
+        self.requests.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// `f` sur le budget de `host` (en minuscules, comme `run`).
@@ -179,28 +241,34 @@ impl Forge {
         Ok(cwd)
     }
 
-    async fn run(&self, mut call: ForgeCall) -> Result<CliOutput, v1::Error> {
+    pub(crate) async fn run(&self, mut call: ForgeCall) -> Result<CliOutput, v1::Error> {
         // Un seul budget par hôte, quelle que soit la casse de l'URL du distant.
         call.host.make_ascii_lowercase();
         let args = argv(&call)?;
         let read = retryable(&call);
         let mut delays = RETRIES.iter();
         loop {
-            let now = now_ms();
-            self.budget(&call.host, |b| {
-                b.allow(call.bucket, call.gesture, now)?;
-                b.debit(call.bucket);
-                Ok::<_, v1::Error>(())
-            })?;
+            let now = self.now();
+            self.budget(&call.host, |b| b.allow(call.bucket, call.gesture, now))?;
             let failed = match self.once(&call, &args).await {
                 Ok(out) => {
-                    if call.cli == Cli::Glab {
-                        self.budget(&call.host, |b| b.update_gitlab(&out.headers, now_ms()));
-                    }
+                    let now = self.now();
+                    self.budget(&call.host, |b| {
+                        // Un 304 ne coûte rien ; les en-têtes, s'il y en a, ont le dernier mot.
+                        if out.status != 304 {
+                            b.debit(call.bucket);
+                        }
+                        match call.cli {
+                            Cli::Glab => b.update_gitlab(&out.headers, now),
+                            Cli::Gh => b.update_github_headers(&out.headers, now),
+                        }
+                        b.online();
+                    });
                     return Ok(out);
                 }
                 Err(failed) => failed,
             };
+            self.budget(&call.host, |b| b.debit(call.bucket));
             let limited = failed.error.code == "forge_rate_limited";
             let delay = match failed.retry_after {
                 Some(wait) if limited && wait <= RETRY_AFTER_MAX => delays.next().map(|_| wait),
@@ -210,8 +278,16 @@ impl Forge {
             match delay.filter(|_| read) {
                 Some(delay) => tokio::time::sleep(delay).await,
                 None => {
+                    let now = self.now();
                     if limited {
-                        self.budget(&call.host, |b| b.trip(call.bucket, now_ms()));
+                        self.budget(&call.host, |b| b.trip(call.bucket, now));
+                    }
+                    // Erreur réseau (pas un créneau plein ni un abandon) : l'hôte recule.
+                    if failed.transient
+                        && failed.error.code == "forge_offline"
+                        && !call.host.is_empty()
+                    {
+                        self.budget(&call.host, |b| b.went_offline(now));
                     }
                     tracing::warn!(
                         cli = call.cli.name(),
@@ -297,7 +373,10 @@ impl Forge {
         } else {
             (0, Vec::new(), 0)
         };
-        if out.status.success() || status == 304 {
+        // Sans hôte (`auth status`) : l'état vient du JSON, jamais du code de sortie (`glab auth status
+        // --all` sort en 1 si une seule instance échoue ; les autres restent connues).
+        let hostless = call.host.is_empty() && !out.stdout.is_empty();
+        if out.status.success() || status == 304 || hostless {
             let mut body = out.stdout;
             body.drain(..body_at);
             return Ok(CliOutput {
@@ -308,8 +387,16 @@ impl Forge {
         }
         let stderr = redact(&String::from_utf8_lossy(&out.stderr), None);
         let code = out.status.code().unwrap_or(-1);
-        let error = classify(code, status, &stderr)
-            .unwrap_or_else(|| err("forge_failed", message_tail(&stderr)));
+        // Un 403 dont les en-têtes disent le quota épuisé est un refus de quota, quel que soit le message.
+        let exhausted = status == 403
+            && headers.iter().any(|(k, v)| {
+                matches!(k.as_str(), "x-ratelimit-remaining" | "ratelimit-remaining") && v == "0"
+            });
+        let error = match exhausted {
+            true => err("forge_rate_limited", message_tail(&stderr)),
+            false => classify(code, status, &stderr)
+                .unwrap_or_else(|| err("forge_failed", message_tail(&stderr))),
+        };
         let server = (500..600).contains(&status) || SERVER_ERROR.is_match(&stderr);
         let retry_after = headers
             .iter()
@@ -357,7 +444,25 @@ fn retryable(call: &ForgeCall) -> bool {
             .unwrap_or_default()
     };
     let reads = arg(0) == "api" || matches!(arg(1), "view" | "list" | "status" | "checks" | "diff");
-    call.intent == Intent::Read && reads && !looks_like_write(&call.args)
+    call.intent == Intent::Read
+        && reads
+        && (!looks_like_write(&call.args) || graphql_query(&call.args))
+}
+
+/// `api graphql -f query=<requête>` exactement, la requête n'étant pas une mutation : une lecture, que gh
+/// envoie en POST (seul `-f query=` en fait une écriture d'après `looks_like_write`).
+fn graphql_query(args: &[OsString]) -> bool {
+    let [api, graphql, f, query] = args else {
+        return false;
+    };
+    let Some(query) = query.to_str().and_then(|q| q.strip_prefix("query=")) else {
+        return false;
+    };
+    let query = query.trim_start();
+    api == "api"
+        && graphql == "graphql"
+        && f == "-f"
+        && (query.starts_with('{') || query.starts_with("query"))
 }
 
 /// Un champ, un corps ou une méthode, sous toute forme : `--field`, `--raw-field`, `--input`, `--method`
@@ -656,7 +761,7 @@ pub(crate) fn parse_include(out: &[u8]) -> (u16, Vec<(String, String)>, &[u8]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{Arc as StdArc, Mutex as StdMutex};
 
     use serde_json::{Value, json};
@@ -1121,7 +1226,7 @@ mod tests {
 
     /// `nyris-fake-forge`, dans `target/<profil>/`, quelques dossiers au-dessus du test (`deps/` ou
     /// `build/nyris-daemon/<hash>/`).
-    fn fake_bin() -> PathBuf {
+    pub(crate) fn fake_bin() -> PathBuf {
         let name = format!("nyris-fake-forge{}", std::env::consts::EXE_SUFFIX);
         let exe = std::env::current_exe().unwrap();
         let bin = exe
@@ -1135,13 +1240,13 @@ mod tests {
 
     /// Faux `gh` et `glab` dans un dossier temporaire, leur état (`FAKE_FORGE_DIR`), et un exécuteur à part
     /// (créneaux et budgets propres au test).
-    struct Fake {
-        tmp: tempfile::TempDir,
-        forge: Forge,
+    pub(crate) struct Fake {
+        pub(crate) tmp: tempfile::TempDir,
+        pub(crate) forge: Forge,
     }
 
     impl Fake {
-        fn new(rules: Value) -> Fake {
+        pub(crate) fn new(rules: Value) -> Fake {
             Fake::with_data(rules, None)
         }
 
@@ -1169,11 +1274,11 @@ mod tests {
             Fake { tmp, forge }
         }
 
-        fn path(&self, name: &str) -> PathBuf {
+        pub(crate) fn path(&self, name: &str) -> PathBuf {
             self.tmp.path().join("state").join(name)
         }
 
-        fn call(&self, cli: Cli, args: &[&str]) -> ForgeCall {
+        pub(crate) fn call(&self, cli: Cli, args: &[&str]) -> ForgeCall {
             let host = if cli == Cli::Gh {
                 "github.com"
             } else {
@@ -1190,7 +1295,7 @@ mod tests {
         }
 
         /// Appels notés par le faux, dans l'ordre.
-        fn calls(&self) -> Vec<Value> {
+        pub(crate) fn calls(&self) -> Vec<Value> {
             lines(&self.path("calls.jsonl"))
         }
     }
@@ -1210,6 +1315,41 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10), "{what}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// Un 304 ne baisse pas le reste connu ; une réponse pleine, si (sans en-têtes : décompte local).
+    #[tokio::test]
+    async fn not_modified_costs_nothing() {
+        let fake = Fake::new(json!([
+            { "args": ["If-None-Match"], "exit": 1, "status": 304 },
+            { "args": ["api"], "status": 200, "stdout": "[]" }
+        ]));
+        let now = fake.forge.now();
+        let reset = (now / 1000 + 600).to_string();
+        let h = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        let limits = [
+            h("ratelimit-limit", "100"),
+            h("ratelimit-remaining", "50"),
+            h("ratelimit-reset", &reset),
+        ];
+        let host = "gitlab.example.com";
+        fake.forge.budget(host, |b| b.update_gitlab(&limits, now));
+        let remaining = || {
+            let mut h = v1::ForgeHost::default();
+            fake.forge.budget(host, |b| b.fill(&mut h, now));
+            h.core_remaining
+        };
+        let mut call = fake.call(
+            Cli::Glab,
+            &["api", "projects/1", "-H", "If-None-Match: \"e\""],
+        );
+        call.include = true;
+        assert_eq!(fake.forge.run(call).await.unwrap().status, 304);
+        assert_eq!(remaining(), 50, "304 gratuit");
+        let mut call = fake.call(Cli::Glab, &["api", "projects/1"]);
+        call.include = true;
+        assert_eq!(fake.forge.run(call).await.unwrap().status, 200);
+        assert_eq!(remaining(), 49);
     }
 
     /// `gh api` sort en 1 sur un 304 : ligne d'état lue d'abord, succès, corps vide (le cache sert).
@@ -1357,9 +1497,26 @@ mod tests {
             &["pr", "edit", "--add-reviewer=a"],
             &["mr", "note", "1"],
             &["run", "rerun", "5"],
+            &["api", "graphql", "-f", "query=mutation { addComment }"],
+            &["api", "graphql", "-f", "query=query { x }", "-F", "v=@-"],
+            &["api", "graphql", "-F", "query=query { x }"],
+            &["api", "graphql", "-f", "body=query { x }"],
         ] {
             assert!(!retried(Intent::Read, write), "{write:?}");
         }
+        // Une requête GraphQL de lecture est une lecture (T4 : vérifications agrégées).
+        assert!(retried(
+            Intent::Read,
+            &["api", "graphql", "-f", "query=query { viewer { login } }"]
+        ));
+        assert!(retried(
+            Intent::Read,
+            &["api", "graphql", "-f", "query={ viewer { login } }"]
+        ));
+        assert!(!retried(
+            Intent::Write,
+            &["api", "graphql", "-f", "query={ x }"]
+        ));
     }
 
     /// Une lecture en erreur réseau ou 5xx est réessayée deux fois (250 ms puis 1 s) ; une écriture jamais.
@@ -1559,5 +1716,84 @@ mod tests {
             1,
             "le second n'est pas parti (même hôte, autre casse)"
         );
+    }
+
+    /// Un 403 dont `x-ratelimit-remaining` vaut 0 (sans « rate limit » dans le message) ouvre le
+    /// disjoncteur ; le suivant ne part pas.
+    #[tokio::test]
+    async fn exhausted_403_is_rate_limited() {
+        let fake = Fake::new(json!([{
+            "args": ["api"], "exit": 1, "status": 403, "reason": "Forbidden",
+            "headers": [["X-Ratelimit-Remaining", "0"]], "stderr": "gh: Forbidden (HTTP 403)"
+        }]));
+        let mut call = fake.call(Cli::Gh, &["api", "repos/o/r/pulls"]);
+        call.include = true;
+        let e = fake.forge.run(call.clone()).await.unwrap_err();
+        assert_eq!(e.code, "forge_rate_limited");
+        let e = fake.forge.run(call).await.unwrap_err();
+        assert_eq!(e.code, "forge_rate_limited");
+        assert_eq!(fake.calls().len(), 1, "disjoncteur ouvert");
+    }
+
+    /// `glab auth status --all` sort en 1 quand une instance échoue : la liste (JSON) est rendue quand même.
+    #[tokio::test]
+    async fn hostless_auth_status_ignores_exit() {
+        let fake = Fake::new(json!([{
+            "cli": "glab", "args": ["auth", "status"], "exit": 1,
+            "stdout": "[{\"host\":\"gitlab.com\",\"state\":\"success\",\"user\":\"moi\"}]"
+        }]));
+        let mut call = fake.call(Cli::Glab, &["auth", "status", "--all", "-F", "json"]);
+        call.host = String::new();
+        call.repo = None;
+        let out = fake.forge.run(call).await.unwrap();
+        assert!(out.body.starts_with(b"["));
+    }
+
+    /// Erreur réseau : l'hôte recule (un appel de fond ne part plus pendant 60 s, un geste passe) ; le
+    /// premier succès le remet en ligne.
+    #[tokio::test]
+    async fn network_error_backs_off_host() {
+        let fake = Fake::new(json!([
+            { "args": ["api", "ok"], "stdout": "{}" },
+            { "args": ["api"], "exit": 1, "stderr": "dial tcp: lookup api.github.com: no such host" },
+        ]));
+        let bad = || {
+            let mut c = fake.call(Cli::Gh, &["api", "user"]);
+            c.intent = Intent::Write;
+            c
+        };
+        let e = fake.forge.run(bad()).await.unwrap_err();
+        assert_eq!(e.code, "forge_offline");
+        assert!(fake.forge.budget("github.com", |b| b.is_offline()));
+        let e = fake.forge.run(bad()).await.unwrap_err();
+        assert_eq!(e.code, "forge_offline");
+        assert_eq!(fake.calls().len(), 1, "recul : rien lancé");
+        let mut gesture = fake.call(Cli::Gh, &["api", "ok"]);
+        gesture.gesture = true;
+        fake.forge.run(gesture).await.unwrap();
+        assert!(
+            !fake.forge.budget("github.com", |b| b.is_offline()),
+            "en ligne"
+        );
+        fake.forge.run(bad()).await.unwrap_err();
+        fake.forge.advance(60_000);
+        fake.forge.run(bad()).await.unwrap_err();
+        assert_eq!(
+            fake.calls().len(),
+            4,
+            "60 s plus tard (horloge du test) : relancé"
+        );
+    }
+
+    /// `refresh_project` et `after_push` posent la demande et rendent aussitôt.
+    #[test]
+    fn requests_taken_once() {
+        let forge = Forge::new(std::env::temp_dir().join("nyris-forge-test"));
+        forge.refresh_project("p");
+        forge.after_push("q", 7);
+        let r = forge.take_requests();
+        assert!(r.projects.contains("p"));
+        assert_eq!(r.pushed, [("q".to_owned(), 7)]);
+        assert!(forge.take_requests().projects.is_empty());
     }
 }

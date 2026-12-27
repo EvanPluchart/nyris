@@ -212,6 +212,11 @@ pub(crate) async fn run_with(
     });
     let ctx = state.op_ctx();
     let setups = runner::watch_setups(ctx.clone());
+    let forge_poll = crate::forge::cadence::spawn(
+        state.projects.clone(),
+        state.terminals.clone(),
+        state.writes.clone(),
+    );
     let (phase, phase_rx) = watch::channel(Phase::Running);
     tracing::info!(pid = std::process::id(), ?endpoint, "démon prêt");
 
@@ -262,6 +267,7 @@ pub(crate) async fn run_with(
         watch,
         git_status,
         forge_detect,
+        forge_poll,
         history,
         activity,
         setups,
@@ -961,7 +967,10 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             state.projects.scm.git_version(),
         )
         .map(|()| {
-            state.projects.scm.watch(conn.id, r.workspace_ids);
+            let scm = &state.projects.scm;
+            scm.watch(conn.id, r.workspace_ids, r.selected, r.visible);
+            // Priorités de la cadence des hébergeurs changées.
+            crate::forge::exec::forge().wake.notify_one();
         })),
         Some(Method::GitStatusGet(r)) => {
             let ctx = state.op_ctx();
@@ -1040,9 +1049,10 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             | Method::ReviewCreate(_)
             | Method::ChecksGet(_)
             | Method::CheckLogGet(_)
-            | Method::WorkItemSearch(_)
-            | Method::ForgeRefresh(_),
+            | Method::WorkItemSearch(_),
         ) => forge_unsupported(),
+        // Hors de la barrière : demande la lecture et rend aussitôt (la cadence lit en fond).
+        Some(Method::ForgeRefresh(r)) => ok(crate::forge::cadence::refresh(&state.projects, &r)),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1773,7 +1783,6 @@ mod tests {
             (Method::ChecksGet(Default::default()), false),
             (Method::CheckLogGet(Default::default()), false),
             (Method::WorkItemSearch(Default::default()), false),
-            (Method::ForgeRefresh(Default::default()), false),
             (
                 Method::WorkspaceCreate(v1::WorkspaceCreate {
                     from_review: "github:412".into(),
@@ -1794,6 +1803,38 @@ mod tests {
             let (request, mut rx) = request_of(&state, method).await;
             request.await;
             assert_eq!(error_code(reply(rx.recv().await.unwrap())), "unsupported");
+        }
+    }
+
+    /// `ForgeRefresh` (bras 77) : servi hors de la barrière, rend aussitôt ; sans espace ni projet,
+    /// `invalid_argument` ; inconnus, `unknown_workspace` / `unknown_project`.
+    #[tokio::test]
+    async fn forge_refresh_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let cases = [
+            (v1::ForgeRefresh::default(), "invalid_argument"),
+            (
+                v1::ForgeRefresh {
+                    workspace_id: "absent".into(),
+                    ..Default::default()
+                },
+                "unknown_workspace",
+            ),
+            (
+                v1::ForgeRefresh {
+                    project_id: "absent".into(),
+                    ..Default::default()
+                },
+                "unknown_project",
+            ),
+        ];
+        for (req, code) in cases {
+            let method = Method::ForgeRefresh(req);
+            assert!(!mutates(Some(&method)));
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            assert_eq!(error_code(reply(rx.recv().await.unwrap())), code);
         }
     }
 

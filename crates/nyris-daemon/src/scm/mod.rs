@@ -69,14 +69,22 @@ pub(crate) struct Scm {
 #[derive(Default)]
 struct Live {
     spaces: HashMap<String, Space>,
-    /// Espaces montrés, par connexion (`GitWatch`).
-    shown: HashMap<u64, HashSet<String>>,
+    /// Espaces suivis par connexion (`GitWatch`).
+    shown: HashMap<u64, Watch>,
     /// Espaces dont `.git` a changé, pas encore vus par la cadence.
     pokes: HashSet<String>,
     /// Espaces relus par un geste (`GitStatusGet`) : leur relecture automatique reprend.
     resumed: HashSet<String>,
     /// Un résumé a changé depuis la dernière republication.
     summary_dirty: bool,
+}
+
+/// `GitWatch` d'une connexion : espaces au panneau ouvert, espace sélectionné, espaces montrés.
+#[derive(Default)]
+struct Watch {
+    ids: HashSet<String>,
+    selected: String,
+    visible: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -171,11 +179,40 @@ impl Scm {
         status
     }
 
-    /// Remplace l'ensemble montré de la connexion `conn` (`WATCH_MAX` espaces au plus).
-    pub(crate) fn watch(&self, conn: u64, ids: Vec<String>) {
-        let ids: HashSet<String> = ids.into_iter().take(WATCH_MAX).collect();
-        self.live().shown.insert(conn, ids);
+    /// Remplace ce que suit la connexion `conn` : espaces au panneau ouvert, sélectionné, montrés
+    /// (`WATCH_MAX` au plus chacun). Le sélectionné et les montrés donnent les priorités 1 et 2 de la
+    /// cadence des hébergeurs.
+    pub(crate) fn watch(
+        &self,
+        conn: u64,
+        ids: Vec<String>,
+        selected: String,
+        visible: Vec<String>,
+    ) {
+        let watch = Watch {
+            ids: ids.into_iter().take(WATCH_MAX).collect(),
+            selected,
+            visible: visible.into_iter().take(WATCH_MAX).collect(),
+        };
+        self.live().shown.insert(conn, watch);
         self.wake.notify_one();
+    }
+
+    /// Espaces sélectionnés (un par connexion au plus).
+    pub(crate) fn selected(&self) -> HashSet<String> {
+        let live = self.live();
+        let selected = live.shown.values().map(|w| w.selected.clone());
+        selected.filter(|s| !s.is_empty()).collect()
+    }
+
+    /// Espaces montrés : `visible`, et ceux au panneau ouvert.
+    pub(crate) fn visible(&self) -> HashSet<String> {
+        let live = self.live();
+        let all = live
+            .shown
+            .values()
+            .flat_map(|w| w.visible.iter().chain(&w.ids));
+        all.cloned().collect()
     }
 
     /// La connexion `conn` est partie : son ensemble montré est libéré.
@@ -187,7 +224,12 @@ impl Scm {
 
     /// Espaces montrés par au moins une connexion.
     pub(crate) fn shown(&self) -> HashSet<String> {
-        self.live().shown.values().flatten().cloned().collect()
+        let live = self.live();
+        live.shown
+            .values()
+            .flat_map(|w| w.ids.iter())
+            .cloned()
+            .collect()
     }
 
     /// `.git` de l'espace a changé : la cadence le relit.

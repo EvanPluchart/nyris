@@ -7,8 +7,12 @@
 //! (relevé frais) ; sans projet, elle ne lit que les listes (argv constant, aucun texte du dépôt).
 
 pub(crate) mod budget;
+pub(crate) mod cadence;
 pub(crate) mod detect;
 pub(crate) mod exec;
+mod github;
+mod gitlab;
+pub(crate) mod poll;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -23,7 +27,6 @@ use budget::Bucket;
 use detect::{cli_of, is_ssh, parse_remote, pick_remote, public_provider};
 use exec::{Cli, ForgeCall, Intent, forge, locate, repo_ok};
 
-use crate::db::now_ms;
 use crate::projects::config::checkout_kind;
 use crate::projects::discovery::db_err;
 use crate::projects::{Projects, git};
@@ -210,8 +213,12 @@ async fn state(cli: Cli, host: &str, terminals: &Terminals) -> String {
     if locate(cli, terminals).await.is_none() {
         return "cli_missing".into();
     }
-    if !host.is_empty() && forge().budget(host, |b| b.breaker_open(now_ms())) {
+    if !host.is_empty() && forge().budget(host, |b| b.breaker_open(forge().now())) {
         return "rate_limited".into();
+    }
+    // Recul hors ligne (cadence, ou tout appel) : jusqu'au premier succès.
+    if !host.is_empty() && forge().budget(host, |b| b.is_offline()) {
+        return "offline".into();
     }
     match forge().hosts().account(cli, host) {
         None => String::new(),
@@ -237,7 +244,7 @@ async fn host_row(cli: Cli, host: &str, terminals: &Terminals) -> v1::ForgeHost 
         if let Some(Some(a)) = forge().hosts().account(cli, host) {
             row.account = a.login.clone();
         }
-        forge().budget(host, |b| b.fill(&mut row, now_ms()));
+        forge().budget(host, |b| b.fill(&mut row, forge().now()));
     }
     row
 }
@@ -297,7 +304,7 @@ pub(crate) async fn status(
 
 /// `ReviewSummary` d'une ligne de `review_cache` (`summary_json` aux clés du contrat, écrit par la
 /// cadence) ; illisible ou sans numéro : rien.
-fn summary_of(json: &str) -> Option<v1::ReviewSummary> {
+pub(super) fn summary_of(json: &str) -> Option<v1::ReviewSummary> {
     let v: Value = serde_json::from_str(json).ok()?;
     let s = |k: &str| {
         v.get(k)

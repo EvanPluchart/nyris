@@ -20,7 +20,6 @@ pub(crate) enum Bucket {
 }
 
 impl Bucket {
-    #[allow(dead_code, reason = "lu par update_github, branché par la tâche 4")]
     const ALL: [Bucket; 3] = [Bucket::Core, Bucket::Graphql, Bucket::Search];
 
     fn name(self) -> &'static str {
@@ -56,18 +55,28 @@ struct Window {
     reset_ms: i64,
 }
 
+/// Premier recul hors ligne, puis doublé (4 fois au plus) jusqu'à `OFFLINE_MAX` (Orca).
+const OFFLINE_FIRST: i64 = 60_000;
+const OFFLINE_MAX: i64 = 15 * 60_000;
+
 /// Budget d'un hôte.
 #[derive(Debug, Default)]
 pub(crate) struct Budget {
     windows: [Option<Window>; 3],
     /// Disjoncteur ouvert jusqu'à (ms), par seau.
     tripped: [i64; 3],
+    /// Hors ligne depuis une erreur réseau : (prochain appel d'arrière-plan permis, recul), jusqu'au premier
+    /// succès.
+    offline: Option<(i64, i64)>,
 }
 
 impl Budget {
     /// `gh api rate_limit` : `resources.<seau>.{limit, remaining, reset}` (`reset` en secondes) ; une
     /// fenêtre déjà échue ou mal formée est ignorée.
-    #[allow(dead_code, reason = "`gh api rate_limit`, lu par la tâche 4 (cadence)")]
+    #[allow(
+        dead_code,
+        reason = "`gh api rate_limit` : la cadence lit les en-têtes `x-ratelimit-*` des réponses"
+    )]
     pub(crate) fn update_github(&mut self, json: &Value, now: i64) {
         for bucket in Bucket::ALL {
             let w = &json["resources"][bucket.name()];
@@ -104,6 +113,42 @@ impl Budget {
         }
     }
 
+    /// En-têtes `x-ratelimit-*` d'une réponse `--include` de GitHub (`x-ratelimit-resource` : le seau).
+    pub(crate) fn update_github_headers(&mut self, headers: &[(String, String)], now: i64) {
+        let get = |name: &str| Some(headers.iter().find(|(k, _)| k == name)?.1.trim());
+        let num = |name: &str| get(name)?.parse::<u64>().ok();
+        let bucket = Bucket::ALL
+            .into_iter()
+            .find(|b| get("x-ratelimit-resource") == Some(b.name()));
+        let reset = num("x-ratelimit-reset").and_then(|s| i64::try_from(s).ok()?.checked_mul(1000));
+        if let (Some(bucket), Some(limit), Some(remaining), Some(reset_ms)) = (
+            bucket,
+            num("x-ratelimit-limit"),
+            num("x-ratelimit-remaining"),
+            reset,
+        ) {
+            self.set(bucket, limit, remaining, reset_ms, now);
+        }
+    }
+
+    /// Erreur réseau à `now` : hors ligne, recul de 60 s doublé jusqu'à 15 min.
+    pub(crate) fn went_offline(&mut self, now: i64) {
+        let backoff = self
+            .offline
+            .map_or(OFFLINE_FIRST, |(_, b)| (b * 2).min(OFFLINE_MAX));
+        self.offline = Some((now.saturating_add(backoff), backoff));
+    }
+
+    /// Un appel a réussi : de nouveau en ligne.
+    pub(crate) fn online(&mut self) {
+        self.offline = None;
+    }
+
+    /// Hors ligne (jusqu'au premier succès).
+    pub(crate) fn is_offline(&self) -> bool {
+        self.offline.is_some()
+    }
+
     /// Une requête partie : le reste connu baisse d'un.
     pub(crate) fn debit(&mut self, bucket: Bucket) {
         if let Some(w) = &mut self.windows[bucket as usize] {
@@ -112,9 +157,17 @@ impl Budget {
     }
 
     /// `forge_rate_limited` si le disjoncteur du seau est ouvert, ou si un appel de fond passerait sous le
-    /// plancher d'une fenêtre en cours ; un geste passe le plancher.
+    /// plancher d'une fenêtre en cours ; `forge_offline` pour un appel de fond pendant le recul hors ligne.
+    /// Un geste passe le plancher et le recul, jamais le disjoncteur.
     pub(crate) fn allow(&self, bucket: Bucket, gesture: bool, now: i64) -> Result<(), v1::Error> {
         let name = bucket.name();
+        if let Some((retry_at, _)) = self.offline
+            && now < retry_at
+            && !gesture
+        {
+            let secs = (retry_at - now + 999) / 1000;
+            return Err(err("forge_offline", format!("offline: retry in {secs} s")));
+        }
         let until = self.tripped[bucket as usize];
         if now < until {
             let secs = (until - now + 999) / 1000;
@@ -182,26 +235,21 @@ impl Budget {
 }
 
 /// Entrées gardées par `Etags`.
-#[allow(dead_code, reason = "cache d'ETag, branché par la tâche 4 (cadence)")]
 const ETAGS_MAX: usize = 512;
 /// Octets gardés par `Etags`, tous corps confondus.
-#[allow(dead_code, reason = "cache d'ETag, branché par la tâche 4 (cadence)")]
 const ETAGS_BYTES: usize = 32 * 1024 * 1024;
 /// Corps plus gros : jamais gardé.
-#[allow(dead_code, reason = "cache d'ETag, branché par la tâche 4 (cadence)")]
 const ETAG_BODY_MAX: usize = 1024 * 1024;
 
 /// Cache LRU des réponses à ETag : clé = hôte + chemin, valeur = ETag + corps. Borné en entrées et en octets
 /// (la sortie de l'hébergeur n'est pas fiable).
 // ponytail: recherche linéaire sur 512 entrées au plus ; un index si le cache grossit.
-#[allow(dead_code, reason = "cache d'ETag, branché par la tâche 4 (cadence)")]
 #[derive(Debug, Default)]
 pub(crate) struct Etags {
     entries: VecDeque<(String, String, Vec<u8>)>,
     bytes: usize,
 }
 
-#[allow(dead_code, reason = "cache d'ETag, branché par la tâche 4 (cadence)")]
 impl Etags {
     /// ETag et corps gardés pour `host` + `path`, remontés en tête.
     pub(crate) fn get(&mut self, host: &str, path: &str) -> Option<(&str, &[u8])> {
@@ -237,12 +285,10 @@ impl Etags {
     }
 }
 
-#[allow(dead_code, reason = "cache d'ETag, branché par la tâche 4 (cadence)")]
 fn etag_key(host: &str, path: &str) -> String {
     format!("{host}\n{path}")
 }
 
-#[allow(dead_code, reason = "cache d'ETag, branché par la tâche 4 (cadence)")]
 fn entry_bytes((key, etag, body): &(String, String, Vec<u8>)) -> usize {
     key.len() + etag.len() + body.len()
 }
@@ -378,6 +424,58 @@ mod tests {
         assert_eq!(b.level(), "low");
         b.update_github(&github((5000, 5000), (5000, 499), (30, 30)), NOW);
         assert_eq!(b.level(), "critical");
+    }
+
+    /// Hors ligne : recul 60 s, doublé jusqu'à 15 min (4 doublements) ; un appel de fond attend, un geste
+    /// passe ; le premier succès remet en ligne.
+    #[test]
+    fn offline_backoff() {
+        let mut b = Budget::default();
+        assert!(!b.is_offline());
+        let mut at = NOW;
+        for want in [60, 120, 240, 480, 900, 900] {
+            b.went_offline(at);
+            assert!(b.is_offline());
+            let until = at + want * 1000;
+            assert_eq!(
+                code(b.allow(Bucket::Core, false, until - 1)),
+                "forge_offline",
+                "{want} s"
+            );
+            assert!(b.allow(Bucket::Core, true, until - 1).is_ok(), "geste");
+            assert!(b.allow(Bucket::Core, false, until).is_ok(), "{want} s");
+            at = until;
+        }
+        b.online();
+        assert!(!b.is_offline());
+        b.went_offline(at);
+        assert_eq!(
+            code(b.allow(Bucket::Core, false, at + 59_999)),
+            "forge_offline",
+            "recul remis à 60 s"
+        );
+    }
+
+    /// En-têtes de GitHub : `x-ratelimit-resource` choisit le seau ; sans lui, rien.
+    #[test]
+    fn github_headers_fill_bucket() {
+        let h = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        let reset = (NOW / 1000 + 600).to_string();
+        let mut b = Budget::default();
+        let mut headers = vec![
+            h("x-ratelimit-limit", "5000"),
+            h("x-ratelimit-remaining", "40"),
+            h("x-ratelimit-reset", &reset),
+        ];
+        b.update_github_headers(&headers, NOW);
+        assert!(b.allow(Bucket::Core, false, NOW).is_ok(), "seau inconnu");
+        headers.push(h("x-ratelimit-resource", "graphql"));
+        b.update_github_headers(&headers, NOW);
+        assert_eq!(
+            code(b.allow(Bucket::Graphql, false, NOW)),
+            "forge_rate_limited"
+        );
+        assert!(b.allow(Bucket::Core, false, NOW).is_ok());
     }
 
     /// 512 entrées au plus, la moins récemment lue part la première ; clé = hôte + chemin.

@@ -1,0 +1,1234 @@
+//! Cadence des hébergeurs (J5d) : résumés de PR / MR et d'issue de chaque espace (`Workspace.review`,
+//! `.issue`), lus par dépôt dans une tâche de fond (`spawn`), jamais dans `mutates()`.
+//!
+//! Un tour d'un dépôt : la liste des PR ouvertes (ETag : un tour calme coûte un 304, gratuit), la liaison
+//! branche → PR (dépôt de tête = dépôt de l'amont ; un lien explicite a autorité), les PR liées sorties de
+//! la liste lues une à une, les PR fermées d'une branche sans PR ouverte toutes les 15 min, puis, si la
+//! liste a changé ou si une vérification est en cours, une requête GraphQL (GitHub) ou le détail et les
+//! approbations de chaque MR liée (GitLab), et l'issue liée. Priorités, intervalles et plafond : `poll.rs`.
+//! Hors ligne ou disjoncteur : aucun appel, les résumés restent, `stale` et datés. Un emplacement non
+//! approuvé à clé de transport (`no_net`) : aucun appel, le cache seul répond.
+//!
+//! Tout ce que rend l'hébergeur est borné à la lecture (`pr`, `issue`) et gardé brut : l'app l'échappe à
+//! l'affichage (table des caractères cachés).
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nyris_protocol::git_config::is_transport;
+use nyris_protocol::v1;
+use tokio::sync::{Mutex, broadcast};
+use tokio::task::JoinSet;
+
+use super::budget::Bucket;
+use super::detect::{cli_of, parse_remote};
+use super::exec::{Cli, Forge, ForgeCall, Intent, Requests, host_ok, locate, repo_ok};
+use super::poll::{Pacer, Priority, RepoKey, RepoState, interval};
+use super::{github, gitlab, summary_of};
+use crate::db::forge::CacheRow;
+use crate::projects::discovery::db_err;
+use crate::projects::{Projects, err, git};
+use crate::server::WriteGate;
+use crate::terminals::Terminals;
+
+/// Éléments d'une liste lus au plus (une page).
+pub(crate) const ITEMS_MAX: usize = 100;
+const TITLE_MAX: usize = 256;
+const BRANCH_MAX: usize = 255;
+const URL_MAX: usize = 2048;
+/// Recherche des PR fermées d'une branche sans PR ouverte.
+const CLOSED_EVERY_MS: i64 = 15 * 60_000;
+/// Sommeil le plus long de la cadence (réglage `forge.refresh` relu au moins à ce rythme).
+const SLEEP_MAX: Duration = Duration::from_secs(60);
+
+/// Une PR / MR lue, bornée.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Pr {
+    pub number: u32,
+    pub title: String,
+    /// `draft`, `open`, `merged` ou `closed`.
+    pub state: String,
+    pub head_branch: String,
+    /// Dépôt de tête (`owner/name`, chemin GitLab) ; `None` : inconnu (fork GitLab, dépôt supprimé).
+    pub head_repo: Option<String>,
+    pub head_sha: String,
+    /// https vers l'hôte du dépôt, sinon vide.
+    pub url: String,
+}
+
+impl Pr {
+    /// La tête n'est pas le dépôt `repo` (ou inconnue).
+    pub(crate) fn fork(&self, repo: &str) -> bool {
+        !self
+            .head_repo
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(repo))
+    }
+
+    fn open(&self) -> bool {
+        matches!(self.state.as_str(), "open" | "draft")
+    }
+}
+
+/// PR bornée : numéro dans `u32` (0 refusé), titre 256 caractères, branche 255 octets, sha hexadécimal,
+/// URL https vers `host`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pr(
+    number: u64,
+    title: &str,
+    state: &str,
+    head_branch: &str,
+    head_repo: Option<String>,
+    head_sha: &str,
+    url: &str,
+    host: &str,
+) -> Option<Pr> {
+    let number = u32::try_from(number).ok().filter(|n| *n > 0)?;
+    let sha_ok = head_sha.len() <= 64 && head_sha.bytes().all(|b| b.is_ascii_hexdigit());
+    Some(Pr {
+        number,
+        title: chars(title, TITLE_MAX),
+        state: state.to_owned(),
+        head_branch: bytes(head_branch, BRANCH_MAX),
+        head_repo: head_repo.filter(|r| r.len() <= 1024),
+        head_sha: if sha_ok {
+            head_sha.to_owned()
+        } else {
+            String::new()
+        },
+        url: https(url, host),
+    })
+}
+
+/// Issue bornée comme une PR ; `state` : `open` ou `closed`.
+pub(crate) fn issue(
+    provider: &str,
+    number: u64,
+    title: &str,
+    state: &str,
+    url: &str,
+    host: &str,
+    fetched_at: i64,
+) -> Option<v1::IssueSummary> {
+    Some(v1::IssueSummary {
+        provider: provider.to_owned(),
+        number: u32::try_from(number).ok().filter(|n| *n > 0)?,
+        title: chars(title, TITLE_MAX),
+        state: match state {
+            "open" | "closed" => state.to_owned(),
+            _ => String::new(),
+        },
+        url: https(url, host),
+        fetched_at,
+        stale: false,
+    })
+}
+
+fn chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+fn bytes(s: &str, max: usize) -> String {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+/// `url` si c'est une URL https vers `host` (ASCII visible, 2 048 octets au plus), sinon vide.
+fn https(url: &str, host: &str) -> String {
+    let ok = url.len() <= URL_MAX
+        && url.bytes().all(|b| b.is_ascii_graphic())
+        && url
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split('/').next())
+            .is_some_and(|authority| authority.eq_ignore_ascii_case(host));
+    if ok { url.to_owned() } else { String::new() }
+}
+
+/// Encodage en pourcent d'un segment de chemin ou d'une valeur de requête (tout sauf `A-Za-z0-9-._~`).
+pub(crate) fn encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Amont de la branche d'un espace.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Upstream {
+    /// Statut pas encore lu : rien n'est décidé.
+    Unknown,
+    /// `(dépôt de l'amont, branche de l'amont)` ; `None` : sans amont, donc sans PR.
+    Known(Option<(String, String)>),
+}
+
+/// La PR de l'espace dans `prs` : la PR liée si elle y est (elle a autorité ; hors liste : `None`, lue à
+/// part), sinon celle dont la branche de tête est celle de l'amont **et** dont le dépôt de tête est celui
+/// de l'amont (une PR de fork au même nom n'est jamais prise). La plus récente si plusieurs.
+pub(crate) fn link<'a>(prs: &'a [Pr], up: &Upstream, linked: Option<u32>) -> Option<&'a Pr> {
+    if let Some(n) = linked {
+        return prs.iter().find(|p| p.number == n);
+    }
+    let Upstream::Known(Some((repo, branch))) = up else {
+        return None;
+    };
+    prs.iter()
+        .filter(|p| p.head_branch == *branch && !p.fork(repo))
+        .max_by_key(|p| p.number)
+}
+
+/// Une requête de vérifications : liste changée, requête due (plafond au tour d'avant), ou vérifications
+/// en cours.
+pub(crate) fn needs_graphql<'a>(
+    changed: bool,
+    owed: bool,
+    checks: impl IntoIterator<Item = &'a String>,
+) -> bool {
+    changed || owed || checks.into_iter().any(|c| c == "pending")
+}
+
+/// Un espace suivi.
+#[derive(Debug, Clone)]
+struct Space {
+    id: String,
+    checkout_id: String,
+    /// Emplacement (distants lus là).
+    root: PathBuf,
+    priority: Priority,
+    linked_review: Option<u32>,
+    linked_issue: Option<u32>,
+}
+
+/// Un dépôt suivi et ses espaces (de tous les projets qui l'ont pour hébergeur).
+#[derive(Debug, Clone)]
+struct Repo {
+    key: RepoKey,
+    projects: Vec<String>,
+    spaces: Vec<Space>,
+    /// Un emplacement non approuvé à clé de transport : aucun appel.
+    no_net: bool,
+}
+
+impl Repo {
+    fn priority(&self) -> Priority {
+        self.spaces
+            .iter()
+            .map(|s| s.priority)
+            .min()
+            .unwrap_or_default()
+    }
+}
+
+/// Un tour à faire.
+struct Job {
+    repo: Repo,
+    gesture: bool,
+    now: i64,
+}
+
+/// Ce qu'un tour sait d'un dépôt entre deux tours.
+#[derive(Debug, Default)]
+struct Memo {
+    list: Option<Vec<Pr>>,
+    /// `numéro → (vérifications, décision)`.
+    checks: HashMap<u32, (String, String)>,
+    /// Vérifications dues (plafond atteint au tour d'avant).
+    owed: bool,
+    /// Par (dépôt de l'amont en minuscules, branche) : (prochaine recherche, PR fermée ou fusionnée
+    /// trouvée). Deux forks d'une même branche `main` ne se prêtent jamais leur PR.
+    closed: HashMap<(String, String), (i64, Option<Pr>)>,
+    /// Par espace : l'amont (dépôt en minuscules, branche) sous lequel sa PR a été retenue. Une PR sortie
+    /// de la liste n'est relue par son numéro que sous le même dépôt (ce `Memo`) et le même amont.
+    owner: HashMap<String, (String, String)>,
+    /// PR lues une à une (liées hors liste, sorties de la liste).
+    single: HashMap<u32, Pr>,
+}
+
+/// Un hôte : sa cadence et ses dépôts.
+#[derive(Debug, Default)]
+struct Host {
+    pacer: Pacer,
+    repos: HashMap<RepoKey, Memo>,
+}
+
+#[derive(Clone)]
+struct Ctx {
+    forge: &'static Forge,
+    projects: Arc<Projects>,
+    writes: WriteGate,
+    /// `gh`, `glab` (rendus par `locate`).
+    bins: [Option<PathBuf>; 2],
+}
+
+fn at(cli: Cli) -> usize {
+    match cli {
+        Cli::Gh => 0,
+        Cli::Glab => 1,
+    }
+}
+
+/// La cadence : dépôts suivis par hôte, demandes en attente.
+pub(crate) struct Poller {
+    ctx: Ctx,
+    hosts: HashMap<String, Arc<Mutex<Host>>>,
+    /// Espaces déjà amorcés depuis `review_cache`.
+    seeded: HashSet<String>,
+    pending: Requests,
+}
+
+impl Poller {
+    fn new(forge: &'static Forge, projects: Arc<Projects>, writes: WriteGate) -> Poller {
+        Poller {
+            ctx: Ctx {
+                forge,
+                projects,
+                writes,
+                bins: [None, None],
+            },
+            hosts: HashMap::new(),
+            seeded: HashSet::new(),
+            pending: Requests::default(),
+        }
+    }
+
+    /// Tours dus à `now`, par hôte libre. `live` : terminaux vivants par espace.
+    fn plan(
+        &mut self,
+        now: i64,
+        live: &HashMap<String, u32>,
+    ) -> Vec<(String, Arc<Mutex<Host>>, Vec<Job>)> {
+        let taken = self.ctx.forge.take_requests();
+        self.pending.projects.extend(taken.projects);
+        self.pending.pushed.extend(taken.pushed);
+        let projects = self.ctx.projects.clone();
+        let projects = &*projects;
+        let factor = refresh_factor(projects);
+        let repos = gather(projects, live);
+        self.seed(&repos);
+        let known: HashSet<&str> = repos
+            .iter()
+            .flat_map(|r| r.projects.iter().map(String::as_str))
+            .collect();
+        self.pending.projects.retain(|p| known.contains(p.as_str()));
+        self.pending
+            .pushed
+            .retain(|(p, _)| known.contains(p.as_str()));
+        let mut by_host: HashMap<String, Vec<Repo>> = HashMap::new();
+        for r in repos {
+            by_host.entry(r.key.host.clone()).or_default().push(r);
+        }
+        self.hosts.retain(|h, _| by_host.contains_key(h));
+        let mut out = Vec::new();
+        for (name, repos) in by_host {
+            let host = self.hosts.entry(name.clone()).or_default().clone();
+            // Un tour en cours sur l'hôte : ses demandes attendent la fin.
+            let Ok(mut st) = host.try_lock() else {
+                continue;
+            };
+            st.pacer.retain(|k| repos.iter().any(|r| r.key == *k));
+            st.repos.retain(|k, _| repos.iter().any(|r| r.key == *k));
+            for r in &repos {
+                // `no_net` : jamais dû (le cache seul répond).
+                let (priority, every) = cadence_of(r, projects, factor);
+                st.pacer.set(&r.key, priority, every.filter(|_| !r.no_net));
+                if r.projects.iter().any(|p| self.pending.projects.remove(p)) && !r.no_net {
+                    st.pacer.force(&r.key);
+                }
+                self.pending.pushed.retain(|(p, at)| {
+                    let mine = r.projects.contains(p);
+                    if mine {
+                        st.pacer.after_push(&r.key, *at);
+                    }
+                    !mine
+                });
+            }
+            // Disjoncteur : plus aucun appel, geste compris. Recul hors ligne ou plancher : les gestes seuls.
+            let (breaker, background) = self.ctx.forge.budget(&name, |b| {
+                (
+                    b.breaker_open(now),
+                    b.allow(Bucket::Core, false, now).is_ok(),
+                )
+            });
+            if breaker {
+                continue;
+            }
+            let jobs: Vec<Job> = st
+                .pacer
+                .due(now)
+                .into_iter()
+                .filter_map(|k| {
+                    let repo = repos.iter().find(|r| r.key == k)?;
+                    let gesture = st.pacer.urgent(&k, now);
+                    ((gesture || background) && !repo.no_net).then(|| Job {
+                        repo: repo.clone(),
+                        gesture,
+                        now,
+                    })
+                })
+                .collect();
+            drop(st);
+            if !jobs.is_empty() {
+                out.push((name, host, jobs));
+            }
+        }
+        out
+    }
+
+    /// Prochaine échéance des hôtes libres après `now` (ms).
+    fn next_due(&self, now: i64) -> Option<i64> {
+        self.hosts
+            .values()
+            .filter_map(|h| h.try_lock().ok()?.pacer.next(now))
+            .min()
+    }
+
+    /// Tests : les tours dus à `now`, faits l'un après l'autre.
+    #[cfg(test)]
+    async fn step(&mut self, now: i64, live: &HashMap<String, u32>) {
+        for (_, host, jobs) in self.plan(now, live) {
+            run_jobs(&self.ctx, &host, jobs).await;
+        }
+    }
+
+    /// Amorce depuis `review_cache` (`stale: true` jusqu'à la première lecture) chaque espace sans résumé :
+    /// sa PR liée, sinon la plus récente de la branche de son amont qui n'est pas d'un fork.
+    fn seed(&mut self, repos: &[Repo]) {
+        let projects = &self.ctx.projects;
+        for r in repos {
+            for s in &r.spaces {
+                if self.seeded.contains(&s.id) {
+                    continue;
+                }
+                let k = &r.key;
+                let found = if let Some(n) = s.linked_review {
+                    let row = projects.db().cache_get(&k.provider, &k.host, &k.repo, n);
+                    row.ok().flatten()
+                } else {
+                    let Some(summary) = projects.scm.summary(&s.id) else {
+                        continue;
+                    };
+                    let branch = summary.upstream.split_once('/').map(|(_, b)| b.to_owned());
+                    let rows = branch.map(|b| {
+                        let db = projects.db();
+                        db.cache_by_branch(&k.provider, &k.host, &k.repo, &b)
+                    });
+                    let rows = rows.and_then(Result::ok).unwrap_or_default();
+                    rows.into_iter()
+                        .find(|row| summary_of(&row.summary_json).is_some_and(|s| !s.fork))
+                };
+                self.seeded.insert(s.id.clone());
+                let mut cur = projects.reviewed(&s.id);
+                if cur.review.is_none()
+                    && let Some(mut review) = found.and_then(|row| summary_of(&row.summary_json))
+                {
+                    review.stale = true;
+                    cur.review = Some(review);
+                    projects.set_reviewed(&s.id, cur);
+                }
+            }
+        }
+    }
+}
+
+/// `forge.refresh` (`daemon_settings`) : `default` 1, `reduced` 5, `minimal` 10, `off` 0.
+fn refresh_factor(projects: &Projects) -> u32 {
+    let v = projects.db().setting_get("forge.refresh").ok().flatten();
+    match v.as_ref().and_then(|v| v.as_str()) {
+        Some("reduced") => 5,
+        Some("minimal") => 10,
+        Some("off") => 0,
+        _ => 1,
+    }
+}
+
+/// Priorité du dépôt (la plus haute de ses espaces) et intervalle (le plus court de ses espaces).
+fn cadence_of(r: &Repo, projects: &Projects, factor: u32) -> (Priority, Option<Duration>) {
+    let every = r
+        .spaces
+        .iter()
+        .filter_map(|s| {
+            let state = repo_state(projects.reviewed(&s.id).review.as_ref());
+            interval(s.priority, state, factor)
+        })
+        .min();
+    (r.priority(), every)
+}
+
+fn repo_state(review: Option<&v1::ReviewSummary>) -> RepoState {
+    match review.map(|r| (r.state.as_str(), r.checks.as_str())) {
+        None => RepoState::NoReview,
+        Some(("merged", "pending")) => RepoState::MergedPending,
+        Some(("merged", _)) => RepoState::Merged,
+        Some(("closed", _)) => RepoState::Closed,
+        Some(_) => RepoState::Open,
+    }
+}
+
+/// Numéro d'un lien `github:412` / `gitlab:45` pour `provider` (`linear:`, `jira:` : J10e).
+fn link_number(link: Option<&String>, provider: &str) -> Option<u32> {
+    let (p, n) = link?.split_once(':')?;
+    (p == provider).then(|| n.parse().ok()).flatten()
+}
+
+/// Dépôts suivis : chaque projet à hébergeur connu, ses espaces vivants et leur priorité.
+fn gather(projects: &Projects, live: &HashMap<String, u32>) -> Vec<Repo> {
+    let (rows, checkouts, workspaces, links) = {
+        let db = projects.db();
+        (
+            db.projects().unwrap_or_default(),
+            db.checkouts().unwrap_or_default(),
+            db.workspaces().unwrap_or_default(),
+            db.workspace_links_all().unwrap_or_default(),
+        )
+    };
+    let (selected, visible) = (projects.scm.selected(), projects.scm.visible());
+    let mut repos: Vec<Repo> = Vec::new();
+    for p in rows {
+        let Some(f) = projects.forge_of(&p.id) else {
+            continue;
+        };
+        // Hôte et dépôt viennent de `remote.<n>.url` : vérifiés avant tout chemin ou argv.
+        let valid = matches!(f.provider.as_str(), "github" | "gitlab")
+            && host_ok(&f.host)
+            && repo_ok(cli_of(&f.provider), &f.repo);
+        if !valid {
+            continue;
+        }
+        let key = RepoKey {
+            provider: f.provider.clone(),
+            host: f.host.to_ascii_lowercase(),
+            repo: f.repo.clone(),
+        };
+        let mine: Vec<_> = checkouts.iter().filter(|c| c.project_id == p.id).collect();
+        let no_net = mine.iter().any(|c| {
+            projects
+                .scm
+                .trust_of(&c.id)
+                .is_some_and(|t| !t.approved && t.keys.iter().any(|k| is_transport(&k.key)))
+        });
+        let spaces = workspaces
+            .iter()
+            .filter(|w| w.gone_at.is_none())
+            .filter_map(|w| {
+                let c = mine
+                    .iter()
+                    .find(|c| Some(&c.id) == w.checkout_id.as_ref())?;
+                let (review, issue) = links.get(&w.id).cloned().unwrap_or_default();
+                let priority = if selected.contains(&w.id) {
+                    Priority::Selected
+                } else if visible.contains(&w.id) {
+                    Priority::Shown
+                } else if live.get(&w.id).is_some_and(|&n| n > 0) {
+                    Priority::Live
+                } else {
+                    Priority::Other
+                };
+                Some(Space {
+                    id: w.id.clone(),
+                    checkout_id: c.id.clone(),
+                    root: PathBuf::from(&c.path),
+                    priority,
+                    linked_review: link_number(review.as_ref(), &key.provider),
+                    linked_issue: link_number(issue.as_ref(), &key.provider),
+                })
+            });
+        let spaces: Vec<Space> = spaces.collect();
+        match repos.iter_mut().find(|r| r.key == key) {
+            Some(r) => {
+                r.projects.push(p.id.clone());
+                r.spaces.extend(spaces);
+                r.no_net |= no_net;
+            }
+            None => repos.push(Repo {
+                key,
+                projects: vec![p.id.clone()],
+                spaces,
+                no_net,
+            }),
+        }
+    }
+    repos
+}
+
+/// Amont de l'espace d'après son résumé git (`<distant>/<branche>`, le plus long nom de distant qui
+/// préfixe) et les distants de son emplacement.
+fn upstream_of(summary: Option<v1::GitSummary>, remotes: &[(String, String)]) -> Upstream {
+    let Some(s) = summary else {
+        return Upstream::Unknown;
+    };
+    let found = remotes
+        .iter()
+        .filter(|(n, _)| {
+            s.upstream
+                .strip_prefix(n.as_str())
+                .is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
+        })
+        .max_by_key(|(n, _)| n.len());
+    Upstream::Known(found.and_then(|(n, url)| {
+        let (_, repo) = parse_remote(url)?;
+        Some((repo, s.upstream[n.len() + 1..].to_owned()))
+    }))
+}
+
+async fn run_jobs(ctx: &Ctx, host: &Mutex<Host>, jobs: Vec<Job>) {
+    let mut st = host.lock().await;
+    for job in jobs {
+        round(ctx, &mut st, job).await;
+    }
+}
+
+/// Lecture d'un tour : appels comptés (non-304, hors geste) et plafond vérifié avant chacun.
+struct Reader<'a> {
+    ctx: &'a Ctx,
+    bin: PathBuf,
+    cli: Cli,
+    key: RepoKey,
+    gesture: bool,
+    priority: Priority,
+    now: i64,
+    pacer: &'a mut Pacer,
+}
+
+/// Corps lu ; `fresh` : pas un 304.
+struct Got {
+    body: Vec<u8>,
+    fresh: bool,
+}
+
+impl Reader<'_> {
+    fn room(&self) -> bool {
+        self.gesture || self.pacer.room(self.priority, self.now)
+    }
+
+    fn call(&self, args: Vec<String>, bucket: Bucket) -> ForgeCall {
+        ForgeCall {
+            cli: self.cli,
+            bin: self.bin.clone(),
+            host: self.key.host.clone(),
+            repo: None,
+            args: args.into_iter().map(Into::into).collect(),
+            stdin: None,
+            gesture: self.gesture,
+            bucket,
+            intent: Intent::Read,
+            include: true,
+        }
+    }
+
+    fn count(&mut self) {
+        if !self.gesture {
+            self.pacer.counted(self.priority, self.now);
+        }
+    }
+
+    /// `api <path>` (avec `If-None-Match` si `etag` et une réponse gardée). `None` : plafond atteint.
+    async fn get(&mut self, path: &str, etag: bool) -> Result<Option<Got>, v1::Error> {
+        if !self.room() {
+            return Ok(None);
+        }
+        let host = self.key.host.clone();
+        let cached = etag
+            .then(|| {
+                let mut etags = self.ctx.forge.etags();
+                let (e, body) = etags.get(&host, path)?;
+                Some((e.to_owned(), body.to_vec()))
+            })
+            .flatten();
+        let mut args = vec!["api".to_owned(), path.to_owned()];
+        if let Some((e, _)) = &cached {
+            args.extend(["-H".to_owned(), format!("If-None-Match: {e}")]);
+        }
+        let out = self.ctx.forge.run(self.call(args, Bucket::Core)).await?;
+        if out.status == 304 {
+            return Ok(cached.map(|(_, body)| Got { body, fresh: false }));
+        }
+        self.count();
+        let tag = out.headers.iter().find(|(k, _)| k == "etag");
+        if let Some((_, e)) = tag.filter(|(_, e)| etag && etag_ok(e)) {
+            self.ctx.forge.etags().put(&host, path, e, out.body.clone());
+        }
+        Ok(Some(Got {
+            body: out.body,
+            fresh: true,
+        }))
+    }
+
+    /// `api graphql -f query=…` (lecture, réessayable). `None` : plafond atteint.
+    async fn graphql(&mut self, query: &str) -> Result<Option<Vec<u8>>, v1::Error> {
+        if !self.room() {
+            return Ok(None);
+        }
+        let args = ["api", "graphql", "-f"].map(str::to_owned);
+        let mut args = args.to_vec();
+        args.push(format!("query={query}"));
+        let out = self.ctx.forge.run(self.call(args, Bucket::Graphql)).await?;
+        self.count();
+        Ok(Some(out.body))
+    }
+}
+
+/// ETag d'une réponse, renvoyé sur la ligne de commande : ASCII visible, 1 Kio au plus.
+fn etag_ok(e: &str) -> bool {
+    !e.is_empty() && e.len() <= 1024 && e.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Ce que le tour décide pour un espace.
+#[derive(Debug, Clone)]
+enum Pick {
+    /// Rien de su (statut pas lu, plafond) : le résumé reste.
+    Keep,
+    None,
+    Pr(Pr),
+}
+
+/// Résultat d'un tour réussi.
+#[derive(Default)]
+struct Fresh {
+    /// Liste relue (non-304) ou vérifications relues : ses PR vont au cache.
+    write_list: bool,
+    list: Vec<Pr>,
+    /// PR lues à part ce tour (cache).
+    extra: Vec<Pr>,
+    picks: Vec<Pick>,
+    /// Issue de chaque espace : `None` = rien de su.
+    issues: Vec<Option<Option<v1::IssueSummary>>>,
+}
+
+fn in_progress(m: &Memo, n: u32) -> bool {
+    m.checks.get(&n).is_some_and(|c| c.0 == "pending")
+}
+
+async fn read_repo(
+    r: &mut Reader<'_>,
+    m: &mut Memo,
+    spaces: &[Space],
+    ups: &[Upstream],
+) -> Result<Fresh, v1::Error> {
+    let key = r.key.clone();
+    let gh = r.cli == Cli::Gh;
+    let path = match gh {
+        true => github::list_path(&key.repo),
+        false => gitlab::list_path(&key.repo),
+    };
+    let Some(got) = r.get(&path, true).await? else {
+        return Ok(Fresh {
+            picks: vec![Pick::Keep; spaces.len()],
+            issues: vec![None; spaces.len()],
+            ..Fresh::default()
+        });
+    };
+    let parsed = match gh {
+        true => github::parse_list(&got.body, &key.host),
+        false => gitlab::parse_list(&got.body, &key.host, &key.repo),
+    };
+    let prs = parsed.ok_or_else(|| err("forge_failed", "unreadable review list"))?;
+    let changed = m.list.as_ref() != Some(&prs);
+    m.list = Some(prs.clone());
+    let mut fresh = Fresh {
+        write_list: got.fresh,
+        ..Fresh::default()
+    };
+    for (s, up) in spaces.iter().zip(ups) {
+        let pick = pick(r, m, &prs, s, up, &mut fresh.extra).await?;
+        fresh.picks.push(pick);
+    }
+    // Vérifications : PR ouvertes choisies, et fusionnées dont les vérifications tournent encore.
+    let mut numbers: Vec<u32> = fresh
+        .picks
+        .iter()
+        .filter_map(|p| match p {
+            Pick::Pr(p) if p.open() || in_progress(m, p.number) => Some(p.number),
+            _ => None,
+        })
+        .collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    let unknown = numbers.iter().any(|n| !m.checks.contains_key(n));
+    let known = numbers.iter().filter_map(|n| m.checks.get(n)).map(|c| &c.0);
+    if !numbers.is_empty() && needs_graphql(changed || unknown, m.owed, known) {
+        m.owed = !checks(r, m, &numbers).await?;
+        fresh.write_list = true;
+    }
+    for s in spaces {
+        let issue = match s.linked_issue {
+            None => Some(None),
+            Some(n) => {
+                let path = match gh {
+                    true => github::issue_path(&key.repo, n),
+                    false => gitlab::issue_path(&key.repo, n),
+                };
+                match r.get(&path, true).await? {
+                    None => None,
+                    Some(got) => Some(match gh {
+                        true => github::parse_issue(&got.body, &key.host, r.now),
+                        false => gitlab::parse_issue(&got.body, &key.host, r.now),
+                    }),
+                }
+            }
+        };
+        fresh.issues.push(issue);
+    }
+    fresh.list = prs;
+    Ok(fresh)
+}
+
+/// La PR d'un espace : liée ou par branche dans la liste ; liée hors liste, lue à part (une fois finie,
+/// gardée) ; sortie de la liste, relue par son numéro seulement sous le même dépôt et le même amont, et
+/// gardée seulement si elle est encore celle de la branche ; sinon cherchée parmi les fermées toutes les
+/// 15 min.
+async fn pick(
+    r: &mut Reader<'_>,
+    m: &mut Memo,
+    prs: &[Pr],
+    s: &Space,
+    up: &Upstream,
+    extra: &mut Vec<Pr>,
+) -> Result<Pick, v1::Error> {
+    let picked = choose(r, m, prs, s, up, extra).await?;
+    match (&picked, up) {
+        (Pick::Keep, _) => {}
+        (Pick::Pr(_), Upstream::Known(Some((repo, branch)))) => {
+            let ident = (repo.to_ascii_lowercase(), branch.clone());
+            m.owner.insert(s.id.clone(), ident);
+        }
+        _ => {
+            m.owner.remove(&s.id);
+        }
+    }
+    Ok(picked)
+}
+
+async fn choose(
+    r: &mut Reader<'_>,
+    m: &mut Memo,
+    prs: &[Pr],
+    s: &Space,
+    up: &Upstream,
+    extra: &mut Vec<Pr>,
+) -> Result<Pick, v1::Error> {
+    if let Some(p) = link(prs, up, s.linked_review) {
+        return Ok(Pick::Pr(p.clone()));
+    }
+    // Lien explicite : il a autorité, quelle que soit la branche.
+    if let Some(n) = s.linked_review {
+        return Ok(by_number(r, m, n, extra)
+            .await?
+            .map_or(Pick::Keep, Pick::Pr));
+    }
+    let Upstream::Known(up) = up else {
+        return Ok(Pick::Keep);
+    };
+    let Some((repo, branch)) = up else {
+        return Ok(Pick::None);
+    };
+    let ident = (repo.to_ascii_lowercase(), branch.clone());
+    let mine = |p: &Pr| p.head_branch == *branch && !p.fork(repo);
+    let prev = r.ctx.projects.reviewed(&s.id).review;
+    let left = prev
+        .filter(|p| matches!(p.state.as_str(), "open" | "draft"))
+        .map(|p| p.number)
+        .filter(|_| m.owner.get(&s.id) == Some(&ident));
+    if let Some(n) = left {
+        match by_number(r, m, n, extra).await? {
+            None => return Ok(Pick::Keep),
+            Some(p) if mine(&p) => return Ok(Pick::Pr(p)),
+            Some(_) => {}
+        }
+    }
+    if let Some((next, found)) = m.closed.get(&ident)
+        && r.now < *next
+    {
+        return Ok(found.clone().filter(mine).map_or(Pick::None, Pick::Pr));
+    }
+    let key = r.key.clone();
+    let path = match r.cli {
+        Cli::Gh => {
+            let owner = repo.split_once('/').map_or(repo.as_str(), |(o, _)| o);
+            github::closed_path(&key.repo, owner, branch)
+        }
+        Cli::Glab => gitlab::closed_path(&key.repo, branch),
+    };
+    let Some(got) = r.get(&path, false).await? else {
+        return Ok(Pick::Keep);
+    };
+    let parsed = match r.cli {
+        Cli::Gh => github::parse_list(&got.body, &key.host),
+        Cli::Glab => gitlab::parse_list(&got.body, &key.host, &key.repo),
+    };
+    let found = parsed
+        .unwrap_or_default()
+        .into_iter()
+        .find(|p| !p.open() && mine(p));
+    m.closed
+        .insert(ident, (r.now + CLOSED_EVERY_MS, found.clone()));
+    if let Some(p) = &found {
+        extra.push(p.clone());
+    }
+    Ok(found.map_or(Pick::None, Pick::Pr))
+}
+
+/// La PR `n` du dépôt : gardée si finie (vérifications finies), sinon relue à part. `None` : plafond.
+async fn by_number(
+    r: &mut Reader<'_>,
+    m: &mut Memo,
+    n: u32,
+    extra: &mut Vec<Pr>,
+) -> Result<Option<Pr>, v1::Error> {
+    let done = m.single.get(&n).filter(|p| !p.open() && !in_progress(m, n));
+    if let Some(p) = done {
+        return Ok(Some(p.clone()));
+    }
+    let Some(p) = single(r, m, n).await? else {
+        return Ok(None);
+    };
+    m.single.insert(n, p.clone());
+    extra.push(p.clone());
+    Ok(Some(p))
+}
+
+/// Une PR lue à part (`pulls/N`, `merge_requests/:iid` avec son pipeline). `None` : plafond.
+async fn single(r: &mut Reader<'_>, m: &mut Memo, n: u32) -> Result<Option<Pr>, v1::Error> {
+    let key = r.key.clone();
+    match r.cli {
+        Cli::Gh => {
+            let got = r.get(&github::pull_path(&key.repo, n), false).await?;
+            Ok(got.and_then(|g| github::parse_pull(&g.body, &key.host)))
+        }
+        Cli::Glab => {
+            let got = r.get(&gitlab::mr_path(&key.repo, n), false).await?;
+            let Some((p, checks)) =
+                got.and_then(|g| gitlab::parse_mr(&g.body, &key.host, &key.repo))
+            else {
+                return Ok(None);
+            };
+            let decision = m.checks.get(&n).map(|c| c.1.clone()).unwrap_or_default();
+            m.checks.insert(n, (checks, decision));
+            Ok(Some(p))
+        }
+    }
+}
+
+/// Vérifications et décision des PR `numbers`. Faux : plafond atteint avant la fin (dues au tour suivant).
+async fn checks(r: &mut Reader<'_>, m: &mut Memo, numbers: &[u32]) -> Result<bool, v1::Error> {
+    let key = r.key.clone();
+    if r.cli == Cli::Gh {
+        let Some(q) = github::graphql_query(&key.repo, numbers) else {
+            return Ok(true);
+        };
+        let Some(body) = r.graphql(&q).await? else {
+            return Ok(false);
+        };
+        m.checks.extend(github::parse_graphql(&body, numbers));
+        return Ok(true);
+    }
+    for &n in numbers {
+        if single(r, m, n).await?.is_none() {
+            return Ok(false);
+        }
+        let Some(got) = r.get(&gitlab::approvals_path(&key.repo, n), false).await? else {
+            return Ok(false);
+        };
+        if let Some(c) = m.checks.get_mut(&n) {
+            c.1 = gitlab::parse_approvals(&got.body);
+        }
+    }
+    Ok(true)
+}
+
+/// Un tour du dépôt `job.repo` : lecture, puis cache, résumés et événements ; échec réseau ou quota :
+/// résumés gardés, `stale`. État de l'hôte reporté sur `Project.forge`.
+async fn round(ctx: &Ctx, st: &mut Host, job: Job) {
+    let Job { repo, gesture, now } = job;
+    let priority = repo.priority();
+    if !gesture && !st.pacer.room(priority, now) {
+        return;
+    }
+    st.pacer.polled(&repo.key, now);
+    let cli = cli_of(&repo.key.provider);
+    let Some(bin) = ctx.bins[at(cli)].clone() else {
+        return;
+    };
+    let mut remotes: HashMap<PathBuf, Vec<(String, String)>> = HashMap::new();
+    for s in &repo.spaces {
+        if !remotes.contains_key(&s.root) {
+            let urls = git::remote_urls(&s.root).await.unwrap_or_default();
+            remotes.insert(s.root.clone(), urls);
+        }
+    }
+    let ups: Vec<Upstream> = repo
+        .spaces
+        .iter()
+        .map(|s| upstream_of(ctx.projects.scm.summary(&s.id), &remotes[&s.root]))
+        .collect();
+    let Host { pacer, repos } = st;
+    let memo = repos.entry(repo.key.clone()).or_default();
+    let mut reader = Reader {
+        ctx,
+        bin,
+        cli,
+        key: repo.key.clone(),
+        gesture,
+        priority,
+        now,
+        pacer,
+    };
+    match read_repo(&mut reader, memo, &repo.spaces, &ups).await {
+        Ok(fresh) => apply(ctx, &repo, memo, fresh, now).await,
+        Err(e) => {
+            tracing::warn!(host = %repo.key.host, code = %e.code, "lecture d'hébergeur en échec");
+            if matches!(e.code.as_str(), "forge_offline" | "forge_rate_limited") {
+                for s in &repo.spaces {
+                    let mut cur = ctx.projects.reviewed(&s.id);
+                    if let Some(r) = cur.review.as_mut() {
+                        r.stale = true;
+                    }
+                    if let Some(i) = cur.issue.as_mut() {
+                        i.stale = true;
+                    }
+                    ctx.projects.set_reviewed(&s.id, cur);
+                }
+            }
+        }
+    }
+    overlay_state(ctx, &repo, now);
+}
+
+/// `Project.forge.state` des projets du dépôt d'après l'hôte : `rate_limited` (disjoncteur), `offline`
+/// (recul), sinon un état d'hôte passé redevient `ok` (un appel vient de réussir).
+fn overlay_state(ctx: &Ctx, repo: &Repo, now: i64) {
+    let (breaker, offline) = ctx
+        .forge
+        .budget(&repo.key.host, |b| (b.breaker_open(now), b.is_offline()));
+    for p in &repo.projects {
+        let Some(mut f) = ctx.projects.forge_of(p) else {
+            continue;
+        };
+        f.state = match (breaker, offline) {
+            (true, _) => "rate_limited".into(),
+            (false, true) => "offline".into(),
+            _ if matches!(f.state.as_str(), "offline" | "rate_limited") => "ok".into(),
+            _ => f.state,
+        };
+        ctx.projects.set_forge(p, Some(f));
+    }
+}
+
+/// Résumé d'une PR pour l'instantané et `review_cache`.
+fn summary(key: &RepoKey, p: &Pr, m: &Memo, fetched_at: i64) -> v1::ReviewSummary {
+    let (checks, decision) = m
+        .checks
+        .get(&p.number)
+        .cloned()
+        .unwrap_or_else(|| ("none".to_owned(), String::new()));
+    v1::ReviewSummary {
+        provider: key.provider.clone(),
+        number: p.number,
+        title: p.title.clone(),
+        state: p.state.clone(),
+        checks,
+        decision,
+        url: p.url.clone(),
+        fetched_at,
+        stale: false,
+        head_branch: p.head_branch.clone(),
+        fork: p.fork(&key.repo),
+    }
+}
+
+/// `summary_json` de `review_cache` : les clés que lit `summary_of`, `state` compris (`cache_open`).
+fn summary_json(s: &v1::ReviewSummary) -> String {
+    serde_json::json!({
+        "provider": s.provider, "number": s.number, "title": s.title, "state": s.state,
+        "checks": s.checks, "decision": s.decision, "url": s.url, "fetched_at": s.fetched_at,
+        "stale": s.stale, "head_branch": s.head_branch, "fork": s.fork,
+    })
+    .to_string()
+}
+
+fn cache_row(key: &RepoKey, p: &Pr, s: &v1::ReviewSummary) -> CacheRow {
+    CacheRow {
+        provider: key.provider.clone(),
+        host: key.host.clone(),
+        repo: key.repo.clone(),
+        number: p.number,
+        head_branch: p.head_branch.clone(),
+        head_sha: p.head_sha.clone(),
+        summary_json: summary_json(s),
+        etag: None,
+        fetched_at: s.fetched_at,
+    }
+}
+
+async fn apply(ctx: &Ctx, repo: &Repo, m: &Memo, fresh: Fresh, now: i64) {
+    let key = &repo.key;
+    let mut rows: Vec<CacheRow> = Vec::new();
+    if fresh.write_list {
+        rows.extend(
+            fresh
+                .list
+                .iter()
+                .map(|p| cache_row(key, p, &summary(key, p, m, now))),
+        );
+    }
+    rows.extend(
+        fresh
+            .extra
+            .iter()
+            .map(|p| cache_row(key, p, &summary(key, p, m, now))),
+    );
+    if !rows.is_empty() {
+        // Écriture de fond : sous la barrière, refusée dès l'arrêt.
+        let Ok(_entered) = ctx.writes.enter().await else {
+            return;
+        };
+        let db = ctx.projects.db();
+        // Ouvertes en cache, absentes de la liste relue et pas relues à part : état inconnu (jamais
+        // « fusionné » sans lecture).
+        let open = db
+            .cache_open(&key.provider, &key.host, &key.repo)
+            .unwrap_or_default();
+        let gone = open
+            .into_iter()
+            .filter(|row| fresh.write_list && !rows.iter().any(|r| r.number == row.number));
+        let gone: Vec<CacheRow> = gone
+            .filter_map(|mut row| {
+                let mut s = summary_of(&row.summary_json)?;
+                s.state = String::new();
+                s.stale = true;
+                row.summary_json = summary_json(&s);
+                Some(row)
+            })
+            .collect();
+        for row in rows.iter().chain(&gone) {
+            if let Err(e) = db.cache_put(row).map_err(db_err) {
+                tracing::warn!(code = %e.code, "review_cache non écrit");
+                break;
+            }
+        }
+    }
+    for ((s, pick), issue) in repo.spaces.iter().zip(fresh.picks).zip(fresh.issues) {
+        let mut cur = ctx.projects.reviewed(&s.id);
+        match pick {
+            Pick::Keep => {}
+            Pick::None => cur.review = None,
+            Pick::Pr(p) => cur.review = Some(summary(key, &p, m, now)),
+        }
+        if let Some(issue) = issue {
+            cur.issue = issue;
+        }
+        let (checks, review) = ctx.projects.set_reviewed(&s.id, cur);
+        // Un genre par événement : un client `git.v1` seul ne perd jamais un autre genre.
+        for (changed, kind) in [(checks, "checks"), (review, "review")] {
+            if changed {
+                ctx.projects
+                    .publish(v1::event::Kind::GitChanged(v1::GitChanged {
+                        workspace_id: s.id.clone(),
+                        checkout_id: s.checkout_id.clone(),
+                        kinds: vec![kind.to_owned()],
+                    }));
+            }
+        }
+    }
+}
+
+/// `ForgeRefresh` : relit le dépôt de l'espace ou du projet aussitôt, sans attendre (`Empty`).
+pub(crate) fn refresh(projects: &Projects, r: &v1::ForgeRefresh) -> Result<(), v1::Error> {
+    let project = if !r.workspace_id.is_empty() {
+        let (workspaces, checkouts) = {
+            let db = projects.db();
+            (
+                db.workspaces().map_err(db_err)?,
+                db.checkouts().map_err(db_err)?,
+            )
+        };
+        let ws = workspaces.into_iter().find(|w| w.id == r.workspace_id);
+        let ws = ws.ok_or_else(|| err("unknown_workspace", "no such workspace"))?;
+        let c = checkouts
+            .into_iter()
+            .find(|c| Some(&c.id) == ws.checkout_id.as_ref());
+        c.ok_or_else(|| err("unknown_workspace", "workspace without project"))?
+            .project_id
+    } else if !r.project_id.is_empty() {
+        let known = projects.db().projects().map_err(db_err)?;
+        if !known.iter().any(|p| p.id == r.project_id) {
+            return Err(err("unknown_project", "no such project"));
+        }
+        r.project_id.clone()
+    } else {
+        return Err(err(
+            "invalid_argument",
+            "workspace_id or project_id required",
+        ));
+    };
+    super::exec::forge().refresh_project(&project);
+    Ok(())
+}
+
+/// La cadence, jusqu'à l'arrêt (tâche arrêtée à l'étape 4 ; un `gh` en vol n'est jamais tué).
+pub(crate) fn spawn(
+    projects: Arc<Projects>,
+    terminals: Arc<Terminals>,
+    writes: WriteGate,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let forge = super::exec::forge();
+        let mut events = projects.events();
+        let mut poller = Poller::new(forge, projects, writes);
+        let mut running: JoinSet<()> = JoinSet::new();
+        // Hôte de chaque tour en cours : libéré à sa fin, panique comprise.
+        let mut busy: HashMap<tokio::task::Id, String> = HashMap::new();
+        loop {
+            for cli in [Cli::Gh, Cli::Glab] {
+                poller.ctx.bins[at(cli)] = locate(cli, &terminals).await;
+            }
+            let now = forge.now();
+            let live = terminals.live_by_workspace();
+            for (name, host, jobs) in poller.plan(now, &live) {
+                if !busy.values().any(|h| *h == name) {
+                    let ctx = poller.ctx.clone();
+                    let task = running.spawn(async move { run_jobs(&ctx, &host, jobs).await });
+                    busy.insert(task.id(), name);
+                }
+            }
+            let sleep = poller
+                .next_due(now)
+                .map(|t| Duration::from_millis(u64::try_from(t.saturating_sub(now)).unwrap_or(0)))
+                .unwrap_or(SLEEP_MAX)
+                .min(SLEEP_MAX);
+            tokio::select! {
+                () = tokio::time::sleep(sleep) => {}
+                () = forge.wake.notified() => {}
+                open = projects_changed(&mut events) => if !open { return },
+                Some(done) = running.join_next_with_id(), if !running.is_empty() => {
+                    let id = done.map_or_else(|e| e.id(), |(id, ())| id);
+                    busy.remove(&id);
+                }
+            }
+        }
+    })
+}
+
+/// Attend un `ProjectsChanged` (ou des événements perdus) ; faux : canal fermé.
+async fn projects_changed(events: &mut broadcast::Receiver<v1::Event>) -> bool {
+    loop {
+        match events.recv().await {
+            Ok(v1::Event {
+                kind: Some(v1::event::Kind::ProjectsChanged(_)),
+            })
+            | Err(broadcast::error::RecvError::Lagged(_)) => return true,
+            Err(broadcast::error::RecvError::Closed) => return false,
+            Ok(_) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

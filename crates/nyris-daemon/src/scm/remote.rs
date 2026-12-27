@@ -166,6 +166,14 @@ pub(crate) async fn ran(
         K::Unspecified => Err(err("invalid_argument", "unknown remote operation")),
     };
     ctx.projects.scm.gesture_done(ws_id);
+    // Envoi fait : la PR de la branche est relue 2,5 s plus tard (cadence des hébergeurs).
+    if done.is_ok()
+        && matches!(req.kind(), K::Push | K::Publish | K::Sync)
+        && let Ok((_, project)) = super::undo::checkout_of(ctx, &first.checkout_id)
+    {
+        let forge = crate::forge::exec::forge();
+        forge.after_push(&project, forge.now());
+    }
     done
 }
 

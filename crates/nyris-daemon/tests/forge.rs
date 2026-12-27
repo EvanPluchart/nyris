@@ -506,3 +506,336 @@ mod detection {
         }
     }
 }
+
+/// Cadence des hébergeurs (tâche 4), bout à bout. Les tests d'horloge (intervalles, plafond, recul hors
+/// ligne, disjoncteur) sont dans `forge/cadence/tests.rs`, sur l'horloge du test.
+#[cfg(unix)]
+mod cadence {
+    use std::ffi::OsString;
+    use std::time::{Duration, Instant};
+
+    use nyris_protocol::v1::{self, request::Method, response};
+    use nyris_runtime::client::{Connection, connect};
+
+    use super::*;
+    use crate::common::{self, Home};
+
+    const WAIT: Duration = Duration::from_secs(15);
+
+    struct Forged {
+        home: Home,
+        conn: Connection,
+        root: PathBuf,
+        state: PathBuf,
+        path: OsString,
+    }
+
+    impl Forged {
+        async fn launch(&mut self) {
+            self.conn = self
+                .home
+                .desktop_git_with(&[
+                    ("PATH", self.path.as_os_str()),
+                    ("FAKE_FORGE_DIR", self.state.as_os_str()),
+                ])
+                .await;
+        }
+
+        async fn stop(&mut self) {
+            let other = connect(&self.home.paths, v1::ClientKind::Desktop);
+            other.await.unwrap().shutdown().await.unwrap();
+            let at = Instant::now();
+            let daemon = self.home.daemon.as_mut().unwrap();
+            while daemon.0.try_wait().unwrap().is_none() {
+                assert!(at.elapsed() < Duration::from_secs(5), "démon retenu");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        fn rules(&self, rules: Value) {
+            let scenario = json!({ "rules": rules }).to_string();
+            std::fs::write(self.state.join("scenario.json"), scenario).unwrap();
+        }
+
+        /// Appels de `gh` dont un argument contient `needle`, et leur nombre.
+        fn gh_calls(&self, needle: &str) -> usize {
+            calls(&self.state)
+                .into_iter()
+                .filter(|c| c["cli"] == "gh" && c["args"].to_string().contains(needle))
+                .count()
+        }
+
+        async fn until_call(&self, needle: &str) -> Instant {
+            let deadline = Instant::now() + WAIT;
+            while self.gh_calls(needle) == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "{needle} jamais lu : {}",
+                    log(&self.home)
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Instant::now()
+        }
+    }
+
+    fn gh_rules(prs: Value) -> Value {
+        let auth = json!({ "hosts": { "github.com": [{
+            "state": "success", "active": true, "host": "github.com", "login": "octo" }] } });
+        let gql = json!({ "data": { "repository": { "p7": { "reviewDecision": "APPROVED",
+            "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "SUCCESS" } } }] } } } } });
+        json!([
+            { "cli": "gh", "args": ["auth", "status"], "stdout": auth.to_string() },
+            { "cli": "gh", "args": ["--version"], "stdout": "gh version 2.83.0 (2025-01-01)\n" },
+            { "cli": "gh", "args": ["graphql"], "status": 200, "stdout": gql.to_string() },
+            { "cli": "gh", "args": ["pulls?state=closed"], "status": 200, "stdout": "[]" },
+            { "cli": "gh", "args": ["pulls?state=open"], "status": 200, "stdout": prs.to_string() },
+        ])
+    }
+
+    fn pull(n: u64, branch: &str) -> Value {
+        json!({ "number": n, "title": format!("PR {n}"), "state": "open",
+                "html_url": format!("https://github.com/o/r/pull/{n}"),
+                "head": { "ref": branch, "sha": "a".repeat(40), "repo": { "full_name": "o/r" } } })
+    }
+
+    async fn forged(rules: Value) -> Forged {
+        let home = Home::new().await;
+        let root = std::fs::canonicalize(home.dir.path()).unwrap();
+        let (bin, state) = fake_forge(&root.join("faux"), &["gh"], rules);
+        let git = Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        let git = String::from_utf8(git.stdout).unwrap();
+        let gitbin = root.join("gitbin");
+        std::fs::create_dir(&gitbin).unwrap();
+        std::os::unix::fs::symlink(git.trim(), gitbin.join("git")).unwrap();
+        let path = std::env::join_paths([bin, gitbin, "/usr/bin".into(), "/bin".into()]).unwrap();
+        let mut home = home;
+        let conn = home
+            .desktop_git_with(&[
+                ("PATH", path.as_os_str()),
+                ("FAKE_FORGE_DIR", state.as_os_str()),
+            ])
+            .await;
+        Forged {
+            home,
+            conn,
+            root,
+            state,
+            path,
+        }
+    }
+
+    async fn snapshot(conn: &Connection) -> v1::ProjectSnapshot {
+        match conn.request(Method::ProjectList(v1::ProjectList {})).await {
+            Ok(response::Result::ProjectSnapshot(s)) => s,
+            other => panic!("ProjectSnapshot attendu : {other:?}"),
+        }
+    }
+
+    /// Projet du dépôt `<root>/app`, `origin` = `https://github.com/o/r` (envoi vers `pushurl` s'il est
+    /// donné), approuvé, hébergeur détecté : (projet, espace principal).
+    async fn project(f: &Forged, pushurl: Option<&str>) -> (String, String) {
+        let dir = f.root.join("app");
+        std::fs::create_dir(&dir).unwrap();
+        let repo = common::git_repo(&dir);
+        common::git(
+            &repo,
+            &["config", "remote.origin.url", "https://github.com/o/r"],
+        );
+        if let Some(url) = pushurl {
+            common::git(&repo, &["config", "remote.origin.pushurl", url]);
+        }
+        let id = f
+            .conn
+            .project_add(repo.to_str().unwrap(), false)
+            .await
+            .unwrap()
+            .id;
+        let deadline = Instant::now() + WAIT;
+        let (checkout, ws) = loop {
+            let s = snapshot(&f.conn).await;
+            let c = s.projects.iter().find(|p| p.id == id).unwrap().checkouts[0]
+                .id
+                .clone();
+            let main = s
+                .workspaces
+                .iter()
+                .find(|w| w.checkout_id == c && w.kind == "main");
+            if let Some(w) = main {
+                break (c, w.id.clone());
+            }
+            assert!(Instant::now() < deadline, "espace principal jamais vu");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        f.conn.git_status_get(&ws).await.unwrap();
+        let s = snapshot(&f.conn).await;
+        let p = s.projects.iter().find(|p| p.id == id).unwrap();
+        let trust = p.checkouts[0].git_trust.clone().expect("relevé fait");
+        let req = v1::HookTrust {
+            project_id: id.clone(),
+            file: checkout,
+            kind: "git-checkout".into(),
+            hash: trust.hash,
+            always: false,
+        };
+        f.conn.hook_trust(req).await.unwrap();
+        f.conn.forge_status(&id).await.unwrap();
+        (id, ws)
+    }
+
+    async fn select(conn: &Connection, ws: &str) {
+        let watch = v1::GitWatch {
+            selected: ws.into(),
+            ..Default::default()
+        };
+        conn.request(Method::GitWatch(watch)).await.unwrap();
+    }
+
+    async fn review_of(conn: &Connection, ws: &str) -> Option<v1::ReviewSummary> {
+        let s = snapshot(conn).await;
+        s.workspaces.into_iter().find(|w| w.id == ws)?.review
+    }
+
+    /// Journal du démon (diagnostic d'un échec).
+    fn log(home: &Home) -> String {
+        std::fs::read_dir(&home.paths.logs_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
+            .collect()
+    }
+
+    async fn until_review(f: &Forged, ws: &str) -> v1::ReviewSummary {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(r) = review_of(&f.conn, ws).await {
+                return r;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Workspace.review jamais rempli : {:?} {}",
+                calls(&f.state),
+                log(&f.home)
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Branche `main` suivie de `origin/main`.
+    fn tracked(f: &Forged) {
+        let repo = f.root.join("app").join("repo");
+        let fetch = "+refs/heads/*:refs/remotes/origin/*";
+        common::git(&repo, &["config", "remote.origin.fetch", fetch]);
+        common::git(&repo, &["config", "branch.main.remote", "origin"]);
+        common::git(&repo, &["config", "branch.main.merge", "refs/heads/main"]);
+        common::git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    }
+
+    /// `ForgeRefresh` rend `Empty` aussitôt, pendant que la lecture qu'il demande attend (`gh` bloqué).
+    #[tokio::test]
+    async fn refresh_project_returns_at_once() {
+        let mut rules = gh_rules(json!([]));
+        rules[4]["wait_for"] = json!("suite");
+        let f = forged(rules).await;
+        let (p, _) = project(&f, None).await;
+        let req = v1::ForgeRefresh {
+            project_id: p,
+            ..Default::default()
+        };
+        let at = Instant::now();
+        let reply = f.conn.request(Method::ForgeRefresh(req)).await;
+        assert!(matches!(reply, Ok(response::Result::Ok(_))), "{reply:?}");
+        assert!(at.elapsed() < Duration::from_secs(2));
+        f.until_call("pulls?state=open").await;
+        std::fs::write(f.state.join("suite"), "").unwrap();
+    }
+
+    /// Une poussée réussie fait relire le dépôt 2,5 s plus tard (pas avant), sans sélection.
+    #[tokio::test]
+    async fn push_triggers_review_read() {
+        let f = forged(gh_rules(json!([]))).await;
+        common::git(
+            &f.root,
+            &["init", "-q", "--bare", "-b", "main", "distant.git"],
+        );
+        let bare = format!("file://{}", f.root.join("distant.git").display());
+        let (_, ws) = project(&f, Some(&bare)).await;
+        let mut events = f.conn.events();
+        let req = v1::GitRemoteOp {
+            workspace_id: ws,
+            kind: v1::GitRemoteKind::Push.into(),
+            ..Default::default()
+        };
+        let op = f.conn.git_remote_op(req).await.unwrap();
+        let done = tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(v1::event::Kind::OperationDone(d)) = events.recv().await.unwrap().kind
+                    && d.op_id == op
+                {
+                    return d.outcome;
+                }
+            }
+        })
+        .await
+        .expect("poussée jamais finie");
+        assert!(
+            matches!(done, Some(v1::operation_done::Outcome::Result(_))),
+            "{done:?}"
+        );
+        let at = Instant::now();
+        let read = f.until_call("pulls?state=open").await;
+        assert!(read - at >= Duration::from_secs(2), "{:?} après", read - at);
+    }
+
+    /// La PR de la branche passe par `review_cache` : après un redémarrage, elle est là (`stale`, datée)
+    /// avant toute lecture.
+    #[tokio::test]
+    async fn review_survives_restart() {
+        let mut f = forged(gh_rules(json!([pull(7, "main"), pull(8, "autre")]))).await;
+        let (_, ws) = project(&f, None).await;
+        tracked(&f);
+        f.conn.git_status_get(&ws).await.unwrap();
+        select(&f.conn, &ws).await;
+        let r = until_review(&f, &ws).await;
+        assert_eq!(
+            (r.number, r.checks.as_str(), r.stale),
+            (7, "success", false)
+        );
+        f.stop().await;
+        // Plus rien ne répond : le cache seul.
+        f.rules(json!([]));
+        f.launch().await;
+        f.conn.git_status_get(&ws).await.unwrap();
+        let again = until_review(&f, &ws).await;
+        assert_eq!((again.number, again.fetched_at), (7, r.fetched_at));
+        assert!(again.stale);
+    }
+
+    /// Arrêt pendant une lecture de la cadence dont `gh` ne finit pas : le démon sort sous 5 s ; le faux
+    /// `gh` n'est pas tué.
+    #[tokio::test]
+    async fn shutdown_during_review_read_returns() {
+        let mut rules = gh_rules(json!([]));
+        rules[4]["wait_for"] = json!("suite");
+        let mut f = forged(rules).await;
+        let (_, ws) = project(&f, None).await;
+        select(&f.conn, &ws).await;
+        f.until_call("pulls?state=open").await;
+        f.stop().await;
+        let ended = || {
+            let log = std::fs::read_to_string(f.state.join("ended.jsonl")).unwrap_or_default();
+            log.lines().count()
+        };
+        let before = ended();
+        std::fs::write(f.state.join("suite"), "").unwrap();
+        let deadline = Instant::now() + WAIT;
+        while ended() == before {
+            assert!(Instant::now() < deadline, "faux gh tué : jamais fini");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}

@@ -79,6 +79,16 @@ pub(crate) struct Projects {
     pub(crate) scm: crate::scm::Scm,
     /// Hébergeur détecté de chaque projet (`Project.forge`, `forge::detect_project`).
     forge: Mutex<HashMap<String, v1::ForgeRef>>,
+    /// PR / MR et issue de chaque espace (`Workspace.review`, `.issue`), tenues par la cadence des
+    /// hébergeurs (`forge::cadence`).
+    reviews: Mutex<HashMap<String, Reviewed>>,
+}
+
+/// PR / MR et issue d'un espace.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Reviewed {
+    pub review: Option<v1::ReviewSummary>,
+    pub issue: Option<v1::IssueSummary>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -97,7 +107,51 @@ impl Projects {
             operations: operations::Operations::default(),
             scm: crate::scm::Scm::default(),
             forge: Mutex::default(),
+            reviews: Mutex::default(),
         })
+    }
+
+    /// PR et issue retenues pour l'espace.
+    pub(crate) fn reviewed(&self, workspace_id: &str) -> Reviewed {
+        lock(&self.reviews)
+            .get(workspace_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Retient la PR et l'issue de l'espace ; republié (au plus une fois par 2 s) si autre chose que
+    /// `fetched_at` change. Rend (vérifications changées, reste de la PR changé).
+    pub(crate) fn set_reviewed(&self, workspace_id: &str, new: Reviewed) -> (bool, bool) {
+        let undated = |r: &Reviewed| {
+            let mut r = r.clone();
+            if let Some(x) = r.review.as_mut() {
+                x.fetched_at = 0;
+            }
+            if let Some(x) = r.issue.as_mut() {
+                x.fetched_at = 0;
+            }
+            r
+        };
+        let (checks, review, any) = {
+            let mut map = lock(&self.reviews);
+            let old = map.get(workspace_id).cloned().unwrap_or_default();
+            let (a, b) = (undated(&old), undated(&new));
+            let checks_of = |r: &Reviewed| r.review.as_ref().map(|x| x.checks.clone());
+            let without_checks = |r: &Reviewed| {
+                r.review.clone().map(|mut x| {
+                    x.checks.clear();
+                    x
+                })
+            };
+            let checks = checks_of(&a) != checks_of(&b);
+            let review = without_checks(&a) != without_checks(&b);
+            map.insert(workspace_id.to_owned(), new);
+            (checks, review, a != b)
+        };
+        if any {
+            self.scm.summary_changed();
+        }
+        (checks, review)
     }
 
     /// Hébergeur retenu pour le projet.
@@ -174,6 +228,7 @@ impl Projects {
         // Hors du verrou de la base : `path_key` et `is_dir` touchent le disque.
         let git = lock(&self.git).clone();
         let forges = lock(&self.forge).clone();
+        let reviews = lock(&self.reviews).clone();
         let project_of: HashMap<&str, &ProjectRow> =
             projects.iter().map(|p| (p.id.as_str(), p)).collect();
         let checkout_of: HashMap<&str, &CheckoutRow> =
@@ -228,8 +283,8 @@ impl Projects {
                     setup_state: w.setup_state.clone(),
                     setup_terminal_id: w.setup_terminal_id.clone().unwrap_or_default(),
                     git: self.scm.summary(&w.id),
-                    review: None,
-                    issue: None,
+                    review: reviews.get(&w.id).and_then(|r| r.review.clone()),
+                    issue: reviews.get(&w.id).and_then(|r| r.issue.clone()),
                     linked_review: linked_review.unwrap_or_default(),
                     linked_issue: linked_issue.unwrap_or_default(),
                 }

@@ -1,0 +1,502 @@
+//! Cadence sur l'horloge du test (`Forge::advance`) et le faux `gh` / `glab` : le démon des tests e2e
+//! est un autre processus, sans horloge de test.
+
+use std::sync::Mutex as StdMutex;
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::db::{CheckoutRow, ProjectRow, WorkspaceRow};
+use crate::forge::exec::tests::Fake;
+use crate::projects::test_git;
+
+/// Un faux hébergeur, des projets, la cadence.
+struct Env {
+    fake: &'static Fake,
+    projects: Arc<Projects>,
+    poller: Poller,
+    dir: tempfile::TempDir,
+}
+
+/// Projet `p<i>` : dépôt `<provider>` `g/p<i>` (GitHub : `o/r` pour `p0`), espace `w<i>` sur la branche
+/// `feat` suivie de `origin/feat`.
+fn env(provider: &str, n: usize, rules: Value) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let fake: &'static Fake = Box::leak(Box::new(Fake::new(rules)));
+    let db = crate::db::open(&dir.path().join("nyris.db")).unwrap();
+    let projects = Projects::new(Arc::new(StdMutex::new(db)), broadcast::channel(256).0);
+    for i in 0..n {
+        let (host, repo) = match provider {
+            "github" => (
+                "github.com",
+                if i == 0 {
+                    "o/r".to_owned()
+                } else {
+                    format!("o/r{i}")
+                },
+            ),
+            _ => ("gitlab.example.com", format!("g/p{i}")),
+        };
+        let home = dir.path().join(format!("p{i}"));
+        std::fs::create_dir(&home).unwrap();
+        let root = test_git::repo(&home);
+        let url = format!("https://{host}/{repo}");
+        test_git::sh_git(&root, &["config", "remote.origin.url", &url]);
+        let (p, c, w) = (format!("p{i}"), format!("c{i}"), format!("w{i}"));
+        {
+            let db = projects.db();
+            let project = ProjectRow {
+                id: p.clone(),
+                name: p.clone(),
+                kind: "git".into(),
+                ..Default::default()
+            };
+            db.project_upsert(&project).unwrap();
+            db.checkout_upsert(&CheckoutRow {
+                id: c.clone(),
+                project_id: p.clone(),
+                host_id: "local".into(),
+                path: root.display().to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            db.workspace_upsert(&WorkspaceRow {
+                id: w.clone(),
+                checkout_id: Some(c.clone()),
+                path: root.display().to_string(),
+                kind: "worktree".into(),
+                instance_id: w.clone(),
+                origin: "nyris".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        projects.set_forge(
+            &p,
+            Some(v1::ForgeRef {
+                provider: provider.into(),
+                host: host.into(),
+                repo,
+                state: "ok".into(),
+                ..Default::default()
+            }),
+        );
+        let status = v1::GitStatus {
+            upstream: "origin/feat".into(),
+            ..Default::default()
+        };
+        projects.scm.record(&projects, &w, &c, status);
+    }
+    let mut poller = Poller::new(&fake.forge, projects.clone(), WriteGate::default());
+    let bin = |cli: &str| {
+        Some(
+            fake.tmp
+                .path()
+                .join("bin")
+                .join(format!("{cli}{}", std::env::consts::EXE_SUFFIX)),
+        )
+    };
+    poller.ctx.bins = [bin("gh"), bin("glab")];
+    Env {
+        fake,
+        projects,
+        poller,
+        dir,
+    }
+}
+
+impl Env {
+    async fn step(&mut self) {
+        let now = self.fake.forge.now();
+        self.poller.step(now, &HashMap::new()).await;
+    }
+
+    fn calls(&self) -> Vec<Value> {
+        self.fake.calls()
+    }
+
+    /// Appels dont un argument contient `needle`.
+    fn calls_with(&self, needle: &str) -> usize {
+        let calls = self.calls();
+        let hit = |c: &&Value| {
+            let args = c["args"].as_array().cloned().unwrap_or_default();
+            args.iter()
+                .any(|a| a.as_str().is_some_and(|a| a.contains(needle)))
+        };
+        calls.iter().filter(hit).count()
+    }
+
+    fn rules(&self, rules: Value) {
+        let path = self.fake.path("scenario.json");
+        std::fs::write(path, json!({ "rules": rules }).to_string()).unwrap();
+    }
+
+    fn review(&self, w: &str) -> Option<v1::ReviewSummary> {
+        self.projects.reviewed(w).review
+    }
+
+    /// `origin` du projet `p<i>` pointé sur `url`.
+    fn origin(&self, i: usize, url: &str) {
+        let root = self.dir.path().join(format!("p{i}")).join("repo");
+        test_git::sh_git(&root, &["config", "remote.origin.url", url]);
+    }
+
+    /// Hébergeur du projet `p<i>` : dépôt GitHub `repo`.
+    fn forge(&self, i: usize, repo: &str) {
+        let f = v1::ForgeRef {
+            provider: "github".into(),
+            host: "github.com".into(),
+            repo: repo.into(),
+            state: "ok".into(),
+            ..Default::default()
+        };
+        self.projects.set_forge(&format!("p{i}"), Some(f));
+    }
+
+    fn window(&self, host: &str) -> usize {
+        let now = self.fake.forge.now();
+        let host = self.poller.hosts[host].try_lock().unwrap();
+        host.pacer.window(now)
+    }
+}
+
+fn gh_pull(n: u64, branch: &str) -> Value {
+    json!({ "number": n, "title": format!("PR {n}"), "state": "open", "draft": false,
+            "html_url": format!("https://github.com/o/r/pull/{n}"),
+            "head": { "ref": branch, "sha": "a".repeat(40), "repo": { "full_name": "o/r" } } })
+}
+
+fn gql(n: u64, state: &str) -> String {
+    json!({ "data": { "repository": { format!("p{n}"): {
+        "reviewDecision": "APPROVED",
+        "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": state } } }] } } } } })
+    .to_string()
+}
+
+/// Liste de PR à ETag (304 s'il est renvoyé), vérifications `SUCCESS`.
+fn github_rules() -> Value {
+    json!([
+        { "args": ["If-None-Match"], "exit": 1, "status": 304, "headers": [["Etag", "\"e1\""]] },
+        { "args": ["graphql"], "status": 200, "stdout": gql(7, "SUCCESS") },
+        { "args": ["pulls?state=open"], "status": 200, "headers": [["Etag", "\"e1\""]],
+          "stdout": json!([gh_pull(7, "feat"), gh_pull(8, "main")]).to_string() },
+    ])
+}
+
+fn select(e: &Env, w: &str) {
+    e.projects.scm.watch(1, Vec::new(), w.into(), Vec::new());
+}
+
+/// Espace sélectionné : relu toutes les 60 s (pas avant), PR liée par sa branche, vérifications et
+/// décision par GraphQL ; republié en événements séparés (`review`, `checks`).
+#[tokio::test]
+async fn selected_polled_every_60s() {
+    let mut e = env("github", 1, github_rules());
+    select(&e, "w0");
+    let mut events = e.projects.events();
+    e.step().await;
+    let r = e.review("w0").expect("PR liée");
+    assert_eq!((r.number, r.state.as_str()), (7, "open"));
+    assert_eq!(
+        (r.checks.as_str(), r.decision.as_str()),
+        ("success", "approved")
+    );
+    assert_eq!(r.url, "https://github.com/o/r/pull/7");
+    assert!(!r.stale && r.fetched_at > 0);
+    assert_eq!(
+        (e.calls_with("pulls?state=open"), e.calls_with("graphql")),
+        (1, 1)
+    );
+    let mut kinds = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        if let Some(v1::event::Kind::GitChanged(g)) = ev.kind {
+            assert_eq!(g.kinds.len(), 1, "un genre par événement");
+            kinds.extend(g.kinds);
+        }
+    }
+    kinds.sort();
+    assert_eq!(kinds, ["checks", "review"]);
+    // En cache, avec `state` (lu par `cache_open`).
+    let row = e
+        .projects
+        .db()
+        .cache_get("github", "github.com", "o/r", 7)
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary_of(&row.summary_json).unwrap().state, "open");
+    assert_eq!(
+        e.projects
+            .db()
+            .cache_open("github", "github.com", "o/r")
+            .unwrap()
+            .len(),
+        2
+    );
+
+    e.fake.forge.advance(30_000);
+    e.step().await;
+    assert_eq!(e.calls().len(), 2, "30 s : pas encore");
+    e.fake.forge.advance(30_000);
+    e.step().await;
+    assert_eq!(e.calls().len(), 3, "60 s : relu");
+    assert_eq!(e.calls_with("If-None-Match: \"e1\""), 1, "ETag renvoyé");
+    assert_eq!(
+        e.calls_with("graphql"),
+        1,
+        "liste inchangée, vérifications finies : pas de GraphQL"
+    );
+    assert_eq!(
+        e.review("w0").unwrap().checks,
+        "success",
+        "304 : le cache sert"
+    );
+
+    // Plus montré ni sélectionné, sans terminal : plus jamais lu.
+    e.projects
+        .scm
+        .watch(1, Vec::new(), String::new(), Vec::new());
+    e.fake.forge.advance(3_600_000);
+    e.step().await;
+    assert_eq!(e.calls().len(), 3);
+}
+
+/// Un tour calme (304) ne coûte rien : ni lecture comptée par la cadence, ni reste du budget local.
+#[tokio::test]
+async fn quiet_round_costs_nothing() {
+    let mut e = env("github", 1, github_rules());
+    select(&e, "w0");
+    e.step().await;
+    let counted = e.window("github.com");
+    assert_eq!(counted, 2, "liste et GraphQL");
+    let now = e.fake.forge.now();
+    let reset = (now / 1000 + 3600).to_string();
+    let h = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+    let headers = [
+        h("x-ratelimit-limit", "5000"),
+        h("x-ratelimit-remaining", "4000"),
+        h("x-ratelimit-reset", &reset),
+        h("x-ratelimit-resource", "core"),
+    ];
+    e.fake
+        .forge
+        .budget("github.com", |b| b.update_github_headers(&headers, now));
+    e.fake.forge.advance(60_000);
+    e.step().await;
+    assert_eq!(e.calls().len(), 3);
+    assert_eq!(e.window("github.com"), counted, "304 non compté");
+    let mut host = v1::ForgeHost::default();
+    let now = e.fake.forge.now();
+    e.fake
+        .forge
+        .budget("github.com", |b| b.fill(&mut host, now));
+    assert_eq!(host.core_remaining, 4000, "budget local inchangé");
+}
+
+/// 403 « API rate limit exceeded » : disjoncteur, plus aucun lancement pendant 5 min (`ForgeRefresh`
+/// compris), `Project.forge.state = rate_limited` ; puis une sonde.
+#[tokio::test]
+async fn breaker_stops_everything() {
+    let mut e = env(
+        "github",
+        1,
+        json!([{ "args": ["api"], "exit": 1,
+        "stderr": "HTTP 403: API rate limit exceeded for user ID 1." }]),
+    );
+    select(&e, "w0");
+    e.step().await;
+    assert_eq!(e.calls().len(), 1, "quota : pas de réessai");
+    assert_eq!(e.projects.forge_of("p0").unwrap().state, "rate_limited");
+    e.fake.forge.refresh_project("p0");
+    for _ in 0..29 {
+        e.fake.forge.advance(10_000);
+        e.step().await;
+    }
+    assert_eq!(e.calls().len(), 1, "5 min : rien lancé");
+    e.rules(github_rules());
+    e.fake.forge.advance(11_000);
+    e.step().await;
+    assert_eq!(e.calls_with("pulls?state=open"), 2, "fermé : une sonde");
+    assert_eq!(e.projects.forge_of("p0").unwrap().state, "ok");
+}
+
+/// Hors ligne : résumés gardés, `stale`, `fetched_at` d'avant ; plus aucun appel de fond pendant le
+/// recul (60 s), `Project.forge.state = offline` ; au premier succès, frais et `ok`.
+#[tokio::test]
+async fn offline_keeps_stale_dated() {
+    let mut e = env("github", 1, github_rules());
+    select(&e, "w0");
+    e.step().await;
+    let first = e.review("w0").unwrap();
+    e.rules(json!([{ "args": ["api"], "exit": 1,
+                     "stderr": "dial tcp: lookup api.github.com: no such host" }]));
+    e.fake.forge.advance(60_000);
+    e.step().await;
+    let calls = e.calls().len();
+    let stale = e.review("w0").unwrap();
+    assert!(stale.stale);
+    assert_eq!((stale.number, stale.fetched_at), (7, first.fetched_at));
+    assert_eq!(e.projects.forge_of("p0").unwrap().state, "offline");
+    e.fake.forge.advance(30_000);
+    e.step().await;
+    assert_eq!(e.calls().len(), calls, "recul : rien lancé");
+    e.rules(github_rules());
+    e.fake.forge.advance(31_000);
+    e.step().await;
+    assert_eq!(e.calls().len(), calls + 1, "recul fini : relu");
+    let fresh = e.review("w0").unwrap();
+    assert!(!fresh.stale && fresh.fetched_at > first.fetched_at);
+    assert_eq!(e.projects.forge_of("p0").unwrap().state, "ok");
+}
+
+/// GitLab sans en-têtes de quota : le plafond local (20 lectures comptées par 5 min et par hôte) tient,
+/// pipelines en cours (détail et approbations de chaque MR à chaque tour) compris.
+#[tokio::test]
+async fn gitlab_without_headers_uses_cap() {
+    let mr = |i: u64| {
+        json!({ "iid": 5, "title": format!("MR {i}"), "state": "opened", "source_branch": "feat",
+                "source_project_id": i, "target_project_id": i, "sha": "b".repeat(40),
+                "web_url": format!("https://gitlab.example.com/g/p{i}/-/merge_requests/5"),
+                "head_pipeline": { "status": "running" } })
+    };
+    let mut rules = vec![json!({ "args": ["approvals"], "status": 200,
+                                 "stdout": r#"{"approved":false,"approvals_left":1}"# })];
+    for i in 0..4 {
+        let enc = format!("g%2Fp{i}");
+        rules.push(
+            json!({ "args": [format!("{enc}/merge_requests/5")], "status": 200,
+                           "stdout": mr(i).to_string() }),
+        );
+        rules.push(
+            json!({ "args": [format!("{enc}/merge_requests?state=opened")], "status": 200,
+                           "stdout": json!([mr(i)]).to_string() }),
+        );
+    }
+    let mut e = env("gitlab", 4, Value::Array(rules));
+    let all: Vec<String> = (0..4).map(|i| format!("w{i}")).collect();
+    e.projects.scm.watch(1, Vec::new(), String::new(), all);
+    e.step().await;
+    let r = e.review("w0").expect("MR liée");
+    assert_eq!(
+        (r.number, r.checks.as_str(), r.decision.as_str()),
+        (5, "pending", "review_required")
+    );
+    let mut max = 0;
+    for _ in 0..180 {
+        e.fake.forge.advance(10_000);
+        e.step().await;
+        max = max.max(e.window("gitlab.example.com"));
+    }
+    assert!(
+        max <= crate::forge::poll::CAP,
+        "{max} lectures comptées en 5 min"
+    );
+    assert!(e.calls().len() > 60, "pas affamé : {}", e.calls().len());
+}
+
+/// `ForgeRefresh` passe intervalle et répit (relu aussitôt), jamais le disjoncteur.
+#[tokio::test]
+async fn refresh_bypasses_wait_not_breaker() {
+    let mut e = env("github", 1, github_rules());
+    select(&e, "w0");
+    e.step().await;
+    e.fake.forge.advance(2_000);
+    e.fake.forge.refresh_project("p0");
+    e.step().await;
+    assert_eq!(e.calls_with("pulls?state=open"), 2, "aussitôt");
+    let now = e.fake.forge.now();
+    e.fake
+        .forge
+        .budget("github.com", |b| b.trip(Bucket::Core, now));
+    e.fake.forge.refresh_project("p0");
+    e.step().await;
+    assert_eq!(e.calls_with("pulls?state=open"), 2, "disjoncteur");
+}
+
+/// Au démarrage, la PR de la branche de l'amont vient de `review_cache`, `stale` jusqu'à la relecture ;
+/// une PR d'un fork au même nom n'est pas prise.
+#[tokio::test]
+async fn seeded_from_cache_stale() {
+    let mut e = env("github", 1, json!([]));
+    let put = |number: u32, fork: bool| {
+        let s = v1::ReviewSummary {
+            provider: "github".into(),
+            number,
+            state: "open".into(),
+            head_branch: "feat".into(),
+            fork,
+            fetched_at: 5,
+            ..Default::default()
+        };
+        let key = RepoKey {
+            provider: "github".into(),
+            host: "github.com".into(),
+            repo: "o/r".into(),
+        };
+        let p = Pr {
+            number,
+            head_branch: "feat".into(),
+            ..Default::default()
+        };
+        e.projects.db().cache_put(&cache_row(&key, &p, &s)).unwrap();
+    };
+    put(3, false);
+    put(9, true);
+    e.step().await;
+    let r = e.review("w0").expect("amorcé");
+    assert_eq!((r.number, r.stale, r.fetched_at), (3, true, 5));
+    assert!(e.calls().is_empty(), "jamais montré : rien lu");
+}
+
+/// Le dépôt de l'espace change (autre dépôt, même numéro de PR) : la PR d'avant n'est jamais relue par son
+/// numéro dans le nouveau dépôt ; sans PR de la branche, l'espace n'en a pas.
+#[tokio::test]
+async fn upstream_switch_drops_previous_number() {
+    let other = json!({ "number": 7, "title": "Autre", "state": "open",
+        "html_url": "https://github.com/o/other/pull/7",
+        "head": { "ref": "ailleurs", "sha": "c".repeat(40), "repo": { "full_name": "o/other" } } });
+    let mut rules = github_rules().as_array().unwrap().clone();
+    rules.splice(0..0, [
+        json!({ "args": ["repos/o/other/pulls/7"], "status": 200, "stdout": other.to_string() }),
+        json!({ "args": ["repos/o/other/pulls?state"], "status": 200, "stdout": "[]" }),
+    ]);
+    let mut e = env("github", 1, Value::Array(rules));
+    select(&e, "w0");
+    e.step().await;
+    assert_eq!(e.review("w0").unwrap().number, 7);
+    e.forge(0, "o/other");
+    e.origin(0, "https://github.com/o/other");
+    e.fake.forge.advance(60_000);
+    e.step().await;
+    assert_eq!(
+        e.calls_with("repos/o/other/pulls/7"),
+        0,
+        "numéro d'un autre dépôt"
+    );
+    assert_eq!(e.review("w0"), None);
+}
+
+/// Deux espaces d'un même dépôt suivent la même branche `feat` de deux dépôts (l'original et un fork) :
+/// la PR fermée de l'un n'est jamais donnée à l'autre.
+#[tokio::test]
+async fn closed_lookup_keyed_by_repo_and_branch() {
+    let merged = json!({ "number": 3, "title": "PR 3", "state": "closed",
+        "merged_at": "2026-01-01T00:00:00Z", "html_url": "https://github.com/o/r/pull/3",
+        "head": { "ref": "feat", "sha": "a".repeat(40), "repo": { "full_name": "o/r" } } });
+    let mut e = env(
+        "github",
+        2,
+        json!([
+            { "args": ["head=o%3Afeat"], "status": 200, "stdout": json!([merged]).to_string() },
+            { "args": ["pulls?state=closed"], "status": 200, "stdout": "[]" },
+            { "args": ["pulls?state=open"], "status": 200, "stdout": "[]" },
+        ]),
+    );
+    e.forge(1, "o/r");
+    e.origin(1, "https://github.com/moi/r");
+    let watch = vec!["w0".to_owned(), "w1".to_owned()];
+    e.projects.scm.watch(1, Vec::new(), "w0".into(), watch);
+    e.step().await;
+    let r = e.review("w0").expect("PR fusionnée de o:feat");
+    assert_eq!((r.number, r.state.as_str()), (3, "merged"));
+    assert_eq!(e.review("w1"), None, "moi:feat n'a pas de PR");
+}
