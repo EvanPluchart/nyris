@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 mod agents;
+pub mod forge;
 pub mod projects;
 pub mod scm;
 mod upkeep;
@@ -23,7 +24,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (7, include_str!("../migrations/0007_worktrees.sql")),
     (8, include_str!("../migrations/0008_tab_hints.sql")),
     (9, include_str!("../migrations/0009_git.sql")),
-    // `0010` : J5d (hébergeurs).
+    (10, include_str!("../migrations/0010_forge.sql")),
     (11, include_str!("../migrations/0011_agents.sql")),
 ];
 

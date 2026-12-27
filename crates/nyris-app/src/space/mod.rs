@@ -121,8 +121,10 @@ pub(crate) struct Row {
     pub(crate) name: String,
     pub(crate) project: String,
     pub(crate) branch: String,
-    /// `#412` quand la revue (J5d) est là ; vide sinon.
+    /// `○ #412` (état, numéro) quand la revue en cache (J5d) est là ; vide sinon.
     pub(crate) pr: String,
+    /// Sa lecture : « PR #412 ouverte », périmée dite ; vide sans revue.
+    pub(crate) pr_label: String,
     pub(crate) activity: String,
     pub(crate) size: String,
     pub(crate) reclaimable: String,
@@ -160,12 +162,26 @@ pub(crate) fn rows(
                 t => crate::graph::relative(now.div_euclid(1000), t.div_euclid(1000)),
             };
             let known = e.filter(|e| !(e.incomplete && e.scanned_at == 0));
+            let (pr, pr_label) = w.review.as_ref().map_or_else(Default::default, |r| {
+                let stale = if r.stale {
+                    " (état en cache, non relu)"
+                } else {
+                    ""
+                };
+                let glyph = crate::review::state_glyph(&r.state);
+                let text = crate::review::summary_text(r);
+                (
+                    format!("{glyph} {}", crate::review::number(r)),
+                    text + stale,
+                )
+            });
             Row {
                 id: w.id.clone(),
                 name: display(&plan::label(w)),
                 project,
                 branch,
-                pr: String::new(),
+                pr,
+                pr_label,
                 activity,
                 size: size_text(e),
                 reclaimable: reclaimable_text(e),
@@ -404,8 +420,12 @@ impl SpaceView {
         let theme = cx.theme();
         let (muted, hover) = (theme.muted_foreground, theme.secondary_hover);
         let key = format!("space-row-{}", r.id);
+        let pr = match r.pr_label.as_str() {
+            "" => String::new(),
+            label => format!(", {label}"),
+        };
         let aria = format!(
-            "{}, {}, {}, taille {}, récupérable {}",
+            "{}, {}{pr}, {}, taille {}, récupérable {}",
             r.name, r.project, r.activity, r.size, r.reclaimable
         );
         let cell = |w: f32, text: String| {
@@ -750,6 +770,27 @@ pub(crate) mod tests {
         let row = rows.iter().find(|r| r.id == "w2").unwrap();
         assert_eq!(row.name, "a\\u{202e}b\\u{a}c");
         assert_eq!(row.branch, "evil\\u{200b}");
+    }
+
+    /// Colonne PR (J5d) : numéro et état de la PR en cache, « MR » sur GitLab, périmée dite ; sans PR,
+    /// vide.
+    #[test]
+    fn rows_show_the_cached_review() {
+        let mut snap = plan::fixture();
+        let w = snap.workspaces.iter_mut().find(|w| w.id == "w2").unwrap();
+        w.review = Some(v1::ReviewSummary {
+            provider: "gitlab".into(),
+            number: 45,
+            state: "open".into(),
+            stale: true,
+            ..Default::default()
+        });
+        let rows = rows(&snap, None, 0);
+        let row = rows.iter().find(|r| r.id == "w2").unwrap();
+        assert_eq!(row.pr, "○ !45");
+        assert_eq!(row.pr_label, "MR !45 ouverte (état en cache, non relu)");
+        let other = rows.iter().find(|r| r.id != "w2").unwrap();
+        assert_eq!((other.pr.as_str(), other.pr_label.as_str()), ("", ""));
     }
 
     use gpui::{Modifiers, TestAppContext, VisualTestContext, px};

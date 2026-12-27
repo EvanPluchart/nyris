@@ -66,6 +66,12 @@ message WorkspaceCreate {
   bool always_trust = 8;
   string parent_id = 9;
   string comment = 10;
+  // Espace depuis une PR ou un ticket (`forge.v1`) : `github:412`, `gitlab:45`.
+  string from_review = 11;
+  string from_issue = 12;
+  // `forge.v1` (J5d T11) : empreinte de `issueCommand` approuvée dans le dialogue
+  // (`CreatePreview.issue_command.hash`) ; seule celle-ci exacte la lance.
+  string approved_issue_hash = 13;
 }
 message WorkspaceCreatePreview {
   string project_id = 1;
@@ -92,6 +98,9 @@ message CreatePreview {
   string path = 3;
   string base_ref = 4;
   SetupInfo setup = 5;
+  // `forge.v1` (J5d T11) : `issueCommand` du checkout principal, avant substitution (`file`, `script`,
+  // `hash`, `trusted`, `file_error`) ; absent : aucun.
+  SetupInfo issue_command = 6;
 }
 
 message RefSearch { string project_id = 1; string query = 2; }
@@ -111,7 +120,8 @@ message DeleteCheck {
   string archive_hash = 8;
   bool archive_trusted = 9;
   string archive_file = 10;
-  // Mêmes valeurs que `SetupInfo.source` ; `both` : un script local tourne aussi, sans être montré.
+  // Mêmes valeurs que `SetupInfo.source` ; `both` : un script local tourne aussi, sans être montré ;
+  // `local_skipped` (J5d) : script seulement local dans l'espace d'une PR, jamais exécuté.
   string archive_source = 11;
 }
 message WorkspaceDelete {
@@ -149,6 +159,8 @@ message ProjectSettings {
   bool always_trusted = 18;
   // Contenu approuvé des commandes du fichier (celui que hache `commands_hash`).
   string commands_content = 19;
+  // `forge.v1` (J5d T10) : distant choisi pour l'hébergeur (`forge.remote` local) ; vide : détection.
+  string forge_remote = 20;
 }
 // `always_trusted` : vrai pose « toujours confiance », faux l'efface.
 message ProjectSettingsSet {
@@ -160,6 +172,8 @@ message ProjectSettingsSet {
   optional string command_source = 6;
   optional bool setup_invite_dismissed = 7;
   optional bool always_trusted = 8;
+  // `forge.v1` (J5d T10) : vide efface le choix ; un nom de distant, sans `-` en tête ni contrôle.
+  optional string forge_remote = 9;
 }
 // `kind` : `setup`, `archive` ou `commands`.
 message HookTrust { string project_id = 1; string file = 2; string kind = 3; string hash = 4; bool always = 5; }

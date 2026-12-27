@@ -73,14 +73,22 @@ pub(crate) struct Scm {
 #[derive(Default)]
 struct Live {
     spaces: HashMap<String, Space>,
-    /// Espaces montrés, par connexion (`GitWatch`).
-    shown: HashMap<u64, HashSet<String>>,
+    /// Espaces suivis par connexion (`GitWatch`).
+    shown: HashMap<u64, Watch>,
     /// Espaces dont `.git` a changé, pas encore vus par la cadence.
     pokes: HashSet<String>,
     /// Espaces relus par un geste (`GitStatusGet`) : leur relecture automatique reprend.
     resumed: HashSet<String>,
     /// Un résumé a changé depuis la dernière republication.
     summary_dirty: bool,
+}
+
+/// `GitWatch` d'une connexion : espaces au panneau ouvert, espace sélectionné, espaces montrés.
+#[derive(Default)]
+struct Watch {
+    ids: HashSet<String>,
+    selected: String,
+    visible: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -175,11 +183,40 @@ impl Scm {
         status
     }
 
-    /// Remplace l'ensemble montré de la connexion `conn` (`WATCH_MAX` espaces au plus).
-    pub(crate) fn watch(&self, conn: u64, ids: Vec<String>) {
-        let ids: HashSet<String> = ids.into_iter().take(WATCH_MAX).collect();
-        self.live().shown.insert(conn, ids);
+    /// Remplace ce que suit la connexion `conn` : espaces au panneau ouvert, sélectionné, montrés
+    /// (`WATCH_MAX` au plus chacun). Le sélectionné et les montrés donnent les priorités 1 et 2 de la
+    /// cadence des hébergeurs.
+    pub(crate) fn watch(
+        &self,
+        conn: u64,
+        ids: Vec<String>,
+        selected: String,
+        visible: Vec<String>,
+    ) {
+        let watch = Watch {
+            ids: ids.into_iter().take(WATCH_MAX).collect(),
+            selected,
+            visible: visible.into_iter().take(WATCH_MAX).collect(),
+        };
+        self.live().shown.insert(conn, watch);
         self.wake.notify_one();
+    }
+
+    /// Espaces sélectionnés (un par connexion au plus).
+    pub(crate) fn selected(&self) -> HashSet<String> {
+        let live = self.live();
+        let selected = live.shown.values().map(|w| w.selected.clone());
+        selected.filter(|s| !s.is_empty()).collect()
+    }
+
+    /// Espaces montrés : `visible`, et ceux au panneau ouvert.
+    pub(crate) fn visible(&self) -> HashSet<String> {
+        let live = self.live();
+        let all = live
+            .shown
+            .values()
+            .flat_map(|w| w.visible.iter().chain(&w.ids));
+        all.cloned().collect()
     }
 
     /// La connexion `conn` est partie : son ensemble montré est libéré.
@@ -191,7 +228,12 @@ impl Scm {
 
     /// Espaces montrés par au moins une connexion.
     pub(crate) fn shown(&self) -> HashSet<String> {
-        self.live().shown.values().flatten().cloned().collect()
+        let live = self.live();
+        live.shown
+            .values()
+            .flat_map(|w| w.ids.iter())
+            .cloned()
+            .collect()
     }
 
     /// `.git` de l'espace a changé : la cadence le relit.
@@ -212,6 +254,13 @@ impl Scm {
 
     pub(crate) fn take_resumed(&self) -> HashSet<String> {
         std::mem::take(&mut self.live().resumed)
+    }
+
+    /// Un résumé de l'instantané a changé hors de git (`Project.forge`) : republié par la cadence, au plus
+    /// une fois par 2 s.
+    pub(crate) fn summary_changed(&self) {
+        self.live().summary_dirty = true;
+        self.wake.notify_one();
     }
 
     pub(crate) fn take_summary_dirty(&self) -> bool {
@@ -534,17 +583,37 @@ pub(crate) struct Gesture {
     pub approved: bool,
     /// `background_args` : vide si approuvé.
     pub neutral: Neutral,
+    /// Espace créé depuis la PR d'un fork (`create::ReviewMark`) : crochets coupés, toujours.
+    pub hooks_off: bool,
 }
 
 impl Gesture {
     /// Neutralisation d'un git qui écrit pour ce geste : approuvé, aucune ; sinon `neutral` plus `hooks_off`.
+    /// Espace de la PR d'un fork : crochets coupés même approuvé (ruling J5d T11 I4 : le code du fork n'est
+    /// pas plus sûr que celui d'un dépôt inconnu).
     pub(crate) fn writes(&self) -> Neutral {
-        if self.approved {
+        if self.approved && !self.hooks_off {
             return Neutral::default();
         }
-        let mut n = self.neutral.clone();
+        let mut n = match self.approved {
+            true => Neutral::default(),
+            false => self.neutral.clone(),
+        };
         n.config.extend(config::hooks_off(&self.classified));
         n
+    }
+}
+
+/// L'espace `workspace_id` vient de la PR d'un fork. Base illisible : oui.
+fn review_hooks_off(ctx: &OpCtx, workspace_id: &str) -> bool {
+    let row = ctx.projects.db().workspace(workspace_id);
+    match row {
+        Ok(Some(w)) => crate::projects::create::review_mark(&w.extra_json).is_some_and(|m| m.fork),
+        Ok(None) => false,
+        Err(e) => {
+            tracing::error!(workspace_id, error = %e, "base : marque de l'espace illisible");
+            true
+        }
     }
 }
 
@@ -565,6 +634,7 @@ pub(crate) async fn gesture_guard(ctx: &OpCtx, workspace_id: &str) -> Result<Ges
         classified: r.classified,
         approved: r.approved,
         neutral: r.neutral,
+        hooks_off: review_hooks_off(ctx, workspace_id),
     })
 }
 

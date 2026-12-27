@@ -21,10 +21,11 @@ use super::naming::{
 };
 use super::operations::{self, OpCtx, OpHandle};
 use super::runner::{start_setup, target};
-use super::trust::Setup;
+use super::trust::{self, Setup};
 use super::{GitFacts, Projects, err, lock, path_key};
 use super::{default_tabs, shared_files};
 use crate::db::{CheckoutRow, Db, WorkspaceRow, now_ms};
+use crate::forge::items::{IssueStart, ReviewStart};
 use crate::scm;
 use crate::scm::admission::Queue;
 use crate::terminals::home_dir;
@@ -35,7 +36,11 @@ pub(crate) async fn preview(
 ) -> Result<v1::response::Result, v1::Error> {
     if !req.workspace_id.is_empty() {
         let (ws, checkout) = target(ctx, &req.workspace_id)?;
-        let (setup, _) = setup_info(ctx, &checkout, Path::new(&ws.path)).await?;
+        let (mut setup, _) = setup_info(ctx, &checkout, Path::new(&ws.path)).await?;
+        // Espace créé depuis une PR : ni « toujours » ni une approbation d'un autre contenu ne valent.
+        if review_mark(&ws.extra_json).is_some() && !setup.hash.is_empty() {
+            setup.trusted = false;
+        }
         return Ok(v1::response::Result::CreatePreview(v1::CreatePreview {
             setup: Some(setup),
             ..Default::default()
@@ -62,13 +67,41 @@ pub(crate) async fn preview(
         };
     }
     let (setup, _) = main_setup(ctx, &checkout, folder).await?;
+    let issue_command = match folder {
+        true => None,
+        false => issue_info(ctx, &checkout).await,
+    };
     Ok(v1::response::Result::CreatePreview(v1::CreatePreview {
         name: p.display,
         branch,
         path: p.path.display().to_string(),
         base_ref,
         setup: Some(setup),
+        issue_command,
     }))
+}
+
+/// `issueCommand` du checkout principal : fichier, commande avant substitution, empreinte, approuvée ou
+/// non (empreinte exacte seulement). Fichier refusé : `file_error`. Aucun : `None`.
+async fn issue_info(ctx: &OpCtx, checkout: &CheckoutRow) -> Option<v1::SetupInfo> {
+    let root = PathBuf::from(&checkout.path);
+    let found = tokio::task::spawn_blocking(move || super::config::issue_command(&root))
+        .await
+        .ok()??;
+    Some(match found {
+        Ok((file, command)) => v1::SetupInfo {
+            source: "file".into(),
+            hash: trust::hash(&command),
+            trusted: trust::issue_trusted(&ctx.projects.db(), &checkout.id, &file, &command),
+            file,
+            script: command,
+            ..Default::default()
+        },
+        Err(e) => v1::SetupInfo {
+            file_error: e,
+            ..Default::default()
+        },
+    })
 }
 
 /// Setup du checkout principal, et s'il est local seul (`Setup::local_only`). Projet dossier :
@@ -319,15 +352,322 @@ async fn create(
     let _serial = op.or_cancelled(serial).await?;
     // Relu : l'attente a pu être longue.
     let (checkout, folder) = checkout_kind(&ctx.projects.db(), &req.project_id)?;
+    let sourced = !req.from_review.is_empty() || !req.from_issue.is_empty();
+    if folder && sourced {
+        return Err(err(
+            "invalid_argument",
+            "a folder project has no review or issue workspace",
+        ));
+    }
     if folder {
         return create_folder(ctx, op, req, &checkout).await;
     }
+    let item = item_of(ctx, op, req, &checkout).await?;
+    let req = &item_request(req, item.as_ref(), Path::new(&checkout.path)).await?;
     let mut made = None;
-    let outcome = create_worktree(ctx, op, req, &checkout, &mut made).await;
+    let outcome = create_worktree(ctx, op, req, &checkout, &mut made, item.as_ref()).await;
     if let (Err(_), Some(made)) = (&outcome, made) {
         undo(ctx, &checkout, made).await;
     }
     outcome
+}
+
+/// Clé d'`extra_json` d'un espace créé depuis une PR (T11 tour 1) : `{"fork": …}`. Son setup ne
+/// part que sur l'empreinte exacte de son contenu, jamais « toujours » (`runner::setup_run`, l'aperçu) ; fork,
+/// tout git de Nyris qui y écrit coupe ses crochets, toujours (ruling I4 révisé : lier une approbation à tout
+/// le code qu'un crochet peut lancer n'est pas tenable ; git au terminal reste libre). Seule la création la pose
+/// (l'import d'Orca ne la connaît pas ; posée à la main, elle ne fait que restreindre).
+const REVIEW_KEY: &str = "nyrisReview";
+
+/// Marque d'un espace créé depuis une PR.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ReviewMark {
+    pub fork: bool,
+}
+
+/// Marque lue dans `extra_json` ; un champ illisible vaut le plus strict, une colonne illisible qui nomme la
+/// marque aussi (fork).
+pub(crate) fn review_mark(extra_json: &str) -> Option<ReviewMark> {
+    let Ok(extra) = serde_json::from_str::<serde_json::Value>(extra_json) else {
+        return extra_json
+            .contains(REVIEW_KEY)
+            .then_some(ReviewMark { fork: true });
+    };
+    let mark = extra.get(REVIEW_KEY)?;
+    Some(ReviewMark {
+        fork: mark.get("fork").and_then(serde_json::Value::as_bool) != Some(false),
+    })
+}
+
+/// `extra_json` avec la marque `mark`, ses autres clés gardées.
+pub(crate) fn with_review_mark(extra_json: &str, mark: &ReviewMark) -> String {
+    let mut extra: serde_json::Value = serde_json::from_str(extra_json).unwrap_or_default();
+    if !extra.is_object() {
+        extra = serde_json::json!({});
+    }
+    extra[REVIEW_KEY] = serde_json::json!({ "fork": mark.fork });
+    extra.to_string()
+}
+
+/// PR (tête récupérée et vérifiée, et sa référence locale) ou issue d'où part l'espace.
+enum Item {
+    Review(ReviewStart, String),
+    Issue(IssueStart),
+}
+
+/// Lecture de l'hébergeur dans la tâche de l'opération (jamais sous la barrière d'écriture), menée à sa
+/// fin même annulée.
+async fn item_of(
+    ctx: &OpCtx,
+    op: &OpHandle,
+    req: &v1::WorkspaceCreate,
+    checkout: &CheckoutRow,
+) -> Result<Option<Item>, v1::Error> {
+    use crate::forge::exec::{Cli, locate};
+    let (review, issue) = (req.from_review.trim(), req.from_issue.trim());
+    if review.is_empty() && issue.is_empty() {
+        return Ok(None);
+    }
+    if !review.is_empty() && !issue.is_empty() {
+        return Err(err(
+            "invalid_argument",
+            "from_review or from_issue, not both",
+        ));
+    }
+    op.progress("Lecture de l'hébergeur", None, "");
+    let rc = crate::forge::review::Ctx {
+        forge: crate::forge::exec::forge(),
+        projects: ctx.projects.clone(),
+        writes: ctx.writes.clone(),
+        gh: locate(Cli::Gh, &ctx.terminals).await,
+        glab: locate(Cli::Glab, &ctx.terminals).await,
+        gesture: true,
+    };
+    if !review.is_empty() {
+        let place = (Path::new(&checkout.path), checkout.id.as_str());
+        let started = crate::forge::items::review_start(&rc, op, &req.project_id, place, review);
+        let (start, fetched) = started.await?;
+        return Ok(Some(Item::Review(start, fetched)));
+    }
+    let start = crate::forge::items::issue_start(&rc, op, &req.project_id, issue).await?;
+    Ok(Some(Item::Issue(start)))
+}
+
+/// Note d'un espace sur la PR d'un fork, sans amont.
+const FORK_NOTE: &str = "PR d'un fork : pousser demande les droits du fork";
+
+/// Titre de l'hébergeur en nom d'espace : sans caractère caché, 80 caractères au plus.
+fn title_name(title: &str) -> String {
+    let kept: String = title
+        .chars()
+        .map(|c| {
+            if nyris_runtime::hidden::hidden(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(80)
+        .collect();
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// La demande que la création mène : nom tiré du titre (sauf nom saisi) ; PR du même dépôt, sa branche de
+/// tête (existante) ; fork, `pr-<n>` (suffixée si prise), sans amont, et la note ; issue, branche tirée du
+/// nom (règles de J3c).
+async fn item_request(
+    req: &v1::WorkspaceCreate,
+    item: Option<&Item>,
+    repo: &Path,
+) -> Result<v1::WorkspaceCreate, v1::Error> {
+    let mut r = req.clone();
+    let title = match item {
+        None => return Ok(r),
+        Some(Item::Review(s, _)) => &s.title,
+        Some(Item::Issue(i)) => &i.title,
+    };
+    if r.name.trim().is_empty() {
+        r.name = title_name(title);
+    }
+    match item {
+        Some(Item::Review(s, _)) if !s.fork => {
+            r.branch.clone_from(&s.head);
+            r.existing_branch = true;
+        }
+        Some(Item::Review(s, _)) => {
+            r.existing_branch = false;
+            r.branch = String::new();
+            for k in 1..=100 {
+                let name = match k {
+                    1 => format!("pr-{}", s.number),
+                    k => format!("pr-{}-{k}", s.number),
+                };
+                if absent(repo, &name).await.is_ok() {
+                    r.branch = name;
+                    break;
+                }
+            }
+            if r.branch.is_empty() {
+                return Err(err("branch_exists", "no free pr-<n> branch"));
+            }
+            r.comment = match r.comment.trim() {
+                "" => FORK_NOTE.to_owned(),
+                c => format!("{c}\n{FORK_NOTE}"),
+            };
+        }
+        _ => {
+            r.branch = String::new();
+            r.existing_branch = false;
+        }
+    }
+    Ok(r)
+}
+
+/// Départ d'un espace sur une PR, toujours au commit vérifié par `review_start` (jamais relu chez le
+/// distant : il a pu bouger depuis). Fork : une branche neuve, sans amont. Même dépôt : la branche de tête,
+/// créée à ce commit, ou la locale de ce nom si elle y est (ou en retard : avancée, `advance`), sinon refus
+/// `branch_diverged` ; amont `<distant>/<tête>` posé ensuite (`upstream`). Base : celle de la PR chez le
+/// distant, si connue.
+async fn review_origin(repo: &Path, s: &ReviewStart, fetched: &str) -> Result<Origin, v1::Error> {
+    let base = match s.base.is_empty() {
+        true => None,
+        false => {
+            let at = format!("refs/remotes/{}/{}", s.remote, s.base);
+            bases::pin(repo, &at).await.ok()
+        }
+    };
+    let at = |name: &str| Base {
+        name: name.to_owned(),
+        rev: s.sha.clone(),
+        remote: None,
+    };
+    if s.fork {
+        return Ok(Origin {
+            base,
+            existing: None,
+            from: Some(at(&s.sha)),
+            upstream: None,
+            advance: None,
+        });
+    }
+    let local = format!("refs/heads/{}", s.head);
+    let list = git::worktrees(repo).await?;
+    if let Some(w) = list.iter().find(|w| w.branch.as_ref() == Some(&local)) {
+        let message = format!("{} is checked out at {}", s.head, w.path.display());
+        return Err(err("branch_exists", message));
+    }
+    let existing = Some(ExistingBranch {
+        branch: s.head.clone(),
+        track: None,
+    });
+    let upstream = Some((s.remote.clone(), s.head.clone()));
+    let Some(tip) = bases::commit(repo, &local).await? else {
+        return Ok(Origin {
+            base,
+            existing,
+            from: Some(at(fetched)),
+            upstream,
+            advance: None,
+        });
+    };
+    let advance = if tip.eq_ignore_ascii_case(&s.sha) {
+        None
+    } else if ancestor(repo, &tip, &s.sha).await {
+        Some((tip, s.sha.clone()))
+    } else {
+        let message = format!("local branch {} differs from the review head", s.head);
+        return Err(err("branch_diverged", message));
+    };
+    Ok(Origin {
+        base,
+        existing,
+        from: None,
+        upstream,
+        advance,
+    })
+}
+
+/// `old` est un ancêtre de `new` (deux SHA lus ou vérifiés).
+async fn ancestor(repo: &Path, old: &str, new: &str) -> bool {
+    let args = ["merge-base", "--is-ancestor", old, new];
+    git::git(repo, &args, &[], Mode::Read).await.is_ok()
+}
+
+/// Avance la branche `branch` de `old` à `new`, si elle est toujours à `old` (sinon `branch_diverged`).
+async fn advance(
+    op: &OpHandle,
+    repo: &Path,
+    branch: &str,
+    (old, new): &(String, String),
+    env: &[(String, String)],
+) -> Result<(), v1::Error> {
+    let lock = op.or_cancelled(git::write_lock(repo)).await?;
+    let _common = op.or_cancelled(git::common_lock(repo, env)).await??;
+    let full = format!("refs/heads/{branch}");
+    let operands = [OsStr::new(&full), OsStr::new(new), OsStr::new(old)];
+    let moved = git::git_locked(
+        Some(lock),
+        repo,
+        &["update-ref"],
+        &operands,
+        Mode::Write,
+        env,
+    );
+    match moved.await {
+        Ok(_) => Ok(()),
+        Err(e) if e.code == "git_failed" => {
+            let message = format!("local branch {branch} moved: {}", e.message);
+            Err(err("branch_diverged", message))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Amont `<remote>/<head>` de la branche `branch`, écrit à la main : `git branch -u` refuse quand aucune
+/// règle `fetch` du distant ne range la tête (clone à branche unique). `@{u}` toujours introuvable : une
+/// règle `fetch` pour cette branche, là où `review_start` l'a récupérée (ruling J5d T11). La règle est un
+/// motif (`<head>*`, ruling T11 tour 3) : une règle exacte ferait échouer tout `git fetch` du distant une
+/// fois la branche de la PR supprimée chez l'hébergeur ; le motif prend aussi les branches qui commencent
+/// par ce nom.
+async fn track(
+    repo: &Path,
+    branch: &str,
+    (remote, head): &(String, String),
+    env: &[(String, String)],
+) -> Result<(), v1::Error> {
+    // Une référence validée ne contient jamais `*` ; vérifié quand même, avant toute écriture : le motif
+    // du refspec en dépend.
+    if head.contains('*') {
+        return Err(err("invalid_argument", "head branch contains '*'"));
+    }
+    let set = async |args: &[&str]| git::git_with(repo, args, &[], Mode::Write, env).await;
+    set(&[
+        "config",
+        "--local",
+        &format!("branch.{branch}.remote"),
+        remote,
+    ])
+    .await?;
+    let merge = format!("refs/heads/{head}");
+    set(&[
+        "config",
+        "--local",
+        &format!("branch.{branch}.merge"),
+        &merge,
+    ])
+    .await?;
+    let tracking = format!("refs/remotes/{remote}/{head}");
+    let upstream = format!("{branch}@{{u}}");
+    let args = ["rev-parse", "--symbolic-full-name", &upstream];
+    let found = git::git_with(repo, &args, &[], Mode::Read, env).await;
+    if found.is_ok_and(|f| f.trim() == tracking) {
+        return Ok(());
+    }
+    let spec = format!("+{merge}*:{tracking}*");
+    let key = format!("remote.{remote}.fetch");
+    set(&["config", "--local", "--add", &key, &spec])
+        .await
+        .map(drop)
 }
 
 fn asked(req: &v1::WorkspaceCreate) -> v1::WorkspaceCreatePreview {
@@ -409,9 +749,13 @@ async fn create_worktree(
     req: &v1::WorkspaceCreate,
     checkout: &CheckoutRow,
     made: &mut Option<Made>,
+    item: Option<&Item>,
 ) -> Result<v1::OperationResult, v1::Error> {
     let repo = Path::new(&checkout.path);
     let mut warnings: Vec<String> = Vec::new();
+    // Contenu d'une PR (du fork ou non) : crochets du nouveau worktree et setup coupés tant que
+    // l'utilisateur n'a pas approuvé ce contenu-là.
+    let strict = matches!(item, Some(Item::Review(..)));
 
     // Avant tout git du dépôt : configuration exécutable neutralisée tant que l'emplacement n'est pas
     // approuvé ; illisible, ou une clé que Nyris ne sait pas neutraliser : refus, aucun git ne tourne.
@@ -430,7 +774,12 @@ async fn create_worktree(
         }
     };
     let mut env = env_of(&location);
-    let origin = op.or_cancelled(origin(repo, req, checkout)).await??;
+    let origin = match item {
+        Some(Item::Review(s, fetched)) => {
+            op.or_cancelled(review_origin(repo, s, fetched)).await??
+        }
+        _ => op.or_cancelled(origin(repo, req, checkout)).await??,
+    };
     let (home, asked) = (home_dir(), asked(req));
     let first = plan(&ctx.projects, &ctx.settings, Path::new(&home), &asked);
     let first = op.or_cancelled(first).await??;
@@ -454,7 +803,8 @@ async fn create_worktree(
             tracing::warn!(base = %from.name, "base non récupérée : {message}");
             warnings.push("base_fetch_failed".into());
         }
-        if existing.is_none() && workspace_settings(&ctx.settings).refresh_base_on_create {
+        if existing.is_none() && !strict && workspace_settings(&ctx.settings).refresh_base_on_create
+        {
             // Dans sa propre tâche : annulée, l'opération finit, et git n'est coupé nulle part.
             let (root, base) = (repo.to_path_buf(), from.clone());
             let (projects, id) = (ctx.projects.clone(), checkout.id.clone());
@@ -517,9 +867,17 @@ async fn create_worktree(
     });
     op.set_label(&p.display);
     if let Some(from) = &origin.from {
-        create_branch(op, repo, from, existing.is_some(), made, &env).await?;
+        let track = existing.is_some_and(|e| e.track.is_some());
+        create_branch(op, repo, from, track, made, &env).await?;
     }
-    let env = tree_env(ctx, op, repo, checkout, env).await?;
+    if let Some(moved) = &origin.advance {
+        advance(op, repo, &made.branch, moved, &env).await?;
+    }
+    if let Some(upstream) = &origin.upstream {
+        op.or_cancelled(track(repo, &made.branch, upstream, &env))
+            .await??;
+    }
+    let env = tree_env(ctx, op, repo, checkout, env, strict).await?;
     let entry = add(op, repo, made, &mut warnings, &env).await?;
     if existing.is_none()
         && let Some(base) = &origin.base
@@ -545,17 +903,32 @@ async fn create_worktree(
         display_name: (p.display != p.dir).then_some(p.display),
         base_ref: origin.base.as_ref().map(|b| b.name.clone()),
         preserve_branch: existing.is_some(),
-        // Retenus pour la suppression : le fichier du checkout principal peut changer d'ici là.
-        extra_json: shared_files::links_json(&made.shared),
+        // Retenus pour la suppression : le fichier du checkout principal peut changer d'ici là. Espace
+        // d'une PR : sa marque (`review_mark`).
+        extra_json: match item {
+            Some(Item::Review(s, _)) => {
+                let mark = ReviewMark { fork: s.fork };
+                with_review_mark(&shared_files::links_json(&made.shared), &mark)
+            }
+            _ => shared_files::links_json(&made.shared),
+        },
         ..new_row(req, checkout)
     };
     let ws = {
         let _gate = ctx.writes.enter().await?;
         op.check()?;
-        let id = ctx
-            .projects
-            .db()
-            .in_transaction(|db| write_metadata(db, row.clone()));
+        let links = match item {
+            Some(Item::Review(s, _)) => (Some(s.link.as_str()), None),
+            Some(Item::Issue(i)) => (None, Some(i.link.as_str())),
+            None => (None, None),
+        };
+        let id = ctx.projects.db().in_transaction(|db| {
+            let id = write_metadata(db, row.clone())?;
+            if links != (None, None) {
+                db.set_links(&id, links.0, links.1)?;
+            }
+            Ok(id)
+        });
         let id = id.map_err(db_err)?;
         lock(&ctx.projects.git).insert(id.clone(), GitFacts::from(&entry));
         ctx.projects.changed();
@@ -563,11 +936,35 @@ async fn create_worktree(
     };
 
     op.progress("Setup", None, "");
-    let setup = run_setup(ctx, op, req, checkout, &ws, &mut warnings).await?;
+    let setup = run_setup(ctx, op, req, checkout, &ws, &mut warnings, strict).await?;
     // Sans attendre la fin du setup ; créés avant la fin de l'opération, l'espace activé les montre.
     if op.check().is_ok() {
         let tabs = default_tabs::open(ctx, &ws, &setup.tabs, setup.approved).await;
         warnings.extend(tabs);
+    }
+    // PR ou issue : `issueCommand` (spec §5.15), URL et numéro de l'élément.
+    let linked = match item {
+        Some(Item::Issue(i)) => Some((format!("#{}", i.number), &i.url, &i.host, i.number)),
+        Some(Item::Review(s, _)) => {
+            let sign = if s.link.starts_with("gitlab:") {
+                '!'
+            } else {
+                '#'
+            };
+            Some((format!("{sign}{}", s.number), &s.url, &s.host, s.number))
+        }
+        None => None,
+    };
+    if let Some((title, url, host, number)) = linked
+        && op.check().is_ok()
+    {
+        let linked = Linked {
+            title,
+            url,
+            host,
+            number,
+        };
+        warnings.extend(issue_tab(ctx, req, checkout, &ws, &linked, strict).await);
     }
     Ok(v1::OperationResult {
         project_id: req.project_id.clone(),
@@ -578,15 +975,90 @@ async fn create_worktree(
     })
 }
 
+/// PR ou issue d'où part un espace, pour `issue_tab` : titre de l'onglet (`#5`, `!45`), URL, hôte, numéro.
+struct Linked<'a> {
+    title: String,
+    url: &'a str,
+    host: &'a str,
+    number: u32,
+}
+
+/// Onglet `#<n>` d'un espace créé depuis une PR ou une issue : `issueCommand` du checkout principal, développé
+/// (`quote::issue_command` : URL validée et numéro, cités) et écrit à la première invite, si cette
+/// commande exacte est approuvée (dans le dialogue : `approved_issue_hash`, alors retenue) ; sinon
+/// l'onglet s'ouvre sans commande (`issue_command_not_run`, `issue_command_refused`). Espace d'une PR
+/// (`strict`) : approuvée par cette création seule.
+async fn issue_tab(
+    ctx: &OpCtx,
+    req: &v1::WorkspaceCreate,
+    checkout: &CheckoutRow,
+    ws: &WorkspaceRow,
+    issue: &Linked<'_>,
+    strict: bool,
+) -> Vec<String> {
+    let root = PathBuf::from(&checkout.path);
+    let found = tokio::task::spawn_blocking(move || super::config::issue_command(&root)).await;
+    let (file, command) = match found.ok().flatten() {
+        None => return Vec::new(),
+        Some(Ok(found)) => found,
+        Some(Err(e)) => {
+            tracing::warn!(workspace = %ws.id, "issueCommand refusée : {e}");
+            return vec!["issue_command_refused".into()];
+        }
+    };
+    let hash = trust::hash(&command);
+    // Espace d'une PR : la commande tournerait sur le contenu de la PR ; seule l'approbation de cette
+    // création-ci vaut, jamais une passée.
+    let exact = req.approved_issue_hash == hash;
+    let mut trusted = match strict {
+        true => exact,
+        false => trust::issue_trusted(&ctx.projects.db(), &checkout.id, &file, &command),
+    };
+    if !trusted
+        && exact
+        && let Ok(_gate) = ctx.writes.enter().await
+    {
+        let db = ctx.projects.db();
+        let added = db.trust_add(&checkout.id, &file, trust::ISSUE_KIND, &hash, now_ms());
+        trusted = added.is_ok();
+    }
+    let windows = cfg!(windows);
+    let expanded =
+        nyris_runtime::quote::issue_command(&command, issue.url, issue.host, issue.number, windows);
+    let mut warnings = Vec::new();
+    let command = match (trusted, expanded) {
+        (_, None) => {
+            warnings.push("issue_command_refused".into());
+            None
+        }
+        (false, Some(_)) => {
+            warnings.push("issue_command_not_run".into());
+            None
+        }
+        (true, Some(c)) => Some(c),
+    };
+    let tab = super::config::Tab {
+        title: Some(issue.title.clone()),
+        command,
+        color: None,
+    };
+    warnings.extend(default_tabs::open(ctx, ws, &[tab], true).await);
+    warnings
+}
+
 /// D'où part un espace.
 struct Origin {
     /// Base rangée avec l'espace. À côté d'une branche existante, elle ne sert que d'information :
     /// introuvable, elle est absente.
     base: Option<Base>,
     existing: Option<ExistingBranch>,
-    /// Départ de la branche à créer : la base, ou la branche distante à suivre. Absent : la branche locale
-    /// existe déjà.
+    /// Départ de la branche à créer : la base, ou la branche distante à suivre (`existing.track`), ou le
+    /// commit vérifié d'une PR. Absent : la branche locale existe déjà.
     from: Option<Base>,
+    /// PR du même dépôt : `(distant, tête)`, amont posé après coup (`track`).
+    upstream: Option<(String, String)>,
+    /// PR du même dépôt, branche locale en retard : `(son commit, la tête vérifiée)`.
+    advance: Option<(String, String)>,
 }
 
 async fn origin(
@@ -604,6 +1076,8 @@ async fn origin(
             from: base.clone(),
             base,
             existing: None,
+            upstream: None,
+            advance: None,
         });
     }
     let existing = bases::existing_branch(repo, &req.branch).await?;
@@ -621,6 +1095,8 @@ async fn origin(
         base: base.await.ok(),
         existing: Some(existing),
         from,
+        upstream: None,
+        advance: None,
     })
 }
 
@@ -717,6 +1193,7 @@ async fn tree_env(
     repo: &Path,
     checkout: &CheckoutRow,
     env: Vec<(String, String)>,
+    strict: bool,
 ) -> Result<Vec<(String, String)>, v1::Error> {
     let at = scm::read_location(
         &ctx.projects,
@@ -725,7 +1202,7 @@ async fn tree_env(
         Queue::Interactive,
     );
     let at = op.or_cancelled(at).await??;
-    if at.approved {
+    if at.approved && !strict {
         return Ok(env);
     }
     let mut n = at.neutral.clone();
@@ -847,6 +1324,7 @@ async fn run_setup(
     checkout: &CheckoutRow,
     ws: &WorkspaceRow,
     warnings: &mut Vec<String>,
+    strict: bool,
 ) -> Result<SetupOutcome, v1::Error> {
     let hooks = LocalHooks::from_json(&checkout.hook_settings_json);
     let (skip, ask) = match (req.setup.as_str(), hooks.setup_run_policy.as_str()) {
@@ -868,6 +1346,21 @@ async fn run_setup(
     };
     if setup.file_invalid() && !skip {
         warnings.push("setup_file_invalid".into());
+    }
+    // Espace d'une PR : seul le contenu exact approuvé dans le dialogue part, jamais « toujours » ni une
+    // approbation passée (le fichier vient de la branche de la PR). Un setup local seul non plus : il
+    // tournerait sur le contenu de la PR (`npm install`) ; « Revoir » le lance à la main.
+    let exact = setup.needs_trust() && setup.content_hash() == req.approved_setup_hash;
+    if strict && (setup.needs_trust() || !setup.is_empty()) && !exact {
+        let skipped = match skip || setup.is_empty() {
+            true => String::new(),
+            false => "setup_trust_mismatch".to_owned(),
+        };
+        return Ok(SetupOutcome {
+            skipped,
+            approved: false,
+            tabs: setup.tabs().to_vec(),
+        });
     }
     let skipped = if skip {
         // Setup local décoché, commandes d'onglet approuvées dans la même invite : la confiance est
@@ -1067,6 +1560,39 @@ pub(crate) mod tests {
     use crate::projects::git;
     use crate::projects::test_git::{isolated_env, repo, sh_git};
     use crate::projects::tests::projects_in;
+
+    /// Tête refusée (`*`, qui entrerait dans le motif du refspec) : refus avant toute écriture de
+    /// configuration (une branche réutilisée ne retrouverait pas la sienne).
+    #[tokio::test]
+    async fn track_refuses_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let remote = ("origin".to_owned(), "a*b".to_owned());
+        let e = track(&repo, "b", &remote, &[]).await.unwrap_err();
+        assert_eq!(e.code, "invalid_argument");
+        let config = std::fs::read_to_string(repo.join(".git").join("config")).unwrap();
+        assert!(!config.contains("[branch \"b\"]"), "{config}");
+    }
+
+    /// T11 tour 3 (N3) : une marque illisible vaut la plus stricte (fork) ; sans marque, ou colonne vide,
+    /// aucune.
+    #[test]
+    fn review_mark_fails_closed() {
+        let fork = Some(ReviewMark { fork: true });
+        assert_eq!(
+            review_mark(r#"{"nyrisReview": {"fork": false}}"#),
+            Some(ReviewMark { fork: false })
+        );
+        assert_eq!(review_mark(r#"{"nyrisReview": {}}"#), fork);
+        assert_eq!(
+            review_mark(r#"{"nyrisReview": {"fork": fal"#),
+            fork,
+            "JSON coupé"
+        );
+        assert_eq!(review_mark(r#"{"autre": 1}"#), None);
+        assert_eq!(review_mark(""), None);
+        assert_eq!(review_mark("pas du json"), None);
+    }
 
     /// Projet `p` (emplacement `c`) de type `kind` sur `path`.
     pub(crate) fn project(dir: &Path, kind: &str, path: &Path) -> Arc<Projects> {

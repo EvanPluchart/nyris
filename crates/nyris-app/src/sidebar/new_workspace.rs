@@ -2,6 +2,9 @@
 //! `WorkspaceCreate` et se ferme ; la ligne en attente vient de l'instantané, et l'espace créé
 //! devient actif à la fin si l'utilisateur n'a pas changé d'espace entre-temps (C7). Le dialogue est
 //! construit de ses données (`CreatePreview`), sans démon dans les tests (C13).
+//!
+//! Modes Smart, GitHub et GitLab d'après Orca (MIT), `smart-workspace-name-field-model.ts` (nom proposé
+//! depuis une PR, une MR ou une issue). Code écrit pour Nyris.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -39,6 +42,10 @@ use crate::shell::Shell;
 const DEBOUNCE: Duration = Duration::from_millis(150);
 /// Références montrées par « Partir de » et l'onglet « Branche ».
 const REFS: usize = 25;
+/// Recherche de PR et d'issues : après 200 ms sans frappe (J5d T11).
+const ITEM_DEBOUNCE: Duration = Duration::from_millis(200);
+/// Titre d'une PR ou d'une issue montré au plus, en caractères.
+const ITEM_TITLE: usize = 80;
 
 /// Script local à côté des seules commandes d'onglet du dépôt : le contenu à approuver n'a aucun
 /// script du fichier (le démon refuse un setup qui imite l'en-tête).
@@ -76,6 +83,10 @@ type ChoiceSelect = Entity<SelectState<SearchableVec<Choice>>>;
 pub(crate) enum Tab {
     Name,
     Branch,
+    /// PR, MR ou issue : `#123`, `!45`, URL collée ou texte (PR et issues).
+    Smart,
+    /// PR (GitHub) ou MR (GitLab) seules, selon l'hébergeur du projet.
+    Forge,
 }
 
 /// Champs du formulaire.
@@ -86,6 +97,7 @@ enum Field {
     Base,
     Branch,
     Note,
+    Item,
 }
 
 /// Valeurs des champs, relues à chaque frappe : `request()` reste pure.
@@ -97,6 +109,7 @@ struct Form {
     branch: String,
     parent: String,
     note: String,
+    item: String,
 }
 
 /// Données du dialogue : projets où créer (ceux qui ont un emplacement local), projet choisi,
@@ -111,6 +124,12 @@ pub(crate) struct Init {
     pub name: String,
     /// Texte du champ « Partir de » à l'ouverture (« Créer un espace ici » du graphe : un sha).
     pub base: String,
+    /// Recherche de PR ou d'issue à l'ouverture (⌘J « Créer un espace depuis #n ») : mode « Smart ».
+    pub item: String,
+    /// Ouvert en mode « Smart », même sans recherche (« Créer un espace depuis une PR ou une issue »).
+    pub smart: bool,
+    /// Hébergeur (`github`, `gitlab`) de chaque projet qui en a un.
+    pub forges: Vec<(String, String)>,
 }
 
 impl Init {
@@ -141,6 +160,11 @@ impl Init {
                 (w.project_id.clone(), choice)
             })
             .collect();
+        let forges = snap
+            .projects
+            .iter()
+            .filter_map(|p| Some((p.id.clone(), p.forge.as_ref()?.provider.clone())))
+            .collect();
         Self {
             projects,
             project_id: project_id.into(),
@@ -148,8 +172,16 @@ impl Init {
             preview,
             name: String::new(),
             base: String::new(),
+            item: String::new(),
+            smart: false,
+            forges,
         }
     }
+}
+
+/// Identité d'une PR ou d'une issue : (hébergeur, sorte, numéro).
+fn item_key(i: &v1::WorkItem) -> String {
+    format!("{}:{}:{}", i.provider, i.kind, i.number)
 }
 
 /// Un emplacement local présent sur le disque.
@@ -207,6 +239,84 @@ pub fn open(
     window: &mut Window,
     cx: &mut Context<Shell>,
 ) {
+    let fields = (
+        name.unwrap_or_default(),
+        base.unwrap_or_default(),
+        String::new(),
+    );
+    open_with(shell, project_id, fields, false, supported, window, cx);
+}
+
+/// « Créer un espace depuis une PR ou une issue » (palette) : le dialogue en mode « Smart » sur le projet de
+/// l'espace affiché s'il a un hébergeur, sinon le premier (par nom) qui en a un ; aucun : un toast.
+pub fn new_workspace_from_item(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    if window.has_active_dialog(cx) {
+        return;
+    }
+    let Some(conn) = project_conn(shell, cx) else {
+        return;
+    };
+    let snap = shell
+        .projects
+        .read(cx)
+        .snapshot()
+        .cloned()
+        .unwrap_or_default();
+    let forged = |id: &str| {
+        (snap.projects.iter()).any(|p| {
+            p.id == id
+                && has_location(p)
+                && p.forge.as_ref().is_some_and(|f| !f.provider.is_empty())
+        })
+    };
+    let current = shell.current_space(cx);
+    let here = (snap.workspaces.iter())
+        .find(|w| w.id == current && forged(&w.project_id))
+        .map(|w| w.project_id.clone());
+    let first = || {
+        (Init::new(&snap, "", Ok(Default::default()))
+            .projects
+            .into_iter())
+        .map(|c| c.id)
+        .find(|id| forged(id))
+    };
+    let Some(project) = here.or_else(first) else {
+        struct NoForge;
+        show_toast(
+            Notification::info("Aucun projet relié à GitHub ou GitLab").id::<NoForge>(),
+            cx,
+        );
+        return;
+    };
+    let fields = (String::new(), String::new(), String::new());
+    let supported = model::worktree_supported(&conn);
+    open_with(shell, Some(project), fields, true, supported, window, cx);
+}
+
+/// `open` en mode « Smart », la recherche `query` (`#412`, `!45`, URL) lancée : ⌘J « Créer un espace
+/// depuis #n ».
+pub fn open_item(
+    shell: &Shell,
+    project_id: Option<String>,
+    query: String,
+    supported: bool,
+    window: &mut Window,
+    cx: &mut Context<Shell>,
+) {
+    let fields = (String::new(), String::new(), query);
+    open_with(shell, project_id, fields, false, supported, window, cx);
+}
+
+/// `open` : (nom, base, recherche de PR ou d'issue) ; `smart` : mode « Smart » même sans recherche.
+fn open_with(
+    shell: &Shell,
+    project_id: Option<String>,
+    (name, base, item): (String, String, String),
+    smart: bool,
+    supported: bool,
+    window: &mut Window,
+    cx: &mut Context<Shell>,
+) {
     if window.has_active_dialog(cx) {
         return;
     }
@@ -237,7 +347,6 @@ pub fn open(
         return;
     };
     let launch = launcher(cx.weak_entity(), conn.clone());
-    let name = name.unwrap_or_default();
     let req = v1::WorkspaceCreatePreview {
         project_id: project.clone(),
         name: name.clone(),
@@ -253,7 +362,9 @@ pub fn open(
             if !window.has_active_dialog(cx) {
                 let mut init = Init::new(&snap, &project, preview.map_err(|e| error_text(&e)));
                 init.name = name;
-                init.base = base.unwrap_or_default();
+                init.base = base;
+                init.item = item;
+                init.smart = smart;
                 show(init, Some(conn), launch, window, cx);
             }
         })
@@ -483,6 +594,15 @@ pub(crate) struct NewWorkspace {
     base: Entity<InputState>,
     branch: Entity<InputState>,
     note: Entity<InputState>,
+    pub(crate) item: Entity<InputState>,
+    /// Hébergeur de chaque projet (`Init::forges`).
+    forges: Vec<(String, String)>,
+    /// Résultats de la dernière recherche de PR ou d'issues, et celui choisi.
+    pub(crate) items: Vec<v1::WorkItem>,
+    pub(crate) chosen: Option<v1::WorkItem>,
+    /// `issueCommand` de l'aperçu lancée à la création : (PR ou issue choisie, empreinte) approuvés par
+    /// la case, qui ne valent que pour cet élément-là et tant que l'aperçu montre cette empreinte-là.
+    issue_approved: Option<(String, String)>,
     /// Résultats de la dernière recherche de références, et le champ qui les a demandés.
     refs: Vec<v1::Ref>,
     searching: Option<Field>,
@@ -510,6 +630,7 @@ pub(crate) struct NewWorkspace {
     container: Option<FocusHandle>,
     reload: Task<()>,
     search: Task<()>,
+    item_search: Task<()>,
     _subs: Vec<Subscription>,
 }
 
@@ -548,6 +669,7 @@ impl NewWorkspace {
         let base = input("", window, cx);
         let branch = input("", window, cx);
         let note = input("", window, cx);
+        let item = input("#123, !45, URL ou texte", window, cx);
         let mut subs = vec![
             cx.subscribe_in(&project, window, |v, _, e: &SelectEvent<_>, window, cx| {
                 if let SelectEvent::Confirm(Some(id)) = e {
@@ -565,6 +687,7 @@ impl NewWorkspace {
             (Field::Base, &base),
             (Field::Branch, &branch),
             (Field::Note, &note),
+            (Field::Item, &item),
         ] {
             subs.push(
                 cx.subscribe_in(state, window, move |v, input, e, window, cx| {
@@ -606,6 +729,11 @@ impl NewWorkspace {
             base,
             branch,
             note,
+            item,
+            forges: init.forges,
+            items: Vec::new(),
+            chosen: None,
+            issue_approved: None,
             refs: Vec::new(),
             searching: None,
             advanced: false,
@@ -623,6 +751,7 @@ impl NewWorkspace {
             container: None,
             reload: Task::ready(()),
             search: Task::ready(()),
+            item_search: Task::ready(()),
             _subs: subs,
         };
         if !init.name.is_empty() {
@@ -639,7 +768,105 @@ impl NewWorkspace {
             Ok(preview) => view.set_preview(preview, window, cx),
             Err(e) => view.preview_error = Some(e),
         }
+        if init.smart && !view.provider().is_empty() {
+            view.tab = Tab::Smart;
+        }
+        if !init.item.is_empty() {
+            view.tab = Tab::Smart;
+            view.form.item.clone_from(&init.item);
+            let query = init.item.clone();
+            view.item
+                .update(cx, |i, cx| i.set_value(init.item, window, cx));
+            view.find_items(query, window, cx);
+        }
         view
+    }
+
+    /// Hébergeur du projet choisi (`github`, `gitlab`), sinon vide.
+    fn provider(&self) -> &str {
+        let found = self.forges.iter().find(|(p, _)| *p == self.project_id);
+        found.map_or("", |(_, f)| f.as_str())
+    }
+
+    /// PR, MR et issues du projet qui répondent à `query`, après `ITEM_DEBOUNCE` ; la recherche
+    /// précédente est abandonnée (aucun appel par frappe).
+    fn find_items(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conn) = self.conn.clone() else {
+            return;
+        };
+        let req = v1::WorkItemSearch {
+            project_id: self.project_id.clone(),
+            query,
+            kinds: match self.tab {
+                Tab::Forge => vec!["pr".into()],
+                _ => Vec::new(),
+            },
+        };
+        self.item_search = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(ITEM_DEBOUNCE).await;
+            let found = call(cx, async move { conn.work_item_search(req).await }).await;
+            this.update(cx, |v, cx| {
+                match found {
+                    Ok(found) => v.items = found.items,
+                    Err(e) => v.error = Some(error_text(&e)),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    /// Une PR, une MR ou une issue choisie : l'espace partira d'elle.
+    fn choose_item(&mut self, item: v1::WorkItem, cx: &mut Context<Self>) {
+        self.chosen = Some(item);
+        self.issue_approved = None;
+        self.items.clear();
+        self.clear_errors();
+        cx.notify();
+    }
+
+    /// `issueCommand` de l'aperçu, développée pour la PR ou l'issue choisie (texte exact écrit au
+    /// terminal) ; `None` : rien de choisi, aucune commande, ou URL / numéro impossibles à citer.
+    pub(crate) fn issue_command(&self) -> Option<(v1::SetupInfo, Option<String>)> {
+        let chosen = self.chosen.as_ref()?;
+        let info = self.preview.issue_command.clone()?;
+        if info.script.is_empty() {
+            return None;
+        }
+        let host = chosen
+            .url
+            .strip_prefix("https://")
+            .and_then(|r| r.split('/').next())
+            .unwrap_or("");
+        let windows = cfg!(windows);
+        let expanded = nyris_runtime::quote::issue_command(
+            &info.script,
+            &chosen.url,
+            host,
+            chosen.number,
+            windows,
+        );
+        Some((info, expanded))
+    }
+
+    /// Case de la commande d'issue cochée (`Some(empreinte)`) ou non, pour l'élément choisi.
+    pub(crate) fn approve_issue(&mut self, hash: Option<String>) {
+        let key = self.chosen.as_ref().map(item_key);
+        self.issue_approved = hash.zip(key).map(|(h, k)| (k, h));
+    }
+
+    /// La commande d'issue `info` approuvée pour l'élément choisi et cette empreinte.
+    fn issue_approved_for(&self, info: &v1::SetupInfo) -> bool {
+        let chosen = self.chosen.as_ref().map(item_key);
+        self.issue_approved
+            .as_ref()
+            .is_some_and(|(k, h)| Some(k) == chosen.as_ref() && *h == info.hash)
+    }
+
+    /// La commande d'issue part sans case à cocher : approuvée avant pour ce projet, et pas pour une PR (elle
+    /// tournerait sur le contenu de la PR : le démon ne prend que l'approbation de cette création).
+    pub(crate) fn issue_trusted(&self, info: &v1::SetupInfo) -> bool {
+        info.trusted && self.chosen.as_ref().is_none_or(|i| i.kind != "pr")
     }
 
     /// Le focus est dans ce dialogue, pas dans un autre posé dessus.
@@ -651,6 +878,27 @@ impl NewWorkspace {
     /// Requête que « Créer » envoie, d'après le formulaire (pure) ; « Nom » vide : le nom proposé.
     pub fn request(&self) -> v1::WorkspaceCreate {
         let f = &self.form;
+        if matches!(self.tab, Tab::Smart | Tab::Forge) {
+            let link = |i: &v1::WorkItem| format!("{}:{}", i.provider, i.number);
+            let chosen = self.chosen.as_ref();
+            let review = chosen.filter(|i| i.kind == "pr").map(link);
+            let issue = chosen.filter(|i| i.kind == "issue").map(link);
+            let approved_issue_hash = match self.issue_command() {
+                Some((info, Some(_))) if self.issue_approved_for(&info) => info.hash,
+                _ => String::new(),
+            };
+            return v1::WorkspaceCreate {
+                project_id: self.project_id.clone(),
+                name: f.name.trim().into(),
+                setup: self.setup_choice().into(),
+                parent_id: f.parent.clone(),
+                comment: f.note.trim().into(),
+                from_review: review.unwrap_or_default(),
+                from_issue: issue.unwrap_or_default(),
+                approved_issue_hash,
+                ..Default::default()
+            };
+        }
         let existing = self.tab == Tab::Branch;
         let name = match f.name.trim() {
             "" => &self.proposed,
@@ -703,6 +951,7 @@ impl NewWorkspace {
             Field::Base => &self.base,
             Field::Branch => &self.branch,
             Field::Note => &self.note,
+            Field::Item => &self.item,
         }
     }
 
@@ -713,6 +962,7 @@ impl NewWorkspace {
             Field::Base => &mut self.form.base,
             Field::Branch => &mut self.form.branch,
             Field::Note => &mut self.form.note,
+            Field::Item => &mut self.form.item,
         }
     }
 
@@ -739,6 +989,12 @@ impl NewWorkspace {
             self.error = None;
         } else {
             self.clear_errors();
+        }
+        if field == Field::Item {
+            self.chosen = None;
+            self.find_items(value, window, cx);
+            cx.notify();
+            return;
         }
         if matches!(field, Field::Existing | Field::Base) {
             self.searching = Some(field);
@@ -785,6 +1041,13 @@ impl NewWorkspace {
             s.set_selected_index(Some(IndexPath::default()), window, cx);
         });
         self.end_search();
+        self.item_search = Task::ready(());
+        self.items.clear();
+        self.chosen = None;
+        self.issue_approved = None;
+        if self.tab == Tab::Forge && self.provider().is_empty() {
+            self.tab = Tab::Smart;
+        }
         self.clear_errors();
         self.decision_required = false;
         self.reset_setup = true;
@@ -920,6 +1183,11 @@ impl NewWorkspace {
         if self.tab != tab {
             self.tab = tab;
             self.focus_field = true;
+            self.items.clear();
+            self.chosen = None;
+            if matches!(tab, Tab::Smart | Tab::Forge) && !self.form.item.trim().is_empty() {
+                self.find_items(self.form.item.clone(), window, cx);
+            }
             self.end_search();
             self.clear_errors();
             self.reload(false, window, cx);
@@ -933,6 +1201,11 @@ impl NewWorkspace {
             return;
         }
         let req = self.request();
+        if matches!(self.tab, Tab::Smart | Tab::Forge) && self.chosen.is_none() {
+            self.error = Some("Choisissez une PR ou une issue".into());
+            cx.notify();
+            return;
+        }
         if !self.ask_trust(&req, window, cx) {
             self.send(req, window, cx);
         }
@@ -1087,6 +1360,22 @@ impl NewWorkspace {
         .detach();
     }
 
+    /// Lignes « PR #412 · Ajoute… · ouverte » des résultats, titre échappé et tronqué.
+    fn item_rows(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        v_flex().children(self.items.iter().enumerate().map(|(n, item)| {
+            let selector = format!("new-workspace-item-{n}");
+            let chosen = item.clone();
+            Button::new(("new-workspace-item", n))
+                .label(item_line(item))
+                .ghost()
+                .xsmall()
+                .text_color(muted)
+                .debug_selector(move || selector)
+                .on_click(cx.listener(move |v, _, _, cx| v.choose_item(chosen.clone(), cx)))
+        }))
+    }
+
     fn results(&self, field: Field, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         if self.searching != Some(field) || self.refs.is_empty() {
             return None;
@@ -1131,6 +1420,33 @@ fn parents(spaces: &[(String, Choice)], project: &str) -> Vec<Choice> {
         .collect()
 }
 
+/// « PR #412 · Ajoute la page · ouverte » ; « MR !45 » sur GitLab ; titre de l'hébergeur échappé
+/// (`hyperlink::display`) et tronqué.
+pub(crate) fn item_line(item: &v1::WorkItem) -> String {
+    let noun = match (item.kind.as_str(), item.provider.as_str()) {
+        ("pr", "gitlab") => format!("MR !{}", item.number),
+        ("pr", _) => format!("PR #{}", item.number),
+        _ => format!("Issue #{}", item.number),
+    };
+    let mut title: String = item.title.chars().take(ITEM_TITLE).collect();
+    if item.title.chars().count() > ITEM_TITLE {
+        title.push('…');
+    }
+    let title = crate::terminal::hyperlink::display(&title);
+    let state = match item.state.as_str() {
+        "open" => "ouverte",
+        "draft" => "brouillon",
+        "merged" => "fusionnée",
+        "closed" => "fermée",
+        _ => "",
+    };
+    let fork = if item.fork { " · fork" } else { "" };
+    match state {
+        "" => format!("{noun} · {title}{fork}"),
+        s => format!("{noun} · {title} · {s}{fork}"),
+    }
+}
+
 /// « <fichier> invalide, ignoré : <erreur> ».
 pub(crate) fn file_error(file: &str, error: &str) -> String {
     let file = if file.is_empty() {
@@ -1147,6 +1463,7 @@ impl Render for NewWorkspace {
             let field = match self.tab {
                 Tab::Name => &self.name,
                 Tab::Branch => &self.existing,
+                Tab::Smart | Tab::Forge => &self.item,
             };
             field.update(cx, |i, cx| i.focus(window, cx));
         }
@@ -1166,6 +1483,54 @@ impl Render for NewWorkspace {
         };
         let name_tab = tab("new-workspace-tab-name", "Nom", Tab::Name, cx);
         let branch_tab = tab("new-workspace-tab-branch", "Branche", Tab::Branch, cx);
+        let forge = match self.provider() {
+            "github" => Some("GitHub"),
+            "gitlab" => Some("GitLab"),
+            _ => None,
+        };
+        let smart_tab = forge.map(|_| tab("new-workspace-tab-smart", "Smart", Tab::Smart, cx));
+        let forge_tab = forge.map(|f| tab("new-workspace-tab-forge", f, Tab::Forge, cx));
+        let by_item = matches!(self.tab, Tab::Smart | Tab::Forge);
+        let item_rows = by_item.then(|| self.item_rows(cx));
+        let chosen = self.chosen.as_ref().filter(|_| by_item).map(|item| {
+            div()
+                .debug_selector(|| "new-workspace-chosen".into())
+                .text_sm()
+                .child(format!("Depuis : {}", item_line(item)))
+        });
+        let issue_row = self
+            .issue_command()
+            .filter(|_| by_item)
+            .map(|(info, expanded)| {
+                let shown = match &expanded {
+                    Some(c) => format!(
+                        "Commande d'issue : {}",
+                        crate::terminal::hyperlink::display(c)
+                    ),
+                    None => "Commande d'issue refusée : URL ou numéro impossibles à citer".into(),
+                };
+                let row = v_flex()
+                    .gap_1()
+                    .debug_selector(|| "new-workspace-issue-command".into())
+                    .child(div().text_sm().text_color(muted).child(shown));
+                let label = match self.chosen.as_ref().is_some_and(|i| i.kind == "pr") {
+                    true => "Approuver et lancer cette commande sur le contenu de la PR",
+                    false => "Approuver et lancer cette commande",
+                };
+                match (expanded.is_some(), self.issue_trusted(&info)) {
+                    (false, _) => row,
+                    (true, true) => row.child(div().text_xs().text_color(muted).child("Approuvée")),
+                    (true, false) => row.child(
+                        Checkbox::new("new-workspace-issue-run")
+                            .label(label)
+                            .checked(self.issue_approved_for(&info))
+                            .on_click(cx.listener(move |v, checked: &bool, _, cx| {
+                                v.approve_issue(checked.then(|| info.hash.clone()));
+                                cx.notify();
+                            })),
+                    ),
+                }
+            });
         let base_results = self.results(Field::Base, cx);
         let branch_results = self.results(Field::Existing, cx);
         let setup_row = if self.untrusted() {
@@ -1224,14 +1589,27 @@ impl Render for NewWorkspace {
                     .accessibility_label("Projet")
                     .search_placeholder("Filtrer les projets"),
             )
-            .child(h_flex().gap_1().child(name_tab).child(branch_tab))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(name_tab)
+                    .child(branch_tab)
+                    .children(smart_tab)
+                    .children(forge_tab),
+            )
+            .when(by_item, |c| {
+                c.child(Input::new(&self.item).aria_label("PR ou issue"))
+                    .children(item_rows)
+                    .children(chosen)
+                    .children(issue_row)
+            })
             .when(by_name, |c| {
                 c.child(Input::new(&self.name).aria_label("Nom"))
                     .child(label("Partir de"))
                     .child(Input::new(&self.base).aria_label("Partir de"))
                     .children(base_results)
             })
-            .when(!by_name, |c| {
+            .when(self.tab == Tab::Branch, |c| {
                 c.child(Input::new(&self.existing).aria_label("Branche"))
                     .children(branch_results)
             })
@@ -1322,6 +1700,7 @@ pub(crate) mod tests {
                 trusted: true,
                 ..Default::default()
             }),
+            issue_command: None,
         }
     }
 
@@ -1999,6 +2378,44 @@ pub(crate) mod tests {
             OPEN.with(|c| c.borrow().is_none()),
             "pas de second dialogue"
         );
+    }
+
+    /// « Créer un espace depuis une PR ou une issue » : le dialogue en mode « Smart » sur le projet de
+    /// l'espace affiché s'il a un hébergeur, sinon le premier (par nom) qui en a un.
+    #[gpui::test]
+    fn from_item_opens_smart(cx: &mut TestAppContext) {
+        let (conn, _dir) = fake(cx, &WORKTREE);
+        let (shell, cx) = shell_on(cx, conn, "w2");
+        let mut snap = plan::fixture();
+        for p in &mut snap.projects {
+            if p.id == "p-api" {
+                p.forge = Some(v1::ForgeRef {
+                    provider: "github".into(),
+                    ..Default::default()
+                });
+            }
+        }
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| m.set_snapshot(snap, cx));
+        OPEN.with(|c| c.borrow_mut().take());
+        shell.update_in(cx, |s, window, cx| new_workspace_from_item(s, window, cx));
+        wait_for(cx, "dialogue ouvert", dialog_open);
+        let view = OPEN.with(|c| c.borrow().clone()).expect("dialogue");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.project_id, "p-api");
+            assert_eq!(v.tab, Tab::Smart);
+        });
+    }
+
+    /// Aucun projet relié à un hébergeur : un toast, aucun dialogue.
+    #[gpui::test]
+    fn from_item_without_forge_toasts(cx: &mut TestAppContext) {
+        let (conn, _dir) = fake(cx, &WORKTREE);
+        let (shell, cx) = shell_on(cx, conn, "w2");
+        shell.update_in(cx, |s, window, cx| new_workspace_from_item(s, window, cx));
+        frame(cx);
+        assert!(!dialog_open(cx));
+        assert_eq!(toasts(cx), 1, "« Aucun projet relié à GitHub ou GitLab »");
     }
 
     /// Ouvert avec un nom (⌘J, « Créer l'espace ») : le champ « Nom » le porte (texte, pas
@@ -2806,5 +3223,253 @@ pub(crate) mod tests {
             wait_for(cx, "refus", |cx| toasts(cx) == n);
             assert_eq!(creations(&asked).len(), 1 + n, "relancée");
         }
+    }
+
+    const FORGED: [&str; 4] = [
+        nyris_protocol::CAP_PROJECT,
+        nyris_protocol::CAP_LAYOUT_WORKSPACE,
+        nyris_protocol::CAP_WORKTREE,
+        nyris_protocol::CAP_FORGE,
+    ];
+
+    fn issue_item() -> v1::WorkItem {
+        v1::WorkItem {
+            provider: "github".into(),
+            kind: "issue".into(),
+            number: 5,
+            title: "Corrige\u{202e} la page".into(),
+            state: "open".into(),
+            url: "https://github.com/o/r/issues/5".into(),
+            ..Default::default()
+        }
+    }
+
+    fn item_searches(asked: &Asked) -> Vec<String> {
+        let asked = asked.lock().unwrap();
+        asked
+            .iter()
+            .filter_map(|m| match m {
+                Method::WorkItemSearch(q) => Some(q.query.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Mode « Smart » : `WorkItemSearch` 200 ms après la dernière frappe, une seule fois ; à 150 ms
+    /// (délai de l'aperçu), rien n'est parti.
+    #[gpui::test]
+    fn smart_mode_debounces_200ms(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = fake_with(cx, &FORGED, |m| match m {
+            Method::WorkItemSearch(_) => Some(Reply::WorkItems(v1::WorkItems {
+                items: vec![issue_item()],
+            })),
+            _ => None,
+        });
+        let (_shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let view = open_by_keys(cx);
+        view.update_in(cx, |v, window, cx| v.set_tab(Tab::Smart, window, cx));
+        let input = view.read_with(cx, |v, _| v.item.clone());
+        for text in ["#", "4", "1"] {
+            type_in(cx, &input, text);
+        }
+        cx.executor().advance_clock(Duration::from_millis(150));
+        round_trip(cx, &conn, &asked);
+        assert!(item_searches(&asked).is_empty(), "parti avant 200 ms");
+        cx.executor().advance_clock(Duration::from_millis(60));
+        round_trip(cx, &conn, &asked);
+        assert_eq!(item_searches(&asked), ["#41"]);
+        frame(cx);
+        assert!(cx.debug_bounds("new-workspace-item-0").is_some());
+    }
+
+    /// Ligne de résultat : « Issue #5 · <titre échappé> · ouverte » ; choisie, la requête porte
+    /// `from_issue`, et la commande d'issue (aperçu) montrée développée part approuvée si la case
+    /// est cochée.
+    #[gpui::test]
+    fn chosen_issue_sends_from_issue_and_approval(cx: &mut TestAppContext) {
+        let line = item_line(&issue_item());
+        assert_eq!(line, "Issue #5 · Corrige\\u{202e} la page · ouverte");
+        let mr = v1::WorkItem {
+            provider: "gitlab".into(),
+            kind: "pr".into(),
+            number: 45,
+            state: "draft".into(),
+            fork: true,
+            ..issue_item()
+        };
+        assert!(
+            item_line(&mr).starts_with("MR !45 · "),
+            "{}",
+            item_line(&mr)
+        );
+        assert!(item_line(&mr).ends_with(" · brouillon · fork"));
+        let cx = window(cx);
+        let mut p = preview();
+        p.issue_command = Some(v1::SetupInfo {
+            source: "file".into(),
+            file: ".orca/issue-command".into(),
+            script: "claude {{artifact_url}}".into(),
+            hash: "h1".into(),
+            ..Default::default()
+        });
+        let (view, sent) = opened(cx, p);
+        view.update_in(cx, |v, window, cx| {
+            v.set_tab(Tab::Smart, window, cx);
+            v.choose_item(issue_item(), cx);
+        });
+        frame(cx);
+        let (_, expanded) = view.read_with(cx, |v, _| v.issue_command()).unwrap();
+        assert_eq!(
+            expanded.as_deref(),
+            Some("claude https://github.com/o/r/issues/5")
+        );
+        assert!(cx.debug_bounds("new-workspace-issue-command").is_some());
+        view.update(cx, |v, _| v.approve_issue(Some("h1".into())));
+        click(cx, "new-workspace-create");
+        let sent = sent.borrow();
+        let req = &sent[0].0;
+        assert_eq!(
+            (
+                req.from_issue.as_str(),
+                req.from_review.as_str(),
+                req.approved_issue_hash.as_str()
+            ),
+            ("github:5", "", "h1")
+        );
+    }
+
+    /// L'approbation de la commande d'issue retient son empreinte : une commande changée depuis (aperçu
+    /// relu) n'est pas approuvée par la case cochée avant ; un autre projet l'efface.
+    #[gpui::test]
+    fn issue_approval_bound_to_hash(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let mut p = preview();
+        p.issue_command = Some(v1::SetupInfo {
+            source: "file".into(),
+            file: ".orca/issue-command".into(),
+            script: "claude {{artifact_url}}".into(),
+            hash: "h1".into(),
+            ..Default::default()
+        });
+        let (view, _) = opened(cx, p);
+        view.update_in(cx, |v, window, cx| {
+            v.set_tab(Tab::Smart, window, cx);
+            v.choose_item(issue_item(), cx);
+        });
+        view.update(cx, |v, _| v.approve_issue(Some("h1".into())));
+        let sent =
+            |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.request().approved_issue_hash);
+        assert_eq!(sent(cx), "h1");
+        // Une autre issue (même commande, même empreinte) : l'approbation ne la suit pas, ni au retour.
+        let other = v1::WorkItem {
+            number: 6,
+            url: "https://github.com/o/r/issues/6".into(),
+            ..issue_item()
+        };
+        view.update(cx, |v, cx| v.choose_item(other, cx));
+        assert_eq!(sent(cx), "", "autre issue : non approuvée");
+        view.update(cx, |v, cx| v.choose_item(issue_item(), cx));
+        assert_eq!(sent(cx), "", "approbation effacée au changement");
+        view.update(cx, |v, _| v.approve_issue(Some("h1".into())));
+        assert_eq!(sent(cx), "h1");
+        view.update(cx, |v, _| {
+            v.preview.issue_command.as_mut().unwrap().hash = "h2".into();
+        });
+        assert_eq!(sent(cx), "", "commande changée : non approuvée");
+    }
+
+    /// Une PR choisie : la commande d'issue part aussi (URL de la PR, son numéro).
+    #[gpui::test]
+    fn issue_command_for_a_review(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let mut p = preview();
+        p.issue_command = Some(v1::SetupInfo {
+            source: "file".into(),
+            file: ".orca/issue-command".into(),
+            script: "claude {{artifact_url}} {{issue}}".into(),
+            hash: "h1".into(),
+            ..Default::default()
+        });
+        let (view, _) = opened(cx, p);
+        let pr = v1::WorkItem {
+            kind: "pr".into(),
+            number: 7,
+            url: "https://github.com/o/r/pull/7".into(),
+            ..issue_item()
+        };
+        view.update_in(cx, |v, window, cx| {
+            v.set_tab(Tab::Smart, window, cx);
+            v.choose_item(pr, cx);
+        });
+        let (_, expanded) = view
+            .read_with(cx, |v, _| v.issue_command())
+            .expect("commande");
+        assert_eq!(
+            expanded.as_deref(),
+            Some("claude https://github.com/o/r/pull/7 7")
+        );
+    }
+
+    /// Commande approuvée avant pour ce projet : retenue pour une issue, redemandée pour une PR (elle
+    /// tournerait sur le contenu de la PR).
+    #[gpui::test]
+    fn issue_command_reasked_for_a_review(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let mut p = preview();
+        let info = v1::SetupInfo {
+            source: "file".into(),
+            file: ".orca/issue-command".into(),
+            script: "claude {{issue}}".into(),
+            hash: "h1".into(),
+            trusted: true,
+            ..Default::default()
+        };
+        p.issue_command = Some(info.clone());
+        let (view, _) = opened(cx, p);
+        view.update_in(cx, |v, window, cx| {
+            v.set_tab(Tab::Smart, window, cx);
+            v.choose_item(issue_item(), cx);
+        });
+        assert!(view.read_with(cx, |v, _| v.issue_trusted(&info)));
+        let pr = v1::WorkItem {
+            kind: "pr".into(),
+            number: 7,
+            url: "https://github.com/o/r/pull/7".into(),
+            ..issue_item()
+        };
+        view.update(cx, |v, cx| v.choose_item(pr, cx));
+        assert!(!view.read_with(cx, |v, _| v.issue_trusted(&info)));
+    }
+
+    /// Mode « Smart » sans choix : rien ne part.
+    #[gpui::test]
+    fn smart_mode_needs_a_choice(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let (view, sent) = opened(cx, preview());
+        view.update_in(cx, |v, window, cx| v.set_tab(Tab::Smart, window, cx));
+        click(cx, "new-workspace-create");
+        assert!(sent.borrow().is_empty());
+        assert!(cx.debug_bounds("new-workspace-error").is_some());
+    }
+
+    /// `set_ui_zoom(2.0)` : lignes de résultat à l'échelle.
+    #[gpui::test]
+    fn item_modes_scale_with_zoom(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let (view, _) = opened(cx, preview());
+        view.update_in(cx, |v, window, cx| {
+            v.set_tab(Tab::Smart, window, cx);
+            v.items = vec![issue_item(), issue_item()];
+        });
+        frame(cx);
+        let height = |cx: &mut VisualTestContext| {
+            let a = cx.debug_bounds("new-workspace-item-0").unwrap();
+            a.size.height
+        };
+        let one = height(cx);
+        cx.update(|_, cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
+        frame(cx);
+        let two = height(cx);
+        assert!(two > one, "{one:?} → {two:?}");
     }
 }

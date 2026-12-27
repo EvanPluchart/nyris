@@ -47,6 +47,10 @@ impl Button {
 
 /// Ce qu'un bouton demande au démon.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "valeur d'un clic, jamais gardée en nombre"
+)]
 pub enum PendingAction {
     /// `operation_cancel` : annule l'opération en cours, ou ferme celle en échec.
     Cancel(String),
@@ -289,7 +293,7 @@ pub(crate) fn buttons_el(
             .on_click(cx.listener(move |_, _, _, cx| {
                 // Sur une carte : le clic n'active pas l'espace.
                 cx.stop_propagation();
-                cx.emit(SidebarEvent::Pending(action.clone()))
+                cx.emit(SidebarEvent::Pending(Box::new(action.clone())))
             }))
     };
     buttons(op).into_iter().map(button).collect()

@@ -1,5 +1,6 @@
 //! Étiquettes d'une ligne du graphe : ses références, icône par sorte, la branche locale fondue avec
-//! son amont s'il est sur la même ligne, repliées au-delà de `max`.
+//! son amont s'il est sur la même ligne, repliées au-delà de `max` ; la PR ouverte d'une branche de tête
+//! (J5d), lue dans le cache du démon (`Reviews`), jamais par ligne.
 
 use nyris_protocol::v1::{self, GraphRefKind as K};
 
@@ -16,6 +17,37 @@ pub(crate) struct Label {
     pub bold: bool,
     /// Nom complet d'une branche locale (glissable, cible d'un dépôt).
     pub branch: Option<String>,
+    /// PR ouverte dont cette branche est la tête : pastille « #412 » / « !45 ».
+    pub review: Option<v1::ReviewSummary>,
+}
+
+/// PR ouvertes du dépôt (cache du démon, `ForgeStatus { cached }`, lu à l'ouverture du graphe et sur
+/// `GitChanged{review}`) et le distant de l'hébergeur.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Reviews {
+    pub remote: String,
+    pub open: Vec<v1::ReviewSummary>,
+}
+
+impl Reviews {
+    /// PR ouverte dont `r` est la branche de tête : `refs/heads/<tête>`, ou `refs/remotes/<distant de
+    /// l'hébergeur>/<tête>`. Jamais celle d'un fork : sa tête vit dans un autre dépôt, une branche du même
+    /// nom ici n'est pas elle.
+    pub(crate) fn of(&self, r: &v1::GraphRef) -> Option<&v1::ReviewSummary> {
+        let head = match r.kind() {
+            // Une référence d'espace n'a pas de nom de branche (le démon la laisse vide) : la branche
+            // locale de la même ligne porte la pastille.
+            K::Local => r.name.strip_prefix("refs/heads/")?,
+            K::Remote if !self.remote.is_empty() => r
+                .name
+                .strip_prefix("refs/remotes/")?
+                .strip_prefix(self.remote.as_str())?
+                .strip_prefix('/')?,
+            _ => return None,
+        };
+        (self.open.iter().filter(|p| crate::review::is_open(p)))
+            .find(|p| !p.fork && !p.head_branch.is_empty() && p.head_branch == head)
+    }
 }
 
 pub(crate) fn icon(kind: K) -> &'static str {
@@ -86,6 +118,7 @@ pub(crate) fn labels(
     refs: &[u32],
     table: &[v1::GraphRef],
     here: &str,
+    reviews: &Reviews,
     max: usize,
 ) -> (Vec<Label>, usize) {
     let on_row: Vec<usize> = (refs.iter().map(|&i| i as usize))
@@ -105,12 +138,16 @@ pub(crate) fn labels(
                 Some(up) => format!("{} ⇄ {}", shown(r), shown(&table[up])),
                 None => shown(r),
             };
+            let review = (reviews.of(r))
+                .or_else(|| reviews.of(&table[upstream(r)?]))
+                .cloned();
             let mine = !here.is_empty() && r.workspace_id == here;
             Label {
                 icon: icon(r.kind()),
                 text,
                 bold: mine && matches!(r.kind(), K::Local | K::Workspace),
                 branch: (r.kind() == K::Local).then(|| r.name.clone()),
+                review,
             }
         })
         .collect();
@@ -122,6 +159,10 @@ pub(crate) fn labels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn none() -> Reviews {
+        Reviews::default()
+    }
 
     fn r(name: &str, kind: K, ws: &str, upstream: u32) -> v1::GraphRef {
         v1::GraphRef {
@@ -145,7 +186,7 @@ mod tests {
             r("lab", K::Workspace, "lab", 0),
             r("feat", K::Local, "", 0),
         ];
-        let (l, hidden) = labels(&[1, 0], &table, "lab", MAX);
+        let (l, hidden) = labels(&[1, 0], &table, "lab", &none(), MAX);
         assert_eq!(hidden, 0);
         assert_eq!(
             l,
@@ -154,18 +195,19 @@ mod tests {
                 text: "main ⇄ origin/main".into(),
                 bold: true,
                 branch: Some("refs/x/main".into()),
+                review: None,
             }]
         );
-        let (l, _) = labels(&[0, 1], &table, "api", MAX);
+        let (l, _) = labels(&[0, 1], &table, "api", &none(), MAX);
         assert_eq!(
             (l[0].text.as_str(), l[0].bold),
             ("main ⇄ origin/main", false)
         );
         // Amont absent de la ligne : deux étiquettes.
-        let (l, _) = labels(&[0], &table, "lab", MAX);
+        let (l, _) = labels(&[0], &table, "lab", &none(), MAX);
         assert_eq!(l[0].text, "main");
         // Six étiquettes : trois, +3 ; l'espace de la vue en gras.
-        let (l, hidden) = labels(&[2, 3, 4, 5, 6, 1], &table, "lab", MAX);
+        let (l, hidden) = labels(&[2, 3, 4, 5, 6, 1], &table, "lab", &none(), MAX);
         assert_eq!(hidden, 3);
         let shown: Vec<(&str, &str, bool)> = l
             .iter()
@@ -179,10 +221,10 @@ mod tests {
                 ("▤", "stash@{0}", false)
             ]
         );
-        let (l, _) = labels(&[5, 1], &table, "lab", MAX);
+        let (l, _) = labels(&[5, 1], &table, "lab", &none(), MAX);
         assert_eq!((l[0].icon, l[0].bold, l[1].icon), ("◆", true, "☁"));
         // Indice hors de la table : ignoré.
-        assert_eq!(labels(&[42], &table, "lab", MAX), (vec![], 0));
+        assert_eq!(labels(&[42], &table, "lab", &none(), MAX), (vec![], 0));
     }
 
     /// Libellé lu d'une ligne : sujet, auteur, date, références par sorte, fusion.
@@ -238,6 +280,78 @@ mod tests {
     #[test]
     fn untrusted_ref_escaped() {
         let table = [r("a\u{202e}b\n", K::Tag, "", 0)];
-        assert_eq!(labels(&[0], &table, "", MAX).0[0].text, "a\\u{202e}b\\u{a}");
+        assert_eq!(
+            labels(&[0], &table, "", &none(), MAX).0[0].text,
+            "a\\u{202e}b\\u{a}"
+        );
+    }
+
+    fn pr(number: u32, head: &str, fork: bool) -> v1::ReviewSummary {
+        v1::ReviewSummary {
+            provider: "github".into(),
+            number,
+            title: format!("PR {number}"),
+            state: "open".into(),
+            head_branch: head.into(),
+            fork,
+            ..Default::default()
+        }
+    }
+
+    /// Une branche de tête d'une PR ouverte du cache porte sa PR : locale, ou distante du distant de
+    /// l'hébergeur ; fondue avec son amont, celle de l'une ou l'autre. Jamais la tête d'un fork (même
+    /// nom, autre dépôt), un tag ou un autre distant ; sans PR lue, aucune.
+    #[test]
+    fn pr_badge_on_head_branch() {
+        let r = |name: &str, kind: K, upstream: u32| v1::GraphRef {
+            name: name.into(),
+            kind: kind.into(),
+            upstream,
+            ..Default::default()
+        };
+        let table = [
+            r("refs/heads/feat", K::Local, 0),
+            r("refs/remotes/origin/topic", K::Remote, 0),
+            r("refs/heads/fx", K::Local, 0),
+            r("refs/tags/v1", K::Tag, 0),
+            r("refs/remotes/upstream/topic", K::Remote, 0),
+            r("refs/heads/main", K::Local, 7),
+            r("refs/remotes/origin/main", K::Remote, 0),
+        ];
+        let reviews = Reviews {
+            remote: "origin".into(),
+            open: vec![
+                pr(412, "feat", false),
+                pr(9, "topic", false),
+                pr(77, "fx", true),
+                pr(5, "v1", false),
+                pr(3, "main", false),
+            ],
+        };
+        let badge = |refs: &[u32], reviews: &Reviews| {
+            let (l, _) = labels(refs, &table, "", reviews, MAX);
+            l.iter()
+                .map(|l| l.review.as_ref().map(|r| r.number))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(badge(&[0], &reviews), [Some(412)]);
+        assert_eq!(badge(&[1], &reviews), [Some(9)]);
+        assert_eq!(badge(&[2, 3, 4], &reviews), [None, None, None]);
+        // `main ⇄ origin/main` : une étiquette, la PR de `main`.
+        assert_eq!(badge(&[5, 6], &reviews), [Some(3)]);
+        assert_eq!(badge(&[0, 1], &none()), [None, None]);
+        // GitLab : « !45 ».
+        let gitlab = Reviews {
+            remote: "origin".into(),
+            open: vec![v1::ReviewSummary {
+                provider: "gitlab".into(),
+                ..pr(45, "feat", false)
+            }],
+        };
+        let (l, _) = labels(&[0], &table, "", &gitlab, MAX);
+        assert_eq!(
+            l[0].review.as_ref().map(crate::review::number).as_deref(),
+            Some("!45")
+        );
     }
 }

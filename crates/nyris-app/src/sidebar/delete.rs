@@ -89,6 +89,9 @@ fn same(a: &v1::DeleteCheck, b: &v1::DeleteCheck) -> bool {
     key(a) == key(b)
 }
 
+/// `archive_source` d'un script seulement local dans l'espace d'une PR : le démon le saute.
+const LOCAL_SKIPPED_SOURCE: &str = "local_skipped";
+
 /// Script d'archive de `c` et son empreinte.
 fn archive(c: &v1::DeleteCheck) -> (String, String) {
     (c.archive_script.clone(), c.archive_hash.clone())
@@ -689,10 +692,9 @@ impl DeleteSpace {
             1 => "Le terminal ouvert de cet espace sera fermé".to_owned(),
             n => format!("Les {n} terminaux ouverts de cet espace seront fermés"),
         };
-        let archive = self
-            .check
-            .as_ref()
-            .is_some_and(|c| !c.archive_script.trim().is_empty());
+        let archive = self.check.as_ref().is_some_and(|c| {
+            !c.archive_script.trim().is_empty() && c.archive_source != LOCAL_SKIPPED_SOURCE
+        });
         Some(match archive && !self.unapproved() {
             true => format!("{text}, avant le script d'archive."),
             false => format!("{text}."),
@@ -703,6 +705,8 @@ impl DeleteSpace {
         let c = self.check.as_ref()?;
         if c.archive_script.trim().is_empty() {
             None
+        } else if c.archive_source == LOCAL_SKIPPED_SOURCE {
+            Some("Script d'archive local : jamais exécuté dans l'espace d'une PR")
         } else if self.unapproved() {
             Some("Le script d'archive n'est pas approuvé : il ne sera pas exécuté")
         } else {
@@ -1286,6 +1290,30 @@ pub(crate) mod tests {
             assert!(!dialog_open(cx));
         }
         assert!(deletions(&asked).is_empty());
+    }
+
+    /// Espace d'une PR, script d'archive seulement local : le démon le saute (rien à approuver dans
+    /// l'espace d'une PR) ; le dialogue le dit avant le clic, sans « avant le script d'archive ».
+    #[gpui::test]
+    fn local_archive_skipped_in_review_workspace(cx: &mut TestAppContext) {
+        let check = || v1::DeleteCheck {
+            archive_script: "make clean".into(),
+            archive_trusted: true,
+            archive_source: "local_skipped".into(),
+            live_terminals: 1,
+            ..clean()
+        };
+        let (conn, _dir, _asked) = daemon(cx, check);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let view = open_on(&shell, cx);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.archive_text()),
+            Some("Script d'archive local : jamais exécuté dans l'espace d'une PR")
+        );
+        assert_eq!(
+            view.read_with(cx, |v, _| v.terminals_text()).as_deref(),
+            Some("Le terminal ouvert de cet espace sera fermé.")
+        );
     }
 
     /// Archive non approuvée : dit, et sautée ; approuvée ici, son empreinte part avec la

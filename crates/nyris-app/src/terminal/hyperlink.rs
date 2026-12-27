@@ -570,6 +570,33 @@ pub fn openable(uri: &str) -> bool {
     target(uri).is_some()
 }
 
+/// Lien venu d'ailleurs (texte de l'hébergeur, liens d'un espace) : confirmation bâtie de l'adresse
+/// analysée qui sera ouverte (`shown_parts` : hôte en punycode, en titre, puis le reste), « Ouvrir »
+/// passant par `open`. Refusé sans confirmation : identifiant (`user@`), ou cible que `open`
+/// n'ouvrirait pas.
+pub(crate) fn confirm_link(url: &str, window: &mut Window, cx: &mut App) {
+    use crate::source_control::{confirm, toast};
+    use gpui_kit::component::notification::Notification;
+    let (head, tail) = shown_parts(url, 180);
+    if head.contains(MASKED_USER) || !openable(url) {
+        // Une ligne bornée, identifiant masqué : l'adresse vient d'un texte hostile.
+        let text = format!(
+            "Lien refusé : {}",
+            crate::review::one_line(&(head + &tail), 120)
+        );
+        return toast(Notification::warning(text.clone()), &text, cx);
+    }
+    let url = url.to_owned();
+    confirm(
+        window,
+        cx,
+        format!("Ouvrir un lien vers {head} ?"),
+        tail,
+        "Ouvrir",
+        move |_, cx| open(&url, cx),
+    );
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

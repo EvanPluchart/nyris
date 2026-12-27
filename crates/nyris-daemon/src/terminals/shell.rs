@@ -290,7 +290,11 @@ fn env_var<'a>(env: &'a [String], key: &str) -> Option<&'a str> {
 /// `name` comme le pty-host le trouverait : chemin absolu, ou nom simple cherché dans les entrées
 /// absolues de `path` ; sous Windows, sans extension, avec celles de `pathext`. Jamais le dossier
 /// courant, une entrée relative de `PATH` ni un nom relatif à séparateur.
-fn find_executable(name: &str, path: Option<&str>, pathext: Option<&str>) -> Option<PathBuf> {
+pub(crate) fn find_executable(
+    name: &str,
+    path: Option<&str>,
+    pathext: Option<&str>,
+) -> Option<PathBuf> {
     let exts = if cfg!(windows) {
         pathext_list(pathext)
     } else {

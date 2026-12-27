@@ -533,6 +533,31 @@ mod tests {
         }
     }
 
+    /// « Modifications » masqué de la bande : un geste qui l'ouvre (« Afficher Modifications », clic sur
+    /// « Branche ») l'y remet, au lieu d'ouvrir un autre panneau sans rien dire.
+    #[gpui::test]
+    fn gesture_unhides_its_panel(cx: &mut TestAppContext) {
+        use crate::right_bar::BandPrefs;
+        let fake = fake(cx, &CAPS, Vec::new());
+        let link = launched(cx, &fake);
+        let win = first(cx, &link);
+        let hidden = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let s = &cx.global::<crate::menus::AppSettings>().settings;
+                BandPrefs::read(s).hidden
+            })
+        };
+        cx.update(|cx| {
+            let s = &mut cx.global_mut::<crate::menus::AppSettings>().settings;
+            BandPrefs::read(s).toggled(Panel::Changes).write(s);
+        });
+        assert_eq!(hidden(cx), ["changes"]);
+        bar(cx, &win).update(cx, |b, cx| b.reveal(Panel::Changes, cx));
+        assert!(hidden(cx).is_empty());
+        let shown = cx.update(|cx| crate::right_bar::effective(Panel::Changes, cx));
+        assert_eq!(shown, Panel::Changes);
+    }
+
     /// Faux démon (`lab`, `api`) qui rend `items` à chaque `PortsList`.
     fn fake(cx: &mut TestAppContext, caps: &[&str], items: Vec<v1::Port>) -> Fake {
         let (lab, api) = (tabs_json(&["l1"]), tabs_json(&["a1"]));

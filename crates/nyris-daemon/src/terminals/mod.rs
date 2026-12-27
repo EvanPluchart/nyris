@@ -503,7 +503,7 @@ impl Terminals {
     }
 
     /// `PATH` de l'environnement de connexion s'il est résolu, sinon celui du démon ; sans attendre.
-    pub(crate) fn login_path(&self) -> Option<std::ffi::OsString> {
+    pub(crate) fn login_path_now(&self) -> Option<std::ffi::OsString> {
         if let LoginEnv::Resolved(env) = &*self.login_env.borrow() {
             let path = env.iter().rev().find(|(k, _)| k == "PATH");
             if let Some((_, v)) = path {
@@ -513,7 +513,7 @@ impl Terminals {
         std::env::var_os("PATH")
     }
 
-    /// L'environnement de connexion est résolu ou en échec : `login_path` ne changera plus.
+    /// L'environnement de connexion est résolu ou en échec : `login_path_now` ne changera plus.
     pub(crate) fn login_settled(&self) -> bool {
         !matches!(&*self.login_env.borrow(), LoginEnv::Pending)
     }
@@ -544,6 +544,23 @@ impl Terminals {
                 })
             })
             .collect()
+    }
+
+    /// `PATH` de l'environnement de connexion, attendu comme dans `command()` (au plus `LOGIN_ENV_TIMEOUT`
+    /// après le démarrage du démon) ; `None` si `NYRIS_LOGIN_ENV=0`, en échec ou délai dépassé.
+    pub(crate) async fn login_path(&self) -> Option<String> {
+        let mut login = self.login_env.clone();
+        let settled = |e: &LoginEnv| !matches!(e, LoginEnv::Pending);
+        let env = timeout_at(self.login_deadline, login.wait_for(settled))
+            .await
+            .ok()?
+            .ok()?;
+        let LoginEnv::Resolved(env) = &*env else {
+            return None;
+        };
+        env.iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.clone())
     }
 
     /// Commande et environnement d'un terminal (`argv` vide : shell par défaut des réglages, avec
@@ -1873,6 +1890,29 @@ pub(crate) mod tests {
     /// relevé, pas une cause corrigée (le débit du runner) ; la condition attendue reste un signal réel,
     /// et un vrai blocage met désormais 30 s à échouer.
     const SLOW_RUNNER_WAIT: Duration = Duration::from_secs(30);
+
+    /// `NYRIS_LOGIN_ENV=0` (environnement en échec) : `None` sans attendre ; en attente, `None` à l'échéance
+    /// et pas avant ; résolu, son `PATH`.
+    #[tokio::test(start_paused = true)]
+    async fn login_path_bounded() {
+        let (mut t, _host) = bare();
+        let start = tokio::time::Instant::now();
+        assert_eq!(t.login_path().await, None);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let (tx, rx) = watch::channel(LoginEnv::Pending);
+        t.login_env = rx;
+        t.login_deadline = start + LOGIN_ENV_TIMEOUT;
+        assert_eq!(t.login_path().await, None);
+        assert_eq!(start.elapsed(), LOGIN_ENV_TIMEOUT);
+        tx.send_replace(LoginEnv::Resolved(Arc::new(vec![
+            ("HOME".into(), "/h".into()),
+            ("PATH".into(), "/opt/homebrew/bin:/usr/bin".into()),
+        ])));
+        assert_eq!(
+            t.login_path().await.as_deref(),
+            Some("/opt/homebrew/bin:/usr/bin")
+        );
+    }
 
     /// Terminaux sans pty-host (`supervise` non lancé) ; garder l'émetteur rendu.
     pub(crate) fn bare() -> (Terminals, watch::Sender<Host>) {

@@ -1,6 +1,7 @@
 syntax = "proto3";
 package nyris.v1;
 
+import "nyris/v1/forge.proto";
 import "nyris/v1/git.proto";
 import "nyris/v1/worktree.proto";
 
@@ -45,6 +46,8 @@ message Project {
   // Date de création, comme celle d'un espace : le projet le plus ancien garde ses lettres (J3d). 0 : démon
   // plus ancien.
   int64 created_at = 13;
+  // Hébergeur du dépôt (`forge.v1`) ; absent : aucun ou pas encore détecté.
+  ForgeRef forge = 14;
 }
 message Checkout {
   string id = 1;
@@ -107,10 +110,20 @@ message Workspace {
   string setup_terminal_id = 33;
   // Résumé git de l'espace (`git.v1`) ; absent hors dépôt ou avant la première lecture.
   GitSummary git = 34;
-  // 35 à 38 : J5d. Entretien (`workspace.upkeep.v1`) : ports à l'écoute attribués à l'espace (triés, sans
+  // PR et ticket de l'espace (`forge.v1`) ; absents : inconnus.
+  ReviewSummary review = 35;
+  IssueSummary issue = 36;
+  // Liens posés : `github:412`, `gitlab:45` ; ticket aussi `linear:<espace>/<CLÉ-n>` ou
+  // `jira:<site>/<CLÉ-n>`. Vide : aucun.
+  string linked_review = 37;
+  string linked_issue = 38;
+  // 39-40 : J5e ; 41 : J5d. Entretien (`workspace.upkeep.v1`) : ports à l'écoute attribués à l'espace (triés, sans
   // doublon), octets mesurés par le dernier `SpaceScan` (absent tant que non mesuré).
   repeated uint32 ports = 39;
   optional uint64 disk_bytes = 40;
+  // `forge.v1` (T11 tour 1) : vrai pour un espace créé depuis la PR d'un fork, dont tout git de Nyris qui
+  // écrit coupe les crochets, toujours. Faux : ceux du dépôt.
+  bool review_hooks_off = 41;
 }
 message StringList { repeated string items = 1; }
 
@@ -154,6 +167,9 @@ message WorkspaceUpdate {
   StringList links = 10;
   // Base de l'espace, rognée ; `""` : retour à la base du projet.
   optional string base_ref = 11;
+  // Liens de l'espace (formes de `Workspace.linked_*`) ; `""` : délier ; autre forme : `invalid_argument`.
+  optional string linked_review = 12;
+  optional string linked_issue = 13;
 }
 message WorkspaceForget { string workspace_id = 1; }
 // `workspace_id` vide : hors projet (`main`).
