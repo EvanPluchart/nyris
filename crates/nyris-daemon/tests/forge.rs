@@ -112,6 +112,29 @@ fn fake_forge_answers_by_argv() {
     assert_eq!(calls[1]["cli"], "glab");
 }
 
+/// `<root>/sysbin` : un lien vers chaque programme de `/usr/bin` puis de `/bin` (le premier trouvé, comme
+/// le `PATH`), sauf `gh` et `glab`. Un runner peut avoir le vrai `gh` dans `/usr/bin` (Ubuntu de GitHub) :
+/// ni un faux CLI absent ne le devient, ni un test ne le lance.
+#[cfg(unix)]
+fn system_bin(root: &Path) -> PathBuf {
+    let sysbin = root.join("sysbin");
+    std::fs::create_dir(&sysbin).unwrap();
+    for dir in ["/usr/bin", "/bin"] {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let link = sysbin.join(&name);
+            if name == "gh" || name == "glab" || link.symlink_metadata().is_ok() {
+                continue;
+            }
+            std::os::unix::fs::symlink(e.path(), link).unwrap();
+        }
+    }
+    sysbin
+}
+
 // Tâche 3 : détection des hôtes, `Project.forge`, `ForgeStatus`.
 
 #[cfg(unix)]
@@ -126,8 +149,8 @@ mod detection {
 
     const WAIT: Duration = Duration::from_secs(15);
 
-    /// Démon lancé avec les faux `clis` en tête du `PATH`, puis git (lien vers le vrai), `/usr/bin` et
-    /// `/bin` : jamais le vrai `gh` ni le vrai `glab`.
+    /// Démon lancé avec les faux `clis` en tête du `PATH`, puis git (lien vers le vrai) et les programmes
+    /// de `/usr/bin` et `/bin` sans `gh` ni `glab` (`system_bin`) : jamais le vrai `gh` ni le vrai `glab`.
     struct Forged {
         home: Home,
         conn: Connection,
@@ -147,7 +170,7 @@ mod detection {
         let gitbin = root.join("gitbin");
         std::fs::create_dir(&gitbin).unwrap();
         std::os::unix::fs::symlink(git.trim(), gitbin.join("git")).unwrap();
-        let path = std::env::join_paths([bin, gitbin, "/usr/bin".into(), "/bin".into()]).unwrap();
+        let path = std::env::join_paths([bin, gitbin, system_bin(&root)]).unwrap();
         let conn = home
             .desktop_git_with(&[
                 ("PATH", path.as_os_str()),
@@ -621,7 +644,7 @@ mod cadence {
         let gitbin = root.join("gitbin");
         std::fs::create_dir(&gitbin).unwrap();
         std::os::unix::fs::symlink(git.trim(), gitbin.join("git")).unwrap();
-        let path = std::env::join_paths([bin, gitbin, "/usr/bin".into(), "/bin".into()]).unwrap();
+        let path = std::env::join_paths([bin, gitbin, system_bin(&root)]).unwrap();
         // Faux `ssh` (`GIT_SSH`, que git lit faute de `GIT_SSH_COMMAND`) : sert (envoi et récupération) le
         // dépôt nu nommé dans `ssh-target` (`ssh_push`), jamais le réseau ; sans cible, échoue.
         let ssh = root.join("fake-ssh.sh");

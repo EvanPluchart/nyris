@@ -462,6 +462,7 @@ mod tests {
     }
 
     /// `set_ui_zoom(2.0)` : les champs « PR liée » / « Issue liée » et leur « Délier » à l'échelle.
+    #[cfg(unix)]
     #[gpui::test]
     fn linked_fields_scale_with_zoom(cx: &mut gpui::TestAppContext) {
         use crate::sidebar::new_workspace::tests::{WORKTREE, fake_with, window};
@@ -489,6 +490,7 @@ mod tests {
 
     /// « Ouvrir » d'un lien : la confirmation commune (hôte analysé en titre), jamais le navigateur
     /// d'emblée ; un lien à identifiant (`user@`) est refusé sans confirmation.
+    #[cfg(unix)]
     #[gpui::test]
     fn open_link_confirms(cx: &mut gpui::TestAppContext) {
         use crate::sidebar::new_workspace::tests::{WORKTREE, fake_with, window};
