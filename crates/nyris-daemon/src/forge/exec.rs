@@ -103,7 +103,6 @@ pub(crate) struct ForgeCall {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Intent {
     Read,
-    #[allow(dead_code, reason = "écritures de la tâche 5 (page de PR)")]
     Write,
 }
 
@@ -212,6 +211,12 @@ impl Forge {
     pub(crate) fn after_push(&self, project_id: &str, now: i64) {
         self.requests().pushed.push((project_id.to_owned(), now));
         self.wake.notify_one();
+    }
+
+    /// Tests : relecture du projet demandée et pas encore prise.
+    #[cfg(test)]
+    pub(crate) fn peek_refresh(&self, project_id: &str) -> bool {
+        self.requests().projects.contains(project_id)
     }
 
     /// Demandes en attente, vidées.
@@ -1653,8 +1658,8 @@ pub(crate) mod tests {
     }
 
     /// Un jeton dans le stderr du faux : absent de l'erreur rendue et de `tracing`.
-    #[tokio::test]
-    async fn secrets_never_leak() {
+    #[test]
+    fn secrets_never_leak() {
         let token = format!("ghp_{}", "A1b2C3d4E5".repeat(4).get(..36).unwrap());
         let fake = Fake::new(json!([{
             "args": ["api"], "exit": 1,
@@ -1666,12 +1671,17 @@ pub(crate) mod tests {
             .with_max_level(tracing::Level::TRACE)
             .with_writer(move || writer.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-        let e = fake
-            .forge
-            .run(fake.call(Cli::Gh, &["api", "user"]))
-            .await
-            .unwrap_err();
+        // Abonné de ce seul fil, l'appel tenu dans sa portée (runtime à un fil) ; l'intérêt des sites,
+        // qu'un test parallèle sans abonné a pu mettre en cache à « jamais », est recalculé dedans.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let e = tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            runtime.block_on(fake.forge.run(fake.call(Cli::Gh, &["api", "user"])))
+        })
+        .unwrap_err();
         assert!(!e.message.contains(&token), "{}", e.message);
         assert!(!e.message.contains("A1b2C3d4E5"), "{}", e.message);
         let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();

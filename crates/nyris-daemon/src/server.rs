@@ -1044,17 +1044,30 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         Some(Method::ForgeStatus(r)) => crate::forge::status(&state.projects, &state.terminals, r)
             .await
             .map_or_else(Error, response::Result::ForgeState),
+        // Page de PR : hors de la barrière ; une action ne la prend que pour son écriture locale.
+        Some(Method::ReviewGet(r)) => match git_ready(&state) {
+            Ok(()) => crate::forge::review::get(&review_ctx(&state).await, r).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, |r| response::Result::Review(Box::new(r))),
+        Some(Method::ReviewAction(r)) => match git_ready(&state) {
+            Ok(()) => crate::forge::review::action(&review_ctx(&state).await, r).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, |()| Done(v1::Empty {})),
         // `forge.v1` : contrat posé, servi tâche par tâche.
         Some(
-            Method::ReviewGet(_)
-            | Method::ReviewAction(_)
-            | Method::ReviewCreate(_)
+            Method::ReviewCreate(_)
             | Method::ChecksGet(_)
             | Method::CheckLogGet(_)
             | Method::WorkItemSearch(_),
         ) => forge_unsupported(),
         // Hors de la barrière : demande la lecture et rend aussitôt (la cadence lit en fond).
-        Some(Method::ForgeRefresh(r)) => ok(crate::forge::cadence::refresh(&state.projects, &r)),
+        Some(Method::ForgeRefresh(r)) => ok(crate::forge::cadence::refresh(
+            &state.projects,
+            &state.terminals,
+            &r,
+        )),
         Some(Method::GitDiffList(r)) => match git_ready(&state) {
             Ok(()) => crate::scm::diff::list(&state.op_ctx(), r.source.unwrap_or_default()).await,
             Err(e) => Err(e),
@@ -1093,6 +1106,17 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
                 message: "méthode inconnue".into(),
             })
         }
+    }
+}
+
+/// Contexte de la page de PR : l'exécuteur du démon, `gh` du `PATH` de connexion.
+async fn review_ctx(state: &State) -> crate::forge::review::Ctx {
+    let gh = crate::forge::exec::locate(crate::forge::exec::Cli::Gh, &state.terminals).await;
+    crate::forge::review::Ctx {
+        forge: crate::forge::exec::forge(),
+        projects: state.projects.clone(),
+        writes: state.writes.clone(),
+        gh,
     }
 }
 
@@ -1945,8 +1969,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = bare_state(dir.path());
         let methods = [
-            (Method::ReviewGet(Default::default()), false),
-            (Method::ReviewAction(Default::default()), false),
             (Method::ReviewCreate(Default::default()), true),
             (Method::ChecksGet(Default::default()), false),
             (Method::CheckLogGet(Default::default()), false),
@@ -1972,6 +1994,41 @@ mod tests {
             request.await;
             assert_eq!(error_code(reply(rx.recv().await.unwrap())), "unsupported");
         }
+    }
+
+    /// `ReviewAction` hors de `mutates()` (comme `ProjectClone`) : l'appel au faux `gh` en vol (bloqué), le
+    /// côté écriture de la barrière s'obtient sous 1 s ; l'action finit ensuite.
+    #[tokio::test]
+    async fn review_action_does_not_hold_the_gate() {
+        use crate::forge::review;
+        let action = v1::ReviewAction {
+            project_id: "p0".into(),
+            number: 7,
+            kind: v1::ReviewActionKind::Comment.into(),
+            body: "Bonjour".into(),
+            ..Default::default()
+        };
+        assert!(!mutates(Some(&Method::ReviewAction(action.clone()))));
+        assert!(!mutates(Some(&Method::ReviewGet(Default::default()))));
+        let e = review::tests::ready(serde_json::json!({ "wait_for": "suite" })).await;
+        let writes = WriteGate::default();
+        let ctx = review::tests::ctx_of(&e, writes.clone());
+        let pending = tokio::spawn(async move { review::action(&ctx, action).await });
+        let posted = || {
+            e.calls()
+                .iter()
+                .any(|c| c["args"].to_string().contains("--method=POST"))
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !posted() {
+            assert!(std::time::Instant::now() < deadline, "POST jamais lancé");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let held = tokio::time::timeout(Duration::from_secs(1), writes.hold()).await;
+        assert!(held.is_ok(), "barrière tenue pendant l'appel");
+        drop(held);
+        std::fs::write(e.fake.path("suite"), "").unwrap();
+        pending.await.unwrap().unwrap();
     }
 
     /// `ForgeRefresh` (bras 77) : servi hors de la barrière, rend aussitôt ; sans espace ni projet,
@@ -2004,6 +2061,69 @@ mod tests {
             request.await;
             assert_eq!(error_code(reply(rx.recv().await.unwrap())), code);
         }
+    }
+
+    /// `ForgeRefresh` d'un projet dont l'hébergeur n'est pas encore détecté : rend aussitôt, détecte, puis
+    /// demande la relecture (jamais oubliée).
+    #[tokio::test]
+    async fn forge_refresh_before_detection_detects_then_refreshes() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::projects::git::set_env(crate::projects::test_git::isolated_env(dir.path()));
+        let state = bare_state(dir.path());
+        let root = crate::projects::test_git::repo(dir.path());
+        crate::projects::test_git::sh_git(
+            &root,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://github.com/o/refresh-first",
+            ],
+        );
+        let project = uuid::Uuid::now_v7().to_string();
+        {
+            let db = state.projects.db();
+            db.project_upsert(&crate::db::ProjectRow {
+                id: project.clone(),
+                name: "P".into(),
+                kind: "git".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            db.checkout_upsert(&crate::db::CheckoutRow {
+                id: format!("c-{project}"),
+                project_id: project.clone(),
+                host_id: "local".into(),
+                path: root.display().to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        assert_eq!(state.projects.forge_of(&project), None);
+        let req = v1::ForgeRefresh {
+            project_id: project.clone(),
+            ..Default::default()
+        };
+        let (request, mut rx) = request_of(&state, Method::ForgeRefresh(req)).await;
+        request.await;
+        assert!(matches!(
+            reply(rx.recv().await.unwrap()),
+            response::Result::Ok(_)
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut asked = false;
+        while !asked {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "jamais détecté puis demandé"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            asked = state.projects.forge_of(&project).is_some()
+                && crate::forge::exec::forge().peek_refresh(&project);
+        }
+        assert_eq!(
+            state.projects.forge_of(&project).unwrap().repo,
+            "o/refresh-first"
+        );
     }
 
     /// `GitUndo` est servi sous la barrière d'écriture : journal vide, `nothing_to_undo`.

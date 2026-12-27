@@ -638,6 +638,14 @@ mod cadence {
     /// Projet du dépôt `<root>/app`, `origin` = `https://github.com/o/r` (envoi vers `pushurl` s'il est
     /// donné), approuvé, hébergeur détecté : (projet, espace principal).
     async fn project(f: &Forged, pushurl: Option<&str>) -> (String, String) {
+        match pushurl {
+            Some(url) => project_with(f, &[("remote.origin.pushurl", url)]).await,
+            None => project_with(f, &[]).await,
+        }
+    }
+
+    /// `project`, avec la configuration locale `config` posée avant l'approbation.
+    async fn project_with(f: &Forged, config: &[(&str, &str)]) -> (String, String) {
         let dir = f.root.join("app");
         std::fs::create_dir(&dir).unwrap();
         let repo = common::git_repo(&dir);
@@ -645,8 +653,8 @@ mod cadence {
             &repo,
             &["config", "remote.origin.url", "https://github.com/o/r"],
         );
-        if let Some(url) = pushurl {
-            common::git(&repo, &["config", "remote.origin.pushurl", url]);
+        for (k, v) in config {
+            common::git(&repo, &["config", k, v]);
         }
         let id = f
             .conn
@@ -813,6 +821,137 @@ mod cadence {
         let again = until_review(&f, &ws).await;
         assert_eq!((again.number, again.fetched_at), (7, r.fetched_at));
         assert!(again.stale);
+    }
+
+    /// `ReviewAction COMMENT` en vol (`gh` bloqué sur le `POST`), puis `Shutdown` : le démon sort dans le
+    /// budget de 5 s, l'action rend `db`, le faux `gh` finit seul (témoin de fin écrit).
+    #[tokio::test]
+    async fn shutdown_during_review_action_returns_within_budget() {
+        let mut rules = gh_rules(json!([pull(7, "main")]));
+        let r = rules.as_array_mut().unwrap();
+        r.insert(
+            0,
+            json!({ "cli": "gh", "args": ["issues/7/comments", "--method=POST"],
+                            "wait_for": "suite", "status": 201, "stdout": "{}" }),
+        );
+        r.insert(
+            1,
+            json!({ "cli": "gh", "args": ["repos/o/r/pulls/7"], "status": 200,
+                            "stdout": pull(7, "main").to_string() }),
+        );
+        let mut f = forged(rules).await;
+        let (p, ws) = project(&f, None).await;
+        tracked(&f);
+        f.conn.git_status_get(&ws).await.unwrap();
+        select(&f.conn, &ws).await;
+        until_review(&f, &ws).await;
+        let other = connect(&f.home.paths, v1::ClientKind::Desktop)
+            .await
+            .unwrap();
+        let req = v1::ReviewAction {
+            project_id: p,
+            number: 7,
+            kind: v1::ReviewActionKind::Comment.into(),
+            body: "Bonjour".into(),
+            ..Default::default()
+        };
+        let pending = tokio::spawn(async move { other.review_action(req).await });
+        f.until_call("--method=POST").await;
+        f.stop().await;
+        match pending.await.unwrap() {
+            Err(nyris_runtime::client::ClientError::Daemon(e)) => assert_eq!(e.code, "db"),
+            other => panic!("refus db attendu : {other:?}"),
+        }
+        let ended = || std::fs::read_to_string(f.state.join("ended.jsonl")).unwrap_or_default();
+        let before = ended().lines().count();
+        std::fs::write(f.state.join("suite"), "").unwrap();
+        let deadline = Instant::now() + WAIT;
+        while ended().lines().count() == before {
+            assert!(Instant::now() < deadline, "faux gh tué : jamais fini");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// `ReviewGet` d'une PR : tête et base récupérées sous `refs/nyris/pull/origin/7/` depuis un dépôt nu
+    /// (`file://`, par `url.<…>.insteadOf` approuvé), aucune branche de l'utilisateur touchée ; la réponse
+    /// suivante les nomme.
+    #[tokio::test]
+    async fn review_refs_fetched_under_nyris_ns() {
+        let f = forged(json!([])).await;
+        let bare = f.root.join("distant.git");
+        common::git(
+            &f.root,
+            &["init", "-q", "--bare", "-b", "main", "distant.git"],
+        );
+        let work = f.root.join("travail");
+        std::fs::create_dir(&work).unwrap();
+        let src = common::git_repo(&work);
+        let url = format!("file://{}", bare.display());
+        common::git(&src, &["push", "-q", &url, "HEAD:refs/heads/main"]);
+        common::git(&src, &["commit", "-q", "--allow-empty", "-m", "pr"]);
+        common::git(&src, &["push", "-q", &url, "HEAD:refs/pull/7/head"]);
+        let head = common::git_out(&src, &["rev-parse", "HEAD"]);
+        let base = common::git_out(&src, &["rev-parse", "HEAD~1"]);
+        let mut pr = pull(7, "feat");
+        pr["base"] = json!({ "ref": "main", "sha": base });
+        pr["head"]["sha"] = json!(head);
+        f.rules(json!([
+            { "cli": "gh", "args": ["repos/o/r/pulls/7"], "status": 200, "stdout": pr.to_string() },
+            { "cli": "gh", "args": ["reviewThreads"], "status": 200, "stdout": "{}" },
+            { "cli": "gh", "args": ["issues/7/comments"], "status": 200, "stdout": "[]" },
+            { "cli": "gh", "args": ["auth", "status"], "stdout": "{\"hosts\":{}}" },
+            { "cli": "gh", "args": ["--version"], "stdout": "gh version 2.83.0 (2025-01-01)\n" },
+            { "cli": "gh", "args": ["pulls?state"], "status": 200, "stdout": "[]" },
+        ]));
+        let insteadof = format!("url.{url}.insteadOf");
+        let (p, _) = project_with(&f, &[(&insteadof, "https://github.com/o/r")]).await;
+        let repo = f.root.join("app").join("repo");
+        let mine = || {
+            common::git_out(
+                &repo,
+                &["for-each-ref", "refs/heads", "refs/remotes", "refs/tags"],
+            )
+        };
+        let before = mine();
+        let req = v1::ReviewGet {
+            project_id: p.clone(),
+            number: 7,
+            ..Default::default()
+        };
+        let first = f.conn.review_get(req.clone()).await.unwrap();
+        assert_eq!(first.head_sha, head);
+        let nyris = || {
+            common::git_out(
+                &repo,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    "refs/nyris",
+                ],
+            )
+        };
+        let deadline = Instant::now() + WAIT;
+        while !nyris().contains("/head") {
+            assert!(
+                Instant::now() < deadline,
+                "références jamais récupérées : {}",
+                log(&f.home)
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            nyris(),
+            format!("refs/nyris/pull/origin/7/base {base}\nrefs/nyris/pull/origin/7/head {head}")
+        );
+        assert_eq!(mine(), before, "branches de l'utilisateur touchées");
+        let again = f.conn.review_get(req).await.unwrap();
+        assert_eq!(
+            (again.head_ref.as_str(), again.base_ref.as_str()),
+            (
+                "refs/nyris/pull/origin/7/head",
+                "refs/nyris/pull/origin/7/base"
+            )
+        );
     }
 
     /// Arrêt pendant une lecture de la cadence dont `gh` ne finit pas : le démon sort sous 5 s ; le faux

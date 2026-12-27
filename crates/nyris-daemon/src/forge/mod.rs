@@ -13,6 +13,7 @@ pub(crate) mod exec;
 mod github;
 mod gitlab;
 pub(crate) mod poll;
+pub(crate) mod review;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

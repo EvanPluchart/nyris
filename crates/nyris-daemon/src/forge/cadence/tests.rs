@@ -11,16 +11,16 @@ use crate::forge::exec::tests::Fake;
 use crate::projects::test_git;
 
 /// Un faux hébergeur, des projets, la cadence.
-struct Env {
-    fake: &'static Fake,
-    projects: Arc<Projects>,
+pub(crate) struct Env {
+    pub(crate) fake: &'static Fake,
+    pub(crate) projects: Arc<Projects>,
     poller: Poller,
-    dir: tempfile::TempDir,
+    pub(crate) dir: tempfile::TempDir,
 }
 
 /// Projet `p<i>` : dépôt `<provider>` `g/p<i>` (GitHub : `o/r` pour `p0`), espace `w<i>` sur la branche
 /// `feat` suivie de `origin/feat`.
-fn env(provider: &str, n: usize, rules: Value) -> Env {
+pub(crate) fn env(provider: &str, n: usize, rules: Value) -> Env {
     let dir = tempfile::tempdir().unwrap();
     // Relevés de configuration (`read_location`) sans la configuration du propriétaire.
     crate::projects::git::set_env(test_git::isolated_env(dir.path()));
@@ -108,12 +108,12 @@ fn env(provider: &str, n: usize, rules: Value) -> Env {
 }
 
 impl Env {
-    async fn step(&mut self) {
+    pub(crate) async fn step(&mut self) {
         let now = self.fake.forge.now();
         self.poller.step(now, &HashMap::new()).await;
     }
 
-    fn calls(&self) -> Vec<Value> {
+    pub(crate) fn calls(&self) -> Vec<Value> {
         self.fake.calls()
     }
 
@@ -133,12 +133,12 @@ impl Env {
         std::fs::write(path, json!({ "rules": rules }).to_string()).unwrap();
     }
 
-    fn review(&self, w: &str) -> Option<v1::ReviewSummary> {
+    pub(crate) fn review(&self, w: &str) -> Option<v1::ReviewSummary> {
         self.projects.reviewed(w).review
     }
 
     /// `origin` du projet `p<i>` pointé sur `url`.
-    fn origin(&self, i: usize, url: &str) {
+    pub(crate) fn origin(&self, i: usize, url: &str) {
         let root = self.dir.path().join(format!("p{i}")).join("repo");
         test_git::sh_git(&root, &["config", "remote.origin.url", url]);
     }
@@ -176,7 +176,7 @@ fn gql(n: u64, state: &str) -> String {
 }
 
 /// Liste de PR à ETag (304 s'il est renvoyé), vérifications `SUCCESS`.
-fn github_rules() -> Value {
+pub(crate) fn github_rules() -> Value {
     json!([
         { "args": ["If-None-Match"], "exit": 1, "status": 304, "headers": [["Etag", "\"e1\""]] },
         { "args": ["graphql"], "status": 200, "stdout": gql(7, "SUCCESS") },
@@ -185,7 +185,7 @@ fn github_rules() -> Value {
     ])
 }
 
-fn select(e: &Env, w: &str) {
+pub(crate) fn select(e: &Env, w: &str) {
     e.projects.scm.watch(1, Vec::new(), w.into(), Vec::new());
 }
 
@@ -540,4 +540,67 @@ async fn upstream_on_other_host_not_linked() {
     e.fake.forge.advance(60_000);
     e.step().await;
     assert_eq!(e.review("w0").map(|r| r.number), Some(7), "alias connu");
+}
+
+/// GitLab, dépôt sélectionné à quatre espaces dont les MR ont un pipeline en cours : la sélection n'est
+/// jamais repoussée, mais ses lectures restent sous le plafond de l'hôte ; chaque MR est relue à son tour.
+#[tokio::test]
+async fn gitlab_selected_pipelines_bounded() {
+    let branches = ["feat", "b1", "b2", "b3"];
+    let mr = |iid: u64, branch: &str| {
+        json!({ "iid": iid, "title": format!("MR {iid}"), "state": "opened", "source_branch": branch,
+                "source_project_id": 1, "target_project_id": 1, "sha": "b".repeat(40),
+                "web_url": format!("https://gitlab.example.com/g/p0/-/merge_requests/{iid}"),
+                "head_pipeline": { "status": "running" } })
+    };
+    let all: Vec<Value> = (0..4).map(|i| mr(5 + i as u64, branches[i])).collect();
+    let mut rules = vec![json!({ "args": ["approvals"], "status": 200,
+                                 "stdout": r#"{"approved":false,"approvals_left":1}"# })];
+    for (i, m) in all.iter().enumerate() {
+        rules.push(
+            json!({ "args": [format!("merge_requests/{}", 5 + i)], "status": 200,
+                           "stdout": m.to_string() }),
+        );
+    }
+    rules.push(
+        json!({ "args": ["merge_requests?state=opened"], "status": 200,
+                       "stdout": Value::Array(all).to_string() }),
+    );
+    let mut e = env("gitlab", 1, Value::Array(rules));
+    let root = e.dir.path().join("p0").join("repo");
+    for (i, branch) in branches.iter().enumerate().skip(1) {
+        let w = format!("w0{i}");
+        e.projects
+            .db()
+            .workspace_upsert(&WorkspaceRow {
+                id: w.clone(),
+                checkout_id: Some("c0".into()),
+                path: root.join(&w).display().to_string(),
+                kind: "worktree".into(),
+                instance_id: w.clone(),
+                origin: "nyris".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let status = v1::GitStatus {
+            upstream: format!("origin/{branch}"),
+            ..Default::default()
+        };
+        e.projects.scm.record(&e.projects, &w, "c0", status);
+    }
+    select(&e, "w0");
+    let mut max = 0;
+    for _ in 0..30 {
+        e.step().await;
+        max = max.max(e.window("gitlab.example.com"));
+        e.fake.forge.advance(60_000);
+    }
+    assert!(
+        max <= crate::forge::poll::CAP,
+        "{max} lectures comptées en 5 min"
+    );
+    for iid in 5..9 {
+        let path = format!("merge_requests/{iid}/approvals");
+        assert!(e.calls_with(&path) >= 2, "MR {iid} jamais relue");
+    }
 }

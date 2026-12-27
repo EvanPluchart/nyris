@@ -141,7 +141,7 @@ fn bytes(s: &str, max: usize) -> String {
 }
 
 /// `url` si c'est une URL https vers `host` (ASCII visible, 2 048 octets au plus), sinon vide.
-fn https(url: &str, host: &str) -> String {
+pub(crate) fn https(url: &str, host: &str) -> String {
     let ok = url.len() <= URL_MAX
         && url.bytes().all(|b| b.is_ascii_graphic())
         && url
@@ -254,6 +254,8 @@ struct Memo {
     owner: HashMap<String, (String, String)>,
     /// PR lues une à une (liées hors liste, sorties de la liste).
     single: HashMap<u32, Pr>,
+    /// GitLab sélectionné : première MR liée à relire au tour suivant (à tour de rôle).
+    turn: usize,
 }
 
 /// Un hôte : sa cadence et ses dépôts.
@@ -477,7 +479,7 @@ fn repo_state(review: Option<&v1::ReviewSummary>) -> RepoState {
 }
 
 /// Numéro d'un lien `github:412` / `gitlab:45` pour `provider` (`linear:`, `jira:` : J10e).
-fn link_number(link: Option<&String>, provider: &str) -> Option<u32> {
+pub(crate) fn link_number(link: Option<&String>, provider: &str) -> Option<u32> {
     let (p, n) = link?.split_once(':')?;
     (p == provider).then(|| n.parse().ok()).flatten()
 }
@@ -569,7 +571,7 @@ fn gather(projects: &Projects, live: &HashMap<String, u32>) -> Vec<Repo> {
 /// préfixe) et les distants de son emplacement. Un amont sur un autre hôte que `host` (même
 /// `owner/repo` sur un GHES) : sans PR. Un alias SSH ne se lit que dans la table déjà connue, jamais par
 /// `ssh`.
-fn upstream_of(
+pub(crate) fn upstream_of(
     summary: Option<v1::GitSummary>,
     remotes: &[(String, String)],
     forge: &Forge,
@@ -951,7 +953,21 @@ async fn checks(r: &mut Reader<'_>, m: &mut Memo, numbers: &[u32]) -> Result<boo
         m.checks.extend(github::parse_graphql(&body, numbers));
         return Ok(true);
     }
-    for &n in numbers {
+    // ponytail: la sélection n'est jamais repoussée par le plafond, donc hors geste une seule MR liée par
+    // tour (ses deux lectures tiennent dans la part réservée), à tour de rôle ; les autres restent dues.
+    // Plusieurs par tour si un jour le plafond de l'hôte se partage autrement.
+    let one = !r.gesture && r.priority == Priority::Selected && numbers.len() > 1;
+    let start = if one { m.turn % numbers.len() } else { 0 };
+    let take = if one { 1 } else { numbers.len() };
+    m.turn = m.turn.wrapping_add(take);
+    let turn: Vec<u32> = numbers
+        .iter()
+        .cycle()
+        .skip(start)
+        .take(take)
+        .copied()
+        .collect();
+    for n in turn {
         if single(r, m, n).await?.is_none() {
             return Ok(false);
         }
@@ -962,7 +978,7 @@ async fn checks(r: &mut Reader<'_>, m: &mut Memo, numbers: &[u32]) -> Result<boo
             c.1 = gitlab::parse_approvals(&got.body);
         }
     }
-    Ok(true)
+    Ok(!one)
 }
 
 /// Un tour du dépôt `job.repo` : lecture, puis cache, résumés et événements ; échec réseau ou quota :
@@ -978,7 +994,13 @@ async fn round(ctx: &Ctx, st: &mut Host, job: Job) {
     let Some(bin) = ctx.bins[at(cli)].clone() else {
         return;
     };
-    if !net_allowed(ctx, &repo).await {
+    let mut places = repo.checkouts.clone();
+    places.extend(
+        repo.spaces
+            .iter()
+            .map(|s| (s.root.clone(), s.checkout_id.clone())),
+    );
+    if !net_allowed(&ctx.projects, places).await {
         return;
     }
     let mut remotes: HashMap<PathBuf, Vec<(String, String)>> = HashMap::new();
@@ -1032,17 +1054,17 @@ async fn round(ctx: &Ctx, st: &mut Host, job: Job) {
 /// Chaque emplacement du dépôt relevé avant tout appel (SPEC BOUNDARY) : un relevé en échec, ou une clé
 /// de transport locale non approuvée (`no_net`), et le tour ne fait aucun appel. Un emplacement jamais
 /// relevé n'est donc jamais tenu pour approuvé.
-async fn net_allowed(ctx: &Ctx, repo: &Repo) -> bool {
-    let spaces = repo
-        .spaces
-        .iter()
-        .map(|s| (s.root.clone(), s.checkout_id.clone()));
+/// Aussi la page de PR (`review`), pour les emplacements de son projet.
+pub(crate) async fn net_allowed(
+    projects: &Projects,
+    places: impl IntoIterator<Item = (PathBuf, String)>,
+) -> bool {
     let mut seen = HashSet::new();
-    for (root, checkout) in repo.checkouts.iter().cloned().chain(spaces) {
+    for (root, checkout) in places {
         if !seen.insert(root.clone()) {
             continue;
         }
-        match read_location(&ctx.projects, root, checkout, Queue::Background).await {
+        match read_location(projects, root, checkout, Queue::Background).await {
             Ok(r) if !r.neutral.no_net => {}
             _ => return false,
         }
@@ -1102,7 +1124,7 @@ fn summary_json(s: &v1::ReviewSummary) -> String {
     .to_string()
 }
 
-fn cache_row(key: &RepoKey, p: &Pr, s: &v1::ReviewSummary) -> CacheRow {
+pub(crate) fn cache_row(key: &RepoKey, p: &Pr, s: &v1::ReviewSummary) -> CacheRow {
     CacheRow {
         provider: key.provider.clone(),
         host: key.host.clone(),
@@ -1188,8 +1210,13 @@ async fn apply(ctx: &Ctx, repo: &Repo, m: &Memo, fresh: Fresh, now: i64) {
     }
 }
 
-/// `ForgeRefresh` : relit le dépôt de l'espace ou du projet aussitôt, sans attendre (`Empty`).
-pub(crate) fn refresh(projects: &Projects, r: &v1::ForgeRefresh) -> Result<(), v1::Error> {
+/// `ForgeRefresh` : relit le dépôt de l'espace ou du projet aussitôt, sans attendre (`Empty`). Hébergeur
+/// pas encore détecté : détection de fond (git seul) puis la demande, dans une tâche ; jamais oubliée.
+pub(crate) fn refresh(
+    projects: &Arc<Projects>,
+    terminals: &Arc<Terminals>,
+    r: &v1::ForgeRefresh,
+) -> Result<(), v1::Error> {
     let project = if !r.workspace_id.is_empty() {
         let (workspaces, checkouts) = {
             let db = projects.db();
@@ -1217,7 +1244,17 @@ pub(crate) fn refresh(projects: &Projects, r: &v1::ForgeRefresh) -> Result<(), v
             "workspace_id or project_id required",
         ));
     };
-    super::exec::forge().refresh_project(&project);
+    if projects.forge_of(&project).is_some() {
+        super::exec::forge().refresh_project(&project);
+        return Ok(());
+    }
+    let (projects, terminals) = (projects.clone(), terminals.clone());
+    tokio::spawn(async move {
+        let found = super::detect_project(&projects, &terminals, &project, false).await;
+        if matches!(found, Ok(Some(_))) {
+            super::exec::forge().refresh_project(&project);
+        }
+    });
     Ok(())
 }
 
@@ -1280,4 +1317,4 @@ async fn projects_changed(events: &mut broadcast::Receiver<v1::Event>) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
