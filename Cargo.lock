@@ -4938,13 +4938,16 @@ version = "0.0.1"
 dependencies = [
  "assert_cmd",
  "clap",
+ "libc",
  "nyris-protocol",
  "nyris-runtime",
+ "prost",
  "rusqlite",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

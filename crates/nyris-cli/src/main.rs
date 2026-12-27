@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+mod hook;
+
 use clap::{Parser, Subcommand, ValueEnum};
 use nyris_protocol::term::{logical_lines, modes::ALT_SCREEN};
 use nyris_protocol::v1::{self, ClientKind};
@@ -180,9 +182,28 @@ enum DaemonCommand {
     Stop,
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
-    match run(Cli::parse()).await {
+fn main() -> ExitCode {
+    // `nyris hook …` (cachée, J6a) : avant clap, qui sortirait avec 2 sur un argument inconnu ; rien sur
+    // stdout ni stderr, même une panique ; toujours 0.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == "hook") {
+        std::panic::set_hook(Box::new(|_| {}));
+        let args: Vec<_> = args.collect();
+        let _ = std::panic::catch_unwind(move || hook::run(args));
+        return ExitCode::SUCCESS;
+    }
+    let cli = Cli::parse();
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("nyris : {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("nyris : {}", printable(&in_french(e.as_ref())));
