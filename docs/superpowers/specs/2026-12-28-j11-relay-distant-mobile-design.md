@@ -1,7 +1,8 @@
 # J11 — Relay, machines distantes et apps mobiles : conception
 
 Date : 2026-12-28. **Remplace** `2026-12-24-j11-relay-distant-mobile-design.md` et les treize plans `2026-12-24-j11*.md`
-(même sujet) : ceux-ci restent dans le dépôt comme trace, mais ne se construisent plus. Ce qui change, en bref : les
+(même sujet) : ceux-ci restent dans le dépôt comme trace, mais ne se construisent plus. **Le §15 (réponses au contrôle
+de constructibilité) est normatif et l'emporte sur toute phrase antérieure qui le contredit.** Ce qui change, en bref : les
 numéros du protocole sont ceux que le coordinateur a fixés (§3) ; les secrets vont dans le **trousseau du système**
 (§5.2) ; les lignes que l'ancienne spec renvoyait à J14 alors qu'elles sont dans la section J11 de
 `docs/features.md` (WSL, iPad, widgets, Live Activities, dictée, poursuite d'un fil sur une autre machine…) sont
@@ -178,6 +179,10 @@ Libres après J6 à J9 (relevés dans les tables des plans J6a à J9d) et blocs 
 | `Workspace` (`project.proto`) | 54 | 64–73 |
 | `WorkspaceCreate` (`worktree.proto`) | 23 | 33–42 |
 | `Error` (`worktree.proto`) | 6 | 16–25 |
+| `TerminalAttach` (`terminal.proto`) | 5 | 15–24 |
+| enum `ClientKind` (`daemon.proto`) | 4 | 14–23 |
+| enum `RejectReason` (`daemon.proto`) | 4 | 14–23 |
+| message de lancement de `pty_host.proto` | relevé par J11i T1 | libre + 10 à + 19 |
 
 Ruling: **un champ que J11 ajoute à un message né en J10 (affectation de travailleur, événement d'activité) prend les
 numéros 1010 à 1019 de ce message (« 1000 + décalage du coordinateur »)** — pourquoi : la règle du coordinateur ne
@@ -194,7 +199,7 @@ La répartition des numéros entre sous-plans est au §10.
 **Protocole additif.** Trois fichiers neufs : `proto/nyris/v1/link.proto` (lien, appairage, appareils, tunnels,
 registre des hôtes, notifications), `proto/nyris/v1/hosts.proto` (pression, commandes rapides, emplacements, SSH, WSL,
 fédération, charge, environnements), importés par `daemon.proto` ; `proto/nyris/v1/relay.proto` (contrôle du relais,
-jamais dans `Envelope`). Une capacité par sous-plan qui sert des requêtes : `link.v1` (J11a, J11b), `link.relay.v1`
+jamais dans `Envelope`). Une capacité par sous-plan qui sert des requêtes : `link.v1` (J11a2, J11b), `link.relay.v1`
 (J11c), `notify.v1` (J11d), `hosts.v1` (J11e), `ssh.v1` (J11f), `wsl.v1` (J11g), `federation.v1` (J11h), `load.v1`
 (J11i), `environments.v1` (J11j). Sans elles, l'app masque les pages, la CLI refuse avec la phrase de J8a (« Ce démon ne
 gère pas <capacité> : mettez-le à jour »), les apps mobiles masquent l'écran pour cet hôte.
@@ -375,7 +380,7 @@ d'où le repli ci-dessous.
   racine des dérivations : routes du relais, clés et sujets de notification), `link/machine-key` (clé P-256 de ce démon
   quand il est appareil d'un autre hôte, PKCS#8), `relay/admission` (secret d'admission auprès du relais),
   `relay/server` (clé du relais, dans `nyris-relay` seulement).
-- **Module** : `crates/nyris-daemon/src/link/secrets.rs`, trait `SecretStore { get, set, delete }`, deux
+- **Module** : `crates/nyris-link/src/secrets.rs` (partagé par le démon et `nyris-relay`), trait `SecretStore { get, set, delete }`, deux
   implémentations : `Keychain` (`keyring`) et `FileStore` (repli). Tout accès passe par lui ; les valeurs sont des
   `Zeroizing<Vec<u8>>`.
 - **Repli.** Ruling: **si le trousseau n'est pas joignable au démarrage (Linux sans Secret Service, serveur sans session
@@ -571,7 +576,7 @@ Les terminaux gardent la contre-pression de J0 : la lecture du PTY se met en pau
   Rule` au `match` exhaustif, sans bras `_` ; ajouter une variante à `Request` ne compile pas tant qu'elle n'est pas
   classée ; une requête que sa spec ne classe pas est `LocalOnly`** — pourquoi : le compilateur force un choix (une
   option protobuf demanderait un crate de réflexion absent du lock) ; par défaut rien n'est exposé — coût si faux : les
-  plans J12 à J14 qui ajoutent des requêtes touchent aussi ce fichier (règle de fusion §10). J11a classe toutes les
+  plans J12 à J14 qui ajoutent des requêtes touchent aussi ce fichier (règle de fusion §10). J11a2 classe toutes les
   requêtes de J0 à J10 :
 
   | Règle | Familles |
@@ -642,10 +647,11 @@ téléphone.
 
 ### 5.12 Tunnels et délégation
 
-- **`HostTunnelOpen { host_id, client_kind }`** sur le socket local : le démon local ouvre (ou réutilise) le transport
-  vers l'hôte (lien direct, relais, pont SSH ou WSL, §5.14, §5.23, §5.24), répond `TunnelOpened { host_name,
-  route_kind }`, puis **la connexion locale devient un tuyau d'octets** : le client y parle le protocole ordinaire,
-  `Hello` compris, avec le démon distant. `nyris_runtime::client::Connection` gagne un constructeur sur un flux déjà
+- **Ouverture d'un tunnel** (forme exacte au §15, R1) : le client ouvre une connexion locale neuve dont le `Hello`
+  porte `local_token` et `Hello.tunnel` (18, `TunnelRequest { host_id, client_version, capabilities }`) ; le démon
+  local ouvre une **session de lien neuve** vers l'hôte (lien direct, relais, pont SSH ou WSL, §5.14, §5.23, §5.24),
+  y fait lui-même Noise, `DeviceProof` et `delegation`, puis rend au client le `HelloAck` **de l'hôte distant** ; dès
+  lors **la connexion locale est un tuyau d'octets**, jamais inscrite aux événements du démon local. `nyris_runtime::client::Connection` gagne un constructeur sur un flux déjà
   ouvert (`Connection::over(stream, kind, caps)`). L'app garde ainsi une session par démon ; la CLI ouvre un tunnel par
   commande `--host`.
 - **Genre humain prouvé localement.** Ruling: **un tunnel ne porte le genre `desktop` que si le processus pair du socket
@@ -672,7 +678,7 @@ téléphone.
   Cloudflare, ingress, courtier de baux : l. 691–693) par **une instance sans état** : ni base, ni compte, ni journal de
   contenu.
 - **Admission des hôtes.** Ruling: **au premier lancement le relais tire un secret d'admission ; `nyris-relay pin`
-  imprime la clé publique (`--relay-pin`) et le secret (`--relay-key`) ; l'hôte présente le secret dans `HostHello` ;
+  imprime la clé publique (`--relay-pin`) et le secret (`--relay-key`) ; l'hôte présente le secret dans `RelayHostHello` ;
   les appareils n'en ont pas besoin** — pourquoi : sans lui, n'importe qui se servirait du VPS comme relais gratuit ;
   Orca le ferme par un compte, Nyris par un secret — coût si faux : un secret de plus à copier sur chaque hôte (une
   fois).
@@ -698,7 +704,8 @@ téléphone.
   la route tronquée, jamais un octet de contenu.
 - **Ce que voit le relais** : adresses IP, tailles et instants, un identifiant de route stable par appareil. Il ne peut
   que couper ou retarder. Documenté dans `docs/relay.md` (héberger son relais, systemd, pare-feu, ce qu'il voit).
-- **Contrat** : `proto/nyris/v1/relay.proto` (`HostHello`, `RouteAdd`, `RouteRemove`, `Incoming`, `Accept`,
+- **Contrat** : `proto/nyris/v1/relay.proto`, paquet `nyris.relay.v1` (`RelayHostHello`, `RelayRouteAdd`,
+  `RelayRouteRemove`, `RelayIncoming`, `RelayAccept`,
   `Refused`) ; le flux soudé ne porte que des messages binaires opaques.
 - **Côté hôte** : Réglages > Appareils > Relais (URL, clé, secret, « Tester »), `RelayConfigure`, `nyris serve --relay
   <url> --relay-pin <clé> --relay-key-stdin` (le secret se lit sur l'entrée standard, jamais en argument) ; le démon
@@ -846,7 +853,7 @@ téléphone.
   ouvre un terminal en devient pilote ; le PTY prend sa taille. Ruling: **sur le bureau, le terminal montre la grille
   du téléphone avec une puce « Taille tenue par <appareil> — Reprendre » ; quand le téléphone se détache ou passe en
   arrière-plan, la taille du dernier pilote de bureau revient 5 s après (valeur minimale d'Orca) ; « Tout reprendre »
-  rend tous les terminaux tenus ; le retour automatique est tenu par le démon dès J11a, la puce et « Reprendre »
+  rend tous les terminaux tenus ; le retour automatique est tenu par le démon dès J11a2, la puce et « Reprendre »
   viennent avec J11e** — pourquoi : forme d'Orca (`terminal-desktop-reclaim.ts`) que le propriétaire connaît ; les apps
   mobiles arrivent avant J11e et ne doivent pas laisser le bureau étroit — coût si faux : un agent qui écrit pendant que
   le téléphone pilote produit des lignes étroites sur le bureau.
@@ -1162,7 +1169,7 @@ faux : un démon par distribution utilisée (mémoire ≈ celle d'un démon Linu
   publications GitHub, sans jeton ; Play : API de mises à jour dans l'app quand Play est présent) et propose la mise à
   jour ; un changement de fiche se dit par la même voie.
 
-**Piloter** (J11k Android, J11l iOS).
+**Piloter** (J11k2 Android, J11l iOS).
 - **Accueil et appairage** (l. 621, 622, 652, 683) : écran d'accueil au premier lancement (ce que fait l'app,
   appairer, notifications) ; scanner le QR, coller un code, ouvrir `nyris://pair?c=…` ; confirmation (nom et OS de la
   machine, chemins, code à 6 chiffres à comparer, portée), nom de l'appareil modifiable ; carte « Nouvel appareil » pour
@@ -1254,7 +1261,7 @@ faux : un démon par distribution utilisée (mémoire ≈ celle d'un démon Linu
 | `pair` | (sans verbe : offre et QR), `--mobile`, `--address`, `--relay`, `--read-only` ; `devices`, `revoke`, `unrevoke` (local, humain), `rename`, `log` | J11b |
 | `auth` | `login <code>`, `logout <hôte>`, `status [--verbose]` | J11b |
 | options globales | `--host <sélecteur>` (alias `--environment`), `--pairing-code <code>`, `--profile <nom>` | J11b (`--host`, `--pairing-code`), J11i (`--profile`) |
-| `serve` | (sans verbe), `--bind`, `--port`, `--allow-public`, `--bind-any`, `--relay`, `--relay-pin`, `--relay-key-stdin`, `--pairing-address`, `--supervise`, `--no-pairing`, `--grant-desktop-control` ; `identity reset|restore`, `secrets migrate`, `service install|status|uninstall` | J11c (J11e pour `--grant-desktop-control`, J11a pour `secrets migrate`) |
+| `serve` | (sans verbe), `--bind`, `--port`, `--allow-public`, `--bind-any`, `--relay`, `--relay-pin`, `--relay-key-stdin`, `--pairing-address`, `--supervise`, `--no-pairing`, `--grant-desktop-control` ; `identity reset|restore`, `secrets migrate`, `service install|status|uninstall` | J11c (J11e pour `--grant-desktop-control`) |
 | `nyris-relay` (binaire) | `--bind`, `--port`, `--data`, `pin` | J11c |
 | `bridge` (caché) | `--stdin-delegation` | J11f |
 | `askpass` (caché) | invite d'OpenSSH transmise au démon | J11f |
@@ -1274,11 +1281,11 @@ faux : un démon par distribution utilisée (mémoire ≈ celle d'un démon Linu
 
 `pair`, `serve` (hors lecture), `pair revoke` et `serve identity …` exigent qu'un humain réponde (test de J8), sinon 3.
 
-### 5.30 Données (migration `0016`, posée par J11a)
+### 5.30 Données (migration `0016`, posée par J11a2)
 
-Ruling: **une seule migration, `crates/nyris-daemon/migrations/0016_link_hosts.sql`, posée par J11a avec toutes les
+Ruling: **une seule migration, `crates/nyris-daemon/migrations/0016_link_hosts.sql`, posée par J11a2 avec toutes les
 tables et colonnes du jalon** — pourquoi : consigne du coordinateur ; les plans parallèles ne se disputent pas un numéro
-— coût si faux : J11a porte des tables que d'autres plans remplissent plus tard (vides jusque-là, sans effet).
+— coût si faux : J11a2 porte des tables que d'autres plans remplissent plus tard (vides jusque-là, sans effet).
 
 | Table | Colonnes |
 |---|---|
@@ -1291,7 +1298,7 @@ tables et colonnes du jalon** — pourquoi : consigne du coordinateur ; les plan
 | `quick_commands` | `id`, `kind` (`terminal`, `agent`), `title`, `body`, `agent`, `submit`, `sort`, `updated_at_ms` |
 | `environments` | `id`, `workspace_id`, `project_id`, `recipe`, `recipe_hash`, `state`, `connect` (JSON), `host_id`, `last_error`, `created_at_ms`, `suspended_at_ms` |
 | `checkouts` (J3) | `+ remote_project_id`, `setup_error` |
-| tables de J10 | affectations de travailleurs `+ host_id`, `coordinator_host` ; événements d'activité `+ snoozed_until`, `settled_at` (noms exacts relus sur J10 fusionné par la tâche 1 de J11a) |
+| tables de J10 | affectations de travailleurs `+ host_id`, `coordinator_host` ; événements d'activité `+ snoozed_until`, `settled_at` (noms exacts relus sur J10 fusionné par la tâche 1 de J11a2) |
 
 Réglages du démon dans `daemon_settings` (J5a) : `link.*` (partage, adresses, port, public, nom de machine), `relay.*`
 (URL, clé publique épinglée), `notify.*`, `terminal.linux.*`, `agents.hibernateAfterHours`, `park.*`. **Aucun secret en
@@ -1300,24 +1307,24 @@ de chiffrement : ils restent en base.
 
 ### 5.31 Protocole
 
-Fichiers : `link.proto` (J11a à J11d), `hosts.proto` (J11e à J11j), chacun en sections commentées par sous-plan
-(`// J11a (link.v1)` …) pour que deux plans parallèles ne touchent pas les mêmes lignes ; `relay.proto` (J11c, hors
+Fichiers : `link.proto` (J11a2 à J11d), `hosts.proto` (J11e à J11j), chacun en sections commentées par sous-plan
+(`// J11a2 (link.v1)` …) pour que deux plans parallèles ne touchent pas les mêmes lignes ; `relay.proto` (J11c, hors
 `Envelope`). Écritures par la `WriteGate` de J3 (`mutates()` : toute requête qui écrit en base). Toute requête de J11
 a sa règle de portée au §5.10, posée par le plan qui l'ajoute dans `link/scope.rs`.
 
 | Plan | `Request` (260–319) | `Response` (130–154) | `Event` (45–54) | Champs, autres |
 |---|---|---|---|---|
-| J11a `link.v1` | 260 `link_settings_get`, 261 `link_settings_set`, 262 `link_audit_list` | 130 `link_settings`, 131 `link_audit` | 45 `link_changed` (`kinds` : `settings`, `devices`, `audit`, `serve`, `relay`, `notify`) | `Hello.delegation` 17 ; `HelloAck.link` 18 ; `Request.human_proof` 319 ; `Device` 17–26 ; `Status.link_addresses` 22, `machine_name` 23 ; `Error.host_id` 16, `retry_after_ms` 17 ; `TerminalInfo.opened_by` 40 ; messages du canal d'appairage (`PairOfferPayload`, `PairRequest`, `PairResult`) hors `Envelope` |
-| J11b `link.v1` | 263 `pair_offer_create`, 264 `pair_offer_cancel`, 265 `pair_decision`, 266 `device_list`, 267 `device_action` (`rename`, `revoke`, `unrevoke`), 268 `human_challenge`, 269 `host_tunnel_open`, 270 `remote_host_list`, 271 `remote_host_add`, 272 `remote_host_update` (surnom, couleur, chemins, reconnexion, instantané, oublier) | 132 `pair_offer`, 133 `devices`, 134 `challenge`, 135 `tunnel_opened`, 136 `remote_hosts` | 46 `pair_pending`, 47 `remote_hosts_changed` | `AppCommand` 30 `show_devices` |
+| J11a2 `link.v1` | 260 `link_settings_get`, 261 `link_settings_set`, 262 `link_audit_list` | 130 `link_settings`, 131 `link_audit` | 45 `link_changed` (`kinds` : `settings`, `devices`, `audit`, `serve`, `relay`, `notify`) | `Hello.delegation` 17, `Hello.tunnel` 18, `Hello.bridge` 19 (J11b, J11f) ; `HelloAck.link` 18, `HelloAck.bridge_nonce` 19 ; `ClientKind.PEER` 14 ; `RejectReason` 14 `DEVICE_UNKNOWN`, 15 `DEVICE_REVOKED`, 16 `RATE_LIMITED` ; `TerminalAttach.observer` 15 ; `Request.human_proof` 319 ; `Device` 17–26 ; `Status.link_addresses` 22, `machine_name` 23 ; `Error.host_id` 16, `retry_after_ms` 17 ; `TerminalInfo.opened_by` 40 ; messages du canal d'appairage (`PairOfferPayload`, `PairRequest`, `PairResult`) hors `Envelope` |
+| J11b `link.v1` | 263 `pair_offer_create`, 264 `pair_offer_cancel`, 265 `pair_decision`, 266 `device_list`, 267 `device_action` (`rename`, `revoke`, `unrevoke`), 268 `human_challenge`, 269 réservé à J11b (le tunnel s'ouvre par `Hello.tunnel`, §15 R1), 270 `remote_host_list`, 271 `remote_host_add`, 272 `remote_host_update` (surnom, couleur, chemins, reconnexion, instantané, oublier) | 132 `pair_offer`, 133 `devices`, 134 `challenge`, 135 réservé à J11b, 136 `remote_hosts` | 46 `pair_pending`, 47 `remote_hosts_changed` | `AppCommand` 30 `show_devices` |
 | J11c `link.relay.v1` | 273 `serve_status`, 274 `relay_configure`, 275 `identity_action` (`reset`, `restore`, `migrate_secrets`) | 137 `serve_info` | — | `relay.proto` |
-| J11d `notify.v1` | 276 `notify_register`, 277 `notify_unregister`, 278 `notify_settings_set`, 279 `notify_test`, 280 `presence_report`, 281 `attention_set`, 282 `speech_transcribe` | 138 `notify_registration`, 139 `transcript` | — | événement d'activité de J10 : `snoozed_until` 1010, `settled_at` 1011 |
+| J11d `notify.v1` | 276 `notify_register`, 277 `notify_unregister`, 278 `notify_settings_set`, 279 `notify_test`, 280 `presence_report`, 281 `attention_set`, 282 `speech_transcribe`, 312 `notify_resolve` (pris dans la réserve, §15 R24) | 138 `notify_registration`, 139 `transcript`, 149 `notify_target` | — | événement d'activité de J10 : `snoozed_until` 1010, `settled_at` 1011 |
 | J11e `hosts.v1` | 283 `host_pressure_watch`, 284 `project_setup_create`, 285 `project_setup_delete`, 286 `quick_command_list`, 287 `quick_command_edit` (`upsert`, `delete`, `import`, `reorder`), 288 `terminal_take_back`, 289 `app_control_set` | 140 `host_pressure`, 141 `quick_commands` | 48 `host_pressure_changed`, 49 `host_state_changed` (`kinds` : `quick_commands`, `app_control`, `forwards`, `wsl`, `environments`), 50 `terminal_pilot` | `TerminalInfo.pilot` 38 ; `Checkout.remote_project_id` 23, `setup_error` 24 ; `AppCommand` 31 `prompt_draft`, 32 `show_host` |
 | J11f `ssh.v1` | 290 `ssh_target_list`, 291 `ssh_target_edit` (`add`, `import`, `update`, `remove`, `restore`), 292 `ssh_target_test`, 293 `ssh_connect`, 294 `ssh_prompt_answer`, 295 `managed_server_action`, 296 `port_forward_open`, 297 `port_forward_close`, 298 `port_forward_list`, 299 `host_transfer` | 142 `ssh_targets`, 143 `ssh_test_result`, 144 `port_forwards` | 51 `ssh_prompt` | — |
 | J11g `wsl.v1` | 300 `wsl_distro_list`, 301 `wsl_host_action` (`add`, `start`, `stop`, `forget`, `set_reconnect`), 302 `wsl_project_move` | 145 `wsl_distros` | — | — |
-| J11h `federation.v1` | 303 `orch_mailbox_sync`, 304 `skill_copy`, 305 `agent_session_import` | 146 `mailbox_batch` | — | départ de travailleur de J10 : `on_host` 1010 ; affectation de J10 : `host_id` 1011 |
+| J11h `federation.v1` | 303 `orch_mailbox_sync`, 304 `skill_copy`, 305 `agent_session_import`, 311 `agent_session_export` (pris dans la réserve, §15 R22) | 146 `mailbox_batch` | — | départ de travailleur de J10 : `on_host` 1010 ; affectation de J10 : `host_id` 1011 |
 | J11i `load.v1` | 306 `load_settings_set`, 307 `doctor` | 147 `doctor_report` | — | `TerminalInfo.parked` 39 |
 | J11j `environments.v1` | 308 `environment_list`, 309 `environment_create`, 310 `environment_action` (`suspend`, `resume`, `destroy`, `recover`, `refresh`) | 148 `environments` | — | `Workspace.environment_id` 64, `environment_state` 65 ; `WorkspaceCreate.environment_recipe` 33 |
-| Réserve de J11 | 311–318 | 149–154 | 52–54 | `AppCommand` 33–34 |
+| Réserve de J11 | 313–318 | 150–154 | 52–54 | `AppCommand` 33–34 |
 
 - **Opérations longues** (`ssh_connect`, `host_transfer`, `project_setup_create`, `environment_create`,
   `wsl_project_move`) : réponse `OperationStarted` de J3, progression `OperationProgress`, fin `OperationDone`.
@@ -1356,12 +1363,12 @@ d'appairage (le refus ne demande jamais de confirmation).
   (« a besoin de vous »), à un setup en cours (installation d'un démon géré, environnement qui se construit, mise en
   place sur un hôte) et à la ligne de dépôt (glisser). Rien d'autre n'est ambre : ni le QR, ni une machine connectée, ni
   le relais.
-- **Machines** : une pastille de couleur de 8 px (`zoom::scaled(8.)`) devant le nom, huit teintes désaturées calculées
+- **Machines** : une pastille de couleur de 8 px (`zoom::scaled(8., cx)`) devant le nom, huit teintes désaturées calculées
   par `NyrisTokens` (`HOST_TONES`, contraste AA sur `#121316`), jamais une teinte de toute l'interface ; état en icône et
   en mot.
 - **Dense** : lignes de 24 px dans la barre de gauche, 28 px dans les listes de Réglages, toutes par `zoom::scaled`.
 - **Dialogue d'appairage** : QR noir sur fond clair dans les deux thèmes (lecture des caméras), 192 px
-  (`zoom::scaled(192.)`), code à 6 chiffres en chasse fixe groupé 3 + 3, nom et OS de l'appareil, portée en mot.
+  (`zoom::scaled(192., cx)`), code à 6 chiffres en chasse fixe groupé 3 + 3, nom et OS de l'appareil, portée en mot.
 - **Bannières** (« pilote cette fenêtre », « Taille tenue par… ») : fond `#121316`, texte secondaire, bouton
   d'action ; l'ambre seulement quand la bannière a le focus.
 - **Apps mobiles** : mêmes jetons (`nyris-ui/themes/atelier.json` exporté par un script de la CI en thèmes Compose et
@@ -1439,7 +1446,7 @@ messages, sorties), les clés (hôte, appareils, relais), la vie privée (où es
 - **Journalisation** : jamais un secret, une clé, un `psk`, un sujet ntfy, un point UnifiedPush complet (tronqué à
   l'hôte) ni un octet de contenu ; les identifiants d'appareil et de route sont tronqués à 8 caractères dans les
   journaux.
-- **Relectures adverses** : J11a, J11b et J11c finissent par une tâche de relecture de sécurité (relecteur neuf, sans le
+- **Relectures adverses** : J11a2, J11b et J11c finissent par une tâche de relecture de sécurité (relecteur neuf, sans le
   contexte de l'implémenteur, qui lit le diff, `docs/security-link.md` et cette section) ; ses constats bloquants sont
   corrigés avant la fusion.
 - **Documentation** : `docs/security-link.md` (modèle de menace, ce que voit le relais, ce que voit ntfy, que faire si
@@ -1494,48 +1501,54 @@ SSH depuis `~/.ssh/config` ; VoiceOver et TalkBack sur l'appairage et un termina
 
 ## 10. Découpage en sous-plans
 
-Quatorze plans, `docs/superpowers/plans/2026-12-28-j11<lettre>-<sujet>.md`. Ruling: **ordre J11a → J11b → (J11c ∥
-J11d) → (J11k ∥ J11l) → (J11e ∥ J11f) → (J11m ∥ J11n) → (J11g ∥ J11i) → (J11h ∥ J11j)** — pourquoi : le propriétaire
-pilote ses agents depuis le téléphone dès la fin de J11l (lien, appairage, relais, notifications, apps « piloter »),
-avant que le bureau apprenne les machines multiples ; l'atelier mobile vient après les contrats de J11e et J11f qu'il
-utilise — coût si faux : SSH et WSL arrivent tard ; J11i ne dépend que de J11a et peut partir plus tôt si un agent est
-libre.
+Seize plans, `docs/superpowers/plans/2026-12-28-j11<lettre>-<sujet>.md` (découpage revu après le contrôle de
+constructibilité, §15 R28). Ruling: **ordre J11a1 → J11a2 → J11b → (J11c ∥ J11d) → J11k1 → (J11k2 ∥ J11l) → (J11e ∥
+J11f) → (J11m ∥ J11n) → (J11g ∥ J11i) → (J11h ∥ J11j)** — pourquoi : le propriétaire pilote ses agents depuis le
+téléphone dès la fin de J11l (lien, appairage, relais, notifications, apps « piloter »), avant que le bureau apprenne
+les machines multiples ; l'atelier mobile vient après les contrats de J11e et J11f qu'il utilise — coût si faux : SSH et
+WSL arrivent tard ; J11i ne dépend que de J11a2 et peut partir plus tôt si un agent est libre.
 
 | Plan | Sujet | Dépend de | Tâches | Dépôt |
 |---|---|---|---|---|
-| J11a | Lien chiffré, secrets et portées | J10 fusionné | 10 | nyris |
-| J11b | Appairage, appareils, tunnels, gestes humains | J11a | 9 | nyris |
-| J11c | Serveur, relais et chemins | J11b | 9 | nyris |
-| J11d | Notifications, présence, dictée par l'hôte | J11b | 7 | nyris |
-| J11e | Plusieurs machines dans l'app | J11b (J11c pour les chemins) | 12 | nyris |
-| J11f | Hôtes SSH | J11b | 12 | nyris |
+| J11a1 | Cœur `nyris-link` : Noise, WebSocket, preuves, limites, magasin de secrets, enregistreur de goldens | J10 fusionné | 8 | nyris |
+| J11a2 | Lien dans le démon : contrat, migration, `Hello` sur le lien, portées, interdits, écoute | J11a1 | 9 | nyris |
+| J11b | Appairage, appareils, tunnels, gestes humains | J11a2 | 10 | nyris |
+| J11c | Service utilisateur, serveur, relais et chemins | J11b | 10 | nyris |
+| J11d | Notifications, présence, dictée par l'hôte | J11b | 8 | nyris |
+| J11e | Plusieurs machines dans l'app | J11b (J11c pour les chemins) | 13 | nyris |
+| J11f | Hôtes SSH | J11c (service utilisateur) | 12 | nyris |
 | J11g | WSL | J11f | 7 | nyris |
-| J11h | Fédération et agents d'ailleurs | J11e | 8 | nyris |
-| J11i | Charge, profils, docteur | J11a | 7 | nyris |
+| J11h | Fédération et agents d'ailleurs | J11e, J11f | 8 | nyris |
+| J11i | Charge, profils, docteur | J11a2 | 7 | nyris |
 | J11j | Environnements à recettes | J11f | 8 | nyris |
-| J11k | Android : cœur mobile, socle et piloter | J11c, J11d | 12 | nyris (tâche 1 : `nyris-link-ffi`), nyris-android |
-| J11l | iOS : socle et piloter | J11k tâche 1, J11c, J11d | 12 | nyris-ios |
-| J11m | Android : atelier et intégrations du système | J11k, J11e, J11f | 12 | nyris-android |
+| J11k1 | Cœur mobile : `nyris-link-ffi`, JNI, XCFramework, CI des bibliothèques | J11c, J11d | 6 | nyris |
+| J11k2 | Android : socle et piloter | J11k1 | 11 | nyris-android |
+| J11l | iOS : socle et piloter | J11k1 | 12 | nyris-ios |
+| J11m | Android : atelier et intégrations du système | J11k2, J11e, J11f | 12 | nyris-android |
 | J11n | iOS : atelier, intégrations du système, iPad | J11l, J11e, J11f | 13 | nyris-ios |
 
-Total : 138 tâches. J11 n'est fini qu'après les quatorze plans.
+Total : 154 tâches. J11 n'est fini qu'après les seize plans.
 
 **Numéros par plan** (reprise du §5.31, table fixe que chaque plan recopie) :
 
-| Ressource | J11a | J11b | J11c | J11d | J11e | J11f | J11g | J11h | J11i | J11j | Réserve |
+| Ressource | J11a2 | J11b | J11c | J11d | J11e | J11f | J11g | J11h | J11i | J11j | Réserve |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| `Request` | 260–262, 319 (champ) | 263–272 | 273–275 | 276–282 | 283–289 | 290–299 | 300–302 | 303–305 | 306–307 | 308–310 | 311–318 |
-| `Response` | 130–131 | 132–136 | 137 | 138–139 | 140–141 | 142–144 | 145 | 146 | 147 | 148 | 149–154 |
+| `Request` | 260–262, 319 (champ) | 263–272 (269 non utilisé) | 273–275 | 276–282, 312 | 283–289 | 290–299 | 300–302 | 303–305, 311 | 306–307 | 308–310 | 313–318 |
+| `Response` | 130–131 | 132–136 (135 non utilisé) | 137 | 138–139, 149 | 140–141 | 142–144 | 145 | 146 | 147 | 148 | 150–154 |
 | `Event` | 45 | 46–47 | — | — | 48–50 | 51 | — | — | — | — | 52–54 |
 | `AppCommand` | — | 30 | — | — | 31–32 | — | — | — | — | — | 33–34 |
-| Champs partagés | `Hello` 17, `HelloAck` 18, `Device` 17–26, `Status` 22–23, `Error` 16–17, `TerminalInfo` 40 | — | — | J10 activité 1010–1011 | `TerminalInfo` 38, `Checkout` 23–24 | — | — | J10 travailleur 1010–1011 | `TerminalInfo` 39 | `Workspace` 64–65, `WorkspaceCreate` 33 | voir §3 |
-| Migration | `0016_link_hosts.sql` (tout J11) | — | — | — | — | — | — | — | — | — | — |
+| Champs partagés | `Hello.delegation` 17, `HelloAck.link` 18, `Device` 17–26, `Status` 22–23, `Error` 16–17, `TerminalInfo.opened_by` 40, `ClientKind.PEER` 14, `RejectReason` 14–16, `TerminalAttach.observer` 15 | `Hello.tunnel` 18 | — | activité de J10 1010–1011 | `TerminalInfo.pilot` 38, `Checkout` 23–24 | `Hello.bridge` 19, `HelloAck.bridge_nonce` 19 | — | travailleur de J10 1010–1011 | `TerminalInfo.parked` 39, lancement du pty-host (§3) | `Workspace` 64–65, `WorkspaceCreate` 33 | voir §3 |
+| Migration | `0016_link_hosts.sql` (tout J11, §15 R26) | — | — | — | — | — | — | — | — | — | — |
 | Capacité | `link.v1` | `link.v1` | `link.relay.v1` | `notify.v1` | `hosts.v1` | `ssh.v1` | `wsl.v1` | `federation.v1` | `load.v1` | `environments.v1` | — |
 
-Les plans mobiles (J11k à J11n) n'ajoutent aucun numéro. **Règles** : un plan qui manque de place prend dans la réserve
-par un amendement écrit dans ce tableau, dans son propre plan **et** dans cette spec, avant tout code ; il ne déborde
-jamais sur le bloc d'un autre ; si un numéro a été pris par un plan amont à sa fusion, la tâche 1 du plan qui le découvre
-renumérote et met à jour les tables avant tout le reste.
+J11a1 n'ajoute que les messages du canal d'appairage (section `// J11a1` de `link.proto`, hors `Envelope`) ; les plans
+mobiles n'ajoutent aucun numéro. **Règles** : un plan qui manque de place prend dans la réserve par un amendement écrit
+dans ce tableau, dans son propre plan **et** dans cette spec, avant tout code ; il ne déborde jamais sur le bloc d'un
+autre ; si un numéro a été pris par un plan amont à sa fusion, la tâche 1 du plan qui le découvre renumérote et met à
+jour les tables avant tout le reste. La spec J10 réécrite doit tenir dans `Request` 216–259, `Response` 109–129,
+`Event` 35–44, `AppCommand` 25–29 (les plans J10 du 2026-12-24 allaient au-delà : J10d et J10e jusqu'à 275, `Response`
+jusqu'à 131) ; la tâche 1 de J11a2 le vérifie sur J10 fusionné. La note de J8a « `HelloAck` 8 (J11 : `link`) » est
+remplacée par 18.
 
 **Fichiers partagés entre plans parallèles** (le second fusionné garde les lignes des deux, règle de J6) :
 `proto/nyris/v1/{link,hosts}.proto` (sections par plan), `daemon.proto` (bras du `oneof`),
@@ -1545,22 +1558,31 @@ renumérote et met à jour les tables avant tout le reste.
 `THIRD_PARTY_NOTICES.md`, `docs/features.md`.
 
 **Contenu des plans** (les plans détaillent fichiers, interfaces et tests) :
-- **J11a** : 1 contrat et numéros ; 2 migration `0016` ; 3 magasin de secrets ; 4 crate `nyris-link` (Noise,
-  WebSocket, tramage, vecteurs, `test-host`) ; 5 preuves d'appareil et `Hello` sur le lien ; 6 rejeu et limites
-  (`Origin`, 404) ; 7 table des portées ; 8 interdits de lecture, parité J8, retour automatique de la taille ; 9 écoute,
-  `LinkSettings*`, `LinkAuditList`, `LinkChanged` ; 10 relecture adverse, `docs/security-link.md`, bout en bout.
+- **J11a1** : 1 crate `nyris-link` (squelette, messages du canal d'appairage, dépendances et fonctions exactes) ;
+  2 Noise `NK` et `NKpsk0` par `snow`, vecteurs ; 3 WebSocket, tramage, `Origin` → 403, 404, pings ; 4 preuves d'appareil
+  (messages par usage, encodages fixés, `ring`) ; 5 seaux à jetons et limites (§15 R19, R20) ; 6 magasin de secrets
+  (`nyris_link::secrets`, trousseau, repli, espace de noms) ; 7 enregistreur de goldens et faux hôte `test-host` ;
+  8 relecture adverse du crate.
+- **J11a2** : 1 contrat et numéros ; 2 migration `0016` et `ensure_j11_columns` ; 3 `Hello` sur le lien
+  (`DeviceProof`, refus du jeton local, capacités locales retirées, `caller_*` à faux) ; 4 table des portées (toutes les
+  requêtes de J0 à J10 et de J11, variante par variante, §15 R5) ; 5 interdits de lecture, parité J8, retour automatique
+  de la taille ; 6 `checkouts` d'autres hôtes ignorés localement (§15 R10) ; 7 écoute fermée, adresses, plages ;
+  8 `LinkSettings*`, `LinkAuditList`, `LinkChanged`, `docs/security-link.md` ; 9 relecture adverse, bout en bout.
 - **J11b** : 1 contrat ; 2 offres et canal d'appairage ; 3 confirmation et enregistrement ; 4 appareils et révocation ;
-  5 gestes humains ; 6 registre des hôtes et `RemoteHostAdd` ; 7 tunnels, délégation, `Connection::over`, `--host`,
-  `nyris pair`, `nyris auth` ; 8 app : Réglages > Appareils ; 9 relecture adverse, bout en bout.
-- **J11c** : 1 contrat et `relay.proto` ; 2 `nyris serve`, supervision, service ; 3 identité et secrets ; 4 Tailscale ;
-  5 binaire `nyris-relay` ; 6 client du relais dans le démon ; 7 chemins et bascule dans `nyris-link` ; 8 versions
-  décalées ; 9 relecture adverse, bout en bout.
-- **J11d** : 1 contrat ; 2 envoi par `curl`, file, plafonds ; 3 UnifiedPush (RFC 8291) et ntfy ; 4 présence, filtres ;
-  5 retrait synchronisé, classer et reporter ; 6 `SpeechTranscribe` ; 7 bout en bout.
-- **J11e** : 1 contrat ; 2 `Hosts` dans l'app ; 3 barre de gauche par machine et instantanés ; 4 « Exécuter sur »,
-  automatique, routage ; 5 palette et barre d'état ; 6 pression, nom de machine ; 7 taille tenue et écho prédictif ;
-  8 commandes rapides ; 9 emplacements par hôte ; 10 pilotage de l'interface ; 11 fenêtres par projet, liens d'invite,
-  PR et fils de toutes les machines ; 12 bout en bout, accessibilité.
+  5 gestes humains (octets signés, §15 R2) ; 6 registre des hôtes et `RemoteHostAdd` ; 7 tunnels (`Hello.tunnel`,
+  session par tunnel, délégation, `Connection::over`) ; 8 CLI `--host`, `--pairing-code`, `nyris pair`, `nyris auth` ;
+  9 app : Réglages > Appareils ; 10 relecture adverse, bout en bout.
+- **J11c** : 1 contrat et `relay.proto` ; 2 service utilisateur des trois OS (§15 R7) ; 3 `nyris serve`, supervision ;
+  4 identité et secrets ; 5 Tailscale ; 6 binaire `nyris-relay` ; 7 client du relais dans le démon ; 8 chemins et
+  bascule dans `nyris-link` ; 9 versions décalées ; 10 relecture adverse, bout en bout.
+- **J11d** : 1 contrat ; 2 envoi par `curl`, file, plafonds ; 3 UnifiedPush (RFC 8291, VAPID) ; 4 ntfy et
+  `NotifyResolve` ; 5 présence sur chaque `Link`, filtres ; 6 retrait synchronisé, classer et reporter ;
+  7 `SpeechTranscribe` ; 8 bout en bout.
+- **J11e** : 1 contrat ; 2 `Hosts` dans l'app (registre, sessions par tunnel) ; 3 vues passées à l'hôte de leur espace
+  (par familles : barre de gauche, onglets et terminaux, git et revue ; §15 R28) ; 4 barre de gauche par machine et
+  instantanés ; 5 « Exécuter sur », automatique, routage ; 6 palette et barre d'état ; 7 pression, nom de machine ;
+  8 taille tenue et écho prédictif ; 9 commandes rapides ; 10 emplacements par hôte ; 11 pilotage de l'interface ;
+  12 fenêtres par projet, liens d'invite, PR et fils de toutes les machines ; 13 bout en bout, accessibilité.
 - **J11f** : 1 contrat ; 2 appel `ssh` gardé ; 3 cibles et import ; 4 `askpass` et invites ; 5 démon géré et manifeste
   signé ; 6 `nyris bridge`, tunnel SSH ; 7 cycle de vie ; 8 terminal SSH simple ; 9 ports ; 10 transferts ;
   11 Remote-SSH, Réglages > Machines > SSH, `nyris host`, `nyris environment` (hôtes gérés) ; 12 bout en bout.
@@ -1573,12 +1595,14 @@ renumérote et met à jour les tables avant tout le reste.
   7 bout en bout.
 - **J11j** : 1 contrat et lecture des recettes ; 2 pilote `shell` ; 3 confiance ; 4 jonction par le pont,
   `scripts.refresh` ; 5 cycle de vie dans l'interface ; 6 docteurs ; 7 plugin Multipass, skill, CLI ; 8 bout en bout.
-- **J11k** : 1 `nyris-link-ffi` (interface C, JNI, en-tête, CI des bibliothèques Android et de la XCFramework) ;
-  2 projet Android, CI, Wire, thème ; 3 clés, biométrie, Verrou ; 4 accueil et appairage ; 5 machines et journal de
-  connexion ; 6 espaces ; 7 agents ; 8 terminal ; 9 chat, onglets, lancer un agent, gestes humains ; 10 hors ligne ;
-  11 notifications UnifiedPush, liens, réglages ; 12 accessibilité, goldens, publication, bout en bout.
-- **J11l** : mêmes tâches sous iOS, la tâche 1 prend la XCFramework de J11k ; notifications par l'assistant ntfy ;
-  publication par la source SideStore.
+- **J11k1** : 1 crate `nyris-link-ffi` et en-tête C (§15 R6) ; 2 client C de test ; 3 couche JNI ; 4 module C et
+  XCFramework ; 5 CI des bibliothèques Android et iOS à chaque étiquette ; 6 export des jetons d'« Atelier » en thèmes
+  Compose et SwiftUI, vecteurs de l'écho prédictif.
+- **J11k2** : 1 projet Android, CI, Wire, thème ; 2 clés, biométrie, Verrou ; 3 accueil et appairage ; 4 machines et
+  journal de connexion ; 5 espaces ; 6 agents ; 7 terminal ; 8 chat, onglets, lancer un agent, gestes humains ; 9 hors
+  ligne ; 10 notifications UnifiedPush, liens, réglages ; 11 accessibilité, goldens, publication, bout en bout.
+- **J11l** : 1 faisabilité de la signature SideStore avec extensions et App Group (§15 R27) ; puis les onze tâches de
+  J11k2 sous iOS ; notifications par l'assistant ntfy ; publication par la source SideStore.
 - **J11m** : 1 fichiers ; 2 git ; 3 revue et PR ; 4 nouvel espace et ajout de projet ; 5 Tâches ; 6 historique,
   confier, poursuivre ; 7 commandes rapides ; 8 comptes et usage ; 9 MCP, machine, liens ; 10 dictée et lecture à voix
   haute ; 11 partage, raccourcis, widgets, Live Updates ; 12 accessibilité, bout en bout.
@@ -1600,7 +1624,7 @@ Lignes de `main` (`788e0d1`). « Remplacé » : ligne `[cloud]` servie par un é
 | 569, 570, 571, 572 SSH, invites, lot, démon géré | J11f |
 | 573 démon sans fenêtre | J11c ; fournisseurs de navigateur → J12 ; profil servi → J11i |
 | 574, 575, 576 transferts, ports, terminal SSH simple | J11f |
-| 577 écho prédictif | J11e (app), J11k, J11l |
+| 577 écho prédictif | J11e (app), J11k2, J11l |
 | 578 pilotage de Nyris par un hôte | J11e ; onglets de navigateur → J12 |
 | 579 WSL d'un autre ordinateur | J11g (rebond, J11b) |
 | 580 fenêtres par projet | J11e |
@@ -1611,7 +1635,7 @@ Lignes de `main` (`788e0d1`). « Remplacé » : ligne `[cloud]` servie par un é
 | 589 accord de pilotage | J11e |
 | 590–593 environnements, pilote, docteurs, Multipass | J11j |
 | 594, 595 instantanés | J11e |
-| 596 nom de machine | J11a (réglage), J11e (affichage) |
+| 596 nom de machine | J11a2 (réglage), J11e (affichage) |
 | 597 routage | J11e |
 | 598 hôte hors ligne, WSL arrêté | J11e, J11g |
 | 599 profils | J11i ; identité du lien J11c |
@@ -1628,46 +1652,46 @@ Lignes de `main` (`788e0d1`). « Remplacé » : ligne `[cloud]` servie par un é
 | 613 `[cloud]` client web hébergé | hors v1 (`[cloud]`) ; la CLI qui sert une interface web : non construite (§4), §14, Q7 |
 | 614 versions décalées, mise à jour des serveurs | J11c, J11f ; canaux Stable et Nightly → J14 |
 | 615 OOM, `doctor` | J11i |
-| 621 appairage LAN, Tailscale, direct | J11b, J11k, J11l |
-| 622 `[cloud]` appairage par le relais | remplacé : J11c, J11k, J11l (relais auto-hébergé) |
-| 623 taille tenue par le téléphone | J11a (retour), J11e (puce), J11k, J11l |
-| 624 plusieurs hôtes, modifier sans réappairer | J11c, J11k, J11l |
-| 625 serveur WebSocket, jetons, révocation | J11a, J11b |
-| 626 `[cloud]` transport relayé E2E | remplacé : J11a (Noise), J11c (relais) |
-| 627–632 agents, espaces, terminal, chat, hors ligne, onglets | J11k, J11l |
+| 621 appairage LAN, Tailscale, direct | J11b, J11k2, J11l |
+| 622 `[cloud]` appairage par le relais | remplacé : J11c, J11k2, J11l (relais auto-hébergé) |
+| 623 taille tenue par le téléphone | J11a2 (retour), J11e (puce), J11k2, J11l |
+| 624 plusieurs hôtes, modifier sans réappairer | J11c, J11k2, J11l |
+| 625 serveur WebSocket, jetons, révocation | J11a2, J11b |
+| 626 `[cloud]` transport relayé E2E | remplacé : J11a2 (Noise), J11c (relais) |
+| 627–632 agents, espaces, terminal, chat, hors ligne, onglets | J11k2, J11l |
 | 633–637 fichiers, git, revue, nouvel espace, Tâches | J11m, J11n |
-| 638 lancer un agent, confier un espace | J11k, J11l (lancer), J11m, J11n (confier) |
+| 638 lancer un agent, confier un espace | J11k2, J11l (lancer), J11m, J11n (confier) |
 | 639, 640, 641, 643 historique, commandes rapides, comptes, MCP | J11m, J11n |
 | 642, 644, 645 automatisations, bots, groupes | J13 |
 | 646 navigateur sur le téléphone | J12 |
 | 647, 648 dictée, audio | J11d (hôte), J11m, J11n |
-| 649 `[cloud]` notifications | remplacé : J11d, J11k, J11l (UnifiedPush, ntfy) ; APNs : §14, Q2 |
+| 649 `[cloud]` notifications | remplacé : J11d, J11k2, J11l (UnifiedPush, ntfy) ; APNs : §14, Q2 |
 | 650 mises à jour depuis le téléphone | J11m, J11n (démons gérés, CLI d'agents par J6) ; app de bureau → J14 |
-| 651, 652 réglages, accueil | J11k, J11l (navigateur → J12) |
-| 653 nouvelle version mobile | J11k, J11l |
+| 651, 652 réglages, accueil | J11k2, J11l (navigateur → J12) |
+| 653 nouvelle version mobile | J11k2, J11l |
 | 654 iPad | J11n |
 | 655, 656 coque web, client web appairé | non construits : remplacés par les apps natives et l'app de bureau appairée (§4) ; §14, Q7 |
-| 657 modules natifs | J11k, J11l (retrait de notification, marges du système ; le codec gzip est remplacé par le protobuf binaire ; présence du Play Store : J11k) |
-| 658 outils de publication | J11k, J11l (CI, APK, IPA, `fastlane`) ; fiche Play : §14, Q2 |
+| 657 modules natifs | J11k2, J11l (retrait de notification, marges du système ; le codec gzip est remplacé par le protobuf binaire ; présence du Play Store : J11k2) |
+| 658 outils de publication | J11k2, J11l (CI, APK, IPA, `fastlane`) ; fiche Play : §14, Q2 |
 | 662, 663, 664, 665, 666 Live Activities, widgets, lecture, partage, raccourcis | J11m, J11n |
 | 667, 668 simulateur diffusé, aperçu par tunnel | J12 |
 | 669, 670, 671 revue native, PR, tickets | J11m, J11n |
 | 672, 673 flux, tâches planifiées | J13 |
 | 674 usage et alertes | J11m, J11n |
-| 675 file hors ligne, classer et reporter | J11d (démon), J11k, J11l |
-| 676, 678 glisser, sous-agents | J11k, J11l |
+| 675 file hors ligne, classer et reporter | J11d (démon), J11k2, J11l |
+| 676, 678 glisser, sous-agents | J11k2, J11l |
 | 677 pression | J11e (démon), J11m, J11n |
 | 679 iPad, palette au clavier | J11n |
-| 680 appareil photo | J11k, J11l |
+| 680 appareil photo | J11k2, J11l |
 | 681 transcription sur l'appareil | J11m, J11n (repli par l'hôte : J11d) |
-| 682 liste des environnements, diagnostic à traces | J11c (traces), J11k, J11l |
-| 683 approuver un appareil depuis le téléphone | J11b, J11k, J11l |
+| 682 liste des environnements, diagnostic à traces | J11c (traces), J11k2, J11l |
+| 683 approuver un appareil depuis le téléphone | J11b, J11k2, J11l |
 | 684, 685, 686 triage, liens, aperçus | J11m, J11n |
-| 687 client natif à runtime partagé | J11k, J11l (`nyris-link`) |
+| 687 client natif à runtime partagé | J11k2, J11l (`nyris-link`) |
 | 691, 692, 693 `[cloud]` relais Orca, edge, courtier | remplacés : `nyris-relay` sans état (J11c) |
 | 694 `[cloud]` passerelle de notifications | remplacée : ntfy et UnifiedPush (J11d) |
 | 695 `[cloud]` réveil des connecteurs | J13 |
-| 696 `[cloud]` contrats | remplacés : `link.proto` (J11a, J11b), `relay.proto` (J11c) ; aucune base Postgres |
+| 696 `[cloud]` contrats | remplacés : `link.proto` (J11a2, J11b), `relay.proto` (J11c) ; aucune base Postgres |
 | 697 `[cloud]` services privés d'Orca | remplacés par l'appairage sans compte (J11b) ; artefacts partagés et connecteurs : J13, J14 selon leurs specs |
 
 **Reports vers J11 des specs précédentes** : J2 (commandes rapides → J11e ; plafonds → J11i) ; J3 (emplacements par
@@ -1675,11 +1699,11 @@ hôte, « Exécuter sur », « Oublier » → J11e ; `environmentRecipes`, `scri
 J11e) ; J4 (machines dans la palette et la barre d'état → J11e ; stationnement → J11i ; destination « Mobile » →
 J11b) ; J5 (URL transférées → J11f ; PR entre machines, vues par appareil → J11e, J11m, J11n) ; J6 (détection sur un
 hôte distant → J11f, J11g ; hibernation → J11i ; présence, filtres par machine, « app fermée » → J11d ; pression →
-J11e) ; J7 (chat sur le téléphone → J11k, J11l) ; J8 (`pair`, `auth`, `--pairing-code` → J11b ; `serve` → J11c ;
+J11e) ; J7 (chat sur le téléphone → J11k2, J11l) ; J8 (`pair`, `auth`, `--pairing-code` → J11b ; `serve` → J11c ;
 `host` → J11f, J11h ; `environment` → J11f, J11j ; skills vers un hôte et entre machines → J11h ; `vmRecipes`, `vm …
 doctor`, skill `nyris-per-workspace-env` → J11j ; `project setups` → J11e ; `mcp list --host` → J11h ; `skills share`,
 `artifacts`, `mcp connect|env|exec` : leur spec J8 ou J14 les garde, J11 n'ouvre aucune page web) ; J9 (Remote-SSH,
-copie entre hôtes → J11f ; routage WSL de la recherche → J11g ; `allow_outside` refusé à distance → J11a) ; J10
+copie entre hôtes → J11f ; routage WSL de la recherche → J11g ; `allow_outside` refusé à distance → J11a2) ; J10
 (travailleurs sur une autre machine, délégation → J11h ; activité entre appareils → J11d, J11e).
 
 ## 12. Écarts avec les specs précédentes
@@ -1750,7 +1774,7 @@ Chaque Ruling est écrit en entier à sa section ; ici, la liste pour relecture.
 43. Dictée sur l'appareil d'abord, par l'hôte ensuite (§5.17).
 44. Un `Link` par hôte dans l'app, le `Link` global reste le local (§5.18).
 45. Instantané hors ligne écrit par l'app (§5.18).
-46. Taille tenue par le téléphone, retour à 5 s tenu par le démon dès J11a (§5.19).
+46. Taille tenue par le téléphone, retour à 5 s tenu par le démon dès J11a2 (§5.19).
 47. Écho prédictif réécrit nativement, vecteurs partagés (§5.19).
 48. Commandes rapides globales dans le démon (§5.20).
 49. Emplacements par hôte dans `checkouts`, projet ajouté sur l'hôte par J3 (§5.21).
@@ -1775,7 +1799,7 @@ Chaque Ruling est écrit en entier à sa section ; ici, la liste pour relecture.
 68. File hors ligne pour le chat et l'attention, jamais pour le terminal (§5.28).
 69. Widgets : Android à chaque notification, iOS par instantané (§5.28).
 70. Live Updates Android par UnifiedPush, Live Activities iOS locales (§5.28).
-71. Une seule migration `0016_link_hosts.sql` posée par J11a (§5.30).
+71. Une seule migration `0016_link_hosts.sql` posée par J11a2 (§5.30).
 72. Aucun raccourci global par défaut (§5.32).
 73. Ordre des sous-plans (§10).
 
@@ -1785,11 +1809,191 @@ Aucune ne bloque la suite : chaque question a une recommandation et un repli dé
 
 | # | Question | Recommandation | Si pas de réponse |
 |---|---|---|---|
-| Q1 | Créer les dépôts publics `nyris-android` et `nyris-ios` (MIT) ? | Oui, comme le prévoit l'en-tête de `docs/features.md`. | Les plans J11k à J11n commencent dans `mobile/android` et `mobile/ios` de ce dépôt, avec le même contenu ; un `git subtree split` les sortira plus tard sans perte d'historique. |
+| Q1 | Créer les dépôts publics `nyris-android` et `nyris-ios` (MIT) ? | Oui, comme le prévoit l'en-tête de `docs/features.md`. | Les plans J11k1 à J11n commencent dans `mobile/android` et `mobile/ios` de ce dépôt, avec le même contenu ; un `git subtree split` les sortira plus tard sans perte d'historique. |
 | Q2 | Prendre un compte Apple Developer (99 $/an) ? Publier sur Google Play (compte, fiche, politique de confidentialité) ? | Apple : pas pour v1 (SideStore et ntfy suffisent à l'usage du propriétaire) ; à prendre si les Live Activities figées ou les notifications génériques gênent. Play : oui en test interne d'abord, l'APK sur GitHub restant la voie libre. | iOS par SideStore, notifications par ntfy, Live Activities locales ; Android par APK sur les publications GitHub. Avec un compte Apple, J11l et J11n ajoutent APNs et les mises à jour à distance des Live Activities sans rien changer au démon (un nouveau `notify_kind`). |
 | Q3 | Héberger un relais (petit VPS, quelques euros par mois) ou s'en tenir à Tailscale ? | Tailscale d'abord ; un relais seulement si le VPN gêne sur le téléphone. | Tailscale et réseau local ; `nyris-relay` est livré et documenté, prêt à lancer. |
 | Q4 | Serveur ntfy : `ntfy.sh` public ou un serveur à soi ? | `ntfy.sh` avec des sujets secrets de 130 bits et le texte générique par défaut. | `ntfy.sh`. |
-| Q5 | Le téléphone est-il Android ou iPhone ? | Sans effet sur la spec (deux apps de première classe) ; ordonnerait seulement J11k et J11l si un seul agent est libre. | Les deux en parallèle. |
+| Q5 | Le téléphone est-il Android ou iPhone ? | Sans effet sur la spec (deux apps de première classe) ; ordonnerait seulement J11k2 et J11l si un seul agent est libre. | Les deux en parallèle. |
 | Q6 | Générer et garder la clé de publication P-256 (manifestes `SHA256SUMS`) et la clé de signature Android comme secrets de la CI ? | Oui : générées hors de la CI par le propriétaire, gardées dans son gestionnaire de mots de passe, copiées dans les secrets GitHub. | Les plans écrivent le code et les tests avec une clé de test ; l'installation d'un démon géré depuis les publications attend la vraie clé (« Envoyer depuis cette machine » marche sans). |
 | Q7 | Veut-il un client web (piloter depuis un navigateur sans Nyris installé, l. 613, 655, 656) ? | Non : Nyris est natif ; l'app de bureau appairée et les apps mobiles couvrent l'usage. | Non construit ; à rouvrir en J14 avec une politique de page web dédiée. |
 | Q8 | Exposer un point MCP HTTP avec OAuth pour des agents hébergés (ChatGPT, l. 610) ? | Non pour v1 : il exige une exposition publique ; `nyris mcp-server` en stdio sert Claude Code, Codex et les agents de chaque machine appairée. | Non construit. |
+
+## 15. Contrôle de constructibilité : réponses adoptées (normatif)
+
+Un relecteur neuf a lu cette spec comme un constructeur, contre le code de `main` et les tables des plans J6 à J10 ;
+quarante constats (Q1 à Q40). Chaque réponse ci-dessous (R*n* répond à Q*n*) **l'emporte** sur le texte des §1 à §14 ;
+les sections concernées ont été corrigées quand la correction tenait en une phrase.
+
+**R1 — Tunnel (bloquant).** Ruling: **le tunnel s'ouvre à la place d'une session locale : le client envoie `Hello {
+local_token, client_kind, tunnel = TunnelRequest { host_id, client_version, capabilities } }` (`Hello.tunnel`, 18) ; le
+démon local ne lance ni `serve()` ni `push_pty_host_state` pour cette connexion ; il ouvre une session de lien neuve
+vers l'hôte, y fait Noise, `DeviceProof` (sa clé de machine, ou le pont, R3) et `Hello.delegation`, puis renvoie au
+client, comme sa propre réponse, le `HelloAck` de l'hôte (avec `link`) ou son `HelloRejected` ; ensuite il ne fait que
+recopier des octets. Une session de lien par tunnel, jamais de multiplexage ; la limite de sessions vaut 64 pour un
+appareil `machine` (8 pour un téléphone)** — pourquoi : seul le démon local a les clés et l'empreinte Noise ; une
+connexion jamais inscrite aux événements ne peut pas glisser une trame dans le tuyau — coût si faux : une poignée de
+main Noise par tunnel (≈ 1 ms). `nyris_runtime::client::Connection::over(stream, ack: v1::HelloAck)` construit la
+connexion sur ce flux. La requête 269 et la réponse 135 ne servent plus (réserve de J11b). Sur un lien, le rebond d'un
+téléphone se fait de même : une session de lien neuve dont le `Hello` porte `tunnel`.
+
+**R2 — Octets de la preuve humaine (bloquant).** Ruling: **`HumanProof { bytes challenge = 1; bytes signature = 2;
+bytes method = 3; }` ; une requête prouvée laisse `Request.method` vide et met dans `human_proof.method` l'encodage
+d'un `Request` qui n'a que son `oneof` (ni `id`, ni `human_proof`) ; le démon hache `method`, vérifie la preuve, puis
+décode `method` ; `HumanChallenge { bytes method }` porte les mêmes octets. Message signé :
+`"nyris-device-proof/v1" 0x00 "human" 0x00 host_id(UTF-8) 0x00 device_id(UTF-8) 0x00 challenge(32 octets bruts)
+sha256(method)(32 octets bruts)`, figé par `proof_message_golden`** — pourquoi : prost décode l'`Envelope` entière et
+ne rend pas les octets d'un champ ; des octets portés tels quels se vérifient avant tout décodage — coût si faux : aucun.
+
+**R3 — Délégation par un pont (bloquant, sécurité).** Ruling: **`nyris bridge` se connecte au démon de l'hôte avec le
+jeton local et `Hello.bridge` (19) ; le démon rend `HelloAck.bridge_nonce` (19, 32 octets) ; le pont recopie ce
+`HelloAck` sur stdout ; le démon local distant (celui du portable) répond, à travers le pont, par une trame
+`BridgeAuth { delegation, device_id, signature }`, signature de la clé de machine sur `nyris-device-proof/v1\0bridge\0
+<host_id>\0<nonce>` ; valide contre `devices` de l'hôte → genre et portée de la délégation (bornés par la portée de
+l'appareil) ; absente ou fausse → genre `cli`, portée `control`. L'inscription de la clé de machine dans `devices` de
+l'hôte se fait à la première connexion par le pont (`BridgeAuth { enroll: public_key }`), confiance au premier usage :
+inscrite au journal d'accès, montrée dans la liste des appareils de l'hôte (« inscrit par SSH le … »), révocable** —
+pourquoi : un agent de l'hôte qui lance lui-même `nyris bridge` ne connaît pas la clé de machine du portable ; il peut,
+lui, s'inscrire une clé (il est déjà l'utilisateur sur cet hôte), ce qui reste une garde de consentement, dite comme
+telle au §8 — coût si faux : sans clé inscrite, les gestes `desktop` à travers SSH et WSL sont refusés (sortie 3), ce
+qui est le bon défaut. Le genre `desktop` du côté portable reste celui de J8a (`effective_kind`, R35).
+
+**R4 — Noms du relais.** Fait au §5.13 : paquet `nyris.relay.v1`, messages préfixés `Relay`.
+
+**R5 — Portées de J11, variante par variante.** Complète le §5.10 ; `scope.rs` porte une règle par variante d'action.
+
+| Requête | Règle |
+|---|---|
+| `link_settings_get`, `serve_status`, `remote_host_list`, `ssh_target_list`, `port_forward_list`, `wsl_distro_list`, `quick_command_list`, `host_pressure_watch`, `environment_list`, `notify_resolve` | `Read` |
+| `link_settings_set`, `relay_configure`, `identity_action` (toutes), `app_control_set`, `load_settings_set`, `pair_offer_create`, `remote_host_add`, `ssh_target_edit` (toutes), `wsl_host_action { add, forget, set_reconnect }` | `LocalOnly` |
+| `pair_offer_cancel` | `LocalOnly` (seul l'hôte crée une offre) |
+| `pair_decision`, `device_action { revoke }` | `HumanGesture` |
+| `device_action { unrevoke }` | `LocalOnly` + humain |
+| `device_action { rename }`, `device_list`, `link_audit_list` | `Control` |
+| `human_challenge`, `quick_command_edit`, `agent_session_import`, `agent_session_export`, `speech_transcribe`, `ssh_prompt_answer`, `remote_host_update` | `ControlHuman` |
+| `notify_register`, `notify_unregister`, `notify_settings_set`, `notify_test`, `presence_report` | `Control`, et seulement pour l'appareil qui appelle (son propre enregistrement) |
+| `attention_set`, `terminal_take_back`, `ssh_target_test`, `ssh_connect` (cible existante, démon déjà installé), `port_forward_close`, `host_transfer`, `project_setup_create`, `project_setup_delete` (destructif confirmé), `orch_mailbox_sync` (`peer` aussi, pour son exécution), `skill_copy`, `doctor`, `environment_create`, `environment_action { suspend, resume, refresh }`, `wsl_host_action { start, stop }`, `wsl_project_move` | `Control` |
+| `ssh_connect` qui installe un démon géré (première fois), `managed_server_action`, `port_forward_open`, `environment_action { destroy, recover }` | `HumanGesture` |
+
+Capacités annoncées : un `Hello` reçu par un lien ou un tunnel perd les capacités réservées au local
+(`files.write_outside` et toute capacité que sa spec dit « locale ») avant `ClientCaps::from_hello` ; `HelloAck.caller_*`
+(J8a, 5–7) valent faux sur un lien.
+
+**R6 — Interface C.** Ruling: **`nyris_link_open(host_ptr, host_len, client_ptr, client_len)` avec `ClientInfo {
+version, capabilities, kind }` (protobuf) ; `on_sign(request_id, purpose, msg_ptr, msg_len)` donne le message complet
+(préfixe ‖ empreinte), que l'app signe en ECDSA P-256 **avec** hachage SHA-256 (Android `SHA256withECDSA`, iOS
+`.ecdsaSignatureMessageX962SHA256`), signature DER ; `nyris_link_human_challenge` est retiré : l'app envoie
+`HumanChallenge` comme toute requête et signe le message de R2 avec sa clé humaine native** — pourquoi : `ring`
+`ECDSA_P256_SHA256_ASN1` hache le message ; l'app numérote seule ses `id` — coût si faux : aucun.
+
+**R7 — Service utilisateur.** Le service de J0 n'existe pas dans le code (le démon est lancé par `spawn_detached`).
+Ruling: **J11c tâche 2 l'écrit pour les trois OS (agent launchd chargé par `launchctl bootstrap gui/<uid>`, ou
+`user/<uid>` sans session graphique ; unité `systemd --user` ; tâche planifiée Windows à l'ouverture de session) et
+`ensure_daemon` le préfère quand il est installé ; J11f en dépend** — coût si faux : sans lui, un hôte macOS lancé par
+SSH perd le réseau local (TN3179).
+
+**R8 — Pont et démon existant.** Ruling: **l'app de bureau et la CLI installées posent un lien stable
+`~/.nyris/bin/nyris` ; la commande distante est l'un de deux jetons fixes, essayés dans l'ordre :
+`~/.nyris/bin/nyris bridge --stdin-delegation`, puis `~/.nyris/server/current/nyris bridge --stdin-delegation`
+(chacun par `sh -c 'exec …'` avec une chaîne constante) ; un démon géré a son propre `NYRIS_HOME`
+(`~/.nyris/server/home`) et ne démarre jamais sur un `NYRIS_HOME` qui porte la marque d'une app installée** — coût si
+faux : un hôte où l'utilisateur a Nyris installé et un démon géré aurait deux démons ; la marque l'empêche.
+
+**R9 — WSL.** `wsl.exe -d <distro> --cd ~ --exec .nyris/server/current/nyris bridge --stdin-delegation` (puis
+`.nyris/bin/nyris` selon R8).
+
+**R10 — Emplacements distants.** Ruling: **seules les lignes `checkouts.host_id = meta.host_id` sont actives
+localement ; `Db::checkouts()` garde sa forme mais chaque appelant qui touche au disque (découverte, confiance, git,
+entretien, `missing`, suppression) passe par `Db::local_checkouts()` ; test `remote_checkout_ignored_locally`** —
+coût si faux : un appelant oublié traiterait un chemin de B comme local ; J11a2 tâche 6 les liste tous.
+
+**R11 — Reprise et observation.** Ruling: **une bascule ouvre une nouvelle session du protocole ; le client se rattache
+à chaque terminal par `TerminalAttach` et reçoit un instantané (pas de reprise par numéro de séquence) ; chat par
+`after_seq` de J7 ; `TerminalAttach.observer` (15) attache sans jamais devenir pilote ; un observateur en retard reçoit
+un instantané neuf au lieu des différences perdues (pas de `DataGap`)** — coût si faux : quelques Kio de plus à chaque
+bascule.
+
+**R12 — Énumérations et `Device`.** `ClientKind.CLIENT_KIND_PEER = 14` ; `RejectReason` `DEVICE_UNKNOWN = 14`,
+`DEVICE_REVOKED = 15`, `RATE_LIMITED = 16` ; `Device` : 17 `kind`, 18 `human_key`, 19 `key_hw`, 20 `last_seen_at_ms`,
+21 `paired_via`, 22 `revoked_by`, 23 `revoked_locally`, 24 `sessions`, 25 `last_route`, 26 `notify_kind` ; `public_key`
+(3) redéfini « P-256 SEC1 ».
+
+**R13 — J10.** Fait au §10.
+
+**R14 — `keyring`.** Ruling: **fonctions `apple-native`, `windows-native`, `async-secret-service` et `crypto-rust`
+(zbus, sans `libdbus`), jamais `linux-native` (keyutils, perdu au redémarrage) ; chaque appel dans `spawn_blocking`
+sous un délai de 2 s ; trousseau choisi puis indisponible plus tard (verrouillé, invite non validée) → le lien seul est
+désactivé (`secret_store_unavailable`, Réglages : « Déverrouillez le trousseau, puis Réessayer »), le reste du démon
+tourne ; sous macOS sans signature Developer ID, une mise à jour du binaire redemande l'accès : l'app le dit à la
+première invite, et un démon lancé sans session graphique passe au repli fichier** — coût si faux : une invite du
+trousseau à chaque mise à jour sous macOS tant qu'il n'y a pas de compte Apple (§14, Q2).
+
+**R15 — Espace de noms des secrets.** Ruling: **le compte du trousseau est `<secret_namespace>/<nom>`, où
+`secret_namespace` est 16 caractères aléatoires gardés dans `meta` au premier usage** (au lieu de l'empreinte du
+chemin) — coût si faux : une base restaurée ailleurs retrouve les noms mais pas les secrets ; le démon le dit et
+tire une identité neuve.
+
+**R16 — RFC 8291 et VAPID.** `p256` (« Apache-2.0 OR MIT ») en dépendance **de test** seulement, pour rejouer le vecteur
+de la RFC ; VAPID (RFC 8292, ES256 par `ring`, clé `notify/vapid` dans le magasin de secrets) envoyé à chaque
+livraison UnifiedPush.
+
+**R17 — Secrets de notification.** `notify_auth` et le point UnifiedPush complet vont dans le magasin de secrets
+(`notify/<device_id>/auth`, `notify/<device_id>/endpoint`) ; la base ne garde que l'hôte du point (affichage) ;
+`profile export` et les journaux ne les contiennent jamais (test `profile_export_has_no_secret`).
+
+**R18 — Dictée par l'hôte.** La spec J6 renvoie la dictée à J14 : `SpeechTranscribe { bytes pcm }` (une requête, tout
+le PCM 16 kHz mono 16 bits, 60 s au plus soit 1,92 Mo) rend `speech_unavailable` tant qu'aucun moteur n'est déclaré
+sur l'hôte ; J11d pose la requête et le point d'accroche (`trait SpeechEngine`), J14 le moteur ; test conditionnel.
+
+**R19 — Limites derrière le relais.** Pour une session relayée, la « source » est le `route_id` ; plafond global de
+60 poignées de main par minute pour l'ensemble des sessions relayées ; la suspension de l'appairage compte les sources
+ainsi définies.
+
+**R20 — Taille avant authentification.** 1 Kio par message Noise de poignée de main, 4 Kio pour le message qui porte le
+`Hello`.
+
+**R21 — Invites SSH.** `ssh_prompt_answer` est `ControlHuman` (`desktop` par `effective_kind` de J8a, ou téléphone) ;
+`nyris askpass` s'authentifie auprès du démon par un jeton à usage unique écrit dans un fichier 0600
+(`<NYRIS_HOME>/ssh/askpass-<id>`), dont seul le chemin passe dans l'environnement d'OpenSSH ; le fichier est effacé à
+la fin de la connexion.
+
+**R22 — Poursuivre un fil.** `agent_session_export { agent, session_id }` (311, pris dans la réserve, opération longue)
+sur l'hôte source dépose la transcription dans son dossier de transfert ; le démon local la copie en morceaux vers
+l'hôte cible par le mécanisme de `host_transfer` (budget §5.7), puis appelle `agent_session_import { agent,
+session_id, cwd, staged_path }` ; aucune trame ne dépasse 16 Mio.
+
+**R23 — Sortie des recettes.** Les scripts `create` et `resume` écrivent leur JSON dans le fichier
+`$NYRIS_ENV_RESULT` (chemin donné par le démon), jamais sur la sortie du terminal ; les démons gérés Linux sont
+publiés aussi en binaires statiques musl (conteneurs Alpine).
+
+**R24 — Présence et liens de notification.** L'app envoie `presence_report` sur **chaque** `Link` (local et tunnels) ;
+`notify_resolve { token }` (312, réserve) → `notify_target` (149, réserve) résout `nyris://n/<jeton>` sous iOS.
+
+**R25 — Dispositions d'un espace distant.** `ws:<id>` vit chez l'hôte de l'espace (partagé par les bureaux qui s'y
+connectent) ; `ui.windows` et `ui.sidebar` restent locales, avec des références `host_id:workspace_id`.
+
+**R26 — Migration unique.** Ruling: **`0016_link_hosts.sql` est posée par J11a2 ; un plan J11 suivant qui découvre un
+besoin de schéma l'ajoute à `ensure_j11_columns()` de `db.rs` (ajouts idempotents `ALTER TABLE … ADD COLUMN` et
+`CREATE TABLE IF NOT EXISTS`, joués à chaque ouverture après les migrations) et l'écrit dans la table du §5.30** —
+pourquoi : une migration fusionnée ne se rejoue pas, et le coordinateur n'a donné qu'un numéro — coût si faux : un
+petit code de schéma hors du fichier de migration, testé (`j11_columns_idempotent`).
+
+**R27 — SideStore.** J11l tâche 1 vérifie la signature d'un compte Apple gratuit avec l'app, une extension (widgets
+et Live Activities) et un App Group ; la feuille de partage est une seconde extension, abandonnée sous un compte
+gratuit si la limite de 10 App ID par semaine l'empêche (dit dans l'aide) ; l'app se re-signe tous les 7 jours par
+SideStore.
+
+**R28 — Découpage.** Fait au §10 : J11a coupé en J11a1 et J11a2, J11k en J11k1 et J11k2, la tâche « `Hosts` » de J11e
+coupée par familles de vues.
+
+**R29** : `secrets migrate` est en J11c partout. **R30** : la première installation d'un démon géré est un geste humain
+(R5). **R31** : connexion « interactive » = à la demande d'un humain (sans `BatchMode`) ; reconnexion au lancement, tests
+et fédération = `BatchMode=yes`, un échec affiche « Reconnecter ». **R32** : `--pairing-code` prend la charge complète
+`nyris://pair?c=…` (ou sa seule valeur `c`). **R33** : Ctrl-C sur `nyris serve` éteint le partage, sauf si le service
+porte le partage. **R34** : l'enregistreur de goldens est une tâche de J11a1. **R35** : le genre `desktop` réutilise
+`effective_kind` et `identify` de J8a (`ConnHandle.peer`), rien n'est réécrit. **R36** : dépendances transitives
+admises si leur licence est MIT, Apache-2.0, BSD ou ISC ; `tokio-tungstenite` sans `webpki-roots` ni
+`native-tls`, avec `rustls-tls` seul. **R37** : `attention_set { target = activity_event_id | terminal_id, action =
+read | settle | snooze(until) }` ; une cible terminal s'applique à tous ses événements d'activité ouverts et appelle le
+« vu » de J6c. **R38** : `PairRequest.proof` (clé de lien) et `PairRequest.human_proof` (clé humaine). **R39** :
+`oom_score_adj` posé dans le `pre_exec` du pty-host, par un champ du message de lancement de `pty_host.proto` (§3).
+**R40** : `zoom::scaled(px, cx)`, corrigé au §5.33.
