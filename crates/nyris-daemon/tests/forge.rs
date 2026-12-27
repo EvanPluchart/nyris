@@ -1014,11 +1014,14 @@ mod cadence {
             .collect()
     }
 
-    /// « Fusionner » : `glab mr merge 7 --auto-merge=false --sha=<tête vue>` ; « Fusion automatique » :
-    /// `--auto-merge` (jamais `=false`), même `--sha`, `--squash` demandé ; dépôt par `--repo=`.
+    /// « Fusionner » et « Fusion automatique » (pipeline de tête en cours) : une seule requête `glab api
+    /// --method=PUT …/merge_requests/7/merge`, `sha` = tête vue sur stdin, `--hostname=` ; jamais `glab mr
+    /// merge` (rebase sans sha, relance sur 406).
     #[tokio::test]
     async fn gitlab_merge_argv() {
-        let f = forged_with(&["glab"], glab_rules(&mr("main", HEAD, HEAD))).await;
+        let mut m = mr("main", HEAD, HEAD);
+        m["head_pipeline"] = json!({ "status": "running" });
+        let f = forged_with(&["glab"], glab_rules(&m)).await;
         let (p, _) = gitlab_ready(&f).await;
         for (kind, method) in [
             (v1::ReviewActionKind::Merge, "merge"),
@@ -1034,19 +1037,37 @@ mod cadence {
             };
             f.conn.review_action(req).await.unwrap();
         }
-        let merges = glab_args(&f, "--sha=");
+        let merges: Vec<Value> = calls(&f.state)
+            .into_iter()
+            .filter(|c| c["args"].to_string().contains("merge_requests/7/merge"))
+            .collect();
         assert_eq!(merges.len(), 2, "{merges:?}");
-        let sha = format!("--sha={HEAD}");
-        let has = |a: &[String], x: &str| a.iter().any(|y| y == x);
-        let (m, auto) = (&merges[0], &merges[1]);
-        assert_eq!(&m[..3], ["mr", "merge", "7"]);
-        assert!(has(m, "--auto-merge=false") && has(m, &sha), "{m:?}");
-        assert!(!has(m, "--auto-merge") && !has(m, "--squash"), "{m:?}");
-        assert!(has(auto, "--auto-merge") && has(auto, &sha) && has(auto, "--squash"));
-        assert!(!has(auto, "--auto-merge=false"), "{auto:?}");
-        for a in [m, auto] {
-            assert!(has(a, "--repo=https://gitlab.com/g/sub/p"), "{a:?}");
+        let stdin: Vec<Value> = merges
+            .iter()
+            .map(|c| serde_json::from_str(c["stdin"].as_str().unwrap()).unwrap())
+            .collect();
+        assert_eq!(
+            stdin,
+            [
+                json!({ "sha": HEAD, "squash": false }),
+                json!({ "sha": HEAD, "squash": true, "merge_when_pipeline_succeeds": true })
+            ]
+        );
+        for c in &merges {
+            let a: Vec<String> = serde_json::from_value(c["args"].clone()).unwrap();
+            assert_eq!(
+                &a[..2],
+                ["api", "projects/g%2Fsub%2Fp/merge_requests/7/merge"]
+            );
+            for want in ["--method=PUT", "--hostname=gitlab.com", "--include"] {
+                assert!(a.iter().any(|x| x == want), "{a:?}");
+            }
         }
+        assert!(
+            glab_args(&f, "")
+                .iter()
+                .all(|a| a[0] != "mr" || a[1] != "merge")
+        );
     }
 
     /// Chaque `glab api` de la page et d'une action porte `--hostname=<hôte du dépôt>` ; les autres

@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::cadence::{ITEMS_MAX, Pr, encode, issue, pr};
-use super::github::{Full, PATH_MAX, Page, Write, api, bytes_max, short};
+use super::github::{Full, PATH_MAX, Page, Write, api, short};
 use super::review::edited;
 
 fn project(repo: &str) -> String {
@@ -60,11 +60,11 @@ struct Mr {
     head_pipeline: Option<Pipeline>,
     // Page de MR (tâche 6).
     description: Option<String>,
-    target_branch: String,
+    target_branch: Option<String>,
     diff_refs: Option<DiffRefs>,
     author: Option<User>,
-    reviewers: Vec<Option<User>>,
-    merge_when_pipeline_succeeds: bool,
+    reviewers: Option<Vec<Option<User>>>,
+    merge_when_pipeline_succeeds: Option<bool>,
     detailed_merge_status: Option<String>,
     user: Option<Viewer>,
 }
@@ -146,7 +146,7 @@ struct Approvals {
 
 /// Décision de revue d'après `approvals` : `approved`, `review_required` (il en manque) ou vide.
 pub(crate) fn parse_approvals(body: &[u8]) -> String {
-    parse_approved(body).decision
+    parse_approved(body).unwrap_or_default().decision
 }
 
 #[derive(Deserialize, Default)]
@@ -217,6 +217,8 @@ pub(crate) struct Detail {
     pub can_merge: bool,
     /// Pipeline de tête : `none`, `pending`, `success` ou `failure`.
     pub checks: String,
+    /// `detailed_merge_status` `need_rebase`.
+    pub needs_rebase: bool,
 }
 
 fn hex(s: Option<String>) -> String {
@@ -231,6 +233,7 @@ pub(crate) fn parse_detail(body: &[u8], host: &str, repo: &str) -> Option<Detail
     let refs = m.diff_refs.unwrap_or_default();
     let reviewers: Vec<(u64, String)> = m
         .reviewers
+        .unwrap_or_default()
         .into_iter()
         .flatten()
         .map(|u| (u.id, short(&u.username)))
@@ -242,13 +245,14 @@ pub(crate) fn parse_detail(body: &[u8], host: &str, repo: &str) -> Option<Detail
         node_id: String::new(),
         // Borné par la sortie de l'appel ; coupé à `BODY_MAX` par la page.
         body: m.description.unwrap_or_default(),
-        base: Some(m.target_branch)
+        base: m
+            .target_branch
             .filter(|b| b.len() <= 255)
             .unwrap_or_default(),
         base_sha: hex(refs.base_sha),
         author: short(&m.author.map(|a| a.username).unwrap_or_default()),
         mergeable: m.detailed_merge_status.as_deref() == Some("mergeable"),
-        auto_merge: m.merge_when_pipeline_succeeds,
+        auto_merge: m.merge_when_pipeline_succeeds.unwrap_or(false),
         requested: reviewers.iter().map(|(_, l)| l.clone()).collect(),
     };
     Some(Detail {
@@ -257,6 +261,7 @@ pub(crate) fn parse_detail(body: &[u8], host: &str, repo: &str) -> Option<Detail
         reviewers,
         can_merge: m.user.is_some_and(|u| u.can_merge),
         checks: checks.unwrap_or_else(|| "none".to_owned()),
+        needs_rebase: m.detailed_merge_status.as_deref() == Some("need_rebase"),
     })
 }
 
@@ -274,16 +279,19 @@ pub(crate) struct Approved {
     pub mine: bool,
 }
 
-pub(crate) fn parse_approved(body: &[u8]) -> Approved {
-    let Ok(a) = serde_json::from_slice::<Approvals>(body) else {
-        return Approved::default();
-    };
+/// `None` : illisible (REQUEST_CHANGES ne conclut jamais « pas approuvé » d'une réponse illisible).
+pub(crate) fn parse_approved(body: &[u8]) -> Option<Approved> {
+    // Un objet seulement : serde lirait aussi `[]` en structure par défaut.
+    let v = serde_json::from_slice::<Value>(body)
+        .ok()
+        .filter(Value::is_object)?;
+    let a = serde_json::from_value::<Approvals>(v).ok()?;
     let decision = match (a.approved, a.approvals_left) {
         (true, _) => "approved",
         (false, n) if n > 0 => "review_required",
         _ => "",
     };
-    Approved {
+    Some(Approved {
         decision: decision.to_owned(),
         by: a
             .approved_by
@@ -294,7 +302,7 @@ pub(crate) fn parse_approved(body: &[u8]) -> Approved {
             .take(ITEMS_MAX)
             .collect(),
         mine: a.user_has_approved,
-    }
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -378,7 +386,8 @@ pub(crate) fn discussions(page: &mut Page, body: &[u8], mr_url: &str) -> bool {
         let resolvable: Vec<&Note> = notes.iter().filter(|n| n.resolvable).collect();
         page.review.threads.push(v1::ReviewThread {
             id: short(&d.id),
-            path: bytes_max(&path.unwrap_or_default(), PATH_MAX),
+            // Coupé, un préfixe nommerait un autre fichier : écarté.
+            path: path.filter(|p| p.len() <= PATH_MAX).unwrap_or_default(),
             line: u32::try_from(line).unwrap_or(0),
             side: side.into(),
             outdated: first.position.is_none(),
@@ -400,7 +409,7 @@ pub(crate) fn user_id(body: &[u8], login: &str) -> Option<u64> {
 }
 
 /// Titre sans marque de brouillon (`Draft:`, `[Draft]`, `(Draft)`, casse ignorée).
-fn undraft(title: &str) -> String {
+pub(crate) fn undraft(title: &str) -> String {
     let t = title.trim_start();
     for mark in ["draft:", "[draft]", "(draft)"] {
         if t.len() >= mark.len()
@@ -439,21 +448,13 @@ pub(crate) fn writes_of(
     let note = |body: &str| api(format!("{mr}/notes"), "POST", &json!({ "body": body }));
     let thread = format!("{mr}/discussions/{}", encode(&a.thread_id));
     let sha = format!("--sha={}", a.expected_head);
-    let merge = |auto: &str| {
-        let mut args = vec![
-            "mr".into(),
-            "merge".into(),
-            iid.to_string(),
-            auto.into(),
-            sha.clone(),
-        ];
-        match a.merge_method.as_str() {
-            "squash" => args.push("--squash".into()),
-            "rebase" => args.push("--rebase".into()),
-            _ => {}
+    // Une requête liée à la tête vue, jamais `glab mr merge` (qui rebase sans sha et relance sur 406).
+    let merge = |auto: bool| {
+        let mut put = json!({ "sha": a.expected_head, "squash": a.merge_method == "squash" });
+        if auto {
+            put["merge_when_pipeline_succeeds"] = json!(true);
         }
-        args.push("--yes".into());
-        mr_cmd(args)
+        api(format!("{mr}/merge"), "PUT", &put)
     };
     Some(match a.kind() {
         K::Comment => vec![note(&a.body)],
@@ -510,8 +511,10 @@ pub(crate) fn writes_of(
             w.push(note(&a.body));
             w
         }
-        K::Merge => vec![merge("--auto-merge=false")],
-        K::AutoMerge => vec![merge("--auto-merge")],
+        K::Merge => vec![merge(false)],
+        K::AutoMerge => vec![merge(true)],
+        // `review::gitlab_writes` a vérifié que la MR le demande ; `act`, que la tête est celle vue.
+        K::Rebase => vec![api(format!("{mr}/rebase"), "PUT", &json!({}))],
         K::Close => vec![api(mr, "PUT", &json!({ "state_event": "close" }))],
         K::Reopen => vec![api(mr, "PUT", &json!({ "state_event": "reopen" }))],
         K::LineComment => {
@@ -639,7 +642,8 @@ mod tests {
         assert_eq!(undraft("[DRAFT]  Y"), "Y");
         let a = parse_approved(
             br#"{"approved":true,"user_has_approved":true,"approved_by":[{"user":{"username":"carol"}},{"user":null}]}"#,
-        );
+        )
+        .unwrap();
         assert_eq!(
             (a.decision.as_str(), a.by.as_slice(), a.mine),
             ("approved", &["carol".to_owned()][..], true)
@@ -737,6 +741,16 @@ mod tests {
             "review_required"
         );
         assert_eq!(parse_approvals(b"[]"), "");
+        // Nuls tolérés (la MR reste dans le résumé) ; approbations illisibles : `None`, jamais « pas
+        // approuvé ».
+        for k in ["target_branch", "reviewers", "merge_when_pipeline_succeeds"] {
+            let mut m = mr(5, "feat", 1);
+            m[k] = json!(null);
+            let body = serde_json::to_vec(&m).unwrap();
+            assert!(parse_mr(&body, "gitlab.corp", "g/p").is_some(), "{k}");
+            assert!(parse_detail(&body, "gitlab.corp", "g/p").is_some(), "{k}");
+        }
+        assert_eq!(parse_approved(b"[]"), None);
         assert_eq!(parse_mr(b"\"x\"", "gitlab.corp", "g/p"), None);
         let i = parse_issue(br#"{"iid":3,"title":"T","state":"opened","web_url":"https://gitlab.corp/g/p/-/issues/3"}"#, "gitlab.corp", 1).unwrap();
         assert_eq!((i.number, i.state.as_str()), (3, "open"));

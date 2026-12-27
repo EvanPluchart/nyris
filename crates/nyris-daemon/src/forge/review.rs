@@ -114,8 +114,8 @@ async fn github_page(
 }
 
 /// Page GitLab : `merge_requests/:iid` (pipeline de tête compris), approbations, discussions paginées.
-/// GitLab fusionne selon le réglage du projet : les trois sortes sont offertes (`--squash`, `--rebase`),
-/// l'hôte refuse celle que le projet interdit.
+/// GitLab fusionne selon le réglage du projet (commit de fusion, semi-linéaire, avance rapide) : `merge` et
+/// `squash` sont offertes ; une branche en retard se rebase à part (`needs_rebase`, action REBASE).
 async fn gitlab_page(
     ctx: &Ctx,
     bin: &Path,
@@ -124,14 +124,16 @@ async fn gitlab_page(
 ) -> Result<(Full, v1::Review), v1::Error> {
     let d = mr(ctx, bin, key, iid).await?;
     let args = vec!["api".into(), gitlab::approvals_path(&key.repo, iid)];
-    let approved = gitlab::parse_approved(&read(ctx, bin, key, args, Bucket::Core).await?.body);
+    let approved = gitlab::parse_approved(&read(ctx, bin, key, args, Bucket::Core).await?.body)
+        .unwrap_or_default();
     let mut s = summary(ctx, key, &d.full);
     s.checks = d.checks.clone();
     s.decision = approved.decision;
     let mut page = github::Page::new(&d.full, &key.host, s);
     let r = &mut page.review;
-    r.merge_methods = vec!["merge".into(), "squash".into(), "rebase".into()];
+    r.merge_methods = vec!["merge".into(), "squash".into()];
     r.can_merge = d.can_merge;
+    r.needs_rebase = d.needs_rebase;
     for login in approved.by {
         r.reviewers.retain(|x| x.login != login);
         r.reviewers.push(v1::Reviewer {
@@ -155,6 +157,9 @@ async fn gitlab_page(
         .chain(&r.comments);
     let mut participants = vec![r.author.clone()];
     for c in authors {
+        if participants.len() > ITEMS_MAX {
+            break;
+        }
         if !participants.contains(&c.author) {
             participants.push(c.author.clone());
         }
@@ -296,6 +301,28 @@ async fn gitlab_writes(
     let mut ids = Vec::new();
     let mut approved = false;
     match req.kind() {
+        // Sans pipeline de tête actif, GitLab fusionnerait aussitôt (même après un échec).
+        v1::ReviewActionKind::AutoMerge if d.checks != "pending" => {
+            return Err(err(
+                "invalid_argument",
+                "auto-merge needs a running pipeline",
+            ));
+        }
+        v1::ReviewActionKind::Rebase if !d.needs_rebase => {
+            return Err(err("invalid_argument", "rebase not needed"));
+        }
+        // Sans marque de brouillon à retirer, le `PUT` ne ferait rien et se dirait réussi.
+        v1::ReviewActionKind::Ready
+            if gitlab::undraft(&d.full.pr.title) == d.full.pr.title.trim_start() =>
+        {
+            return Err(err("invalid_argument", "draft mark not found in the title"));
+        }
+        // Sans `diff_refs`, l'hôte refuserait la position (400) : dit avant toute écriture.
+        v1::ReviewActionKind::LineComment
+            if d.full.base_sha.is_empty() || d.start_sha.is_empty() =>
+        {
+            return Err(err("forge_failed", "merge request without diff refs"));
+        }
         // `reviewer_ids` remplace la liste : actuels − retirés + ajoutés.
         v1::ReviewActionKind::Reviewers => {
             let removed = |l: &str| {
@@ -334,7 +361,9 @@ async fn gitlab_writes(
                 gitlab::approvals_path(&key.repo, d.full.pr.number),
             ];
             let out = read(ctx, bin, key, args, Bucket::Core).await?;
-            approved = gitlab::parse_approved(&out.body).mine;
+            approved = gitlab::parse_approved(&out.body)
+                .ok_or_else(|| err("forge_failed", "unreadable approvals"))?
+                .mine;
         }
         _ => {}
     }
@@ -368,6 +397,7 @@ fn check(a: &v1::ReviewAction, cli: Cli) -> Result<(), v1::Error> {
     }
     match kind {
         K::Unspecified | K::RerunFailed => Err(unsupported()),
+        K::Rebase if cli == Cli::Gh => Err(unsupported()),
         K::Edit => {
             let known = a
                 .edit_fields
@@ -398,12 +428,17 @@ fn check(a: &v1::ReviewAction, cli: Cli) -> Result<(), v1::Error> {
         }
         // Avis et commentaire de ligne liés au commit vu (`commit_id`) : jamais posés sur des commits
         // poussés depuis.
-        K::Approve | K::RequestChanges | K::LineComment if a.expected_head.is_empty() => {
+        K::Approve | K::RequestChanges | K::LineComment | K::Rebase
+            if a.expected_head.is_empty() =>
+        {
             bad("expected_head required")
         }
+        // GitLab : « rebase » n'est pas une sorte de fusion (action REBASE à part).
         K::Merge | K::AutoMerge => {
-            if !matches!(a.merge_method.as_str(), "merge" | "squash" | "rebase") {
-                return bad("merge_method: merge | squash | rebase");
+            match (a.merge_method.as_str(), cli) {
+                ("merge" | "squash", _) | ("rebase", Cli::Gh) => {}
+                (_, Cli::Gh) => return bad("merge_method: merge | squash | rebase"),
+                (_, Cli::Glab) => return bad("merge_method: merge | squash"),
             }
             match a.expected_head.is_empty() {
                 true => bad("expected_head required"),
@@ -1640,7 +1675,7 @@ pub(crate) mod tests {
             ("main", A, C)
         );
         assert!(r.can_merge && r.mergeable && !r.auto_merge);
-        assert_eq!(r.merge_methods, ["merge", "squash", "rebase"]);
+        assert_eq!(r.merge_methods, ["merge", "squash"]);
         let reviewers: Vec<_> = r
             .reviewers
             .iter()
@@ -1760,11 +1795,14 @@ pub(crate) mod tests {
             ),
             (
                 v1::ReviewAction {
-                    merge_method: "rebase".into(),
+                    merge_method: "merge".into(),
                     expected_head: A.into(),
                     ..act_req(K::Merge)
                 },
-                vec![(&["merge", "--auto-merge=false", "--rebase", "--yes"], &[])],
+                vec![(
+                    &["/merge_requests/7/merge", "--method=PUT", "--input"],
+                    &["\"squash\":false", A],
+                )],
             ),
             (
                 act_req(K::Close),
@@ -1917,6 +1955,97 @@ pub(crate) mod tests {
         assert_ne!(
             action(&ctx, ok).await.unwrap_err().message,
             "reviewers: GitLab logins"
+        );
+    }
+
+    /// GitLab : fusionner par `PUT …/merge` (une requête, `sha` = tête vue ; jamais `glab mr merge`, qui
+    /// rebase sans sha puis relance sur 406) ; `rebase` n'est pas une sorte de fusion GitLab (refus, absente
+    /// de la page) ; fusion automatique seulement sur un pipeline de tête actif (sinon GitLab fusionne
+    /// aussitôt) ; « Rebaser la branche » (`PUT …/rebase`) seulement si la MR le demande, liée à la tête
+    /// vue, et jamais sur GitHub.
+    #[tokio::test]
+    async fn gitlab_merge_rebase_and_auto_merge() {
+        let e = ready_gitlab(json!({})).await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        let merge = |kind: K, method: &str| v1::ReviewAction {
+            merge_method: method.into(),
+            expected_head: A.into(),
+            ..act_req(kind)
+        };
+        let page = || {
+            get(
+                &ctx,
+                v1::ReviewGet {
+                    workspace_id: "w0".into(),
+                    ..Default::default()
+                },
+            )
+        };
+        let r = page().await.unwrap();
+        assert_eq!(
+            (r.merge_methods, r.needs_rebase),
+            (vec!["merge".to_owned(), "squash".into()], false)
+        );
+        let from = e.calls().len();
+        action(&ctx, merge(K::Merge, "squash")).await.unwrap();
+        assert_eq!(sent(&e, from, "PUT"), [json!({ "sha": A, "squash": true })]);
+        let calls = e.calls()[from..].to_vec();
+        assert!(calls.iter().all(|c| args(c)[0] == "api"), "{calls:?}");
+        assert!(
+            calls
+                .iter()
+                .any(|c| args(c).contains(&"projects/g%2Fp0/merge_requests/7/merge".to_owned()))
+        );
+        let before = e.calls().len();
+        let refusals = [
+            (merge(K::Merge, "rebase"), "merge_method: merge | squash"),
+            (
+                merge(K::AutoMerge, "merge"),
+                "auto-merge needs a running pipeline",
+            ),
+            (merge(K::Rebase, ""), "rebase not needed"),
+            (act_req(K::Rebase), "expected_head required"),
+        ];
+        for (req, message) in refusals {
+            let got = action(&ctx, req).await.unwrap_err();
+            assert_eq!(
+                (got.code.as_str(), got.message.as_str()),
+                ("invalid_argument", message)
+            );
+        }
+        assert_eq!(
+            check(&merge(K::Rebase, ""), Cli::Gh).unwrap_err().code,
+            "unsupported"
+        );
+        let writes = |from: usize| {
+            e.calls()[from..]
+                .iter()
+                .filter(|c| args(c).iter().any(|a| a.starts_with("--method=")))
+                .count()
+        };
+        assert_eq!(writes(before), 0, "rien d'écrit");
+        // Pipeline de tête en cours, MR à rebaser.
+        let mut mr = mr_json(7, "feat");
+        mr["head_pipeline"] = json!({ "status": "running" });
+        mr["detailed_merge_status"] = json!("need_rebase");
+        let mut rules = gitlab_rules(json!({}));
+        rules[7] = json!({ "args": ["merge_requests/7"], "status": 200, "stdout": mr.to_string() });
+        e.rules(rules);
+        assert!(page().await.unwrap().needs_rebase);
+        let from = e.calls().len();
+        action(&ctx, merge(K::AutoMerge, "merge")).await.unwrap();
+        action(&ctx, merge(K::Rebase, "")).await.unwrap();
+        assert_eq!(
+            sent(&e, from, "PUT"),
+            [
+                json!({ "sha": A, "squash": false, "merge_when_pipeline_succeeds": true }),
+                json!({})
+            ]
+        );
+        assert!(
+            e.calls()[from..]
+                .iter()
+                .any(|c| args(c).contains(&"projects/g%2Fp0/merge_requests/7/rebase".to_owned()))
         );
     }
 

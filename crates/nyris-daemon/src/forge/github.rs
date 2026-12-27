@@ -795,7 +795,7 @@ pub(crate) fn write_of(repo: &str, a: &v1::ReviewAction, full: &Full) -> Option<
             &json!({ "body": a.body, "commit_id": a.expected_head, "path": a.path,
                      "line": a.line, "side": a.side }),
         ),
-        K::Unspecified | K::RerunFailed => return None,
+        K::Unspecified | K::RerunFailed | K::Rebase => return None,
     })
 }
 

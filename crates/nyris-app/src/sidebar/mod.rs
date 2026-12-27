@@ -167,6 +167,21 @@ fn refusal_text(e: &ClientError) -> String {
         "invalid_argument" if message == "unknown thread: reload the page" => {
             "Fil inconnu : rechargez la page".into()
         }
+        "invalid_argument" if message == "head moved" => {
+            "La PR a changé depuis son affichage : rechargez-la, puis confirmez à nouveau".into()
+        }
+        "invalid_argument" if message == "auto-merge needs a running pipeline" => {
+            "Fusion automatique impossible sans pipeline en cours : fusionnez directement ou relancez le pipeline".into()
+        }
+        "invalid_argument" if message == "draft mark not found in the title" => {
+            "Aucune marque de brouillon dans le titre".into()
+        }
+        "invalid_argument" if message == "rebase not needed" => {
+            "Rebase inutile : la branche est déjà à jour avec sa cible".into()
+        }
+        "invalid_argument" if message == "merge_method: merge | squash" => {
+            "GitLab fusionne ou écrase les commits ; pour rebaser, utilisez « Rebaser la branche »".into()
+        }
         "invalid_argument" if message == "too many notes" => {
             "200 notes au plus par espace : résolvez-en ou supprimez-en".into()
         }
@@ -466,6 +481,18 @@ mod tests {
             text("invalid_argument", "description too long to edit here")
                 .contains("sur l'hébergeur")
         );
+        for (message, want) in [
+            ("head moved", "rechargez-la"),
+            ("auto-merge needs a running pipeline", "pipeline en cours"),
+            ("rebase not needed", "Rebase inutile"),
+            ("draft mark not found in the title", "brouillon"),
+            ("merge_method: merge | squash", "Rebaser la branche"),
+        ] {
+            assert!(
+                text("invalid_argument", message).contains(want),
+                "{message}"
+            );
+        }
     }
 
     /// Identifiants d'URL jamais montrés, où qu'ils soient dans le texte ; une adresse scp sans mot

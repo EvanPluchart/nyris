@@ -411,7 +411,9 @@ impl Poller {
 
     /// Hors tour (cadence coupée, PR fusionnée, espace `Other`, dépôt non approuvé) : le résumé d'un espace
     /// dont l'amont a changé est revérifié en local (`holds` : hôte, dépôt et branche de l'amont relus, aucun
-    /// appel), et retiré s'il ne tient plus. Un tour en cours sur l'hôte revérifie lui-même.
+    /// appel), et retiré s'il ne tient plus. Un tour en cours sur l'hôte revérifie lui-même. Juste après un
+    /// redémarrage (aucun mémo d'hôte), un amont de fork ne tient pas : détaché jusqu'au tour ou au geste
+    /// suivant (fermé par défaut).
     async fn recheck(&mut self, repos: &[Repo]) {
         let projects = self.ctx.projects.clone();
         let mut seen = HashSet::new();

@@ -68,6 +68,9 @@ enum ReviewActionKind {
   REVIEW_ACTION_KIND_REOPEN = 13;
   REVIEW_ACTION_KIND_RERUN_FAILED = 14;
   REVIEW_ACTION_KIND_LINE_COMMENT = 15;
+  // GitLab : rebaser la branche source sur sa cible (`Review.needs_rebase`), liée à `expected_head`. La
+  // fusion qui suit se confirme à nouveau sur la nouvelle tête.
+  REVIEW_ACTION_KIND_REBASE = 16;
 }
 // Réponse : `Empty`.
 message ReviewAction {
@@ -162,6 +165,8 @@ message Review {
   repeated string participants = 16;
   bool can_merge = 17;
   bool truncated = 18;
+  // GitLab : la MR doit être rebasée avant de fusionner (`detailed_merge_status` `need_rebase`).
+  bool needs_rebase = 19;
 }
 message ReviewDraft {
   string title = 1;
