@@ -237,6 +237,11 @@ fn error_texts_are_french() {
         ),
         ("nothing_to_undo", "x", "Rien à annuler"),
         (
+            "conflicts",
+            "open the conflict view",
+            "Fichier en conflit : ouvrez la vue de conflit (« Ouvrir la vue de conflit »)",
+        ),
+        (
             "undo_stale",
             "x",
             "L'historique a bougé depuis : commit fait dans le terminal ?",
@@ -490,6 +495,54 @@ fn watch_follows_open_panels(cx: &mut TestAppContext) {
     toggle(cx, &a);
     toggle(cx, &b);
     until(cx, "aucun", |_| last(&fake) == Some(Vec::new()));
+}
+
+/// Deux fenêtres complètes, panneau fermé partout : un onglet de diff dans l'une met son espace dans
+/// `GitWatch`, un dans l'autre ajoute le sien ; fermés, `GitWatch` revient vide.
+#[gpui::test]
+fn watch_includes_diff_tabs(cx: &mut TestAppContext) {
+    let fake = git_fake(cx);
+    let link = launched(cx, &fake);
+    let a = first(cx, &link);
+    show(cx, &a, "lab");
+    let b = new_win(cx, &link);
+    show(cx, &b, "api");
+    let last = |fake: &Fake| watches(fake).last().cloned();
+    until(cx, "premier envoi", |_| last(&fake) == Some(Vec::new()));
+    let open = |cx: &mut TestAppContext, space: &str| {
+        let spec = crate::diff::model::DiffSpec::file(
+            space,
+            v1::DiffSourceKind::DiffSourceUnstaged,
+            "a.rs",
+        );
+        cx.update(|cx| crate::diff::open_diff(spec, cx));
+    };
+    open(cx, "lab");
+    until(cx, "lab suivi", |_| last(&fake) == Some(vec!["lab".into()]));
+    open(cx, "api");
+    until(cx, "les deux", |_| {
+        last(&fake) == Some(vec!["api".into(), "lab".into()])
+    });
+    for win in [&a, &b] {
+        let area = win.2.read_with(cx, |s, _| s.workspace.clone().unwrap());
+        let leaf = area.read_with(cx, |a, _| a.leaf_views.keys().next().cloned().unwrap());
+        let doc = area.read_with(cx, |a, _| a.doc.clone());
+        doc.update(cx, |d, cx| d.close_view(&leaf, cx));
+    }
+    until(cx, "plus suivi", |_| last(&fake) == Some(Vec::new()));
+}
+
+/// Un onglet de conflit ouvert fait suivre son espace (`GitWatch`), comme un diff.
+#[gpui::test]
+fn watch_includes_conflict_tabs(cx: &mut TestAppContext) {
+    let fake = git_fake(cx);
+    let link = launched(cx, &fake);
+    let a = first(cx, &link);
+    show(cx, &a, "lab");
+    let last = |fake: &Fake| watches(fake).last().cloned();
+    until(cx, "premier envoi", |_| last(&fake) == Some(Vec::new()));
+    cx.update(|cx| crate::conflict::open_conflict("lab", "a.rs", cx));
+    until(cx, "lab suivi", |_| last(&fake) == Some(vec!["lab".into()]));
 }
 
 /// ⌘Z (ici, l'appel) : le plan, ses deux étapes et « déjà poussé », confirmé ; puis l'annulation

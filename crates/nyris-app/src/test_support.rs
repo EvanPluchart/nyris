@@ -224,6 +224,9 @@ pub(crate) async fn fake_daemon_with(
 /// Code d'erreur qu'une réponse de `fake_daemon_answering` porte pour n'être jamais envoyée.
 pub(crate) const NO_REPLY: &str = "test:no-reply";
 
+/// Instantané qu'un faux démon envoie sur le flux d'un `TerminalAttach`, par terminal.
+pub(crate) type Snapshots = Arc<Mutex<std::collections::HashMap<String, v1::TerminalSnapshot>>>;
+
 /// Faux démon qui annonce `capabilities`, puis répond `answer(méthode)` à chaque requête, sur chaque
 /// connexion (celle rendue, et celles que la liaison de l'app ouvre par `paths`).
 pub(crate) async fn fake_daemon_answering(
@@ -231,9 +234,21 @@ pub(crate) async fn fake_daemon_answering(
     capabilities: &[&str],
     answer: impl Fn(Option<&v1::request::Method>) -> v1::response::Result + Send + 'static,
 ) -> nyris_runtime::client::Connection {
+    fake_daemon_streaming(paths, capabilities, Snapshots::default(), answer).await
+}
+
+/// `fake_daemon_answering` ; un `TerminalAttach` réussi d'un terminal de `snapshots` reçoit ensuite
+/// son instantané sur le flux (un seul morceau).
+pub(crate) async fn fake_daemon_streaming(
+    paths: Paths,
+    capabilities: &[&str],
+    snapshots: Snapshots,
+    answer: impl Fn(Option<&v1::request::Method>) -> v1::response::Result + Send + 'static,
+) -> nyris_runtime::client::Connection {
     use nyris_protocol::v1::Envelope;
     use nyris_protocol::v1::envelope::Kind as Frame;
     use nyris_protocol::{PROTOCOL_VERSION, read_frame, write_frame};
+    use prost::Message as _;
 
     let capabilities: Vec<String> = capabilities.iter().map(|c| (*c).into()).collect();
     let mut listener =
@@ -246,6 +261,7 @@ pub(crate) async fn fake_daemon_answering(
     tokio::spawn(async move {
         while let Ok(mut s) = listener.accept().await {
             let (answer, capabilities) = (answer.clone(), capabilities.clone());
+            let snapshots = snapshots.clone();
             tokio::spawn(async move {
                 let _hello = read_frame::<_, Envelope>(&mut s).await;
                 let ack = Frame::HelloAck(v1::HelloAck {
@@ -265,11 +281,38 @@ pub(crate) async fn fake_daemon_answering(
                     if matches!(&result, v1::response::Result::Error(e) if e.code == NO_REPLY) {
                         continue;
                     }
+                    let attached = matches!(result, v1::response::Result::TerminalAttached(_));
                     let reply = Frame::Response(v1::Response {
                         id: req.id,
                         result: Some(result),
                     });
                     if write_frame(&mut s, &Envelope { kind: Some(reply) })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let Some(v1::request::Method::TerminalAttach(a)) = &req.method else {
+                        continue;
+                    };
+                    let snapshot = snapshots.lock().unwrap().get(&a.terminal_id).cloned();
+                    let Some(snapshot) = snapshot.filter(|_| attached) else {
+                        continue;
+                    };
+                    let chunk = v1::SnapshotChunk {
+                        index: 0,
+                        total: 1,
+                        data: snapshot.encode_to_vec(),
+                    };
+                    let item = v1::TerminalStreamItem {
+                        kind: Some(v1::terminal_stream_item::Kind::Chunk(chunk)),
+                    };
+                    let data = Frame::StreamData(v1::StreamData {
+                        stream_id: a.stream_id,
+                        seq: 0,
+                        data: item.encode_to_vec(),
+                    });
+                    if write_frame(&mut s, &Envelope { kind: Some(data) })
                         .await
                         .is_err()
                     {

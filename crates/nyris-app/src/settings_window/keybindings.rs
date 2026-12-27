@@ -22,8 +22,8 @@ use serde_json::Value;
 
 use super::open_keymap_file;
 use crate::commands::{
-    commands, jump_commands, sidebar_commands, source_control_commands, status_bar_commands,
-    tab_bar_commands,
+    commands, diff_commands, jump_commands, sidebar_commands, source_control_commands,
+    status_bar_commands, tab_bar_commands,
 };
 use crate::keymap::conflicts::{BindingRef, Source, conflicts, normalize_keys};
 use crate::keymap::edit::{
@@ -754,6 +754,7 @@ fn rows(cx: &App) -> Vec<Row> {
         .into_iter()
         .chain(sidebar_commands())
         .chain(source_control_commands())
+        .chain(diff_commands())
         .chain(tab_bar_commands())
         .chain(jump_commands())
         .chain(status_bar_commands())

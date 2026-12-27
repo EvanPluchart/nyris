@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use nyris_protocol::v1::{self, Envelope, envelope::Kind, request::Method, response};
 use nyris_protocol::{FrameError, read_frame, write_frame};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -69,17 +69,18 @@ impl Mux {
         }));
         let (events, _) = broadcast::channel(EVENTS);
         let (closed_tx, closed) = watch::channel(None);
+        let closed_tx = Arc::new(closed_tx);
         let reader = tokio::spawn(read_loop(
             read_half,
             routes.clone(),
             events.clone(),
-            closed_tx,
+            closed_tx.clone(),
             Detacher {
                 outbox: outbox.clone(),
                 routes: routes.clone(),
             },
         ));
-        let writer = tokio::spawn(write_loop(write_half, rx));
+        let writer = tokio::spawn(write_loop(write_half, rx, routes.clone(), closed_tx));
         Mux {
             outbox,
             routes,
@@ -199,7 +200,7 @@ async fn read_loop<R>(
     mut r: R,
     routes: Arc<Mutex<Routes>>,
     events: broadcast::Sender<v1::Event>,
-    closed: watch::Sender<Option<ClosedReason>>,
+    closed: Arc<watch::Sender<Option<ClosedReason>>>,
     detacher: Detacher,
 ) where
     R: AsyncRead + Unpin,
@@ -244,13 +245,22 @@ async fn read_loop<R>(
             Some(other) => break ClosedReason::Error(format!("trame inattendue : {other:?}")),
         }
     };
+    close(&routes, &closed, reason);
+}
+
+/// La connexion est finie : plus aucune attente, `closed` dit pourquoi (le lien se reconnecte).
+/// `ShuttingDown` reçu avant reste la raison.
+fn close(
+    routes: &Mutex<Routes>,
+    closed: &watch::Sender<Option<ClosedReason>>,
+    reason: ClosedReason,
+) {
     {
-        let mut routes = lock(&routes);
+        let mut routes = lock(routes);
         routes.open = false;
         routes.pending.clear();
         routes.streams.clear();
     }
-    // `ShuttingDown` reçu avant la fin reste la raison.
     closed.send_if_modified(|current| {
         current.is_none() && {
             *current = Some(reason);
@@ -259,13 +269,85 @@ async fn read_loop<R>(
     });
 }
 
-async fn write_loop<W>(mut w: W, mut rx: mpsc::Receiver<Envelope>)
-where
+/// Une écriture refusée (trame trop grosse) ou en échec ferme la connexion, côté écriture du socket
+/// compris : jamais un écrivain mort sur une lectrice vivante, que personne ne verrait.
+async fn write_loop<W>(
+    mut w: W,
+    mut rx: mpsc::Receiver<Envelope>,
+    routes: Arc<Mutex<Routes>>,
+    closed: Arc<watch::Sender<Option<ClosedReason>>>,
+) where
     W: AsyncWrite + Unpin,
 {
     while let Some(envelope) = rx.recv().await {
-        if write_frame(&mut w, &envelope).await.is_err() {
+        if let Err(e) = write_frame(&mut w, &envelope).await {
+            close(&routes, &closed, ClosedReason::Error(e.to_string()));
+            // Le démon voit la fin du flux tout de suite, sans attendre le départ du dernier
+            // `Arc<Connection>` qui lâcherait le socket.
+            let _ = w.shutdown().await;
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// T9 tour 5 : l'écrivain qui ferme la connexion ferme aussi son côté du socket : le démon voit la
+    /// fin du flux (EOF) tout de suite, sans attendre que le dernier `Arc<Connection>` parte.
+    #[test]
+    fn closed_writer_gives_the_daemon_an_eof() {
+        use tokio::io::AsyncReadExt as _;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+                let mux = Mux::start(ours);
+                let big = Method::TerminalInput(v1::TerminalInput {
+                    terminal_id: "t".into(),
+                    data: vec![b'x'; nyris_protocol::MAX_FRAME_LEN + 1],
+                });
+                let wait = Duration::from_secs(5);
+                let _ = tokio::time::timeout(wait, mux.request(big)).await;
+                let reason = tokio::time::timeout(wait, mux.closed()).await;
+                assert!(matches!(reason, Ok(ClosedReason::Error(_))), "{reason:?}");
+                // Le `Mux` vit encore : seul l'écrivain a fermé.
+                let mut byte = [0u8; 1];
+                let read = tokio::time::timeout(wait, daemon.read(&mut byte)).await;
+                assert!(matches!(read, Ok(Ok(0))), "EOF attendu : {read:?}");
+                drop(mux);
+            });
+    }
+
+    /// Une trame au-delà de `MAX_FRAME_LEN` : la requête échoue, la connexion se ferme (`closed`
+    /// rend une erreur, le lien se reconnecte) et les requêtes suivantes échouent tout de suite,
+    /// jamais une écriture muette.
+    #[test]
+    fn oversized_frame_closes_connection() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (ours, _daemon) = tokio::io::duplex(1 << 16);
+                let mux = Mux::start(ours);
+                let big = Method::TerminalInput(v1::TerminalInput {
+                    terminal_id: "t".into(),
+                    data: vec![b'x'; nyris_protocol::MAX_FRAME_LEN + 1],
+                });
+                let wait = Duration::from_secs(5);
+                let sent = tokio::time::timeout(wait, mux.request(big)).await;
+                assert!(matches!(sent, Ok(Err(_))), "{sent:?}");
+                let reason = tokio::time::timeout(wait, mux.closed()).await;
+                assert!(matches!(reason, Ok(ClosedReason::Error(_))), "{reason:?}");
+                let next = Method::TerminalInput(v1::TerminalInput::default());
+                let next = tokio::time::timeout(wait, mux.request(next)).await;
+                assert!(matches!(next, Ok(Err(_))), "{next:?}");
+            });
     }
 }

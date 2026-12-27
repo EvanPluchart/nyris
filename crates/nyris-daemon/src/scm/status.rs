@@ -214,7 +214,7 @@ fn short_sha(path: &Path) -> String {
 }
 
 /// Opération en cours de `git_dir` et ses libellés ; `branch` : branche courte de HEAD.
-fn operation(git_dir: &Path, branch: &str) -> Option<v1::GitOperationState> {
+pub(crate) fn operation(git_dir: &Path, branch: &str) -> Option<v1::GitOperationState> {
     let mut op = detect_operation(git_dir)?;
     let msg = first_line(&git_dir.join("MERGE_MSG")).unwrap_or_default();
     let (onto, incoming, subject) = match op.kind.as_str() {
@@ -250,6 +250,14 @@ fn operation(git_dir: &Path, branch: &str) -> Option<v1::GitOperationState> {
     op.current_label = current;
     op.incoming_label = incoming;
     Some(op)
+}
+
+/// Branche courte de HEAD dans `git_dir` (`ref: refs/heads/<b>`) ; détaché : vide.
+pub(crate) fn head_branch(git_dir: &Path) -> String {
+    let head = first_line(&git_dir.join("HEAD")).unwrap_or_default();
+    head.strip_prefix("ref: refs/heads/")
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Dossier git de l'espace `ws` : `.git` (dossier), ou celui que nomme le fichier `.git` d'un worktree lié.

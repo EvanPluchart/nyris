@@ -266,13 +266,61 @@ mod tests {
         assert!(fires("cmd-l", "cmd-l", &fr));
         assert!(fires("cmd-shift-g", "cmd-shift-g", &fr));
         assert!(fires("cmd-z", "cmd-z", &fr));
-        // J5c : rechercher dans le graphe ; une lettre, même touche en AZERTY.
+        // J5b : diff et conflit ; J5c : rechercher dans le graphe (`cmd-f`) ; des lettres et des touches de fonction, mêmes touches en AZERTY.
+        assert!(fires("f7", "f7", &fr));
+        assert!(fires("shift-f7", "shift-f7", &fr));
+        assert!(fires("cmd-shift-a", "cmd-shift-a", &fr));
         assert!(fires("cmd-f", "cmd-f", &fr));
+        assert!(fires("cmd-s", "cmd-s", &fr));
         assert!(!fires("cmd-*", "cmd-shift-]", &fr));
         let us = gpui::DummyKeyboardMapper;
         assert!(!fires("cmd-}", "cmd-shift-]", &us));
         assert!(fires("cmd-}", "cmd-}", &us));
         assert!(fires("cmd-alt-]", "cmd-alt-]", &us));
+    }
+
+    /// Frappes des défauts macOS de `action` dans `context`.
+    fn mac_keys(action: &str, context: &str) -> Vec<&'static str> {
+        default_bindings(Os::MacOs)
+            .into_iter()
+            .filter(|(_, a, c)| a.name() == action && *c == Some(context))
+            .map(|(keys, ..)| keys)
+            .collect()
+    }
+
+    /// J5b : chaque liaison du diff et du conflit part d'une frappe AZERTY lue dans les défauts (pas
+    /// d'une chaîne recopiée) : une liaison absente ou changée fait échouer le test.
+    #[test]
+    fn j5b_bindings_fire_on_azerty() {
+        let fr = FrenchMapper::new();
+        for (typed, action, context) in [
+            ("f7", "diff::DiffNextHunk", "Diff"),
+            ("f7", "diff::DiffNextHunk", "Conflict"),
+            ("shift-f7", "diff::DiffPrevHunk", "Diff"),
+            ("shift-f7", "diff::DiffPrevHunk", "Conflict"),
+            ("cmd-shift-a", "diff::DiffAddNote", "Diff"),
+            ("cmd-f", "diff::DiffFind", "Diff"),
+            ("cmd-s", "conflict::ConflictSave", "Conflict"),
+        ] {
+            let keys = mac_keys(action, context);
+            assert_eq!(keys, [typed], "{action} en {context}");
+            assert!(fires(typed, keys[0], &fr), "{typed} → {action}");
+        }
+    }
+
+    /// Option-Z sur un Mac français : la touche Z sans Option est `z`, le caractère de la frappe
+    /// « Â » (spec J5 §5.19) ; gpui rapporte `alt-z` (`parse_keystroke` de `gpui_platform_macos`, `events.rs`), donc la
+    /// liaison `alt-z` répond. Frappe dérivée des règles de gpui, comme les autres (C16), pas
+    /// enregistrée sur un clavier : la vérification sur un vrai Mac AZERTY reste manuelle.
+    #[test]
+    fn alt_z_azerty_recorded() {
+        let fr = FrenchMapper::new();
+        let keys = mac_keys("diff::DiffToggleWrap", "Diff");
+        assert_eq!(keys, ["alt-z"]);
+        assert!(fires("alt-z->Â", keys[0], &fr));
+        // Sans disposition de remplacement (QWERTY) : la même frappe, `Ω` pour caractère.
+        let us = gpui::DummyKeyboardMapper;
+        assert!(fires("alt-z->Ω", keys[0], &us));
     }
 
     #[test]

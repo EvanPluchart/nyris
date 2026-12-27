@@ -17,6 +17,8 @@ pub(crate) struct TitleInput<'a> {
     pub(crate) label: Option<&'a str>,
     /// Sorte de la feuille active, si c'est une vue (`editor`, `chat`…).
     pub(crate) view: Option<&'a str>,
+    /// Titre propre de cette vue, tiré de sa feuille (« Δ app.rs », `view_slot::view_title`).
+    pub(crate) view_title: Option<String>,
     /// Titre (OSC) du panneau actif.
     pub(crate) osc: Option<&'a str>,
     /// Dossier courant du panneau actif.
@@ -31,8 +33,8 @@ pub(crate) fn folder(cwd: &str) -> Option<String> {
     Some(sanitize_title(&name)).filter(|n| !n.is_empty())
 }
 
-/// Titre montré de chaque onglet, dans l'ordre de la barre : `title`, sinon `label`, sinon le nom de
-/// la sorte de sa vue active (« Éditeur »), sinon le titre OSC du panneau actif, sinon le nom de son
+/// Titre montré de chaque onglet, dans l'ordre de la barre : `title`, sinon `label`, sinon le titre
+/// propre de sa vue active (« Δ app.rs »), sinon le nom de sa sorte (« Éditeur »), sinon le titre OSC du panneau actif, sinon le nom de son
 /// dossier (deux « api » : « api », « api · 2 »), sinon « Terminal N » (N : sa place dans la barre, à
 /// partir de 1).
 pub(crate) fn titles(tabs: &[TitleInput]) -> Vec<String> {
@@ -48,6 +50,7 @@ pub(crate) fn titles(tabs: &[TitleInput]) -> Vec<String> {
                     .map(str::to_owned)
             };
             if let Some(named) = named([t.title, t.label])
+                .or_else(|| t.view.and(t.view_title.clone()))
                 .or_else(|| t.view.map(kind_label))
                 .or_else(|| named([t.osc, None]))
             {
@@ -83,9 +86,24 @@ mod tests {
             title,
             label,
             view: None,
+            view_title: None,
             osc,
             cwd,
         }
+    }
+
+    /// Titre propre d'une vue avant le nom de sa sorte.
+    #[test]
+    fn view_title_before_kind_label() {
+        let diff = |view_title: Option<&str>| TitleInput {
+            view: Some("diff"),
+            view_title: view_title.map(str::to_owned),
+            ..input(None, None, Some("vim"), None)
+        };
+        assert_eq!(
+            titles(&[diff(Some("Δ app.rs")), diff(None)]),
+            ["Δ app.rs", "Diff"]
+        );
     }
 
     /// Les quatre sources dans l'ordre ; deux dossiers `api` : « api », « api · 2 » ; aucune source

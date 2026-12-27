@@ -280,11 +280,12 @@ mod tests {
         });
     }
 
-    /// Ligne de conflit : « Ouvrir » passe un type inerte à l'éditeur du système ; « Marquer résolu »
-    /// refusé (marqueurs) : un toast qui nomme le fichier ; « Garder l'entrant » : `GitStage { take:
-    /// INCOMING }`, libellé complet (côté et fichier) dans AccessKit, atteint au clavier.
+    /// Ligne de conflit : « Ouvrir » (bouton) ouvre la vue de conflit ; Alt-Entrée passe un type inerte
+    /// à l'éditeur du système ; « Marquer résolu » refusé (marqueurs) : un toast qui nomme le fichier ;
+    /// « Garder l'entrant » : `GitStage { take: INCOMING }`, libellé complet (côté et fichier) dans
+    /// AccessKit, atteint au clavier.
     #[gpui::test]
-    fn conflict_fallback_actions(cx: &mut TestAppContext) {
+    fn open_opens_conflict_view(cx: &mut TestAppContext) {
         use crate::test_support::a11y_tree;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("lab");
@@ -301,39 +302,32 @@ mod tests {
         fake.statuses.lock().unwrap().insert("lab".into(), status);
         let o = opened(cx, &fake);
         let _ = painted(cx, &o);
-        // « Ouvrir » d'un conflit : l'éditeur de texte du système (`open -t`, jamais lancé), source
-        // comprise ; ailleurs que sur macOS, montré.
+        let mut vcx = frame(cx, o.win.1);
+        click(&mut vcx, "scm-open:conflicts:a.md");
+        until(cx, "vue de conflit", |cx| {
+            conflict_views(cx, &o) == ["a.md".to_owned()]
+        });
+
+        // Alt-Entrée : l'éditeur de texte du système (`open -t`, jamais lancé), source comprise ;
+        // ailleurs que sur macOS, montré.
         super::super::list::LAUNCHED.with(|l| l.borrow_mut().clear());
-        // a.md par son bouton ; b.rs (source) par Entrée sur sa ligne.
-        for file in ["a.md", "b.rs"] {
-            let mut vcx = frame(cx, o.win.1);
-            if file == "a.md" {
-                click(&mut vcx, "scm-open:conflicts:a.md");
-            } else {
-                select(&mut vcx, &o, "conflicts:b.rs");
-                vcx.simulate_keystrokes("enter");
-            }
-            let want = root.join(file).canonicalize().unwrap();
-            if cfg!(target_os = "macos") {
-                let launched = super::super::list::LAUNCHED.with(|l| l.borrow_mut().pop());
-                let want = want.to_string_lossy().into_owned();
-                assert_eq!(
-                    launched,
-                    Some(vec!["/usr/bin/open".into(), "-t".into(), want])
-                );
-                assert_eq!(
-                    vcx.opened_path(),
-                    None,
-                    "{file} : jamais l'ouvreur par défaut"
-                );
-            } else {
-                // Ailleurs, la règle de T10 : a.md (inerte) s'ouvre, b.rs (source) est montré.
-                let revealed = crate::terminal::hyperlink::tests::REVEALED.with(|r| r.take());
-                let md = root.join("a.md").canonicalize().unwrap();
-                assert_eq!(revealed, (file == "b.rs").then_some(want), "{file}");
-                assert_eq!(vcx.opened_path(), Some(md), "{file} : seul a.md s'ouvre");
-            }
+        let mut vcx = frame(cx, o.win.1);
+        select(&mut vcx, &o, "conflicts:b.rs");
+        vcx.dispatch_action(super::super::list::OpenInSystemEditor);
+        let want = root.join("b.rs").canonicalize().unwrap();
+        if cfg!(target_os = "macos") {
+            let launched = super::super::list::LAUNCHED.with(|l| l.borrow_mut().pop());
+            let want = want.to_string_lossy().into_owned();
+            assert_eq!(
+                launched,
+                Some(vec!["/usr/bin/open".into(), "-t".into(), want])
+            );
+            assert_eq!(vcx.opened_path(), None, "jamais l'ouvreur par défaut");
+        } else {
+            let revealed = crate::terminal::hyperlink::tests::REVEALED.with(|r| r.take());
+            assert_eq!(revealed, Some(want), "b.rs (source) montré");
         }
+        assert_eq!(conflict_views(cx, &o), ["a.md".to_owned()]);
 
         fake.reply(
             "GitStage",
@@ -417,6 +411,62 @@ mod tests {
 
     /// Les quatre états vides : textes exacts ; un espace dossier dit « Pas un dépôt git » sans
     /// bouton ; un dépôt propre dit sa dernière récupération.
+    /// Feuilles `conflict` du document de `lab` : leurs chemins.
+    fn conflict_views(
+        cx: &mut TestAppContext,
+        o: &crate::source_control::tests::Opened,
+    ) -> Vec<String> {
+        let doc = o.link.read_with(cx, |l, _| {
+            l.docs()
+                .find(|(n, _)| n.as_ref() == "ws:lab")
+                .map(|(_, d)| d.clone())
+        });
+        let Some(doc) = doc else {
+            return Vec::new();
+        };
+        doc.read_with(cx, |d, _| {
+            let Some(d) = d.doc.as_ref() else {
+                return Vec::new();
+            };
+            d.tabs
+                .iter()
+                .flat_map(|t| {
+                    t.tree
+                        .leaf_ids()
+                        .into_iter()
+                        .filter(|l| t.tree.view_kind(l) == Some("conflict"))
+                        .filter_map(|l| {
+                            t.tree
+                                .view_extra(l)?
+                                .get("path")?
+                                .as_str()
+                                .map(str::to_owned)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        })
+    }
+
+    /// Entrée sur une ligne de conflit : sa vue de conflit (une seule, réactivée ensuite).
+    #[gpui::test]
+    fn enter_on_conflict_opens_view(cx: &mut TestAppContext) {
+        let fake = git_fake(cx);
+        let mut status = set_status(&fake, vec![conflict("b.rs")]);
+        status.operation = Some(op("merge", 0, 0));
+        fake.statuses.lock().unwrap().insert("lab".into(), status);
+        let o = opened(cx, &fake);
+        let _ = painted(cx, &o);
+        for _ in 0..2 {
+            let mut vcx = frame(cx, o.win.1);
+            select(&mut vcx, &o, "conflicts:b.rs");
+            vcx.simulate_keystrokes("enter");
+            until(cx, "vue de conflit", |cx| {
+                conflict_views(cx, &o) == ["b.rs".to_owned()]
+            });
+        }
+    }
+
     #[gpui::test]
     fn empty_states(cx: &mut TestAppContext) {
         let now = 1_000_000_000_000;

@@ -8,8 +8,8 @@ use std::time::Duration;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, DragMoveEvent, ElementId, EmptyView,
     InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, Role, ScrollStrategy,
-    Size, StatefulInteractiveElement as _, Styled as _, Task, canvas, div, prelude::*, px,
-    uniform_list,
+    Size, StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle, canvas, div,
+    prelude::*, px, uniform_list,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
@@ -20,6 +20,7 @@ use nyris_ui::zoom::{scaled, ui_zoom};
 
 use super::toolbar::grouped;
 use super::{GraphView, absolute, hex, relative};
+use crate::source_control::list::{OpenEntry, SelectNext, SelectPrev};
 use crate::source_control::{error_text, toast};
 use crate::terminal::hyperlink::display;
 
@@ -58,6 +59,9 @@ pub(crate) struct Detail {
     size: [Option<f32>; 2],
     /// Taille de la liste et du volet, relevée à la dernière image.
     pub(crate) area: Size<Pixels>,
+    /// Fichier choisi au clavier dans la liste du détail (remis à 0 à chaque autre commit).
+    pub(crate) file: usize,
+    files_scroll: UniformListScrollHandle,
 }
 
 impl Default for Detail {
@@ -70,6 +74,8 @@ impl Default for Detail {
             pause: Task::ready(()),
             size: [None; 2],
             area: Size::default(),
+            file: 0,
+            files_scroll: UniformListScrollHandle::new(),
         }
     }
 }
@@ -161,6 +167,24 @@ pub(crate) fn parents_more(count: usize, truncated: bool) -> Option<String> {
     }
 }
 
+/// Diff de `sha` (`COMMIT`, contre son premier parent) dans `space` : le fichier `file`, ancien nom
+/// compris ; `None` : tout le commit (« Voir le diff » d'un stash).
+pub(crate) fn commit_diff(
+    space: &str,
+    sha: &str,
+    file: Option<&v1::CommitDetailFile>,
+) -> crate::diff::model::DiffSpec {
+    let mut spec = crate::diff::model::DiffSpec::file(
+        space,
+        v1::DiffSourceKind::DiffSourceCommit,
+        file.map_or("", |f| f.path.as_str()),
+    );
+    spec.source.a = sha.to_owned();
+    spec.path = file.map(|f| f.path.clone());
+    spec.old_path = file.map(|f| f.old_path.clone()).filter(|o| !o.is_empty());
+    spec
+}
+
 /// Taille du volet (px réels) : au plus `total - min`, au moins `min` (trop étroit pour deux minimums :
 /// le volet garde le sien).
 pub(crate) fn clamp_pane(wanted: f32, total: f32, min: f32) -> f32 {
@@ -224,9 +248,37 @@ impl GraphView {
         }
         self.detail.loading = false;
         match got {
-            Ok(d) => (self.detail.shown, self.detail.error) = (Some(d), None),
+            Ok(d) => {
+                if self.detail.shown.as_ref().is_none_or(|s| s.sha != d.sha) {
+                    self.detail.file = 0;
+                }
+                (self.detail.shown, self.detail.error) = (Some(d), None);
+            }
             Err(e) => self.detail.error = Some(error_text(&e)),
         }
+        cx.notify();
+    }
+
+    /// Diff du fichier `ix` du détail montré, en onglet (J5b).
+    fn open_file_diff(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(d) = &self.detail.shown else {
+            return;
+        };
+        let spec = commit_diff(&self.space, &d.sha, d.files.get(ix));
+        crate::diff::open_diff(spec, cx);
+    }
+
+    /// ↑/↓ dans la liste des fichiers du détail : le fichier voisin, borné, gardé visible.
+    fn step_file(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let n = self.detail.shown.as_ref().map_or(0, |d| d.files.len());
+        if n == 0 {
+            return;
+        }
+        let ix = self.detail.file.saturating_add_signed(delta).min(n - 1);
+        self.detail.file = ix;
+        self.detail
+            .files_scroll
+            .scroll_to_item(ix, ScrollStrategy::Top);
         cx.notify();
     }
 
@@ -542,11 +594,13 @@ impl GraphView {
         let list = uniform_list(
             list_id,
             files,
-            cx.processor(move |v, range: Range<usize>, _, cx| {
+            cx.processor(move |v, range: Range<usize>, window, cx| {
                 let Some(d) = &v.detail.shown else {
                     return Vec::new();
                 };
                 let (fg, muted) = (cx.theme().foreground, cx.theme().muted_foreground);
+                let focused = v.files_focus.is_focused(window);
+                let active = cx.theme().list_active;
                 (range.filter_map(|ix| d.files.get(ix).map(|f| (ix, f))))
                     .map(|(ix, f)| {
                         let letter = f
@@ -555,7 +609,20 @@ impl GraphView {
                             .next()
                             .map_or("?".into(), |c| c.to_string());
                         h_flex()
+                            .id(("graph-detail-file", ix))
                             .debug_selector(move || format!("graph-detail-file-{ix}"))
+                            .role(Role::ListBoxOption)
+                            .aria_label(format!("Ouvrir le diff de {}", file_label(f)))
+                            .aria_selected(ix == v.detail.file)
+                            .when(focused && ix == v.detail.file, |r| {
+                                r.aria_active_descendant().bg(active)
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                window.focus(&v.files_focus, cx);
+                                v.detail.file = ix;
+                                v.open_file_diff(ix, cx);
+                            }))
                             .h(scaled(FILE_H, cx))
                             .w_full()
                             .flex_none()
@@ -582,7 +649,28 @@ impl GraphView {
                     .collect::<Vec<_>>()
             }),
         )
+        .track_scroll(&self.detail.files_scroll)
         .size_full();
+        // Liste des fichiers : un arrêt de Tab (anneau ambre au clavier), ↑/↓ et Entrée (`GraphFiles`).
+        let (ring, transparent) = (cx.theme().ring, cx.theme().transparent);
+        let list = div()
+            .id("graph-detail-files")
+            .debug_selector(|| "graph-detail-files".into())
+            .key_context("GraphFiles")
+            .track_focus(&self.files_focus)
+            .role(Role::ListBox)
+            .aria_label("Fichiers du commit")
+            .size_full()
+            .border_1()
+            .border_color(transparent)
+            .focus_visible(move |s| s.border_color(ring))
+            .on_action(cx.listener(|v, _: &SelectNext, _, cx| v.step_file(1, cx)))
+            .on_action(cx.listener(|v, _: &SelectPrev, _, cx| v.step_file(-1, cx)))
+            .on_action(cx.listener(|v, _: &OpenEntry, _, cx| {
+                let ix = v.detail.file;
+                v.open_file_diff(ix, cx);
+            }))
+            .child(list);
         v_flex()
             .size_full()
             .p(scaled(8., cx))

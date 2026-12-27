@@ -508,6 +508,7 @@ mod tests {
                 }],
                 approved: false,
                 hash: "h1".into(),
+                partial: false,
             });
         });
     }

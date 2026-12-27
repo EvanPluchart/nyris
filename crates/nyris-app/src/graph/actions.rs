@@ -330,6 +330,8 @@ pub(crate) enum Act {
     CopyMessage(String),
     /// Montrer cet espace (comme un clic sur son badge).
     Activate(String),
+    /// Diff combiné de ce commit (un stash) contre son premier parent, en onglet.
+    Diff(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -342,8 +344,8 @@ fn item(label: &str, act: Act) -> Entry {
     Entry::Item(label.into(), act)
 }
 
-/// Entrées d'une étiquette (spec §5.11) ; `sha` : la ligne qui la porte. « Voir le diff » d'un stash et
-/// « Ouvrir la PR » ne sont pas là : sans source de diff (J5b) ni forge (J5d) dans cette version.
+/// Entrées d'une étiquette (spec §5.11) ; `sha` : la ligne qui la porte. « Ouvrir la PR » n'est pas là :
+/// sans forge (J5d) dans cette version.
 fn label_entries(r: &v1::GraphRef, sha: &str, ctx: &ExecCtx) -> Vec<Entry> {
     use GraphAction as A;
     let full = || r.name.clone();
@@ -383,6 +385,7 @@ fn label_entries(r: &v1::GraphRef, sha: &str, ctx: &ExecCtx) -> Vec<Entry> {
             if r.name == "stash@{0}" {
                 entries.push(item("Supprimer", Act::Do(A::StashDrop(sha.into()))));
             }
+            entries.push(item("Voir le diff", Act::Diff(sha.into())));
             entries
         }
         GraphRefKind::Workspace if !r.workspace_id.is_empty() => {
@@ -397,8 +400,8 @@ fn label_entries(r: &v1::GraphRef, sha: &str, ctx: &ExecCtx) -> Vec<Entry> {
 
 /// Menu de la ligne `sha` (clic droit, Maj-F10, touche menu) qui porte les références `refs` : les
 /// entrées du commit dans l'ordre de la spec §5.11, puis un sous-menu par étiquette. Une ligne de stash :
-/// les entrées du stash seules. « Comparer avec la copie de travail » est masqué (J5b n'a pas de source
-/// « sha contre le worktree »).
+/// les entrées du stash seules. « Comparer avec la copie de travail » est masqué (`DiffSource` n'a pas de
+/// source « sha contre le worktree », spec §5.1).
 pub(crate) fn row_menu(sha: &str, refs: &[&v1::GraphRef], ctx: &ExecCtx) -> Vec<Entry> {
     use GraphAction as A;
     if let Some(stash) = refs.iter().find(|r| r.kind() == GraphRefKind::Stash) {

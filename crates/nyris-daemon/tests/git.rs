@@ -496,6 +496,13 @@ async fn git_too_old_blocks_j5_only() {
 
 /// `git <args>` dans `dir` (configuration du test), sortie coupée, quel que soit son code.
 fn out(dir: &Path, args: &[&str]) -> String {
+    String::from_utf8_lossy(&out_bytes(dir, args))
+        .trim()
+        .to_owned()
+}
+
+/// `git <args>` dans `dir` (configuration du test), sortie brute, quel que soit son code.
+fn out_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
     let config = dir
         .ancestors()
         .map(|a| a.join("gitconfig"))
@@ -512,7 +519,7 @@ fn out(dir: &Path, args: &[&str]) -> String {
         .env_remove("GIT_COMMITTER_DATE")
         .output()
         .unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    out.stdout
 }
 
 /// Code d'erreur du démon.
@@ -3925,4 +3932,1704 @@ async fn discard_of_clean_path_refused() {
         })
         .await;
     assert_eq!(code(plan), "nothing_to_undo", "ligne écrite au journal");
+}
+
+// J5b, tâche 2 : lectures du diff.
+
+fn source(ws: &str, kind: v1::DiffSourceKind, a: &str, b: &str) -> v1::DiffSource {
+    v1::DiffSource {
+        workspace_id: ws.into(),
+        kind: kind as i32,
+        a: a.into(),
+        b: b.into(),
+        ..Default::default()
+    }
+}
+
+fn diff_req(src: v1::DiffSource, path: &str) -> v1::GitDiffFile {
+    v1::GitDiffFile {
+        source: Some(src),
+        path: path.into(),
+        ..Default::default()
+    }
+}
+
+fn blob_req(ws: &str, rev: &str, path: &str) -> v1::GitBlobGet {
+    v1::GitBlobGet {
+        workspace_id: ws.into(),
+        rev_or_stage: rev.into(),
+        path: path.into(),
+        max_bytes: 0,
+    }
+}
+
+/// `(chemin, lettre, non suivi)` de chaque fichier listé.
+fn listed(s: &v1::DiffSummary) -> Vec<(&str, &str, bool)> {
+    let files = s.files.iter();
+    files
+        .map(|f| (f.path.as_str(), f.status.as_str(), f.untracked))
+        .collect()
+}
+
+fn text_of(p: &v1::DiffPatch) -> &str {
+    match &p.body {
+        Some(v1::diff_patch::Body::Text(t)) => t,
+        other => panic!("texte attendu : {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn diff_list_sources() {
+    use v1::DiffSourceKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "a.txt", "un\n");
+    committed(&repo, "b.txt", "b\n");
+    let c1 = out(&repo, &["rev-parse", "HEAD"]);
+    common::git(&repo, &["checkout", "-q", "-b", "feature"]);
+    committed(&repo, "f.txt", "f\n");
+    let c2 = out(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("a.txt"), "un\ndeux\n").unwrap();
+    std::fs::write(repo.join("b.txt"), "b2\n").unwrap();
+    common::git(&repo, &["add", "b.txt"]);
+    std::fs::write(repo.join("n.txt"), "x\ny\n").unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let list = |kind, x: &str, y: &str| conn.git_diff_list(source(&a.ws, kind, x, y));
+
+    let s = list(K::DiffSourceUnstaged, "", "").await.unwrap();
+    assert_eq!(listed(&s), [("a.txt", "M", false), ("n.txt", "A", true)]);
+    assert_eq!((s.files[0].additions, s.files[1].additions), (1, 2));
+    assert_eq!(
+        (s.old_rev.as_str(), s.new_rev.as_str(), s.total),
+        (":0", "", 2)
+    );
+    assert_eq!(
+        s.files[0].old_blob.len(),
+        40,
+        "--no-abbrev : {:?}",
+        s.files[0]
+    );
+
+    let s = list(K::DiffSourceStaged, "", "").await.unwrap();
+    assert_eq!(listed(&s), [("b.txt", "M", false)]);
+    assert_eq!(
+        (s.old_rev.as_str(), s.new_rev.as_str()),
+        (c2.as_str(), ":0")
+    );
+
+    let s = list(K::DiffSourceHead, "", "").await.unwrap();
+    assert_eq!(
+        listed(&s),
+        [
+            ("a.txt", "M", false),
+            ("b.txt", "M", false),
+            ("n.txt", "A", true)
+        ]
+    );
+    assert_eq!(s.old_rev, c2);
+
+    // Base détectée : `main`, dont `feature` part de `c1`.
+    let s = list(K::DiffSourceBranch, "", "").await.unwrap();
+    assert_eq!(
+        listed(&s),
+        [
+            ("a.txt", "M", false),
+            ("b.txt", "M", false),
+            ("f.txt", "A", false),
+            ("n.txt", "A", true)
+        ]
+    );
+    assert_eq!((s.old_rev.as_str(), s.new_rev.as_str()), (c1.as_str(), ""));
+
+    let s = list(K::DiffSourceCommit, &c2, "").await.unwrap();
+    assert_eq!(listed(&s), [("f.txt", "A", false)]);
+    assert_eq!(
+        (s.old_rev.as_str(), s.new_rev.as_str()),
+        (c1.as_str(), c2.as_str())
+    );
+
+    let s = list(K::DiffSourceRange, "main", "feature").await.unwrap();
+    assert_eq!(listed(&s), [("f.txt", "A", false)]);
+    assert_eq!(s.new_rev, c2);
+
+    assert_eq!(
+        code(list(K::DiffSourceRange, "--all", "x").await),
+        "invalid_argument"
+    );
+    assert_eq!(code(list(K::DiffSourceReview, "", "").await), "unsupported");
+    // Historique sans ancêtre commun : `invalid_argument`, jamais un `git_failed` muet.
+    let tree = out(&repo, &["rev-parse", "HEAD^{tree}"]);
+    let lone = out(&repo, &["commit-tree", "-m", "seul", &tree]);
+    let mut sym = source(&a.ws, K::DiffSourceRange, "main", &lone);
+    sym.symmetric = true;
+    match conn.git_diff_list(sym).await {
+        Err(ClientError::Daemon(e)) => {
+            assert_eq!(e.code, "invalid_argument");
+            assert!(e.message.contains("no common ancestor"), "{}", e.message);
+        }
+        other => panic!("invalid_argument attendu : {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn diff_file_text_and_hunks() {
+    use v1::DiffSourceKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let lines: Vec<String> = (1..=20).map(|n| format!("l{n}\n")).collect();
+    committed(&repo, "a.txt", &lines.concat());
+    let mut changed = lines.clone();
+    changed[1] = "deux\n".into();
+    changed[17] = "dix-huit\n".into();
+    std::fs::write(repo.join("a.txt"), changed.concat()).unwrap();
+    std::fs::write(repo.join("neuf.txt"), "un\ndeux").unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let unstaged = || source(&a.ws, K::DiffSourceUnstaged, "", "");
+
+    let p = conn
+        .git_diff_file(diff_req(unstaged(), "a.txt"))
+        .await
+        .unwrap();
+    let text = text_of(&p);
+    assert!(
+        text.contains("\n+deux\n") && text.contains("\n-l18\n"),
+        "{text}"
+    );
+    assert_eq!(p.hunks.len(), 2, "{text}");
+    assert_eq!(p.hunks[0].line, 4);
+    let line = |n: u32| text.lines().nth(n as usize).unwrap();
+    assert!(
+        line(p.hunks[1].line).starts_with("@@ -15,6 +15,6 @@"),
+        "{text}"
+    );
+    // Côté worktree : le sha que git calcule pour son contenu.
+    assert_eq!((p.old_blob.len(), p.new_blob.len()), (40, 40));
+    assert_eq!(
+        (p.old_rev.as_str(), p.new_rev.as_str(), p.encoding.as_str()),
+        (":0", "", "")
+    );
+
+    let mut whole = diff_req(unstaged(), "a.txt");
+    whole.whole_file = true;
+    let p = conn.git_diff_file(whole).await.unwrap();
+    assert_eq!(p.hunks.len(), 1);
+    assert_eq!((p.hunks[0].old_lines, p.hunks[0].new_lines), (20, 20));
+
+    let p = conn
+        .git_diff_file(diff_req(unstaged(), "neuf.txt"))
+        .await
+        .unwrap();
+    let text = text_of(&p);
+    assert!(text.contains("new file mode 100644\n--- /dev/null\n+++ b/neuf.txt\n@@ -0,0 +1,2 @@\n+un\n+deux\n\\ No newline at end of file\n"), "{text}");
+    assert_eq!(p.hunks.len(), 1);
+
+    let r = conn.git_diff_file(diff_req(unstaged(), "../x")).await;
+    assert_eq!(code(r), "invalid_argument");
+}
+
+/// Chemin en conflit : `conflicts`, l'app ouvre la vue de conflit.
+#[tokio::test]
+async fn diff_file_conflict_opens_view() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    merge_conflict(&repo);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let src = source(&a.ws, v1::DiffSourceKind::DiffSourceUnstaged, "", "");
+    match conn.git_diff_file(diff_req(src.clone(), "f")).await {
+        Err(ClientError::Daemon(e)) => {
+            assert_eq!(
+                (e.code.as_str(), e.message.as_str()),
+                ("conflicts", "open the conflict view")
+            );
+        }
+        other => panic!("conflicts attendu : {other:?}"),
+    }
+    let s = conn.git_diff_list(src).await.unwrap();
+    let f: Vec<_> = s.files.iter().filter(|e| e.path == "f").collect();
+    assert_eq!(f.len(), 1, "{s:?}");
+    assert_eq!(f[0].status, "U");
+}
+
+#[tokio::test]
+async fn diff_file_windows1252() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    std::fs::write(repo.join("w.txt"), b"caf\xe9\n").unwrap();
+    common::git(&repo, &["add", "w.txt"]);
+    common::git(&repo, &["commit", "-q", "-m", "w"]);
+    std::fs::write(repo.join("w.txt"), b"th\xe9 \x80\n").unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let src = source(&a.ws, v1::DiffSourceKind::DiffSourceUnstaged, "", "");
+    let p = conn.git_diff_file(diff_req(src, "w.txt")).await.unwrap();
+    assert_eq!(p.encoding, "windows-1252");
+    let text = text_of(&p);
+    assert!(text.contains("\n-café\n+thé €\n"), "{text}");
+    assert_eq!(p.hunks.len(), 1);
+}
+
+/// `color.ui=always` de l'utilisateur : la liste et le patch restent lisibles, sans séquence d'échappement.
+#[tokio::test]
+async fn diff_color_always_still_parses() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    two_hunks(&repo);
+    common::git(&repo, &["config", "color.ui", "always"]);
+    common::git(&repo, &["config", "color.diff", "always"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let src = source(&a.ws, v1::DiffSourceKind::DiffSourceUnstaged, "", "");
+    let s = conn.git_diff_list(src.clone()).await.unwrap();
+    assert_eq!(listed(&s), [("a.txt", "M", false)]);
+    assert_eq!((s.files[0].additions, s.files[0].deletions), (2, 2));
+    let p = conn.git_diff_file(diff_req(src, "a.txt")).await.unwrap();
+    let text = text_of(&p);
+    assert!(!text.contains('\x1b'), "{text:?}");
+    assert_eq!(p.hunks.len(), 2, "{text:?}");
+    assert_eq!(p.old_blob.len(), 40);
+}
+
+#[tokio::test]
+async fn diff_file_too_large() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "big.txt", "petit\n");
+    let line = format!("{}\n", "x".repeat(99));
+    std::fs::write(repo.join("big.txt"), line.repeat(9 * 1024 * 1024 / 100)).unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let src = source(&a.ws, v1::DiffSourceKind::DiffSourceUnstaged, "", "");
+    // Réponse reçue : sa trame tient sous le plafond du protocole (16 Mio).
+    let p = conn.git_diff_file(diff_req(src, "big.txt")).await.unwrap();
+    match p.body {
+        Some(v1::diff_patch::Body::TooLarge(t)) => {
+            assert!(t.bytes > 8 << 20, "{t:?}");
+            assert!(t.lines > 90_000, "{t:?}");
+            assert_eq!(t.command, "git diff -- big.txt");
+        }
+        other => panic!("too_large attendu : {other:?}"),
+    }
+    // Non suivi : la commande copiée montre le fichier entier.
+    std::fs::write(repo.join("neuf.txt"), line.repeat(9 * 1024 * 1024 / 100)).unwrap();
+    let src = source(&a.ws, v1::DiffSourceKind::DiffSourceUnstaged, "", "");
+    let p = conn.git_diff_file(diff_req(src, "neuf.txt")).await.unwrap();
+    match p.body {
+        Some(v1::diff_patch::Body::TooLarge(t)) => {
+            assert_eq!(t.command, "git diff --no-index -- /dev/null neuf.txt");
+        }
+        other => panic!("too_large attendu : {other:?}"),
+    }
+}
+
+/// UTF-16 sans un seul NUL (git le rend en texte) : `binary` avec son encodage (décision 9), côté worktree et
+/// côté index.
+#[tokio::test]
+async fn diff_file_utf16_without_nul() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    std::fs::write(repo.join("u.txt"), b"\xff\xfe\x2d\x4e\x87\x65").unwrap();
+    common::git(&repo, &["add", "u.txt"]);
+    common::git(&repo, &["commit", "-q", "-m", "u"]);
+    std::fs::write(repo.join("u.txt"), b"\xff\xfe\x2d\x4e\x88\x65").unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let check = |p: v1::DiffPatch| match p.body {
+        Some(v1::diff_patch::Body::Binary(b)) => assert_eq!(b.encoding, "utf-16le"),
+        other => panic!("binaire attendu : {other:?}"),
+    };
+    let src = |k| source(&a.ws, k, "", "");
+    let p = conn.git_diff_file(diff_req(
+        src(v1::DiffSourceKind::DiffSourceUnstaged),
+        "u.txt",
+    ));
+    check(p.await.unwrap());
+    common::git(&repo, &["add", "u.txt"]);
+    let p = conn.git_diff_file(diff_req(src(v1::DiffSourceKind::DiffSourceStaged), "u.txt"));
+    check(p.await.unwrap());
+}
+
+/// Lien de sous-module : ni `missing`, ni `stale_diff`.
+#[tokio::test]
+async fn blob_get_submodule_link() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    embedded_submodule(&root, &repo, "d/sub");
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    for rev in ["HEAD", ":0"] {
+        let r = conn.git_blob_get(blob_req(&a.ws, rev, "d/sub")).await;
+        assert_eq!(code(r), "invalid_argument", "{rev}");
+    }
+}
+
+#[tokio::test]
+async fn diff_file_binary_image() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let png = |n: usize| {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.resize(n, 0);
+        b
+    };
+    std::fs::write(repo.join("i.png"), png(100)).unwrap();
+    common::git(&repo, &["add", "i.png"]);
+    common::git(&repo, &["commit", "-q", "-m", "i"]);
+    std::fs::write(repo.join("i.png"), png(300)).unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let src = source(&a.ws, v1::DiffSourceKind::DiffSourceUnstaged, "", "");
+    let p = conn
+        .git_diff_file(diff_req(src.clone(), "i.png"))
+        .await
+        .unwrap();
+    match p.body {
+        Some(v1::diff_patch::Body::Binary(b)) => {
+            assert!(b.image);
+            assert_eq!(
+                (b.old_size, b.new_size, b.encoding.as_str()),
+                (100, 300, "")
+            );
+        }
+        other => panic!("binaire attendu : {other:?}"),
+    }
+    let s = conn.git_diff_list(src).await.unwrap();
+    let f = &s.files[0];
+    assert!(f.binary);
+    assert_eq!((f.old_size, f.new_size), (100, 300));
+}
+
+#[tokio::test]
+async fn blob_get_stages_and_worktree() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "a.txt", "un\n");
+    std::fs::write(repo.join("a.txt"), "deux\n").unwrap();
+    common::git(&repo, &["add", "a.txt"]);
+    std::fs::write(repo.join("a.txt"), "trois\n").unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let get = |rev: &str, path: &str| conn.git_blob_get(blob_req(&a.ws, rev, path));
+    let b = get(":0", "a.txt").await.unwrap();
+    assert_eq!(
+        (b.data.as_slice(), b.size, b.binary),
+        (&b"deux\n"[..], 5, false)
+    );
+    assert_eq!(b.sha, out(&repo, &["rev-parse", ":0:a.txt"]));
+    assert_eq!(get("HEAD", "a.txt").await.unwrap().data, b"un\n");
+    assert_eq!(get("", "a.txt").await.unwrap().data, b"trois\n");
+    assert_eq!(code(get("--", "a.txt").await), "invalid_argument");
+    assert_eq!(code(get("--output=x", "a.txt").await), "invalid_argument");
+    assert_eq!(code(get("", "../x").await), "invalid_argument");
+    assert!(!repo.join("x").exists());
+}
+
+#[tokio::test]
+async fn blob_over_10_mib_not_read() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let size = (10 << 20) + 1;
+    std::fs::write(repo.join("gros"), vec![b'a'; size]).unwrap();
+    common::git(&repo, &["add", "gros"]);
+    common::git(&repo, &["commit", "-q", "-m", "gros"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    for rev in ["HEAD", ""] {
+        let b = conn
+            .git_blob_get(blob_req(&a.ws, rev, "gros"))
+            .await
+            .unwrap();
+        assert!(b.too_large && b.data.is_empty(), "{rev:?}");
+        assert_eq!(b.size, size as u64, "{rev:?}");
+    }
+    let mut small = blob_req(&a.ws, "HEAD", "gros");
+    small.max_bytes = 10;
+    let b = conn.git_blob_get(small).await.unwrap();
+    assert!(b.too_large && b.data.is_empty());
+}
+
+#[tokio::test]
+async fn pruned_blob_is_stale_diff() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "p.txt", "élagué\n");
+    let sha = out(&repo, &["rev-parse", "HEAD:p.txt"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    std::fs::remove_file(repo.join(".git/objects").join(&sha[..2]).join(&sha[2..])).unwrap();
+    match conn.git_blob_get(blob_req(&a.ws, "HEAD", "p.txt")).await {
+        Err(ClientError::Daemon(e)) => {
+            assert_eq!(e.code, "stale_diff", "{}", e.message);
+        }
+        other => panic!("stale_diff attendu : {other:?}"),
+    }
+}
+
+/// Dépôt non approuvé : `core.fsmonitor` commande, `textconv` (`*.txt diff=x`), `clean` (`*.dat filter=x`) et
+/// un sous-module à `ignore = none` dont le filtre écrit un témoin : les lectures du diff réussissent sans rien
+/// lancer. Un `include.path` non approuvé : `git_config_unknown` partout, rien lancé (ruling B2). Approuvé, le
+/// filtre tourne (contrôle).
+#[tokio::test]
+async fn diff_reads_never_run_local_commands() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let bin = root.join("bin");
+    let w = |n: &str| root.join(format!("témoin-{n}"));
+    let edited = |repo: &Path| {
+        committed(repo, "a.txt", "a\n");
+        committed(repo, "b.dat", "b\n");
+        std::fs::write(repo.join("a.txt"), "c\n").unwrap();
+        std::fs::write(repo.join("b.dat"), "d\n").unwrap();
+    };
+    let r1 = common::git_repo(&root);
+    edited(&r1);
+    // Commits faits avant la configuration : `git commit` lancerait le filtre.
+    let sub = embedded_submodule(&root, &r1, "sub");
+    std::fs::write(
+        r1.join(".gitmodules"),
+        "[submodule \"sub\"]\n\tpath = sub\n\turl = ../source-sm\n\tignore = none\n",
+    )
+    .unwrap();
+    common::git(&r1, &["add", ".gitmodules"]);
+    common::git(&r1, &["commit", "-q", "-m", "gitmodules"]);
+    script(&bin.join("fsm"), &w("fsm"), "exit 1");
+    script(&bin.join("tc"), &w("tc"), "cat \"$1\"");
+    script(&bin.join("cl"), &w("cl"), "cat");
+    let set =
+        |repo: &Path, k: &str, v: &Path| common::git(repo, &["config", k, v.to_str().unwrap()]);
+    set(&r1, "core.fsmonitor", &bin.join("fsm"));
+    set(&r1, "diff.x.textconv", &bin.join("tc"));
+    set(&r1, "filter.x.clean", &bin.join("cl"));
+    script(&bin.join("ext"), &w("ext"), "exit 0");
+    script(&bin.join("dcmd"), &w("dcmd"), "exit 0");
+    set(&r1, "diff.external", &bin.join("ext"));
+    set(&r1, "diff.x.command", &bin.join("dcmd"));
+    std::fs::write(
+        r1.join(".git/info/attributes"),
+        "*.txt diff=x\n*.dat filter=x\n",
+    )
+    .unwrap();
+    script(&bin.join("cl-sub"), &w("cl-sub"), "cat");
+    set(&sub, "filter.z.clean", &bin.join("cl-sub"));
+    set(&sub, "core.fsmonitor", &bin.join("fsm"));
+    std::fs::write(sub.join(".git/info/attributes"), "* filter=z\n").unwrap();
+    std::fs::write(sub.join("s"), "t\n").unwrap();
+
+    std::fs::create_dir_all(root.join("r2")).unwrap();
+    let r2 = common::git_repo(&root.join("r2"));
+    edited(&r2);
+    script(&bin.join("cl-inc"), &w("cl-inc"), "cat");
+    let body = format!(
+        "[filter \"y\"]\n\tclean = {}\n",
+        bin.join("cl-inc").display()
+    );
+    std::fs::write(r2.join("inclus"), body).unwrap();
+    common::git(&r2, &["config", "include.path", "../inclus"]);
+    std::fs::write(r2.join(".git/info/attributes"), "*.dat filter=y\n").unwrap();
+
+    let conn = home.desktop_git().await;
+    let none = |what: &str| {
+        for n in ["fsm", "tc", "cl", "cl-sub", "cl-inc", "ext", "dcmd"] {
+            assert!(!w(n).exists(), "{what} : témoin {n} écrit");
+        }
+    };
+    let a1 = added(&conn, &r1).await;
+    let a2 = added(&conn, &r2).await;
+    for (a, refused) in [(&a1, false), (&a2, true)] {
+        let src = source(&a.ws, v1::DiffSourceKind::DiffSourceUnstaged, "", "");
+        let reads = [
+            conn.git_diff_list(src.clone()).await.map(drop),
+            conn.git_diff_file(diff_req(src.clone(), "a.txt"))
+                .await
+                .map(drop),
+            conn.git_diff_file(diff_req(src.clone(), "b.dat"))
+                .await
+                .map(drop),
+            conn.git_blob_get(blob_req(&a.ws, "", "a.txt"))
+                .await
+                .map(drop),
+            conn.git_blob_get(blob_req(&a.ws, ":0", "a.txt"))
+                .await
+                .map(drop),
+        ];
+        for (i, r) in reads.into_iter().enumerate() {
+            match (refused, r) {
+                (false, Ok(())) => {}
+                (true, Err(ClientError::Daemon(e))) => {
+                    assert_eq!(e.code, "git_config_unknown", "{i}")
+                }
+                (_, other) => panic!("lecture {i}, refus {refused} : {other:?}"),
+            }
+        }
+        none(if refused {
+            "include.path"
+        } else {
+            "non approuvé"
+        });
+    }
+    let s = conn
+        .git_diff_list(source(
+            &a1.ws,
+            v1::DiffSourceKind::DiffSourceUnstaged,
+            "",
+            "",
+        ))
+        .await
+        .unwrap();
+    assert!(
+        s.files.iter().all(|f| f.path != "sub"),
+        "sous-module parcouru : {s:?}"
+    );
+
+    approve(&conn, &a1).await;
+    let src = source(&a1.ws, v1::DiffSourceKind::DiffSourceUnstaged, "", "");
+    conn.git_diff_file(diff_req(src, "b.dat")).await.unwrap();
+    assert!(w("cl").exists(), "approuvé : le filtre n'a pas tourné");
+}
+
+#[tokio::test]
+async fn diff_needs_git_2_38() {
+    let mut home = Home::new().await;
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    let bin = home.dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'git version 2.37.1'; exit 0; fi\nexec '{}' \"$@\"\n",
+        real.trim()
+    );
+    std::fs::write(bin.join("git"), script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let conn = home.desktop_git_with(&[("PATH", OsStr::new(&path))]).await;
+    assert_eq!(
+        code(conn.git_diff_list(Default::default()).await),
+        "git_too_old"
+    );
+    assert_eq!(
+        code(conn.git_diff_file(Default::default()).await),
+        "git_too_old"
+    );
+    assert_eq!(
+        code(conn.git_blob_get(Default::default()).await),
+        "git_too_old"
+    );
+}
+
+// J5b, tâche 3 : patch de bloc.
+
+/// Référence du bloc `i` d'un patch servi, comme l'app l'envoie.
+fn hunk_of(p: &v1::DiffPatch, i: usize) -> v1::HunkRef {
+    let h = &p.hunks[i];
+    v1::HunkRef {
+        old_blob: p.old_blob.clone(),
+        new_blob: p.new_blob.clone(),
+        old_start: h.old_start,
+        old_lines: h.old_lines,
+        new_start: h.new_start,
+        new_lines: h.new_lines,
+        ..Default::default()
+    }
+}
+
+fn hunk_stage(ws: &str, path: &str, h: v1::HunkRef, unstage: bool) -> v1::GitStage {
+    v1::GitStage {
+        hunk: Some(h),
+        unstage,
+        ..stage_req(ws, &[path])
+    }
+}
+
+fn hunk_discard(ws: &str, path: &str, h: v1::HunkRef) -> v1::GitDiscard {
+    v1::GitDiscard {
+        hunk: Some(h),
+        ..discard_req(ws, &[path])
+    }
+}
+
+/// `a.txt` de 20 lignes validé, puis lignes 2 et 18 changées dans l'arbre (deux blocs) ; rend le contenu
+/// validé et le contenu changé.
+fn two_hunks(repo: &Path) -> (String, String) {
+    let lines: Vec<String> = (1..=20).map(|n| format!("l{n}\n")).collect();
+    committed(repo, "a.txt", &lines.concat());
+    let mut changed = lines.clone();
+    changed[1] = "deux\n".into();
+    changed[17] = "dix-huit\n".into();
+    std::fs::write(repo.join("a.txt"), changed.concat()).unwrap();
+    (lines.concat(), changed.concat())
+}
+
+async fn patch_of(
+    conn: &Connection,
+    ws: &str,
+    kind: v1::DiffSourceKind,
+    path: &str,
+) -> v1::DiffPatch {
+    let src = source(ws, kind, "", "");
+    conn.git_diff_file(diff_req(src, path)).await.unwrap()
+}
+
+#[tokio::test]
+async fn hunk_stage_then_stale() {
+    use v1::DiffSourceKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    two_hunks(&repo);
+    std::fs::write(repo.join("neuf.txt"), "x\n").unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let p = patch_of(&conn, &a.ws, K::DiffSourceUnstaged, "a.txt").await;
+    assert_eq!(p.hunks.len(), 2);
+    conn.git_stage(hunk_stage(&a.ws, "a.txt", hunk_of(&p, 1), false))
+        .await
+        .unwrap();
+    let cached = out(&repo, &["diff", "--cached"]);
+    assert!(
+        cached.contains("+dix-huit") && !cached.contains("+deux"),
+        "{cached}"
+    );
+    assert!(out(&repo, &["diff"]).contains("+deux"));
+    // Diff relu, puis fichier changé : la même référence est périmée, l'index intact.
+    let p = patch_of(&conn, &a.ws, K::DiffSourceUnstaged, "a.txt").await;
+    let index = out(&repo, &["ls-files", "-s"]);
+    std::fs::write(repo.join("a.txt"), "autre\n").unwrap();
+    let r = conn
+        .git_stage(hunk_stage(&a.ws, "a.txt", hunk_of(&p, 0), false))
+        .await;
+    assert_eq!(code(r), "stale_diff");
+    assert_eq!(out(&repo, &["ls-files", "-s"]), index);
+    // Un non suivi, ou plus d'un chemin : refusés.
+    let r = conn
+        .git_stage(hunk_stage(&a.ws, "neuf.txt", hunk_of(&p, 0), false))
+        .await;
+    assert_eq!(code(r), "invalid_argument");
+    let mut two = hunk_stage(&a.ws, "a.txt", hunk_of(&p, 0), false);
+    two.paths.push("neuf.txt".into());
+    assert_eq!(code(conn.git_stage(two).await), "invalid_argument");
+}
+
+/// Renommage indexé avec deux modifications (`git mv a.txt b.txt` puis `add`), lu comme la vue le lit
+/// (`old_path`) : retirer un bloc de l'index réussit et garde le renommage indexé ; puis, `b.txt` changé
+/// dans l'arbre, indexer un bloc et en abandonner un autre réussissent aussi.
+#[tokio::test]
+async fn hunk_of_staged_rename() {
+    use v1::DiffSourceKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let (_, changed) = two_hunks(&repo);
+    common::git(&repo, &["checkout", "--", "a.txt"]);
+    common::git(&repo, &["mv", "a.txt", "b.txt"]);
+    std::fs::write(repo.join("b.txt"), &changed).unwrap();
+    common::git(&repo, &["add", "b.txt"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let read_as_view = |kind| {
+        let mut req = diff_req(source(&a.ws, kind, "", ""), "b.txt");
+        req.old_path = "a.txt".into();
+        conn.git_diff_file(req)
+    };
+    let renamed = |p: &v1::DiffPatch, i| v1::HunkRef {
+        old_path: "a.txt".into(),
+        ..hunk_of(p, i)
+    };
+    let p = read_as_view(K::DiffSourceStaged).await.unwrap();
+    assert_eq!(p.hunks.len(), 2);
+    conn.git_stage(hunk_stage(&a.ws, "b.txt", renamed(&p, 0), true))
+        .await
+        .unwrap();
+    let status = out(&repo, &["diff", "--cached", "-M", "--name-status"]);
+    assert!(
+        status.starts_with('R') && status.ends_with("a.txt\tb.txt"),
+        "{status}"
+    );
+    assert_eq!(out(&repo, &["ls-files"]), "b.txt");
+    let cached = out(&repo, &["diff", "--cached", "-M"]);
+    assert!(
+        cached.contains("+dix-huit") && !cached.contains("+deux"),
+        "{cached}"
+    );
+    assert!(out(&repo, &["diff"]).contains("+deux"));
+    assert_eq!(read(&repo, "b.txt"), changed);
+    // Arbre contre index : indexer le bloc retiré, puis abandonner un nouveau bloc.
+    let p = read_as_view(K::DiffSourceUnstaged).await.unwrap();
+    assert_eq!(p.hunks.len(), 1);
+    conn.git_stage(hunk_stage(&a.ws, "b.txt", renamed(&p, 0), false))
+        .await
+        .unwrap();
+    assert!(out(&repo, &["diff", "--cached", "-M"]).contains("+deux"));
+    std::fs::write(repo.join("b.txt"), changed.replace("l10\n", "dix\n")).unwrap();
+    let p = read_as_view(K::DiffSourceUnstaged).await.unwrap();
+    assert_eq!(p.hunks.len(), 1);
+    conn.git_discard(hunk_discard(&a.ws, "b.txt", renamed(&p, 0)))
+        .await
+        .unwrap();
+    assert_eq!(read(&repo, "b.txt"), changed);
+    let status = out(&repo, &["diff", "--cached", "-M", "--name-status"]);
+    assert!(status.starts_with('R'), "{status}");
+}
+
+#[tokio::test]
+async fn hunk_unstage() {
+    use v1::DiffSourceKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let (_, changed) = two_hunks(&repo);
+    common::git(&repo, &["add", "a.txt"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let p = patch_of(&conn, &a.ws, K::DiffSourceStaged, "a.txt").await;
+    assert_eq!(p.hunks.len(), 2);
+    conn.git_stage(hunk_stage(&a.ws, "a.txt", hunk_of(&p, 0), true))
+        .await
+        .unwrap();
+    let cached = out(&repo, &["diff", "--cached"]);
+    assert!(
+        cached.contains("+dix-huit") && !cached.contains("+deux"),
+        "{cached}"
+    );
+    assert_eq!(read(&repo, "a.txt"), changed);
+}
+
+/// Nom que git cite dans l'en-tête du diff (`"`, `\\`, tabulation) : un bloc s'indexe puis s'abandonne.
+#[tokio::test]
+async fn hunk_of_quoted_path() {
+    use v1::DiffSourceKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let lines: Vec<String> = (1..=20).map(|n| format!("l{n}\n")).collect();
+    let mut changed = lines.clone();
+    changed[1] = "deux\n".into();
+    changed[17] = "dix-huit\n".into();
+    let names = ["a\"b\\c.txt", "t\tab.txt"];
+    for name in names {
+        committed(&repo, name, &lines.concat());
+        std::fs::write(repo.join(name), changed.concat()).unwrap();
+    }
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    for name in names {
+        let p = patch_of(&conn, &a.ws, K::DiffSourceUnstaged, name).await;
+        assert_eq!(p.hunks.len(), 2, "{name}");
+        conn.git_stage(hunk_stage(&a.ws, name, hunk_of(&p, 0), false))
+            .await
+            .unwrap_or_else(|e| panic!("{name} : {e:?}"));
+        let cached = out(&repo, &["diff", "--cached", "--", name]);
+        assert!(
+            cached.contains("+deux") && !cached.contains("+dix-huit"),
+            "{cached}"
+        );
+        let p = patch_of(&conn, &a.ws, K::DiffSourceUnstaged, name).await;
+        conn.git_discard(hunk_discard(&a.ws, name, hunk_of(&p, 0)))
+            .await
+            .unwrap_or_else(|e| panic!("{name} : {e:?}"));
+        assert!(!read(&repo, name).contains("dix-huit"), "{name}");
+    }
+}
+
+/// windows-1252 et fins CRLF : le bloc indexé arrive dans l'index octet pour octet.
+#[tokio::test]
+async fn hunk_bytes_exact_windows1252_crlf() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let line = |s: &str| [s.as_bytes(), b" caf\xe9\r\n"].concat();
+    let lines: Vec<Vec<u8>> = (1..=20).map(|n| line(&format!("l{n}"))).collect();
+    std::fs::write(repo.join("w.txt"), lines.concat()).unwrap();
+    common::git(&repo, &["add", "w.txt"]);
+    common::git(&repo, &["commit", "-q", "-m", "w"]);
+    let mut changed = lines.clone();
+    changed[1] = b"deux th\xe9\r\n".to_vec();
+    changed[17] = b"dix-huit th\xe9\r\n".to_vec();
+    std::fs::write(repo.join("w.txt"), changed.concat()).unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let p = patch_of(
+        &conn,
+        &a.ws,
+        v1::DiffSourceKind::DiffSourceUnstaged,
+        "w.txt",
+    )
+    .await;
+    assert_eq!((p.encoding.as_str(), p.hunks.len()), ("windows-1252", 2));
+    conn.git_stage(hunk_stage(&a.ws, "w.txt", hunk_of(&p, 1), false))
+        .await
+        .unwrap();
+    let mut expected = lines.clone();
+    expected[17] = changed[17].clone();
+    assert_eq!(out_bytes(&repo, &["show", ":w.txt"]), expected.concat());
+}
+
+#[tokio::test]
+async fn hunk_discard_is_undoable() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let (original, changed) = two_hunks(&repo);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let p = patch_of(
+        &conn,
+        &a.ws,
+        v1::DiffSourceKind::DiffSourceUnstaged,
+        "a.txt",
+    )
+    .await;
+    conn.git_discard(hunk_discard(&a.ws, "a.txt", hunk_of(&p, 0)))
+        .await
+        .unwrap();
+    let left = read(&repo, "a.txt");
+    assert_eq!(left, original.replace("l18\n", "dix-huit\n"));
+    assert_eq!(last_label(&conn, &a.ws).await, "Abandon d'un bloc de a.txt");
+    let plan = conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert!(plan.done && plan.refused_paths.is_empty(), "{plan:?}");
+    assert_eq!(read(&repo, "a.txt"), changed);
+}
+
+/// Dépôt d'archive dont un filtre lance une commande : tout geste de bloc demande l'approbation, rien ne
+/// tourne.
+#[tokio::test]
+async fn hunk_needs_trust() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let source = common::git_repo(&root);
+    two_hunks(&source);
+    common::git(&source, &["commit", "-q", "-am", "deux blocs"]);
+    common::git(&root, &["clone", "-q", "repo", "archive"]);
+    let repo = root.join("archive");
+    std::fs::write(repo.join("a.txt"), "changé\n").unwrap();
+    let witness = root.join("témoin");
+    let clean = root.join("bin").join("cl");
+    script(&clean, &witness, "cat");
+    common::git(
+        &repo,
+        &["config", "filter.x.clean", clean.to_str().unwrap()],
+    );
+    std::fs::write(repo.join(".git/info/attributes"), "* filter=x\n").unwrap();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let h = v1::HunkRef::default;
+    for unstage in [false, true] {
+        let r = conn
+            .git_stage(hunk_stage(&a.ws, "a.txt", h(), unstage))
+            .await;
+        assert_eq!(code(r), "git_trust_required");
+    }
+    let r = conn.git_discard(hunk_discard(&a.ws, "a.txt", h())).await;
+    assert_eq!(code(r), "git_trust_required");
+    assert!(!witness.exists(), "filtre lancé sans approbation");
+}
+
+/// Abandonner un bloc écrit l'arbre : une inclusion suivie dans l'arbre le refuse (`include_in_tree`).
+#[tokio::test]
+async fn hunk_discard_include_in_tree() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "partage.cfg", "[core]\n\tabbrev = 12\n");
+    let (_, changed) = two_hunks(&repo);
+    common::git(&repo, &["config", "include.path", "../partage.cfg"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    // Inclusion non approuvée : statut refusé (`git_config_unknown`), relevé fait.
+    let _ = conn.git_status_get(&a.ws).await;
+    approve(&conn, &a).await;
+    let p = patch_of(
+        &conn,
+        &a.ws,
+        v1::DiffSourceKind::DiffSourceUnstaged,
+        "a.txt",
+    )
+    .await;
+    let r = conn
+        .git_discard(hunk_discard(&a.ws, "a.txt", hunk_of(&p, 0)))
+        .await;
+    assert_eq!(code(r), "include_in_tree");
+    assert_eq!(read(&repo, "a.txt"), changed);
+}
+
+// J5b, tâche 4 : conflits.
+
+/// `name` de `repo` écrit (octets), indexé et validé.
+fn committed_bytes(repo: &Path, name: &str, bytes: &[u8]) {
+    std::fs::write(repo.join(name), bytes).unwrap();
+    common::git(repo, &["add", name]);
+    common::git(repo, &["commit", "-q", "-m", name]);
+}
+
+/// `name` dans `repo` : `base` validé, `branch` y met `incoming`, `main` y met `current` ; `merge` : fusion
+/// de `branch` par git, en conflit.
+fn conflict_on(repo: &Path, name: &str, sides: [&[u8]; 3], branch: &str, merge: bool) {
+    let [base, current, incoming] = sides;
+    committed_bytes(repo, name, base);
+    common::git(repo, &["checkout", "-q", "-b", branch]);
+    committed_bytes(repo, name, incoming);
+    common::git(repo, &["checkout", "-q", "main"]);
+    committed_bytes(repo, name, current);
+    if merge {
+        out(repo, &["merge", branch]);
+        assert!(!out(repo, &["ls-files", "-u"]).is_empty(), "pas de conflit");
+    }
+}
+
+fn resolve_req(ws: &str, path: &str, c: &v1::Conflict) -> v1::GitConflictResolve {
+    v1::GitConflictResolve {
+        workspace_id: ws.into(),
+        path: path.into(),
+        read_hash: c.read_hash.clone(),
+        ..Default::default()
+    }
+}
+
+fn disk(repo: &Path, name: &str) -> Vec<u8> {
+    std::fs::read(repo.join(name)).unwrap()
+}
+
+/// Fusion lancée par `GitRefOp MERGE` : trois étages, résultat à marqueurs diff3, libellés par rôle.
+#[tokio::test]
+async fn conflict_get_stages_and_labels() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let sides: [&[u8]; 3] = [b"base\n", b"actuel\n", b"entrant\n"];
+    conflict_on(&repo, "f", sides, "feature/x", false);
+    committed(&repo, "propre", "x\n");
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let req = v1::GitRefOp {
+        target: "feature/x".into(),
+        ..ref_req(&a.ws, v1::GitRefKind::Merge)
+    };
+    ref_op(&conn, &mut events, req).await.unwrap();
+    let c = conn.git_conflict_get(&a.ws, "f").await.unwrap();
+    assert_eq!((c.path.as_str(), c.kind.as_str()), ("f", "UU"));
+    assert!(c.has_base && c.has_current && c.has_incoming && c.has_result);
+    assert_eq!(
+        (&c.base[..], &c.current[..], &c.incoming[..]),
+        (&b"base\n"[..], &b"actuel\n"[..], &b"entrant\n"[..])
+    );
+    assert_eq!(c.result, disk(&repo, "f"));
+    assert!(String::from_utf8_lossy(&c.result).contains("|||||||"));
+    assert_eq!(c.current_label, "Actuel (HEAD · main)");
+    assert_eq!(c.incoming_label, "Entrant (feature/x)");
+    assert!(c.utf8 && !c.binary && !c.single_pane);
+    assert_eq!(c.read_hash.len(), 64, "{}", c.read_hash);
+    match conn.git_conflict_get(&a.ws, "propre").await {
+        Err(ClientError::Daemon(e)) => {
+            assert_eq!(
+                (e.code.as_str(), e.message.as_str()),
+                ("invalid_argument", "not in conflict")
+            )
+        }
+        other => panic!("invalid_argument attendu : {other:?}"),
+    }
+    assert_eq!(
+        code(conn.git_conflict_get(&a.ws, "../f").await),
+        "invalid_argument"
+    );
+}
+
+/// Même fichier en conflit différent dans l'espace principal et un espace lié : chacun lit son index.
+#[tokio::test]
+async fn linked_worktree_reads_own_stages() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    committed(&repo, "f", "base\n");
+    let base = out(&repo, &["rev-parse", "HEAD"]);
+    for (b, text) in [("b1", "entrant 1\n"), ("b2", "entrant 2\n")] {
+        common::git(&repo, &["checkout", "-q", "-b", b, &base]);
+        committed(&repo, "f", text);
+    }
+    common::git(&repo, &["checkout", "-q", "main"]);
+    committed(&repo, "f", "principal\n");
+    common::git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "lie", "../lie", &base],
+    );
+    let lie = root.join("lie");
+    committed(&lie, "f", "lié\n");
+    out(&repo, &["merge", "b1"]);
+    out(&lie, &["merge", "b2"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let lie_ws = ws_at(&conn, &lie).await;
+    let main = conn.git_conflict_get(&a.ws, "f").await.unwrap();
+    assert_eq!(
+        (&main.current[..], &main.incoming[..]),
+        (&b"principal\n"[..], &b"entrant 1\n"[..])
+    );
+    let linked = conn.git_conflict_get(&lie_ws, "f").await.unwrap();
+    assert_eq!(
+        (&linked.current[..], &linked.incoming[..]),
+        ("lié\n".as_bytes(), &b"entrant 2\n"[..])
+    );
+    assert_eq!(linked.result, disk(&lie, "f"));
+}
+
+/// Rebase : « Entrant » est le commit de l'utilisateur ; le garder le garde.
+#[tokio::test]
+async fn rebase_take_incoming_keeps_user_commit() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let sides: [&[u8]; 3] = [b"base\n", b"le mien\n", b"amont\n"];
+    conflict_on(&repo, "g", sides, "amont", false);
+    out(&repo, &["rebase", "amont"]);
+    assert!(
+        !out(&repo, &["ls-files", "-u"]).is_empty(),
+        "pas de conflit"
+    );
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "g").await.unwrap();
+    assert_eq!(
+        (&c.current[..], &c.incoming[..]),
+        (&b"amont\n"[..], &b"le mien\n"[..])
+    );
+    assert!(
+        c.current_label.starts_with("Actuel (base du rebase"),
+        "{}",
+        c.current_label
+    );
+    assert!(
+        c.incoming_label.starts_with("Entrant (votre commit"),
+        "{}",
+        c.incoming_label
+    );
+    let req = v1::GitConflictResolve {
+        take: v1::ConflictSide::Incoming as i32,
+        ..resolve_req(&a.ws, "g", &c)
+    };
+    let done = conn.git_conflict_resolve(req).await.unwrap();
+    assert_eq!(read(&repo, "g"), "le mien\n");
+    assert_eq!(out(&repo, &["ls-files", "-u"]), "");
+    assert!(done.has_result);
+    assert_ne!(done.read_hash, c.read_hash);
+    assert_eq!(done.path, "g");
+}
+
+/// Supprimé d'un côté : `UD` gardé (« Garder le fichier »), `DU` supprimé (« Le supprimer », annulable).
+#[tokio::test]
+async fn ud_du_keep_or_delete() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    every_conflict(&repo);
+    out(&repo, &["merge", "leur"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let h = conn.git_conflict_get(&a.ws, "h").await.unwrap();
+    assert_eq!(h.kind, "UD");
+    assert!(h.has_base && h.has_current && !h.has_incoming && h.incoming.is_empty());
+    let g = conn.git_conflict_get(&a.ws, "g").await.unwrap();
+    assert_eq!(g.kind, "DU");
+    assert!(g.has_base && !g.has_current && g.has_incoming);
+    let keep = v1::GitConflictResolve {
+        mark_resolved: true,
+        ..resolve_req(&a.ws, "h", &h)
+    };
+    conn.git_conflict_resolve(keep).await.unwrap();
+    assert_eq!(out(&repo, &["ls-files", "-u", "h"]), "");
+    assert_eq!(out(&repo, &["show", ":h"]), "h nôtre");
+    let delete = v1::GitConflictResolve {
+        delete: true,
+        ..resolve_req(&a.ws, "g", &g)
+    };
+    let done = conn.git_conflict_resolve(delete).await.unwrap();
+    assert!(!done.has_result && done.read_hash.is_empty());
+    assert!(!repo.join("g").exists());
+    assert_eq!(out(&repo, &["ls-files", "--", "g"]), "");
+    conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    assert_eq!(read(&repo, "g"), "g leur\n");
+    assert_eq!(out(&repo, &["ls-files", "-u", "g"]).lines().count(), 2);
+}
+
+/// Binaire : garder l'actuel, annuler, garder l'entrant.
+#[tokio::test]
+async fn binary_take_sides() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    every_conflict(&repo);
+    out(&repo, &["merge", "leur"]);
+    let bin = |tail: &[u8]| [b"\0\x01binaire\0".as_slice(), tail].concat();
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    for (side, tail) in [
+        (v1::ConflictSide::Current, b"notre".as_slice()),
+        (v1::ConflictSide::Incoming, b"leur".as_slice()),
+    ] {
+        let c = conn.git_conflict_get(&a.ws, "bin").await.unwrap();
+        assert!(c.binary, "{side:?}");
+        assert_eq!(c.kind, "UU");
+        let req = v1::GitConflictResolve {
+            take: side as i32,
+            ..resolve_req(&a.ws, "bin", &c)
+        };
+        conn.git_conflict_resolve(req).await.unwrap();
+        assert_eq!(disk(&repo, "bin"), bin(tail), "{side:?}");
+        assert_eq!(out(&repo, &["ls-files", "-u", "bin"]), "");
+        conn.git_undo(undo_req(&a.ws)).await.unwrap();
+    }
+}
+
+/// Ajouté des deux côtés : un texte à deux étages.
+#[tokio::test]
+async fn aa_is_text() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    every_conflict(&repo);
+    out(&repo, &["merge", "leur"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "n").await.unwrap();
+    assert_eq!(c.kind, "AA");
+    assert!(!c.has_base && c.has_current && c.has_incoming);
+    assert!(c.utf8 && !c.binary && !c.single_pane);
+    assert_eq!(
+        (&c.current[..], &c.incoming[..]),
+        ("nôtre\n".as_bytes(), &b"leur\n"[..])
+    );
+}
+
+/// Marqueur restant : `conflicts`, rien écrit ; « Marquer quand même » écrit et indexe ; fichier changé
+/// depuis la lecture : `conflict_stale`, fichier intact.
+#[tokio::test]
+async fn resolve_guards() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    merge_conflict(&repo);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "f").await.unwrap();
+    let before = disk(&repo, "f");
+    let marked = b"a\n=======\nb\n".to_vec();
+    let req = v1::GitConflictResolve {
+        content: Some(marked.clone()),
+        mark_resolved: true,
+        ..resolve_req(&a.ws, "f", &c)
+    };
+    match conn.git_conflict_resolve(req.clone()).await {
+        Err(ClientError::Daemon(e)) => assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            ("conflicts", "conflict markers left in f")
+        ),
+        other => panic!("conflicts attendu : {other:?}"),
+    }
+    assert_eq!(disk(&repo, "f"), before);
+    let forced = v1::GitConflictResolve {
+        allow_markers: true,
+        ..req
+    };
+    conn.git_conflict_resolve(forced).await.unwrap();
+    assert_eq!(disk(&repo, "f"), marked);
+    assert_eq!(out(&repo, &["ls-files", "-u", "f"]), "");
+    assert_eq!(out_bytes(&repo, &["show", ":f"]), marked);
+
+    let h = conn.git_conflict_get(&a.ws, "h").await.unwrap();
+    std::fs::write(repo.join("h"), "changé par un agent\n").unwrap();
+    let req = v1::GitConflictResolve {
+        content: Some(b"le mien\n".to_vec()),
+        mark_resolved: true,
+        ..resolve_req(&a.ws, "h", &h)
+    };
+    match conn.git_conflict_resolve(req).await {
+        Err(ClientError::Daemon(e)) => assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            ("conflict_stale", "file changed on disk since it was read")
+        ),
+        other => panic!("conflict_stale attendu : {other:?}"),
+    }
+    assert_eq!(read(&repo, "h"), "changé par un agent\n");
+    assert!(!out(&repo, &["ls-files", "-u", "h"]).is_empty());
+}
+
+/// Conflit de liens symboliques : jamais édité comme un texte (`binary`, `single_pane`, aucun étage) ; ⌘S
+/// refusé, le lien intact ; garder un côté reste permis.
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_conflict_never_written() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let link = |to: &str| {
+        let _ = std::fs::remove_file(repo.join("l"));
+        std::os::unix::fs::symlink(to, repo.join("l")).unwrap();
+    };
+    link("a");
+    common::git(&repo, &["add", "l"]);
+    common::git(&repo, &["commit", "-q", "-m", "base"]);
+    common::git(&repo, &["checkout", "-q", "-b", "leur"]);
+    link("b");
+    common::git(&repo, &["commit", "-q", "-am", "leur"]);
+    common::git(&repo, &["checkout", "-q", "main"]);
+    link("c");
+    common::git(&repo, &["commit", "-q", "-am", "nôtre"]);
+    out(&repo, &["merge", "leur"]);
+    assert!(
+        !out(&repo, &["ls-files", "-u"]).is_empty(),
+        "pas de conflit"
+    );
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "l").await.unwrap();
+    assert!(c.binary && c.single_pane, "{c:?}");
+    assert!(c.current.is_empty() && c.incoming.is_empty() && c.base.is_empty());
+    for mark_resolved in [false, true] {
+        let req = v1::GitConflictResolve {
+            content: Some(b"texte\n".to_vec()),
+            mark_resolved,
+            ..resolve_req(&a.ws, "l", &c)
+        };
+        match conn.git_conflict_resolve(req).await {
+            Err(ClientError::Daemon(e)) => assert_eq!(
+                (e.code.as_str(), e.message.as_str()),
+                ("invalid_argument", "l is a symbolic link: keep a side")
+            ),
+            other => panic!("refus attendu : {other:?}"),
+        }
+        let meta = std::fs::symlink_metadata(repo.join("l")).unwrap();
+        assert!(meta.file_type().is_symlink(), "lien remplacé");
+        assert_eq!(std::fs::read_link(repo.join("l")).unwrap(), Path::new("c"));
+    }
+    let take = v1::GitConflictResolve {
+        take: v1::ConflictSide::Incoming as i32,
+        ..resolve_req(&a.ws, "l", &c)
+    };
+    conn.git_conflict_resolve(take).await.unwrap();
+    assert_eq!(std::fs::read_link(repo.join("l")).unwrap(), Path::new("b"));
+}
+
+/// ⌘S deux fois sans indexer : la seconde avec l'empreinte rendue par la première ; le chemin reste en conflit.
+#[tokio::test]
+async fn save_twice_without_add() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    merge_conflict(&repo);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "f").await.unwrap();
+    let save = |hash: &str, text: &[u8]| v1::GitConflictResolve {
+        content: Some(text.to_vec()),
+        read_hash: hash.into(),
+        ..resolve_req(&a.ws, "f", &c)
+    };
+    let first = conn
+        .git_conflict_resolve(save(&c.read_hash, b"un\n"))
+        .await
+        .unwrap();
+    assert_eq!(read(&repo, "f"), "un\n");
+    conn.git_conflict_resolve(save(&first.read_hash, b"deux\n"))
+        .await
+        .unwrap();
+    assert_eq!(read(&repo, "f"), "deux\n");
+    assert!(out(&repo, &["ls-files", "-u"]).contains("\tf"));
+    let r = conn
+        .git_conflict_resolve(save(&c.read_hash, b"trois\n"))
+        .await;
+    assert_eq!(code(r), "conflict_stale");
+    assert_eq!(read(&repo, "f"), "deux\n");
+}
+
+/// Résultat CRLF : lu et écrit octet pour octet.
+#[tokio::test]
+async fn crlf_round_trip() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let sides: [&[u8]; 3] = [b"a\r\nb\r\n", b"a\r\nX\r\n", b"a\r\nY\r\n"];
+    conflict_on(&repo, "w.txt", sides, "b", true);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "w.txt").await.unwrap();
+    assert_eq!(c.result, disk(&repo, "w.txt"));
+    assert!(c.result.windows(2).any(|w| w == b"\r\n"));
+    let resolved = b"a\r\nX\r\nY\r\n".to_vec();
+    let req = v1::GitConflictResolve {
+        content: Some(resolved.clone()),
+        mark_resolved: true,
+        ..resolve_req(&a.ws, "w.txt", &c)
+    };
+    conn.git_conflict_resolve(req).await.unwrap();
+    assert_eq!(disk(&repo, "w.txt"), resolved);
+    assert_eq!(out_bytes(&repo, &["show", ":w.txt"]), resolved);
+}
+
+/// `take` par `GitConflictResolve` : le verrou n'est pris qu'une fois, rien n'attend.
+#[tokio::test]
+async fn take_through_resolve_does_not_hang() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    merge_conflict(&repo);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "f").await.unwrap();
+    let req = v1::GitConflictResolve {
+        take: v1::ConflictSide::Current as i32,
+        ..resolve_req(&a.ws, "f", &c)
+    };
+    timeout(WAIT, conn.git_conflict_resolve(req))
+        .await
+        .expect("résolution bloquée")
+        .unwrap();
+    assert_eq!(read(&repo, "f"), "actuel\n");
+    assert_eq!(last_label(&conn, &a.ws).await, "Côté gardé dans 1 fichier");
+}
+
+/// 3 Mio : un seul volet, étages non envoyés, jamais `snapshot_too_large`.
+#[tokio::test]
+async fn big_conflict_single_pane() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let body = "x".repeat(99) + "\n";
+    let big = |first: &str| format!("{first}\n{}", body.repeat(30_000)).into_bytes();
+    let (b, c, i) = (big("base"), big("actuel"), big("entrant"));
+    conflict_on(&repo, "gros.txt", [&b, &c, &i], "b", true);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "gros.txt").await.unwrap();
+    assert!(c.single_pane);
+    assert!(c.base.is_empty() && c.current.is_empty() && c.incoming.is_empty());
+    assert!(c.has_base && c.has_current && c.has_incoming);
+    assert_eq!(c.result, disk(&repo, "gros.txt"));
+}
+
+/// Hors UTF-8 : un seul volet.
+#[tokio::test]
+async fn non_utf8_single_pane() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let sides: [&[u8]; 3] = [b"caf\xe9\n", b"th\xe9\n", b"the\xe9\n"];
+    conflict_on(&repo, "w.txt", sides, "b", true);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "w.txt").await.unwrap();
+    assert!(!c.utf8 && c.single_pane && !c.binary);
+    assert!(c.current.is_empty() && c.incoming.is_empty());
+    assert_eq!(c.result, disk(&repo, "w.txt"));
+}
+
+/// Dépôt d'archive à filtre et `textconv` témoins : `GitConflictGet` et ⌘S ne lancent rien ; « Marquer
+/// résolu » demande l'approbation, rien écrit.
+#[tokio::test]
+async fn conflict_get_never_runs_local_commands() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let source = common::git_repo(&root);
+    merge_conflict(&source);
+    common::git(&source, &["merge", "--abort"]);
+    common::git(&root, &["clone", "-q", "repo", "archive"]);
+    let repo = root.join("archive");
+    common::git(&repo, &["branch", "-q", "b", "origin/b"]);
+    out(&repo, &["merge", "b"]);
+    assert!(
+        !out(&repo, &["ls-files", "-u"]).is_empty(),
+        "pas de conflit"
+    );
+    let witness = |n: &str| root.join(format!("témoin-{n}"));
+    let bin = root.join("bin");
+    script(&bin.join("cl"), &witness("cl"), "cat");
+    script(&bin.join("tc"), &witness("tc"), "cat \"$1\"");
+    let set = |k: &str, v: &Path| common::git(&repo, &["config", k, v.to_str().unwrap()]);
+    set("filter.x.clean", &bin.join("cl"));
+    set("diff.x.textconv", &bin.join("tc"));
+    std::fs::write(repo.join(".git/info/attributes"), "* filter=x diff=x\n").unwrap();
+    let none = |what: &str| {
+        for n in ["cl", "tc"] {
+            assert!(!witness(n).exists(), "{what} : témoin {n} écrit");
+        }
+    };
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let c = conn.git_conflict_get(&a.ws, "f").await.unwrap();
+    assert_eq!(c.kind, "UU");
+    none("lecture");
+    let before = disk(&repo, "f");
+    for content in [None, Some("résolu\n".into())] {
+        let req = v1::GitConflictResolve {
+            content,
+            mark_resolved: true,
+            ..resolve_req(&a.ws, "f", &c)
+        };
+        assert_eq!(
+            code(conn.git_conflict_resolve(req).await),
+            "git_trust_required"
+        );
+        assert_eq!(disk(&repo, "f"), before);
+    }
+    none("marquer résolu");
+    let save = v1::GitConflictResolve {
+        content: Some("résolu\n".into()),
+        ..resolve_req(&a.ws, "f", &c)
+    };
+    conn.git_conflict_resolve(save).await.unwrap();
+    assert_eq!(read(&repo, "f"), "résolu\n");
+    none("⌘S");
+}
+
+/// Arrêt pendant un push abandonné et un `GitConflictResolve` en attente du verrou : le démon sort sous
+/// `SHUTDOWN_WAIT`, la résolution refusée en `db`, le fichier en conflit intact, le faux `ssh` vivant et
+/// sans signal.
+#[tokio::test]
+async fn shutdown_during_conflict_resolve_returns_within_budget() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    common::git(&repo, &["remote", "add", "origin", "ssh://faux/x"]);
+    let ssh = FakeSsh::new(&root);
+    let (path, command) = ssh.env();
+    let env = [
+        ("PATH", OsStr::new(&path)),
+        ("GIT_SSH_COMMAND", OsStr::new(&command)),
+    ];
+    let conn = home.desktop_git_with(&env).await;
+    let a = added(&conn, &repo).await;
+    conn.git_remote_op(remote_req(&a.ws, v1::GitRemoteKind::Push))
+        .await
+        .unwrap();
+    ssh.started().await;
+    merge_conflict(&repo);
+    let before = disk(&repo, "f");
+    let other = connect(&home.paths, v1::ClientKind::Desktop).await.unwrap();
+    let req = v1::GitConflictResolve {
+        workspace_id: a.ws.clone(),
+        path: "f".into(),
+        content: Some("résolu\n".into()),
+        mark_resolved: true,
+        read_hash: "quelconque".into(),
+        ..Default::default()
+    };
+    let resolve = tokio::spawn(async move { other.git_conflict_resolve(req).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!resolve.is_finished(), "résolu sans attendre le verrou");
+    let at = Instant::now();
+    conn.shutdown().await.unwrap();
+    let daemon = home.daemon.as_mut().unwrap();
+    while daemon.0.try_wait().unwrap().is_none() {
+        assert!(
+            at.elapsed() < Duration::from_secs(4),
+            "démon retenu par le push"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(code(resolve.await.unwrap()), "db");
+    assert_eq!(disk(&repo, "f"), before);
+    assert!(ssh.alive(), "faux ssh tué avec le démon");
+    assert_eq!(ssh.signals(), "", "signal reçu par le faux ssh");
+}
+
+/// Le fichier en conflit est une inclusion suivie de la configuration : « Marquer résolu » avec un
+/// contenu qui y ajoute `filter.x.clean` est refusé, le témoin ne tourne jamais, rien n'est indexé.
+#[tokio::test]
+async fn resolve_into_tracked_include_refused() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    // Modifié ici, supprimé là-bas (`UD`) : le fichier reste une configuration lisible, sans marqueur.
+    committed(&repo, "partage.cfg", "[core]\n\tabbrev = 12\n");
+    common::git(&repo, &["checkout", "-q", "-b", "b"]);
+    common::git(&repo, &["rm", "-q", "partage.cfg"]);
+    common::git(&repo, &["commit", "-q", "-m", "retiré"]);
+    common::git(&repo, &["checkout", "-q", "main"]);
+    committed(&repo, "partage.cfg", "[core]\n\tabbrev = 10\n");
+    out(&repo, &["merge", "b"]);
+    assert!(
+        !out(&repo, &["ls-files", "-u"]).is_empty(),
+        "pas de conflit"
+    );
+    common::git(&repo, &["config", "include.path", "../partage.cfg"]);
+    std::fs::write(repo.join(".git/info/attributes"), "* filter=x\n").unwrap();
+    let witness = root.join("témoin");
+    let clean = root.join("bin").join("cl");
+    script(&clean, &witness, "cat");
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let _ = conn.git_status_get(&a.ws).await;
+    approve(&conn, &a).await;
+    let c = conn.git_conflict_get(&a.ws, "partage.cfg").await.unwrap();
+    let before = disk(&repo, "partage.cfg");
+    let req = v1::GitConflictResolve {
+        content: Some(format!("[filter \"x\"]\n\tclean = {}\n", clean.display()).into_bytes()),
+        mark_resolved: true,
+        ..resolve_req(&a.ws, "partage.cfg", &c)
+    };
+    assert_eq!(
+        code(conn.git_conflict_resolve(req).await),
+        "include_in_tree"
+    );
+    assert!(!witness.exists(), "filtre lancé par l'inclusion écrite");
+    assert_eq!(disk(&repo, "partage.cfg"), before);
+    assert!(!out(&repo, &["ls-files", "-u", "partage.cfg"]).is_empty());
+}
+
+// J5b, tâche 12 : bout en bout (démon réel, vrai git).
+
+/// Le geste du diff de bout en bout : liste, patch du fichier, « Indexer le bloc » du second bloc, puis
+/// commit ; seul ce bloc est validé, l'autre reste dans l'arbre et dans le diff.
+#[tokio::test]
+async fn diff_then_stage_hunk_then_commit() {
+    use v1::DiffSourceKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    two_hunks(&repo);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let list = conn
+        .git_diff_list(source(&a.ws, K::DiffSourceUnstaged, "", ""))
+        .await
+        .unwrap();
+    assert_eq!(listed(&list), [("a.txt", "M", false)]);
+    let p = patch_of(&conn, &a.ws, K::DiffSourceUnstaged, "a.txt").await;
+    assert_eq!(p.hunks.len(), 2);
+    conn.git_stage(hunk_stage(&a.ws, "a.txt", hunk_of(&p, 1), false))
+        .await
+        .unwrap();
+    let staged = patch_of(&conn, &a.ws, K::DiffSourceStaged, "a.txt").await;
+    assert!(text_of(&staged).contains("+dix-huit"), "{staged:?}");
+    commit(&conn, &mut events, commit_req(&a.ws, "un bloc", false))
+        .await
+        .unwrap();
+    let head = out(&repo, &["show", "HEAD:a.txt"]);
+    assert!(
+        head.contains("dix-huit") && !head.contains("deux"),
+        "{head}"
+    );
+    assert_eq!(out(&repo, &["log", "-1", "--format=%s"]), "un bloc");
+    let left = patch_of(&conn, &a.ws, K::DiffSourceUnstaged, "a.txt").await;
+    assert_eq!(left.hunks.len(), 1);
+    assert!(text_of(&left).contains("+deux"), "{left:?}");
+    assert_eq!(out(&repo, &["diff", "--cached"]), "");
+}
+
+/// Fusion en conflit : le diff renvoie à la vue de conflit, `GitConflictGet` lit les trois étages,
+/// `GitConflictResolve` écrit le résultat et l'indexe, puis « Continuer » (J5a) finit la fusion.
+#[tokio::test]
+async fn conflicted_merge_resolved_in_view() {
+    use v1::DiffSourceKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let sides: [&[u8]; 3] = [b"base\n", b"actuel\n", b"entrant\n"];
+    conflict_on(&repo, "f", sides, "feature/x", false);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    let merge = v1::GitRefOp {
+        target: "feature/x".into(),
+        ..ref_req(&a.ws, v1::GitRefKind::Merge)
+    };
+    ref_op(&conn, &mut events, merge).await.unwrap();
+    let src = source(&a.ws, K::DiffSourceUnstaged, "", "");
+    match conn.git_diff_file(diff_req(src, "f")).await {
+        Err(ClientError::Daemon(e)) => assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            ("conflicts", "open the conflict view")
+        ),
+        other => panic!("conflicts attendu : {other:?}"),
+    }
+    let c = conn.git_conflict_get(&a.ws, "f").await.unwrap();
+    assert_eq!(
+        (&c.current[..], &c.incoming[..]),
+        (&b"actuel\n"[..], &b"entrant\n"[..])
+    );
+    let req = v1::GitConflictResolve {
+        content: Some(b"actuel et entrant\n".to_vec()),
+        mark_resolved: true,
+        ..resolve_req(&a.ws, "f", &c)
+    };
+    conn.git_conflict_resolve(req).await.unwrap();
+    assert_eq!(read(&repo, "f"), "actuel et entrant\n");
+    assert_eq!(out(&repo, &["ls-files", "-u"]), "");
+    ref_op(&conn, &mut events, ref_req(&a.ws, v1::GitRefKind::Continue))
+        .await
+        .unwrap();
+    let s = conn.git_status_get(&a.ws).await.unwrap();
+    assert!(s.operation.is_none(), "{s:?}");
+    assert_eq!(
+        out(&repo, &["rev-parse", "HEAD^2"]),
+        out(&repo, &["rev-parse", "feature/x"])
+    );
+    assert_eq!(out(&repo, &["show", "HEAD:f"]), "actuel et entrant");
+}
+
+/// Note posée sur une ligne d'un diff réel, démon arrêté puis relancé : la note (et son état) revient, et
+/// sa ligne est toujours celle d'un bloc du diff relu.
+#[tokio::test]
+async fn notes_survive_daemon_restart() {
+    use v1::DiffSourceKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    two_hunks(&repo);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let p = patch_of(&conn, &a.ws, K::DiffSourceUnstaged, "a.txt").await;
+    let line = p.hunks[1].new_start;
+    let set = v1::ReviewNoteSet {
+        workspace_id: a.ws.clone(),
+        note: Some(v1::ReviewNote {
+            path: "a.txt".into(),
+            side: "new".into(),
+            line_start: line,
+            line_end: line,
+            body: "pourquoi dix-huit ?".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let id = conn.review_note_set(set).await.unwrap().notes[0].id.clone();
+    let sent = v1::ReviewNoteSet {
+        workspace_id: a.ws.clone(),
+        ids: vec![id.clone()],
+        state: "sent".into(),
+        ..Default::default()
+    };
+    conn.review_note_set(sent).await.unwrap();
+    conn.shutdown().await.unwrap();
+    let conn = home.desktop_git().await;
+    let notes = conn.review_note_list(&a.ws).await.unwrap().notes;
+    assert_eq!(notes.len(), 1);
+    let n = &notes[0];
+    assert_eq!(
+        (
+            n.id.as_str(),
+            n.path.as_str(),
+            n.body.as_str(),
+            n.state.as_str()
+        ),
+        (id.as_str(), "a.txt", "pourquoi dix-huit ?", "sent")
+    );
+    let p = patch_of(&conn, &a.ws, K::DiffSourceUnstaged, "a.txt").await;
+    assert!(p.hunks.iter().any(|h| h.new_start == n.line_start), "{p:?}");
 }

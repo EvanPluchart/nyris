@@ -836,6 +836,12 @@ pub fn commands() -> Vec<CommandInfo> {
 /// Git (J5a, spec J5 §5.19) : sur l'espace de la fenêtre ; sans espace git, le panneau
 /// Modifications s'ouvre sur son état vide.
 fn git_commands() -> Vec<CommandInfo> {
+    use crate::diff::notes::DiffAddNote;
+    use crate::diff::send::SendNotesToTerminal;
+    use crate::diff::{
+        DiffIgnoreWhitespace, DiffNextHunk, DiffPrevHunk, DiffToggleSplit, DiffToggleWrap,
+        OpenBranchChanges, OpenChangesInTabs, OpenStagedChanges, OpenWorkspaceChanges,
+    };
     let command = |action: Box<dyn Action>, label, keywords: &'static [&'static str]| CommandInfo {
         action,
         label,
@@ -925,6 +931,62 @@ fn git_commands() -> Vec<CommandInfo> {
             Box::new(GitSkip),
             "Passer le commit",
             &["git", "rebase", "cherry-pick", "skip"],
+        ),
+        // J5b : le diff, les notes de revue. Actions des espaces `diff::` (comme `source_control::`).
+        command(
+            Box::new(OpenWorkspaceChanges),
+            "Ouvrir les modifications de l'espace",
+            &["git", "diff", "changements", "head"],
+        ),
+        command(
+            Box::new(OpenBranchChanges),
+            "Ouvrir les modifications de la branche",
+            &["git", "diff", "branche", "base"],
+        ),
+        command(
+            Box::new(OpenStagedChanges),
+            "Ouvrir les modifications indexées",
+            &["git", "diff", "index", "staged"],
+        ),
+        command(
+            Box::new(OpenChangesInTabs),
+            "Ouvrir les modifications en onglets",
+            &["git", "diff", "onglets", "fichiers"],
+        ),
+        command(
+            Box::new(SendNotesToTerminal),
+            "Envoyer les notes au terminal",
+            &["revue", "notes", "agent", "terminal"],
+        ),
+        command(
+            Box::new(DiffNextHunk),
+            "Bloc suivant",
+            &["diff", "hunk", "suivant", "conflit"],
+        ),
+        command(
+            Box::new(DiffPrevHunk),
+            "Bloc précédent",
+            &["diff", "hunk", "précédent", "conflit"],
+        ),
+        command(
+            Box::new(DiffAddNote),
+            "Noter la ligne",
+            &["diff", "revue", "note", "commentaire"],
+        ),
+        command(
+            Box::new(DiffToggleWrap),
+            "Diff : retour à la ligne",
+            &["diff", "wrap", "lignes longues"],
+        ),
+        command(
+            Box::new(DiffToggleSplit),
+            "Diff : côte à côte",
+            &["diff", "split", "unifié"],
+        ),
+        command(
+            Box::new(DiffIgnoreWhitespace),
+            "Diff : ignorer les espaces",
+            &["diff", "espaces", "whitespace", "-w"],
         ),
     ]
 }
@@ -1106,6 +1168,25 @@ pub fn source_control_commands() -> Vec<CommandInfo> {
     ]
 }
 
+/// Recherche du diff et enregistrement du conflit (`diff::`, `conflict::`, contextes `Diff` et
+/// `Conflict`) : rangés dans l'éditeur des raccourcis, jamais dans la palette (leur espace de noms
+/// n'est pas `nyris::`, donc le registre n'a pas à les porter).
+pub fn diff_commands() -> Vec<CommandInfo> {
+    let command = |action: Box<dyn Action>, label| CommandInfo {
+        action,
+        label,
+        category: "Git",
+        keywords: &[],
+    };
+    vec![
+        command(Box::new(crate::diff::DiffFind), "Rechercher dans le diff"),
+        command(
+            Box::new(crate::conflict::ConflictSave),
+            "Enregistrer le conflit",
+        ),
+    ]
+}
+
 /// Clavier de la barre d'onglets (`tab_bar::`, contexte `TabBar`) : rangé dans l'éditeur des
 /// raccourcis, jamais dans la palette.
 pub fn tab_bar_commands() -> Vec<CommandInfo> {
@@ -1151,6 +1232,65 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    /// `DiffFind` et `ConflictSave` : dans l'éditeur des raccourcis (`diff_commands`), jamais dans la
+    /// palette ni dans le décompte « Git » ; hors de l'espace `nyris::`.
+    #[test]
+    fn diff_commands_stay_out_of_the_palette() {
+        let palette: Vec<&str> = commands().iter().map(|c| c.action.name()).collect();
+        let listed: Vec<(&str, &str, &str)> = diff_commands()
+            .iter()
+            .map(|c| (c.action.name(), c.label, c.category))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("diff::DiffFind", "Rechercher dans le diff", "Git"),
+                ("conflict::ConflictSave", "Enregistrer le conflit", "Git"),
+            ]
+        );
+        for (name, ..) in listed {
+            assert!(!palette.contains(&name), "{name} dans la palette");
+        }
+    }
+
+    /// Les onze commandes de J5b, libellés français, dans la palette.
+    #[test]
+    fn j5b_commands_are_in_the_palette() {
+        let list = commands();
+        let label = |name: &str| {
+            list.iter()
+                .find(|c| c.action.name() == name)
+                .map(|c| c.label)
+        };
+        for (name, text) in [
+            (
+                "diff::OpenWorkspaceChanges",
+                "Ouvrir les modifications de l'espace",
+            ),
+            (
+                "diff::OpenBranchChanges",
+                "Ouvrir les modifications de la branche",
+            ),
+            (
+                "diff::OpenStagedChanges",
+                "Ouvrir les modifications indexées",
+            ),
+            (
+                "diff::OpenChangesInTabs",
+                "Ouvrir les modifications en onglets",
+            ),
+            ("diff::SendNotesToTerminal", "Envoyer les notes au terminal"),
+            ("diff::DiffNextHunk", "Bloc suivant"),
+            ("diff::DiffPrevHunk", "Bloc précédent"),
+            ("diff::DiffAddNote", "Noter la ligne"),
+            ("diff::DiffToggleWrap", "Diff : retour à la ligne"),
+            ("diff::DiffToggleSplit", "Diff : côte à côte"),
+            ("diff::DiffIgnoreWhitespace", "Diff : ignorer les espaces"),
+        ] {
+            assert_eq!(label(name), Some(text), "{name}");
+        }
+    }
 
     #[test]
     fn every_command_has_label_and_category() {
@@ -1203,9 +1343,11 @@ mod tests {
         assert!(list.iter().all(|c| c.category != "Fenêtre"));
         // J5a : barre de droite, Modifications, récupérer, tirer, pousser, forcer, synchroniser,
         // publier, valider, valider et pousser, modifier, remiser, restaurer, annuler, continuer,
-        // abandonner, passer ; J5c : ouvrir le graphe, accélérer le graphe.
+        // abandonner, passer (17) ; J5b : ouvrir les modifications de l'espace, de la branche, indexées et
+        // en onglets, envoyer les notes, bloc suivant et précédent, noter la ligne, retour à la ligne, côte
+        // à côte, ignorer les espaces (11) ; J5c : ouvrir le graphe, accélérer le graphe (2).
         let git = list.iter().filter(|c| c.category == "Git").count();
-        assert_eq!(git, 19);
+        assert_eq!(git, 30);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

@@ -580,7 +580,8 @@ impl Link {
 
     /// Espaces suivis par la veille git (`GitWatch`) : ceux des fenêtres complètes ouvertes dont la
     /// barre de droite est ouverte sur « Modifications », et ceux montrés par une fenêtre ouverte (de
-    /// toute sorte) dont le document porte une feuille de `WATCHED_VIEWS` ; triés ; jamais « Hors projet ».
+    /// toute sorte) dont le document porte une feuille d'une sorte de `WATCHED_VIEWS` (onglet caché
+    /// compris) ; triés ; jamais « Hors projet ».
     pub(crate) fn git_watch_union(&self, cx: &App) -> Vec<String> {
         let ws = &self.windows;
         let mut spaces: Vec<String> = ws

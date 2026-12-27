@@ -157,6 +157,11 @@ pub(crate) fn run(view: WeakEntity<GraphView>, act: Act, window: &mut Window, cx
                 shell.update(cx, |s, cx| s.activate_workspace(&ws, true, window, cx));
             }
         }
+        Act::Diff(sha) => {
+            if let Some(space) = view.upgrade().map(|v| v.read(cx).space.clone()) {
+                crate::diff::open_diff(super::detail::commit_diff(&space, &sha, None), cx);
+            }
+        }
     }
 }
 

@@ -364,6 +364,73 @@ impl TabArea {
         cx.notify();
     }
 
+    /// Vue du terminal `id`, d'un onglet de la portée : celle tenue, sinon (onglet stationné) une
+    /// neuve, rattachée comme au retour de l'onglet (l'instantané d'attache porte ses modes). Son
+    /// onglet compte comme caché depuis maintenant : la règle de stationnement le relâchera. `None`
+    /// sans connexion, zone stationnée ou terminal hors de la portée.
+    pub(crate) fn wake(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<TerminalView>> {
+        if let Some(view) = self.views.get(id) {
+            return Some(view.clone());
+        }
+        let conn = self.connection(cx).filter(|_| !self.parked)?;
+        let tab = {
+            let doc = self.doc.read(cx);
+            let tab = doc.doc.as_ref()?.tab_of(id)?.to_owned();
+            (doc.scope_of(&tab) == self.scope).then_some(tab)?
+        };
+        let link = spawn_link(conn, id.to_owned(), cx);
+        self.add_view(id.to_owned(), link, window, cx);
+        if self.shown_tab.as_ref() != Some(&tab) {
+            self.hidden.insert(tab, cx.background_executor().now());
+        }
+        cx.notify();
+        self.views.get(id).cloned()
+    }
+
+    /// `SendNotesToTerminal` : les notes ouvertes de l'espace de cette zone, au terminal (`diff::send`) ;
+    /// hors d'un espace (terminal flottant), refusé avec sa raison.
+    pub(crate) fn send_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match layout::layout_workspace_id(&self.layout) {
+            Some(space) => crate::diff::send::send_notes(space.to_owned(), window, cx),
+            None => {
+                let text = crate::diff::send::FLOATING;
+                crate::source_control::toast(
+                    gpui_kit::component::notification::Notification::warning(text),
+                    text,
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Commande du diff (palette, menu) : la vue active de la zone, si c'est un diff (ou, pour F7, un
+    /// conflit) ; sinon un avis, jamais un geste muet.
+    pub(crate) fn diff_command(
+        &mut self,
+        command: crate::diff::DiffCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self
+            .tree(cx)
+            .and_then(Node::active_leaf)
+            .and_then(|id| self.leaf_views.get(id))
+            .cloned();
+        if !crate::diff::run_command(view.as_ref(), command, window, cx) {
+            let text = crate::diff::NO_DIFF;
+            crate::source_control::toast(
+                gpui_kit::component::notification::Notification::warning(text),
+                text,
+                cx,
+            );
+        }
+    }
+
     pub fn connection(&self, cx: &App) -> Option<Arc<Connection>> {
         self.doc.read(cx).conn.clone()
     }
@@ -467,9 +534,13 @@ impl TabArea {
             Some(view) => view.read(cx).focus_handle().clone(),
             None => {
                 let leaf = self.tree(cx).and_then(Node::active_leaf);
-                match leaf.and_then(|id| self.slots.get(id)) {
-                    Some((handle, _)) => handle.clone(),
-                    None => return false,
+                let inner = leaf
+                    .and_then(|id| self.leaf_views.get(id))
+                    .and_then(|view| crate::view_slot::view_focus(view, cx));
+                match (inner, leaf.and_then(|id| self.slots.get(id))) {
+                    (Some(handle), Some(_)) => handle,
+                    (_, Some((handle, _))) => handle.clone(),
+                    (_, None) => return false,
                 }
             }
         };
@@ -784,6 +855,53 @@ impl TabArea {
     /// en cours, ou un onglet épinglé (même au repos), demandent **une** confirmation qui nomme les
     /// panneaux occupés. Puis une seule écriture.
     fn close_tabs(&mut self, tabs: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let leaves: Vec<String> = self.doc.read(cx).doc.as_ref().map_or(Vec::new(), |d| {
+            let tabs = tabs.iter().filter_map(|t| d.tab(t));
+            tabs.flat_map(|t| t.tree.leaf_ids())
+                .map(str::to_owned)
+                .collect()
+        });
+        let again = tabs.clone();
+        if self.ask_unsaved(&leaves, window, cx, move |area, window, cx| {
+            area.close_tabs_now(again.clone(), window, cx)
+        }) {
+            return;
+        }
+        self.close_tabs_now(tabs, window, cx);
+    }
+
+    /// Une vue de `leaves` porte des modifications non enregistrées (vue de conflit) : « Fermer
+    /// sans enregistrer ? », `then` une fois confirmé ; vrai si la question est posée.
+    fn ask_unsaved(
+        &self,
+        leaves: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> bool {
+        let unsaved = leaves.iter().any(|l| {
+            self.leaf_views
+                .get(l)
+                .is_some_and(|v| crate::view_slot::view_unsaved(v, cx))
+        });
+        if !unsaved {
+            return false;
+        }
+        let this = cx.weak_entity();
+        crate::source_control::confirm(
+            window,
+            cx,
+            "Fermer sans enregistrer ?".into(),
+            "Les modifications faites ici seront perdues.".into(),
+            "Fermer",
+            move |window, cx| {
+                this.update(cx, |area, cx| then(area, window, cx)).ok();
+            },
+        );
+        true
+    }
+
+    fn close_tabs_now(&mut self, tabs: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         if tabs.is_empty() || self.doc.update(cx, |doc, cx| doc.refused(cx)) {
             return;
         }
@@ -1042,7 +1160,7 @@ impl TabArea {
                 .and_then(|t| t.active_leaf())
                 .map(str::to_owned);
             if let Some(view) = view {
-                self.close_view(&view, cx);
+                self.close_view(&view, window, cx);
             }
             return;
         };
@@ -1104,8 +1222,15 @@ impl TabArea {
     }
 
     /// « Fermer » d'une vue : sa feuille retirée du document, une écriture ; aucun terminal en jeu.
-    fn close_view(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.doc.update(cx, |doc, cx| doc.close_view(id, cx));
+    /// Modifiée et pas enregistrée : confirmé d'abord (`ask_unsaved`).
+    pub(crate) fn close_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let leaf = id.to_owned();
+        let close = move |area: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+            area.doc.update(cx, |doc, cx| doc.close_view(&leaf, cx));
+        };
+        if !self.ask_unsaved(&[id.to_owned()], window, cx, close.clone()) {
+            close(self, window, cx);
+        }
     }
 
     /// ⌘⇧↩ : le panneau actif de l'onglet montré agrandi, ou revenu ; une écriture. Le focus reste
@@ -2046,8 +2171,10 @@ fn render_node(
             view, id, active, ..
         } => {
             let (owner, leaf) = (weak.clone(), id.clone());
-            let close = move |_: &mut Window, cx: &mut App| {
-                owner.update(cx, |area, cx| area.close_view(&leaf, cx)).ok();
+            let close = move |window: &mut Window, cx: &mut App| {
+                owner
+                    .update(cx, |area, cx| area.close_view(&leaf, window, cx))
+                    .ok();
             };
             let focus = slots.get(id).map(|(handle, _)| handle.clone());
             let leaf = v_flex()
@@ -8698,5 +8825,47 @@ mod drag_daemon_tests {
                 && h.text(&pb).iter().any(|l| l.contains("MARQUE-42"))
         });
         assert_eq!(terminals(&mut h), before, "aucun terminal créé ni tué");
+    }
+}
+
+/// Vues des feuilles (`leaf_views`) : gardées quand leur onglet est caché, retirées à la fermeture.
+#[cfg(test)]
+mod leaf_view_tests {
+    use gpui::TestAppContext;
+    use nyris_protocol::v1::response;
+
+    use crate::daemon_link::tests::until;
+    use crate::diff::tests::{LEAF, diff_fake, reads, tab, text_patch};
+
+    /// Onglet de diff caché puis remontré : même entité, aucun second `GitDiffFile`.
+    #[gpui::test]
+    fn leaf_view_kept_while_tab_hidden(cx: &mut TestAppContext) {
+        let d = diff_fake(cx, LEAF, vec![response::Result::DiffPatch(text_patch())]);
+        let t = tab(cx, &d);
+        until(cx, "lu", |cx| t.read_with(cx, |t, _| t.patch.is_some()));
+        let area = d.win.2.read_with(cx, |s, _| s.workspace.clone().unwrap());
+        let doc = area.read_with(cx, |a, _| a.doc.clone());
+        for shown in ["t-l1", "t-v-1"] {
+            doc.update(cx, |d, cx| d.activate(shown, cx));
+            cx.run_until_parked();
+            let same = area.read_with(cx, |a, _| {
+                a.leaf_views.get("v-1").map(|v| v.entity_id()) == Some(t.entity_id())
+            });
+            assert!(same, "{shown}");
+        }
+        assert_eq!(reads(&d.fake).len(), 1);
+    }
+
+    /// Feuille fermée : son entrée retirée.
+    #[gpui::test]
+    fn leaf_view_dropped_on_close(cx: &mut TestAppContext) {
+        let d = diff_fake(cx, LEAF, vec![response::Result::DiffPatch(text_patch())]);
+        tab(cx, &d);
+        let area = d.win.2.read_with(cx, |s, _| s.workspace.clone().unwrap());
+        let doc = area.read_with(cx, |a, _| a.doc.clone());
+        doc.update(cx, |d, cx| d.close_view("v-1", cx));
+        until(cx, "retirée", |cx| {
+            area.read_with(cx, |a, _| !a.leaf_views.contains_key("v-1"))
+        });
     }
 }

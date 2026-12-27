@@ -859,6 +859,9 @@ impl SpaceDoc {
                 title: t.title.as_deref(),
                 label: t.label.as_deref(),
                 view: t.tree.active_leaf().and_then(|l| t.tree.view_kind(l)),
+                view_title: t.tree.active_leaf().and_then(|l| {
+                    crate::view_slot::view_title(t.tree.view_kind(l)?, t.tree.view_extra(l)?)
+                }),
                 osc: name.as_deref(),
                 cwd: t
                     .tree
@@ -2219,6 +2222,21 @@ mod echo_tests {
         let mut written = queue(&["X", "Y"]);
         assert!(own_echo(&mut written, "Y"));
         assert!(written.is_empty());
+    }
+
+    /// Onglet dont la feuille active est un diff : titré par sa feuille ; un éditeur : sa sorte.
+    #[test]
+    fn diff_tab_titled_from_leaf() {
+        let mut sd = SpaceDoc::new("ws:lab".into(), String::new());
+        sd.doc = nyris_runtime::tabs::parse_doc(
+            r#"{"v":2,"tabs":[
+            {"id":"t-v-1","tree":{"view":"diff","id":"v-1","active":true,"workspace":"lab",
+                "source":{"kind":"unstaged"},"path":"src/app.rs"}},
+            {"id":"t-v-2","tree":{"view":"editor","id":"v-2","active":true}}
+        ],"active":"t-v-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(sd.tab_titles(), ["Δ app.rs", "Éditeur"]);
     }
 
     fn queue(jsons: &[&str]) -> VecDeque<Pending> {
