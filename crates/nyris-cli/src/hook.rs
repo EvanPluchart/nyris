@@ -658,7 +658,8 @@ mod tests {
             json!({"hook_event_name": "PostToolUse", "tool_name": "apply_patch", "cwd": "/r",
                    "tool_input": {"input": patch}}),
         );
-        assert_eq!(ev.lines[0].path, "/r/src/a.rs");
+        let joined = Path::new("/r").join("src/a.rs");
+        assert_eq!(ev.lines[0].path, joined.to_string_lossy());
         assert!(line_hashes("Bash", &json!({"command": "ls"})).is_empty());
     }
 
