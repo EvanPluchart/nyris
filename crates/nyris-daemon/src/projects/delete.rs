@@ -248,7 +248,7 @@ pub(crate) async fn start_guarded(
     }
     let name = Path::new(&t.ws.path).file_name().unwrap_or_default();
     let label = t.ws.display_name.clone();
-    let op = operations::start(
+    let mut op = operations::start(
         &ctx.projects,
         v1::Operation {
             kind: "delete".into(),
@@ -258,6 +258,10 @@ pub(crate) async fn start_guarded(
             ..Default::default()
         },
     )?;
+    // Le nettoyage dit lui-même ses refus (cause dans le plan) : aucune carte en échec côté app (L2).
+    if guarded {
+        op.quiet();
+    }
     let started = v1::OperationStarted {
         op_id: op.op_id.clone(),
     };
@@ -312,7 +316,19 @@ async fn delete(
     guarded: bool,
 ) -> Result<v1::OperationResult, v1::Error> {
     // Gardée : refusée s'il reste un terminal vivant, sinon il n'y a rien à fermer.
-    let close = |id: String| async move {
+    // `step` : la garde (1 à 3), que les tests arrêtent juste avant (`Operations::before_guard`).
+    let close = |id: String, step: u8| async move {
+        #[cfg(test)]
+        {
+            let pause =
+                (ctx.projects.operations.before_guard.lock().unwrap()).take_if(|p| p.0 == step);
+            if let Some((_, reached, resume)) = pause {
+                reached.notify_one();
+                resume.notified().await;
+            }
+        }
+        #[cfg(not(test))]
+        let _ = step;
         if !guarded {
             close_terminals(ctx, &id).await;
         } else if !ctx.terminals.live_in(&id).is_empty() {
@@ -342,7 +358,7 @@ async fn delete(
         ..Default::default()
     };
     // Avant l'archive : plus personne ne change le worktree pendant qu'elle tourne.
-    close(ws.id.clone()).await?;
+    close(ws.id.clone(), 1).await?;
     archive(ctx, op, req, checkout, ws, &mut result).await?;
 
     // Dernière occasion d'annuler : ensuite, tout va au bout.
@@ -350,7 +366,7 @@ async fn delete(
     op.check()?;
     // Fermés encore (le terminal de l'archive, un shell ouvert entre-temps) avant de relire HEAD : plus
     // rien ne commite ensuite.
-    close(ws.id.clone()).await?;
+    close(ws.id.clone(), 2).await?;
     // Relu après l'archive, qui a pu commiter, détacher HEAD ou changer de branche.
     let entry = settled(&t, repo).await?;
     let name = path.file_name().unwrap_or_default();
@@ -371,7 +387,7 @@ async fn delete(
     // ponytail: gardée, un terminal ouvert pendant `git worktree remove` est encore fermé par `forget` ;
     // fenêtre de la durée de `remove`.
     if guarded {
-        close(ws.id.clone()).await.map_err(saved_on)?;
+        close(ws.id.clone(), 3).await.map_err(saved_on)?;
     }
     remove(req, repo, path, &shared(repo, ws), &env)
         .await
@@ -391,7 +407,7 @@ async fn delete(
             tracing::info!(branch, "branche choisie à la création : gardée");
             result.branch_kept = true;
         }
-        (None, Some(branch)) if merged(repo, ws, branch).await => {
+        (None, Some(branch)) if merged(ctx, repo, checkout, ws, branch).await => {
             let operands = [OsStr::new(branch)];
             let deleted = git::git_shared(repo, &["branch", "-D"], &operands, &env);
             let deleted = deleted.await;
@@ -571,17 +587,26 @@ async fn save_commits(
     Err(err("conflict", message))
 }
 
-/// `branch` est contenue dans la base de l'espace (rangée, sinon détectée, relue par `pin`), et n'est pas
-/// la branche par défaut. Base introuvable : non.
-async fn merged(repo: &Path, ws: &WorkspaceRow, branch: &str) -> bool {
+/// `branch` est contenue dans la base de l'espace (rangée, sinon détectée, relue par `pin`), et n'est ni
+/// la branche par défaut ni la base rangée de l'emplacement ou d'un autre espace (`bases::protected`, les
+/// noms normalisés). Base introuvable, ou une base illisible : non.
+async fn merged(
+    ctx: &OpCtx,
+    repo: &Path,
+    checkout: &CheckoutRow,
+    ws: &WorkspaceRow,
+    branch: &str,
+) -> bool {
     let detected = match bases::detect(repo).await.as_str() {
         "" => None,
         d => bases::pin(repo, d).await.ok(),
     };
     let default = detected
         .as_ref()
-        .map(|d| d.remote.as_ref().map_or(&d.name, |(_, b)| b));
-    if default.is_some_and(|d| d == branch) {
+        .map_or("", |d| d.remote.as_ref().map_or(&d.name, |(_, b)| b));
+    let own = ws.base_ref.as_deref();
+    let protected = bases::protected(&ctx.projects.db(), checkout, default, own);
+    if protected.is_none_or(|p| p.contains(branch)) {
         return false;
     }
     // Rangée, elle a pu disparaître depuis.
@@ -1151,6 +1176,22 @@ mod tests {
         assert!(rev(&f.repo, "refs/heads/main").await.is_some());
     }
 
+    /// Branche fusionnée qui sert de base rangée à un autre espace (nom complet ou court) : gardée, l'espace
+    /// frère garde sa base (L1).
+    #[tokio::test]
+    async fn sibling_base_kept() {
+        for base in ["refs/heads/b", "b"] {
+            let f = fixture("wt", "b");
+            space(&f.ctx, "frere", &f.path.with_file_name("frere"), "worktree");
+            let mut sibling = row(&f.ctx, "frere").unwrap();
+            sibling.base_ref = Some(base.into());
+            f.ctx.projects.db().workspace_upsert(&sibling).unwrap();
+            let result = deleted(&f.ctx, req(false)).await.unwrap();
+            assert!(result.branch_kept, "{base} : {result:?}");
+            assert!(rev(&f.repo, "refs/heads/b").await.is_some(), "{base}");
+        }
+    }
+
     /// Commit propre à la branche : gardée ; branche choisie à la création (`preserve_branch`) : gardée
     /// même contenue dans la base.
     #[tokio::test]
@@ -1350,6 +1391,74 @@ mod tests {
         assert_eq!(e.code, "conflict");
         assert!(!kill_requested(&ctx.terminals, "t"), "terminal épargné");
         assert!(f.path.is_dir() && row(&ctx, "w").is_some());
+    }
+
+    /// Suppression gardée arrêtée à sa garde `step`, où un terminal s'ouvre dans l'espace ; rend l'issue.
+    async fn guarded_with_late_terminal(f: &Fixture, step: u8) -> (OpCtx, v1::Error) {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        let (terminals, _host) = crate::terminals::tests::bare();
+        let ctx = OpCtx {
+            terminals: Arc::new(terminals),
+            ..f.ctx.clone()
+        };
+        let (reached, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *ctx.projects.operations.before_guard.lock().unwrap() =
+            Some((step, reached.clone(), resume.clone()));
+        let mut events = ctx.projects.events();
+        let op_id = match start_guarded(&ctx, req(false), true).await.unwrap() {
+            v1::response::Result::OperationStarted(s) => s.op_id,
+            other => panic!("OperationStarted attendu : {other:?}"),
+        };
+        tokio::time::timeout(Duration::from_secs(20), reached.notified())
+            .await
+            .expect("garde atteinte");
+        crate::terminals::tests::add_in_phase(&ctx.terminals, "tard", "w", None);
+        resume.notify_one();
+        let done = async {
+            loop {
+                if let Some(v1::event::Kind::OperationDone(d)) = events.recv().await.unwrap().kind
+                    && d.op_id == op_id
+                {
+                    return d.outcome;
+                }
+            }
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(20), done).await;
+        match outcome.unwrap() {
+            Some(v1::operation_done::Outcome::Error(e)) => (ctx, e),
+            other => panic!("refus attendu : {other:?}"),
+        }
+    }
+
+    /// Terminal ouvert pendant l'archive (garde 2, avant de relire HEAD) : refusée avant toute sauvegarde
+    /// de commits, rien d'écrit (N4).
+    #[tokio::test]
+    async fn guarded_delete_stops_after_archive() {
+        let f = fixture("wt", "b");
+        sh_git(&f.path, &["checkout", "-q", "--detach"]);
+        sh_git(
+            &f.path,
+            &["commit", "-q", "--allow-empty", "-m", "orphelin"],
+        );
+        let (ctx, e) = guarded_with_late_terminal(&f, 2).await;
+        assert_eq!(e.code, "conflict", "{e:?}");
+        assert!(!e.message.contains("sauvegarde"), "{e:?}");
+        assert_eq!(rev(&f.repo, "refs/heads/nyris/sauvegarde-wt").await, None);
+        assert!(f.path.join(".git").exists() && row(&ctx, "w").is_some());
+    }
+
+    /// Terminal ouvert juste avant `git worktree remove` (garde 3) : refusée, le worktree et la ligne
+    /// restent (N4).
+    #[tokio::test]
+    async fn guarded_delete_stops_before_remove() {
+        let f = fixture("wt", "b");
+        let (ctx, e) = guarded_with_late_terminal(&f, 3).await;
+        assert_eq!(e.code, "conflict", "{e:?}");
+        // L2 : le refus n'est pas une suppression de l'utilisateur en échec, rien ne reste listé.
+        assert!(ctx.projects.operations.list().is_empty());
+        assert!(f.path.join(".git").exists() && row(&ctx, "w").is_some());
+        assert!(rev(&f.repo, "refs/heads/b").await.is_some());
     }
 
     /// Nom généré : retiré, la création suivante ne le reprend pas ; nom saisi : jamais retiré.

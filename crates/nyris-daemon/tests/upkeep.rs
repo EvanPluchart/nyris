@@ -188,6 +188,34 @@ async fn kill_refuses_unattributed() {
     assert!(helper.alive());
 }
 
+/// Banc (`--ignored`, macOS : sous Windows chaque écouteur copierait l'exécutable) : 200 écouteurs dans
+/// l'espace, tous attribués, un scan ≤ 500 ms. Chiffres dans le rapport.
+#[cfg(target_os = "macos")]
+#[ignore]
+#[tokio::test]
+async fn ports_scan_200_listeners() {
+    let (_home, conn, root, space) = setup().await;
+    let mut helpers = Vec::new();
+    for i in 0..200 {
+        helpers.push(Helper::start(&root, &space, &format!("banc{i}"), true).await);
+    }
+    let warm = conn.ports_list("", true).await.unwrap();
+    assert_eq!(warm.items.len(), 200, "tous attribués");
+    let mut times = Vec::new();
+    for _ in 0..3 {
+        let at = Instant::now();
+        let ports = conn.ports_list("", true).await.unwrap();
+        times.push(at.elapsed());
+        assert_eq!((ports.items.len(), ports.backoff_until), (200, 0));
+    }
+    eprintln!("ports_scan_200_listeners : {times:?}");
+    assert!(
+        times.iter().all(|t| *t <= Duration::from_millis(500)),
+        "{times:?}"
+    );
+    drop(helpers);
+}
+
 /// `SpaceScan` → opération finie, `UpkeepChanged{space}`, `SpaceReportGet` contient l'espace, et
 /// l'instantané porte `disk_bytes`.
 #[tokio::test]
@@ -459,12 +487,23 @@ impl Cleanup {
         out
     }
 
-    /// `CleanupRun` : répond avant le lot ; rend une fois le lot fini (`UpkeepChanged{cleanup}`). Chaque
-    /// appel qui annonce passe par `announced` : la seule annonce restante est celle du lot.
-    async fn run(&self, req: v1::CleanupRun) {
+    /// `CleanupRun` : répond avant le lot (son identifiant) ; rend, une fois le lot fini, l'issue de chaque
+    /// cible, portée par l'`UpkeepChanged{cleanup}` de ce lot (une autre annonce ne compte pas).
+    async fn run(&self, req: v1::CleanupRun) -> Vec<v1::CleanupDone> {
         let mut events = self.conn.events();
-        self.conn.cleanup_run(req).await.unwrap();
-        cleanup_announced(&mut events, "fin du lot annoncée").await;
+        let id = self.conn.cleanup_run(req).await.unwrap();
+        assert!(!id.is_empty(), "identifiant de lot");
+        tokio::time::timeout(common::GUARD, async {
+            loop {
+                if let Some(v1::event::Kind::UpkeepChanged(u)) = events.recv().await.unwrap().kind
+                    && u.batch_id == id
+                {
+                    return u.done;
+                }
+            }
+        })
+        .await
+        .expect("fin du lot annoncée")
     }
 
     /// Ligne gardée de l'espace `ws` (aperçu en mémoire, sans réévaluer).
@@ -526,7 +565,20 @@ async fn run_deletes_confirmed() {
     let b = Cleanup::new(&["w"], |_| {}, &[]).await;
     b.unchanged_rule().await;
     let target = b.target("w").await;
-    b.run(delete_of(vec![target])).await;
+    let done = b.run(delete_of(vec![target])).await;
+    assert_eq!(
+        (
+            done.len(),
+            done[0].workspace_id.as_str(),
+            done[0].outcome.as_str()
+        ),
+        (1, "w", "deleted"),
+        "{done:?}"
+    );
+    assert!(
+        done[0].branch_deleted,
+        "branche fusionnée emportée : {done:?}"
+    );
     assert!(!b.alive("w").await, "espace oublié");
     assert!(!b.space("w").exists(), "dossier effacé");
     assert!(b.alive("m").await);
@@ -555,7 +607,11 @@ async fn run_skips_when_only_fingerprint_differs() {
     b.unchanged_rule().await;
     let mut target = b.target("w").await;
     target.fingerprint = format!("{}-autre", target.fingerprint);
-    b.run(delete_of(vec![target])).await;
+    let done = b.run(delete_of(vec![target])).await;
+    assert_eq!(
+        (done[0].outcome.as_str(), done[0].keep_cause.as_str()),
+        ("skipped", "changed")
+    );
     let kept = b.kept("w").await;
     assert_eq!(kept.action, "keep");
     assert_eq!(kept.keep_cause, "changed");
@@ -617,11 +673,18 @@ async fn kept_branch_deleted_and_undone() {
         proof: "base".into(),
     };
     assert_eq!(plan.branches, std::slice::from_ref(&kept));
-    b.run(v1::CleanupRun {
-        branches: vec![kept],
-        ..Default::default()
-    })
-    .await;
+    let done = b
+        .run(v1::CleanupRun {
+            branches: vec![kept],
+            ..Default::default()
+        })
+        .await;
+    let one = &done[0];
+    assert_eq!(
+        (one.branch.as_str(), one.outcome.as_str(), one.journaled),
+        ("fini", "deleted", true),
+        "{done:?}"
+    );
     assert_eq!(b.branch("fini"), None, "branche supprimée");
     assert!(
         b.conn
@@ -685,6 +748,31 @@ async fn protected_branches_never_listed() {
         let plan = b.conn.cleanup_preview(true).await.unwrap();
         let names: Vec<&str> = plan.branches.iter().map(|k| k.branch.as_str()).collect();
         assert_eq!(names, ["fini"], "{base}");
+    }
+}
+
+/// Base rangée sur une étiquette (N1) : elle ne garde aucune branche, et seule elle est sautée ; `fini`
+/// reste proposée. Base illisible (`main~1`, N2) : aucune branche de l'emplacement n'est proposée.
+#[tokio::test]
+async fn tag_base_skipped_unreadable_base_stops() {
+    for (base, want) in [("refs/tags/v1", &["fini"][..]), ("main~1", &[][..])] {
+        let b = Cleanup::with_base(
+            &[],
+            |repo| {
+                common::git(repo, &["tag", "v1"]);
+                common::git(repo, &["branch", "fini"]);
+                common::git(
+                    repo,
+                    &["commit", "-q", "--allow-empty", "--no-verify", "-m", "x"],
+                );
+            },
+            &[],
+            Some(base),
+        )
+        .await;
+        let plan = b.conn.cleanup_preview(true).await.unwrap();
+        let names: Vec<&str> = plan.branches.iter().map(|k| k.branch.as_str()).collect();
+        assert_eq!(names, want, "{base}");
     }
 }
 
@@ -766,7 +854,17 @@ async fn busy_workspace_skipped() {
     let op = b.conn.git_remote_op(push("w")).await.unwrap();
     ssh.started().await;
     b.conn.operation_cancel(&op).await.unwrap();
-    b.run(delete_of(vec![tw, tx])).await;
+    let done = b.run(delete_of(vec![tw, tx])).await;
+    let outcomes: Vec<_> = (done.iter())
+        .map(|d| {
+            (
+                d.workspace_id.as_str(),
+                d.outcome.as_str(),
+                d.keep_cause.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(outcomes, [("w", "skipped", "busy"), ("x", "deleted", "")]);
     assert!(
         b.alive("w").await && b.space("w").is_dir(),
         "espace occupé gardé"
@@ -907,7 +1005,8 @@ async fn submodule_never_forced() {
         .await
         .unwrap();
     let target = b.target("w").await;
-    b.run(delete_of(vec![target])).await;
+    let done = b.run(delete_of(vec![target])).await;
+    assert_eq!(done[0].outcome, "failed", "{done:?}");
     assert!(b.alive("w").await, "espace gardé");
     let kept = b.kept("w").await;
     assert_eq!(
@@ -923,4 +1022,7 @@ async fn submodule_never_forced() {
         .unwrap()
         .stdout;
     assert_eq!(still, local, "commit local du sous-module perdu");
+    // L2 : la suppression refusée par git n'est pas une carte en échec pour l'utilisateur.
+    let snapshot = b.conn.project_list().await.unwrap();
+    assert!(snapshot.operations.is_empty(), "{:?}", snapshot.operations);
 }

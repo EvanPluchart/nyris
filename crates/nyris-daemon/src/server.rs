@@ -1071,9 +1071,11 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         }
         // Hors de la barrière : réponse dès la prise en compte, le lot (réévaluations, suppressions) court
         // dans sa propre tâche, chaque écriture sous `enter()`.
-        Some(Method::CleanupRun(r)) => {
-            ok(crate::upkeep::cleanup::plan::run(&state.op_ctx(), r).await)
-        }
+        Some(Method::CleanupRun(r)) => crate::upkeep::cleanup::plan::run(&state.op_ctx(), r)
+            .await
+            .map_or_else(Error, |batch_id| {
+                response::Result::CleanupStarted(v1::CleanupStarted { batch_id })
+            }),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1810,7 +1812,7 @@ mod tests {
             .expect("réponse avant le lot");
         assert!(matches!(
             reply(rx.recv().await.unwrap()),
-            response::Result::Ok(_)
+            response::Result::CleanupStarted(s) if !s.batch_id.is_empty()
         ));
         // Le lot attend le verrou de l'espace, dans sa réévaluation.
         tokio::time::sleep(Duration::from_millis(200)).await;

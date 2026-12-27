@@ -64,6 +64,11 @@ pub(crate) struct Operations {
     /// avant d'ajouter sa ligne (`journal::push`) ; une fois.
     #[cfg(test)]
     pub(crate) before_journal: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    /// Tests : une suppression arrivée à sa garde n° `.0` (`delete::delete`) signale le premier `Notify`
+    /// puis attend le second ; une fois.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) before_guard: Mutex<Option<(u8, Arc<Notify>, Arc<Notify>)>>,
 }
 
 #[derive(Default)]
@@ -91,6 +96,8 @@ pub(crate) struct OpHandle {
     open: bool,
     /// `OperationDone.committed` (`committed`).
     committed: bool,
+    /// Finie en erreur, elle n'est pas gardée dans la liste (`quiet`).
+    quiet: bool,
 }
 
 /// Opération git d'un espace (`git-commit`, `git-push`…) : les `git-*` d'un même espace se laissent passer
@@ -145,6 +152,7 @@ pub(crate) fn start(projects: &Arc<Projects>, op: v1::Operation) -> Result<OpHan
         cancel: cancelled,
         open: true,
         committed: false,
+        quiet: false,
     })
 }
 
@@ -240,6 +248,12 @@ impl OpHandle {
         self.finish(outcome);
     }
 
+    /// Lancée par le démon, pas par l'utilisateur (suppression du nettoyage) : finie en erreur, elle part de
+    /// la liste comme un `git-*`, son issue dite par `OperationDone` seul (aucune carte en échec).
+    pub(crate) fn quiet(&mut self) {
+        self.quiet = true;
+    }
+
     /// Le commit d'un `git-commit` est fait : dit par `OperationDone.committed`, même si la suite échoue.
     pub(crate) fn committed(&mut self) {
         self.committed = true;
@@ -261,7 +275,9 @@ impl OpHandle {
                 let mut ops = lock(&operations.ops);
                 let at = ops.list.iter().position(|e| e.op.op_id == self.op_id);
                 match at {
-                    Some(at) if is_git(&ops.list[at].op.kind) => drop(ops.list.remove(at)),
+                    Some(at) if self.quiet || is_git(&ops.list[at].op.kind) => {
+                        drop(ops.list.remove(at))
+                    }
                     Some(at) => ops.list[at].op.error = Some(e.clone()),
                     None => {}
                 }

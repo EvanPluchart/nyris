@@ -91,6 +91,8 @@ message CleanupCandidate {
   uint64 reclaimable_bytes = 13;
   bool blockers_truncated = 14;
   bool ignored_truncated = 15;
+  // `reclaimable_bytes` vient d'une mesure entière ; faux : taille inconnue (jamais 0 o).
+  bool reclaimable_known = 16;
 }
 // Branche fusionnée sans espace (`branch` : 512 o au plus). `proof` : `base` ou `review`.
 message KeptBranch { string project_id = 1; string branch = 2; string sha = 3; string proof = 4; }
@@ -106,16 +108,39 @@ message CleanupPlan {
   bool branches_truncated = 7;
 }
 message CleanupTarget { string workspace_id = 1; string fingerprint = 2; }
-// Rien ne disparaît sans ce message, envoyé par un client. Réponse `Empty`. Au-delà des plafonds de
-// `CleanupPlan` (500 cibles, 1 000 branches) : `invalid_argument`.
+// Rien ne disparaît sans ce message, envoyé par un client. Réponse `CleanupStarted` (un démon plus ancien :
+// `Empty`). Au-delà des plafonds de `CleanupPlan` (500 cibles, 1 000 branches) : `invalid_argument`.
 message CleanupRun {
   repeated CleanupTarget delete = 1;
   repeated KeptBranch branches = 2;
   repeated CleanupTarget dismiss = 3;
   bool later = 4;
 }
+// Le lot pris en compte : son identifiant, que porte l'`UpkeepChanged` de sa fin.
+message CleanupStarted { string batch_id = 1; }
+// Ce qu'un lot a fait d'une cible : un espace (`workspace_id`) ou une branche gardée (`project_id`,
+// `branch`). `outcome` : `deleted` ; `skipped`, gardée (`keep_cause`, vide pour une branche) ; `failed`, refus
+// de git ou de la suppression (`keep_cause` : sa cause) ; `gone`, espace déjà parti. `journaled` : la
+// suppression est au journal de l'espace principal, « Annuler la dernière opération git » la rend (branche
+// gardée). `branch_deleted` : l'espace supprimé emporte sa branche fusionnée, hors du journal.
+message CleanupDone {
+  string workspace_id = 1;
+  string project_id = 2;
+  string branch = 3;
+  string outcome = 4;
+  string keep_cause = 5;
+  bool journaled = 6;
+  bool branch_deleted = 7;
+}
 
 // Événement.
 
-// `kinds` : `ports`, `space`, `cleanup`. `workspace_ids` : les espaces touchés (vide : tous).
-message UpkeepChanged { repeated string kinds = 1; repeated string workspace_ids = 2; }
+// `kinds` : `ports`, `space`, `cleanup`. `workspace_ids` : les espaces touchés (vide : tous). Fin d'un lot
+// de `CleanupRun` : `batch_id` (sinon vide) et `done`, une entrée par cible traitée (une cible absente : lot
+// arrêté avant elle, issue inconnue).
+message UpkeepChanged {
+  repeated string kinds = 1;
+  repeated string workspace_ids = 2;
+  string batch_id = 3;
+  repeated CleanupDone done = 4;
+}

@@ -157,6 +157,7 @@ impl PortService {
             projects.publish(v1::event::Kind::UpkeepChanged(v1::UpkeepChanged {
                 kinds: vec!["ports".into()],
                 workspace_ids: changed.into_iter().collect(),
+                ..Default::default()
             }));
         }
         if spaces_changed {

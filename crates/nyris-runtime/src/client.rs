@@ -856,9 +856,14 @@ impl Connection {
         }
     }
 
-    /// Exécute ce que le client a validé : rien ne disparaît sans cet appel.
-    pub async fn cleanup_run(&self, req: v1::CleanupRun) -> Result<(), ClientError> {
-        self.upkeep_ok(Method::CleanupRun(req)).await
+    /// Exécute ce que le client a validé : rien ne disparaît sans cet appel. Rend l'identifiant du lot, que
+    /// porte l'`UpkeepChanged` de sa fin (vide : démon plus ancien, qui ne le dit pas).
+    pub async fn cleanup_run(&self, req: v1::CleanupRun) -> Result<String, ClientError> {
+        match self.upkeep_request(Method::CleanupRun(req)).await? {
+            Reply::CleanupStarted(started) => Ok(started.batch_id),
+            Reply::Ok(_) => Ok(String::new()),
+            other => Err(unexpected("CleanupStarted", other)),
+        }
     }
 
     /// Annule une opération en cours. Les méthodes de worktrees qui suivent échouent toutes en
@@ -1741,7 +1746,9 @@ mod tests {
                         assert_eq!(run.delete[0].fingerprint, "f");
                         assert!(run.later);
                         seen.push("cleanup_run");
-                        Reply::Ok(v1::Empty {})
+                        Reply::CleanupStarted(v1::CleanupStarted {
+                            batch_id: "lot".into(),
+                        })
                     }
                     other => panic!("méthode d'entretien attendue : {other:?}"),
                 };
@@ -1781,7 +1788,7 @@ mod tests {
             later: true,
             ..Default::default()
         };
-        conn.cleanup_run(run).await.unwrap();
+        assert_eq!(conn.cleanup_run(run).await.unwrap(), "lot");
         let (daemon, seen) = fake.await.unwrap();
         drop(daemon);
         assert_eq!(

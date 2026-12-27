@@ -200,6 +200,7 @@ message Response {
     Ports ports = 41;
     SpaceReport space_report = 42;
     CleanupPlan cleanup_plan = 43;
+    CleanupStarted cleanup_started = 44;
   }
 }
 message Empty {}

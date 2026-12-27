@@ -159,6 +159,7 @@ mod tests {
             waiting_after_days: u32::MAX,
             dismissed: true,
             reclaimable_bytes: u64::MAX,
+            reclaimable_known: true,
         };
         let branch = v1::KeptBranch {
             project_id: id(),
@@ -175,9 +176,26 @@ mod tests {
             items_truncated: true,
             branches_truncated: true,
         };
+        // Fin d'un lot : une entrée par cible et par branche d'un `CleanupRun` au plafond.
+        let done = v1::CleanupDone {
+            workspace_id: text(TEXT_MAX),
+            project_id: text(TEXT_MAX),
+            branch: text(TEXT_MAX),
+            outcome: "skipped".into(),
+            keep_cause: "uncommitted-changes".into(),
+            journaled: true,
+            branch_deleted: true,
+        };
+        let end = v1::UpkeepChanged {
+            kinds: vec!["cleanup".into()],
+            workspace_ids: Vec::new(),
+            batch_id: id(),
+            done: vec![done; CANDIDATES_MAX + BRANCHES_MAX],
+        };
         for (what, len) in [
             ("Ports", prost::Message::encoded_len(&ports)),
             ("CleanupPlan", prost::Message::encoded_len(&plan)),
+            ("UpkeepChanged", prost::Message::encoded_len(&end)),
         ] {
             assert!(len <= super::MAX_FRAME_LEN / 2, "{what} : {len} octets");
         }

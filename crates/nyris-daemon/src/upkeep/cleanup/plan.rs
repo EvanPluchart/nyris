@@ -213,13 +213,15 @@ async fn sleep_idle(ctx: &OpCtx, plan: &v1::CleanupPlan) {
 }
 
 /// `CleanupRun` : plafonds de `CleanupPlan` vérifiés (`invalid_argument`), arrêt commencé refusé (`db`),
-/// puis le lot dans sa propre tâche ; `Ok` dès la prise en compte.
-pub(crate) async fn run(ctx: &OpCtx, req: v1::CleanupRun) -> Result<(), v1::Error> {
+/// puis le lot dans sa propre tâche ; rend son identifiant dès la prise en compte.
+pub(crate) async fn run(ctx: &OpCtx, req: v1::CleanupRun) -> Result<String, v1::Error> {
     limits(&req)?;
     drop(ctx.writes.enter().await?);
+    let id = uuid::Uuid::now_v7().to_string();
     let ctx = ctx.clone();
-    tokio::spawn(async move { batch(&ctx, req).await });
-    Ok(())
+    let batch_id = id.clone();
+    tokio::spawn(async move { batch(&ctx, req, batch_id).await });
+    Ok(id)
 }
 
 fn limits(req: &v1::CleanupRun) -> Result<(), v1::Error> {
@@ -244,16 +246,18 @@ fn limits(req: &v1::CleanupRun) -> Result<(), v1::Error> {
     }
 }
 
-/// Le lot, un à la fois : refus rangés, report, suppressions confirmées, branches gardées. Plus rien
-/// n'attend ensuite, et `UpkeepChanged{cleanup}` part. Un refus `db` (arrêt) arrête le lot.
-async fn batch(ctx: &OpCtx, req: v1::CleanupRun) {
+/// Le lot `id`, un à la fois : refus rangés, report, suppressions confirmées, branches gardées. Plus rien
+/// n'attend ensuite, et `UpkeepChanged{cleanup}` part avec `id` et l'issue de chaque cible traitée. Un refus
+/// `db` (arrêt) arrête le lot : les cibles suivantes n'ont pas d'issue.
+async fn batch(ctx: &OpCtx, req: v1::CleanupRun, id: String) {
     let service = &ctx.projects.upkeep.cleanup;
     let _batch = tokio::select! {
         biased;
         () = ctx.writes.closing() => return,
         batch = service.batch.lock() => batch,
     };
-    let done = async {
+    let mut done = Vec::new();
+    let ran = async {
         if !req.dismiss.is_empty() {
             dismiss(ctx, &req.dismiss).await?;
         }
@@ -261,18 +265,24 @@ async fn batch(ctx: &OpCtx, req: v1::CleanupRun) {
             snooze(ctx).await?;
         }
         for t in &req.delete {
-            delete_target(ctx, t).await?;
+            done.push(delete_target(ctx, t).await?);
         }
         for b in &req.branches {
-            delete_branch(ctx, b).await?;
+            done.push(delete_branch(ctx, b).await?);
         }
         Ok::<_, v1::Error>(())
     };
-    if let Err(e) = done.await {
+    if let Err(e) = ran.await {
         tracing::info!(code = %e.code, "nettoyage : lot arrêté");
     }
     *service.pending() = None;
-    announce(ctx);
+    ctx.projects
+        .publish(v1::event::Kind::UpkeepChanged(v1::UpkeepChanged {
+            kinds: vec!["cleanup".into()],
+            batch_id: id,
+            done,
+            ..Default::default()
+        }));
 }
 
 /// `dismiss` : chaque (espace, empreinte) rangé avec `CLASSIFIER_VERSION` ; ceux d'un espace oublié retirés.
@@ -335,6 +345,14 @@ fn busy(ctx: &OpCtx, ws: &str, project: &str) -> bool {
     ctx.projects.operations.list().iter().any(running)
 }
 
+/// Relu juste avant `delete::start_guarded` : depuis l'aperçu, l'espace est montré, un terminal s'y est
+/// ouvert, ou une opération vit sur lui ou sur son projet (N3).
+fn taken(ctx: &OpCtx, ws: &str, project: &str) -> bool {
+    crate::upkeep::shown(&ctx.projects).contains(ws)
+        || !ctx.terminals.live_in(ws).is_empty()
+        || busy(ctx, ws, project)
+}
+
 /// Le dossier de `t` est un vrai dossier (ni lien ni jonction : jamais suivi), sous la racine des espaces
 /// de son emplacement (`naming::workspaces_root`), les deux chemins résolus, et n'est pas la racine.
 fn inside_root(ctx: &OpCtx, t: &Target) -> bool {
@@ -360,10 +378,20 @@ fn inside_root(ctx: &OpCtx, t: &Target) -> bool {
     }
 }
 
+/// Issue d'un espace du lot.
+fn ws_done(ws: &str, outcome: &str, cause: Option<KeepCause>) -> v1::CleanupDone {
+    v1::CleanupDone {
+        workspace_id: ws.into(),
+        outcome: outcome.into(),
+        keep_cause: cause.map(|c| c.id().into()).unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
 /// Une cible confirmée : réévaluée sur des preuves fraîches (hors de la barrière), puis supprimée par
-/// `delete::start` seulement si tout le permet encore ; sinon sautée, sa cause gardée dans le plan.
-/// `Err` : arrêt du démon, le lot s'arrête.
-async fn delete_target(ctx: &OpCtx, t: &v1::CleanupTarget) -> Result<(), v1::Error> {
+/// `delete::start` seulement si tout le permet encore ; sinon sautée, sa cause gardée dans le plan. Rend
+/// son issue ; `Err` : arrêt du démon, le lot s'arrête.
+async fn delete_target(ctx: &OpCtx, t: &v1::CleanupTarget) -> Result<v1::CleanupDone, v1::Error> {
     let ws = t.workspace_id.as_str();
     let (target, rules, dismissed) = {
         let db = ctx.projects.db();
@@ -373,10 +401,11 @@ async fn delete_target(ctx: &OpCtx, t: &v1::CleanupTarget) -> Result<(), v1::Err
     let Some(target) = target else {
         tracing::info!(workspace = ws, "nettoyage : cible partie");
         forget_item(ctx, ws);
-        return Ok(());
+        return Ok(ws_done(ws, "gone", None));
     };
     let project = target.checkout.as_ref().map(|c| c.project_id.as_str());
-    if busy(ctx, ws, project.unwrap_or_default()) {
+    let project = project.unwrap_or_default();
+    if busy(ctx, ws, project) {
         return skip(ctx, t, None, KeepCause::Busy);
     }
     if !inside_root(ctx, &target) {
@@ -396,7 +425,7 @@ async fn delete_target(ctx: &OpCtx, t: &v1::CleanupTarget) -> Result<(), v1::Err
         c = evidence::collect(ctx, &target, &scope) => c,
     };
     let verdict = rules::evaluate(&c.input, &rules, now_ms());
-    let fresh = candidate(&c, &verdict, 0);
+    let fresh = candidate(&c, &verdict, None);
     match verdict {
         Verdict::Keep { cause, .. } => return skip(ctx, t, Some(fresh), cause),
         Verdict::Delete(_) if fresh.fingerprint == t.fingerprint => {}
@@ -452,8 +481,7 @@ async fn delete_target(ctx: &OpCtx, t: &v1::CleanupTarget) -> Result<(), v1::Err
         ignore_archive_failure: false,
         approved_archive_hash: check.archive_hash,
     };
-    // Relu juste avant : un espace montré ou un terminal ouvert depuis l'aperçu garde l'espace.
-    if crate::upkeep::shown(&ctx.projects).contains(ws) || !ctx.terminals.live_in(ws).is_empty() {
+    if taken(ctx, ws, project) {
         return skip(ctx, t, Some(fresh), KeepCause::Busy);
     }
     tracing::info!(workspace = ws, "nettoyage : suppression confirmée");
@@ -475,28 +503,31 @@ async fn delete_target(ctx: &OpCtx, t: &v1::CleanupTarget) -> Result<(), v1::Err
         outcome = finished(ctx, &mut events, &op) => outcome,
     };
     match outcome {
-        Some(Ok(())) => {
+        Some(Ok(r)) => {
             forget_item(ctx, ws);
-            Ok(())
+            Ok(v1::CleanupDone {
+                branch_deleted: !r.branch_kept && r.saved_branch.is_empty(),
+                ..ws_done(ws, "deleted", None)
+            })
         }
         Some(Err(e)) => refused(ctx, t, fresh, e),
-        // Issue perdue, mais l'espace est parti : sa ligne aussi.
+        // Issue perdue, mais l'espace est parti : sa ligne aussi (sa branche : inconnue, dite gardée).
         None if matches!(ctx.projects.db().workspace(ws), Ok(None)) => {
             forget_item(ctx, ws);
-            Ok(())
+            Ok(ws_done(ws, "deleted", None))
         }
         None => skip(ctx, t, Some(fresh), KeepCause::GitUnknown),
     }
 }
 
 /// Refus de `delete::check`, de `delete::start` ou de l'opération : la cible est sautée avec sa cause
-/// (`conflict` : `busy`) ; `db` (arrêt) arrête le lot.
+/// (`conflict` : `busy`), issue `failed` ; `db` (arrêt) arrête le lot.
 fn refused(
     ctx: &OpCtx,
     t: &v1::CleanupTarget,
     fresh: v1::CleanupCandidate,
     e: v1::Error,
-) -> Result<(), v1::Error> {
+) -> Result<v1::CleanupDone, v1::Error> {
     if e.code == "db" {
         return Err(e);
     }
@@ -511,7 +542,9 @@ fn refused(
         "archive_hook_failed" => KeepCause::ArchiveScript,
         _ => KeepCause::GitUnknown,
     };
-    skip(ctx, t, Some(fresh), cause)
+    let mut done = skip(ctx, t, Some(fresh), cause)?;
+    done.outcome = "failed".into();
+    Ok(done)
 }
 
 /// Issue de l'opération `op`, d'après son `OperationDone`. `None` : évènements perdus et opération finie, ou
@@ -520,7 +553,7 @@ async fn finished(
     ctx: &OpCtx,
     events: &mut broadcast::Receiver<v1::Event>,
     op: &str,
-) -> Option<Result<(), v1::Error>> {
+) -> Option<Result<v1::OperationResult, v1::Error>> {
     let running = |o: &v1::Operation| o.op_id == op && o.error.is_none();
     loop {
         match events.recv().await {
@@ -530,7 +563,8 @@ async fn finished(
                 {
                     return Some(match d.outcome {
                         Some(v1::operation_done::Outcome::Error(e)) => Err(e),
-                        _ => Ok(()),
+                        Some(v1::operation_done::Outcome::Result(r)) => Ok(r),
+                        None => Ok(v1::OperationResult::default()),
                     });
                 }
             }
@@ -542,13 +576,13 @@ async fn finished(
 }
 
 /// Cible sautée : sa ligne du plan gardé (la fraîche si elle a été relue) passe à `keep`, cause `cause`,
-/// visible dans l'aperçu jusqu'au passage suivant.
+/// visible dans l'aperçu jusqu'au passage suivant ; issue `skipped`.
 fn skip(
     ctx: &OpCtx,
     t: &v1::CleanupTarget,
     fresh: Option<v1::CleanupCandidate>,
     cause: KeepCause,
-) -> Result<(), v1::Error> {
+) -> Result<v1::CleanupDone, v1::Error> {
     tracing::info!(workspace = %t.workspace_id, cause = cause.id(), "nettoyage : cible sautée");
     let mut plan = ctx.projects.upkeep.cleanup.plan();
     let at = plan
@@ -563,7 +597,8 @@ fn skip(
             fingerprint: t.fingerprint.clone(),
             ..Default::default()
         });
-    row.reclaimable_bytes = old.map_or(0, |o| o.reclaimable_bytes);
+    (row.reclaimable_bytes, row.reclaimable_known) =
+        old.map_or((0, false), |o| (o.reclaimable_bytes, o.reclaimable_known));
     row.action = "keep".into();
     row.keep_cause = cause.id().into();
     match at {
@@ -571,7 +606,7 @@ fn skip(
         None if plan.items.len() < CANDIDATES_MAX => plan.items.push(row),
         None => {}
     }
-    Ok(())
+    Ok(ws_done(&t.workspace_id, "skipped", Some(cause)))
 }
 
 /// L'espace `ws` est parti : retiré du plan gardé.
@@ -641,49 +676,14 @@ async fn repo(ctx: &OpCtx, checkout: &CheckoutRow) -> Option<Repo> {
         .into_iter()
         .filter_map(|e| e.branch)
         .collect();
-    let mut protected = HashSet::new();
-    let rows = ctx.projects.db().workspaces().ok()?;
-    let ours = rows
-        .into_iter()
-        .filter(|w| w.checkout_id.as_ref() == Some(&checkout.id));
-    let bases = ours
-        .filter_map(|w| w.base_ref)
-        .chain(checkout.base_ref.clone());
     // Une base illisible : impossible de dire quelle branche elle protège, aucune n'est proposée.
-    for name in bases.filter(|b| !b.is_empty()).chain([default]) {
-        protected.extend(protected_names(&name)?);
-    }
+    let protected = bases::protected(&ctx.projects.db(), checkout, &default, None)?;
     Some(Repo {
         r,
         base: sha,
         protected,
         checked_out,
     })
-}
-
-/// Noms courts que la base `name` protège : rangée sous un nom complet (`refs/heads/x`,
-/// `refs/remotes/<distant>/x`) ou court (`x`, `origin/x`), chaque suffixe après un `/` (un distant peut
-/// contenir `/` ; protéger trop est le sens sûr). `None` : pas un nom de branche (`HEAD`, `refs/tags/…`,
-/// révision `x~1`, `-x`…).
-fn protected_names(name: &str) -> Option<Vec<String>> {
-    let short = name
-        .strip_prefix("refs/heads/")
-        .or_else(|| name.strip_prefix("refs/remotes/"))
-        .unwrap_or(name);
-    let odd = |c: char| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c);
-    let ok = !short.contains(odd)
-        && !short.contains("..")
-        && !short.contains("@{")
-        && short != "HEAD"
-        && !short.starts_with("refs/")
-        && ref_ok(&format!("refs/heads/{short}"));
-    if !ok {
-        return None;
-    }
-    let suffixes = short
-        .match_indices('/')
-        .map(|(at, _)| short[at + 1..].to_owned());
-    Some(std::iter::once(short.to_owned()).chain(suffixes).collect())
 }
 
 /// Branches locales fusionnées dans la base de `repo` et proposables : (nom, sha). Sortie hors plafond :
@@ -766,11 +766,19 @@ fn writes(r: &Reader) -> Neutral {
 /// commun, chaque attente lâchée dès que l'arrêt commence ; sous eux, tout est relu (même sha, toujours ni
 /// extraite ni gardée, fusion toujours prouvée). Puis la ligne du journal commencée sous l'espace principal,
 /// `git branch -D`, la ligne finie : la barrière tenue jusque-là, l'arrêt n'interrompt jamais une suppression
-/// commencée, et ⌘Z la rend. Un doute saute la branche ; `Err` : arrêt, le lot s'arrête.
-async fn delete_branch(ctx: &OpCtx, b: &v1::KeptBranch) -> Result<(), v1::Error> {
+/// commencée, et ⌘Z la rend. Un doute saute la branche. Rend son issue (`journaled` : ligne écrite) ;
+/// `Err` : arrêt, le lot s'arrête.
+async fn delete_branch(ctx: &OpCtx, b: &v1::KeptBranch) -> Result<v1::CleanupDone, v1::Error> {
+    let done = |outcome: &str, journaled: bool| v1::CleanupDone {
+        project_id: b.project_id.clone(),
+        branch: b.branch.clone(),
+        outcome: outcome.into(),
+        journaled,
+        ..Default::default()
+    };
     let skip = |why: &str| {
         tracing::info!(why, "nettoyage : branche sautée");
-        Ok(())
+        Ok(done("skipped", false))
     };
     let full = format!("refs/heads/{}", b.branch);
     if b.proof != "base" || !ref_ok(&full) || !is_sha(&b.sha) {
@@ -842,19 +850,23 @@ async fn delete_branch(ctx: &OpCtx, b: &v1::KeptBranch) -> Result<(), v1::Error>
     let deleted =
         git::git_locked(None, &path, &["branch", "-D"], &operands, Mode::Write, &env).await;
     // Refusée par git, rien n'a bougé : aucune ligne.
-    if let Err(e) = pending.finish(ctx).await {
-        // Le sha (vérifié) permet de rendre la branche à la main.
-        tracing::warn!(code = %e.code, sha = %b.sha, "nettoyage : ligne du journal non écrite");
-    }
+    let journaled = match pending.written(ctx).await {
+        Ok(written) => written,
+        Err(e) => {
+            // Le sha (vérifié) permet de rendre la branche à la main.
+            tracing::warn!(code = %e.code, sha = %b.sha, "nettoyage : ligne du journal non écrite");
+            false
+        }
+    };
     drop(lock);
     if let Err(e) = deleted {
         tracing::info!(code = %e.code, "nettoyage : git branch -D refusé");
-        return Ok(());
+        return Ok(done("failed", false));
     }
     let mut plan = ctx.projects.upkeep.cleanup.plan();
     plan.branches
         .retain(|k| (&k.project_id, &k.branch) != (&b.project_id, &b.branch));
-    Ok(())
+    Ok(done("deleted", journaled))
 }
 
 #[cfg(test)]
@@ -957,36 +969,6 @@ mod tests {
         preview(ctx, false).await.unwrap().pending
     }
 
-    /// Base rangée sous toutes ses formes : le nom court protégé (et chaque suffixe) ; une forme illisible
-    /// ne protège rien de précis, donc `None`.
-    #[test]
-    fn protected_names_forms() {
-        let names = |n: &str| protected_names(n);
-        let set = |v: &[&str]| Some(v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
-        assert_eq!(names("develop"), set(&["develop"]));
-        assert_eq!(names("refs/heads/develop"), set(&["develop"]));
-        assert_eq!(names("origin/develop"), set(&["origin/develop", "develop"]));
-        assert_eq!(
-            names("refs/remotes/origin/develop"),
-            set(&["origin/develop", "develop"])
-        );
-        assert_eq!(names("refs/heads/feat/x"), set(&["feat/x", "x"]));
-        for odd in [
-            "HEAD",
-            "refs/tags/v1",
-            "refs/heads/",
-            "main~1",
-            "main^",
-            "-x",
-            "a..b",
-            "x@{u}",
-            "a b",
-            "refs/remotes/",
-        ] {
-            assert_eq!(names(odd), None, "{odd}");
-        }
-    }
-
     /// Une création ou une suppression en cours sur le projet de l'espace le rend occupé (elle tiendrait
     /// le `serial`) ; une opération git d'un autre espace, ou une création d'un autre projet, non.
     #[tokio::test]
@@ -1017,6 +999,37 @@ mod tests {
         assert!(busy(&ctx, "w", "p"), "suppression sur le projet");
         delete.done(Ok(v1::OperationResult::default()));
         drop((other, git));
+    }
+
+    /// Relecture d'avant `start_guarded` (N3, N4) : un espace montré, un terminal ouvert, une création
+    /// lancée sur le projet depuis l'aperçu le gardent ; rien de cela : libre.
+    #[tokio::test]
+    async fn taken_rereads_shown_terminals_and_busy() {
+        use crate::terminals::tests::{add_in_phase, bare};
+        let dir = tempfile::tempdir().unwrap();
+        let base = seeded(dir.path(), &["w", "v"]);
+        let ctx = OpCtx {
+            terminals: Arc::new(bare().0),
+            ..base
+        };
+        assert!(!taken(&ctx, "w", "p"), "libre");
+        let create = crate::projects::operations::start(
+            &ctx.projects,
+            v1::Operation {
+                kind: "create".into(),
+                project_id: "p".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(taken(&ctx, "w", "p"), "création sur le projet");
+        create.done(Ok(v1::OperationResult::default()));
+        assert!(!taken(&ctx, "w", "p"));
+        ctx.projects.active.lock().unwrap().insert(1, "w".into());
+        assert!(taken(&ctx, "w", "p"), "montré");
+        assert!(!taken(&ctx, "v", "p"));
+        add_in_phase(&ctx.terminals, "t", "v", None);
+        assert!(taken(&ctx, "v", "p"), "terminal ouvert");
     }
 
     /// Verdict `delete` : le plan attend une réponse ; rien n'est supprimé, aucune opération lancée.
@@ -1051,7 +1064,7 @@ mod tests {
             later: true,
             ..Default::default()
         };
-        batch(&ctx, later).await;
+        batch(&ctx, later, "l".into()).await;
         assert!(!pending(&ctx).await, "plus d'attente");
         settle(&ctx, &first, true).await;
         assert!(!pending(&ctx).await, "même plan : pas reproposé");
@@ -1118,7 +1131,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        batch(&ctx, dismiss).await;
+        batch(&ctx, dismiss, "d".into()).await;
         let stored = ctx.projects.db().setting_get(DISMISSED_KEY).unwrap();
         let want = serde_json::json!({"w": {"fingerprint": "f1", "classifier_version": CLASSIFIER_VERSION}});
         assert_eq!(stored, Some(want));

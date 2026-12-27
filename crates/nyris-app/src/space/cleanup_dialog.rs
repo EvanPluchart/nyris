@@ -1321,6 +1321,7 @@ mod tests {
                 kind: Some(v1::event::Kind::UpkeepChanged(v1::UpkeepChanged {
                     kinds: vec!["cleanup".into()],
                     workspace_ids: Vec::new(),
+                    ..Default::default()
                 })),
             };
             link.update(cx, |_, cx| cx.emit(LinkEvent::Event(event)));
@@ -1353,6 +1354,7 @@ mod tests {
             kind: Some(v1::event::Kind::UpkeepChanged(v1::UpkeepChanged {
                 kinds: vec!["cleanup".into()],
                 workspace_ids: Vec::new(),
+                ..Default::default()
             })),
         };
         let asked = fake.asked("CleanupPreview");

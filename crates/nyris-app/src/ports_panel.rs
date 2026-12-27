@@ -747,6 +747,7 @@ mod tests {
                 kind: Some(v1::event::Kind::UpkeepChanged(v1::UpkeepChanged {
                     kinds: vec![kind.into()],
                     workspace_ids: vec!["lab".into()],
+                    ..Default::default()
                 })),
             };
             link.update(cx, |_, cx| cx.emit(LinkEvent::Event(event)));

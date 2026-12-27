@@ -374,6 +374,7 @@ impl SpaceService {
                 .publish(v1::event::Kind::UpkeepChanged(v1::UpkeepChanged {
                     kinds: vec!["space".into()],
                     workspace_ids: vec![ws.to_owned()],
+                    ..Default::default()
                 }));
             ctx.projects.changed();
             Ok(())

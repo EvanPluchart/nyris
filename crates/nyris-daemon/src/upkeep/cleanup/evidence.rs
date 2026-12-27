@@ -14,8 +14,9 @@
 //! `THIRD_PARTY_NOTICES.md` et `LICENSES/Orca-MIT.txt`) : `src/main/ipc/workspace-cleanup/
 //! workspace-cleanup-git-evidence.ts`, `workspace-cleanup-merge-evidence.ts`,
 //! `workspace-cleanup-candidate.ts` et `src/renderer/src/store/slices/workspace-cleanup/
-//! workspace-cleanup-local-evidence.ts` (ordre des preuves, choix de la base, preuve de squash, commits
-//! non poussés).
+//! workspace-cleanup-local-evidence.ts`, `src/shared/worktree/base-refs/base-ref.ts`,
+//! `src/shared/git/branches/git-branch-tree-proof.ts` (ordre des preuves, choix de la base, preuve de
+//! squash, commits non poussés).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

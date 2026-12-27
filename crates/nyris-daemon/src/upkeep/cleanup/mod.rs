@@ -127,6 +127,7 @@ fn announce(ctx: &OpCtx) {
         .publish(v1::event::Kind::UpkeepChanged(v1::UpkeepChanged {
             kinds: vec!["cleanup".into()],
             workspace_ids: Vec::new(),
+            ..Default::default()
         }));
 }
 
@@ -187,7 +188,7 @@ async fn preview_with(
                 c = evidence::collect(ctx, t, &scope) => c,
             };
             let verdict = rules::evaluate(&c.input, &rules, crate::db::now_ms());
-            let bytes = reclaimable.get(&t.ws.id).copied().unwrap_or(0);
+            let bytes = reclaimable.get(&t.ws.id).copied();
             plan.items.push(candidate(&c, &verdict, bytes));
         }
     }
@@ -228,8 +229,8 @@ fn keep(ctx: &OpCtx, rules: &Rules, plan: v1::CleanupPlan) -> bool {
     true
 }
 
-/// Ligne de l'aperçu, chaque liste et chaque texte plafonnés.
-fn candidate(c: &Candidate, v: &Verdict, reclaimable_bytes: u64) -> v1::CleanupCandidate {
+/// Ligne de l'aperçu, chaque liste et chaque texte plafonnés. `reclaimable` : `None`, taille inconnue.
+fn candidate(c: &Candidate, v: &Verdict, reclaimable: Option<u64>) -> v1::CleanupCandidate {
     let (action, reason, cause, waiting) = match v {
         Verdict::Delete(r) => ("delete", Some(*r), None, None),
         Verdict::Sleep(r) => ("sleep", Some(*r), None, None),
@@ -256,7 +257,8 @@ fn candidate(c: &Candidate, v: &Verdict, reclaimable_bytes: u64) -> v1::CleanupC
         waiting_elapsed_days: elapsed,
         waiting_after_days: after,
         dismissed: blockers.contains(&Blocker::Dismissed),
-        reclaimable_bytes,
+        reclaimable_bytes: reclaimable.unwrap_or(0),
+        reclaimable_known: reclaimable.is_some(),
         ..Default::default()
     };
     if let Some(a) = &c.at_risk {
@@ -439,7 +441,7 @@ mod tests {
             reason: None,
             waiting: Some((3, 5)),
         };
-        let out = candidate(&c, &v, 7);
+        let out = candidate(&c, &v, Some(7));
         assert_eq!(out.blockers.len(), BLOCKERS_MAX);
         assert!(out.blockers_truncated && out.ignored_truncated);
         assert_eq!(
