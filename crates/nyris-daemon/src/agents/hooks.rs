@@ -27,11 +27,24 @@ pub(crate) enum Accepted {
     Ignored,
 }
 
+/// Sessions dont l'ordre est retenu, par terminal.
+const SESSIONS_KEPT: usize = 16;
+
+/// Empreinte d'un événement, sans son jeton : deux envois du même événement la partagent.
+fn fingerprint(ev: &v1::AgentHookEvent) -> u64 {
+    use prost::Message;
+    use sha2::{Digest, Sha256};
+    let mut ev = ev.clone();
+    ev.token.clear();
+    let digest = Sha256::digest(ev.encode_to_vec());
+    u64::from_be_bytes(digest[..8].try_into().unwrap_or_default())
+}
+
 /// Mémoire de réception par terminal.
 #[derive(Debug, Default)]
 pub(crate) struct Reception {
-    /// Dernier `stamp_ms` appliqué, par session.
-    last_stamp: HashMap<String, i64>,
+    /// Dernier `stamp_ms` appliqué par session, et les empreintes des événements appliqués à ce `stamp_ms`.
+    last_stamp: HashMap<String, (i64, Vec<u64>)>,
     /// Pids dont un changement de session a été refusé : leurs autres événements le sont aussi.
     nested: HashSet<u32>,
 }
@@ -105,17 +118,17 @@ impl Agents {
         now_ms: i64,
     ) -> Result<Accepted, v1::Error> {
         let id = ev.terminal_id.clone();
-        let stored = {
-            let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
-            db.agent_token_hash(&id)
-                .map_err(|e| projects::err("db", e.to_string()))?
-        };
         if !self.terminals.knows(&id) {
             return Err(projects::err(
                 "not_an_agent_terminal",
                 format!("unknown terminal {id}"),
             ));
         }
+        let stored = {
+            let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            db.agent_token_hash(&id)
+                .map_err(|e| projects::err("db", e.to_string()))?
+        };
         match stored {
             Some(hash) if super::token::check(&hash, &ev.token) => {}
             _ => {
@@ -136,31 +149,60 @@ impl Agents {
         }
         if session_change && ev.agent_pid != 0 {
             let foreground = self.foreground_pid(&id, SESSION_FOREGROUND_AGE).await;
-            // Premier plan inconnu (pty-host sans inspection, Windows) : rien à comparer, accepté.
-            if foreground.is_some_and(|fg| fg != ev.agent_pid) {
+            // Premier plan inconnu (pty-host sans inspection, Windows) : rien à comparer, accepté. Un
+            // agent lancé par un enveloppeur (script `node` d'npm) est l'enfant direct du premier plan ;
+            // un agent imbriqué (outil Bash) en est séparé par son shell.
+            let ours = foreground.is_none_or(|fg| {
+                fg == ev.agent_pid || nyris_runtime::proc::parent_pid(ev.agent_pid) == Some(fg)
+            });
+            if !ours {
                 self.mark_nested(&id, ev.agent_pid);
                 return Ok(Accepted::NotForeground);
             }
+            if ev.event == "SessionStart" {
+                // Un nouvel agent au premier plan : d'éventuels pids imbriqués d'avant sont oubliés.
+                let mut reception = self.reception.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(r) = reception.get_mut(&id) {
+                    r.nested.clear();
+                }
+            }
+        }
+        // Les lignes écrites ne dépendent pas de l'ordre : rangées même pour un événement en retard.
+        let lines = std::mem::take(&mut ev.lines);
+        if !lines.is_empty() {
+            self.store_lines(&id, &ev.agent, lines, now_ms);
         }
         {
             let mut reception = self.reception.lock().unwrap_or_else(|e| e.into_inner());
             let r = reception.entry(id.clone()).or_default();
+            // Doublon (envoi expiré mais reçu, puis rejoué du dossier d'attente) : même empreinte.
+            let print = fingerprint(&ev);
             let last = r
                 .last_stamp
                 .entry(ev.session_id.clone())
-                .or_insert(i64::MIN);
-            if ev.stamp_ms < *last {
+                .or_insert((i64::MIN, Vec::new()));
+            if ev.stamp_ms < last.0 || (ev.stamp_ms == last.0 && last.1.contains(&print)) {
                 return Ok(Accepted::Stale);
             }
-            *last = ev.stamp_ms;
+            if ev.stamp_ms > last.0 {
+                *last = (ev.stamp_ms, Vec::new());
+            }
+            last.1.push(print);
+            // Sessions gardées par terminal : les plus récentes.
+            if r.last_stamp.len() > SESSIONS_KEPT {
+                let oldest = r
+                    .last_stamp
+                    .iter()
+                    .min_by_key(|(_, (stamp, _))| *stamp)
+                    .map(|(k, _)| k.clone());
+                if let Some(oldest) = oldest {
+                    r.last_stamp.remove(&oldest);
+                }
+            }
         }
         let home = PathBuf::from(crate::terminals::home_dir());
         if !transcript_allowed(&ev.transcript_path, &home, &ev.config_dir) {
             ev.transcript_path.clear();
-        }
-        let lines = std::mem::take(&mut ev.lines);
-        if !lines.is_empty() {
-            self.store_lines(&id, &ev.agent, lines, now_ms);
         }
         self.apply(ev, now_ms);
         Ok(Accepted::Applied)
@@ -201,8 +243,7 @@ impl Agents {
         }
     }
 
-    /// Oublie la réception d'un terminal oublié.
-    #[allow(dead_code)] // Appelant : tâche 10 (retiré alors).
+    /// Oublie la réception d'un terminal sorti.
     pub(crate) fn forget_terminal(&self, id: &str) {
         let mut reception = self.reception.lock().unwrap_or_else(|e| e.into_inner());
         reception.remove(id);

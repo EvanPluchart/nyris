@@ -52,6 +52,7 @@ const CAPABILITIES: &[&str] = &[
     nyris_protocol::CAP_SETUP_TRUST_ONLY,
     nyris_protocol::CAP_GIT,
     nyris_protocol::CAP_UPKEEP,
+    nyris_protocol::CAP_AGENT,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -201,6 +202,8 @@ pub(crate) async fn run_with(
     let agents = crate::agents::Agents::new(terminals.clone(), db.clone(), &paths.data_dir);
     // Dossier d'attente des hooks : vidé maintenant, puis toutes les 5 s tant qu'il n'est pas vide.
     let spool = tokio::spawn(agents.clone().spool_loop());
+    // États des agents : repères des terminaux, titres, phases du shell ; `AgentChanged` regroupé.
+    let agent_states = tokio::spawn(agents.clone().run());
     let state = Arc::new(State {
         token,
         host_id,
@@ -263,8 +266,10 @@ pub(crate) async fn run_with(
     // Veille, activité et suivi des setups aussi, avant de lâcher la base.
     operations::shutdown(&ctx).await;
     // Rejeu du dossier d'attente des hooks arrêté avant la barrière : il écrit en base (jetons, lignes).
-    spool.abort();
-    let _ = spool.await;
+    for task in [spool, agent_states] {
+        task.abort();
+        let _ = task.await;
+    }
     state.writes.close().await;
     operations::abandon_launches(&ctx).await;
     state.terminals.wait_restored().await;
@@ -792,7 +797,10 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         | Method::ProjectList(_)
         | Method::ProjectRemove(_)
         | Method::GroupRemove(_)
-        | Method::WorkspaceForget(_),
+        | Method::WorkspaceForget(_)
+        // Un hook d'un terminal pas encore restauré serait refusé : il attend (la CLI met l'événement au
+        // dossier d'attente passé 300 ms).
+        | Method::AgentHookEvent(_),
     ) = method
     {
         terminals.wait_restored().await;
@@ -805,9 +813,13 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             .map_or_else(Error, |terminal_id| {
                 response::Result::TerminalCreated(v1::TerminalCreated { terminal_id })
             }),
-        Some(Method::TerminalList(_)) => response::Result::Terminals(v1::Terminals {
-            items: terminals.list().await,
-        }),
+        Some(Method::TerminalList(_)) => {
+            let mut items = terminals.list().await;
+            for t in &mut items {
+                t.agent = state.agents.state_of(&t.terminal_id);
+            }
+            response::Result::Terminals(v1::Terminals { items })
+        }
         Some(Method::TerminalAttach(attach)) => terminals
             .attach(&conn, attach)
             .await
@@ -1097,9 +1109,11 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         // Agents (J6a). Le catalogue lit le disque (détection, réglages) : hors du runtime.
         Some(Method::AgentCatalogGet(_)) => agent_catalog(&state, false).await,
         Some(Method::AgentDetect(r)) => agent_catalog(&state, r.force).await,
-        Some(Method::AgentStatesGet(_)) => {
-            Error(projects::err("unsupported", "not implemented yet"))
-        }
+        Some(Method::AgentStatesGet(_)) => response::Result::AgentReply(v1::AgentReply {
+            kind: Some(v1::agent_reply::Kind::States(v1::AgentStates {
+                items: state.agents.states(),
+            })),
+        }),
         // Sous la barrière d'écriture (`mutates`) ; jeté (`Stale`, `NotForeground`, `Ignored`) est un
         // succès. Son dossier d'attente est vidé derrière lui.
         Some(Method::AgentHookEvent(ev)) => {
@@ -2107,10 +2121,10 @@ mod tests {
         assert!(!others.forwards(&changed));
     }
 
-    /// Requêtes 85 et 86 servies (catalogue), 87 et 88 encore `unsupported` ; `AgentHookEvent` seul passe
-    /// par la barrière.
+    /// Requêtes 85 et 86 (catalogue), 87 (états, vides) servies ; 88 refusé pour un terminal inconnu ;
+    /// `AgentHookEvent` seul passe par la barrière.
     #[tokio::test]
-    async fn agent_requests_routed_but_unsupported() {
+    async fn agent_requests_routed() {
         let dir = tempfile::tempdir().unwrap();
         let state = bare_state(dir.path());
         for method in [
@@ -2127,26 +2141,34 @@ mod tests {
                 other => panic!("catalogue attendu : {other:?}"),
             }
         }
-        let methods = [
-            (Method::AgentStatesGet(Default::default()), false),
-            (Method::AgentHookEvent(Default::default()), true),
-        ];
-        for (method, writes) in methods {
-            assert_eq!(mutates(Some(&method)), writes, "{method:?}");
-            let (request, mut rx) = request_of(&state, method).await;
-            request.await;
-            assert_eq!(error_code(reply(rx.recv().await.unwrap())), "unsupported");
-        }
+        let states = Method::AgentStatesGet(Default::default());
+        assert!(!mutates(Some(&states)));
+        let (request, mut rx) = request_of(&state, states).await;
+        request.await;
+        assert!(matches!(
+            reply(rx.recv().await.unwrap()),
+            response::Result::AgentReply(v1::AgentReply {
+                kind: Some(v1::agent_reply::Kind::States(s)),
+            }) if s.items.is_empty()
+        ));
+        let hook = Method::AgentHookEvent(Default::default());
+        assert!(mutates(Some(&hook)));
+        let (request, mut rx) = request_of(&state, hook).await;
+        request.await;
+        assert_eq!(
+            error_code(reply(rx.recv().await.unwrap())),
+            "not_an_agent_terminal"
+        );
     }
 
-    /// `agent.v1` n'est pas encore annoncé : les états ne se lisent qu'à la tâche 10.
+    /// `agent.v1` est annoncé, les états se lisant (J6a, tâche 10).
     #[tokio::test]
-    async fn capabilities_unchanged_before_states() {
+    async fn capabilities_announce_agent() {
         let dir = tempfile::tempdir().unwrap();
         let state = bare_state(dir.path());
         let (_client, ack, _phase) = accepted(&state, &[]).await;
         assert!(
-            !ack.capabilities
+            ack.capabilities
                 .iter()
                 .any(|c| c == nyris_protocol::CAP_AGENT)
         );

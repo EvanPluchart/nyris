@@ -153,6 +153,8 @@ pub(super) enum Cmd {
     Palette(ReplyPalette, (u16, u16)),
     /// Effacer ou réinitialiser à la demande d'un client : journalisé, puis appliqué.
     Mark(Mark),
+    /// Verdict de la sonde 7501 `seq` : `true` (agent du catalogue au premier plan) ajoute la réponse.
+    StatusVerdict(u64, bool),
     /// Lectures en attente (`Read`).
     Wake,
     /// Terminal oublié : le thread s'arrête et supprime son dossier.
@@ -228,7 +230,31 @@ pub(super) struct Outputs {
     /// Une URL `localhost:<port>` vient de paraître : le service des ports relit (J5e). Pas le canal
     /// `Activity`, qu'un serveur qui écrit son URL à chaque requête noierait.
     pub local_url: Arc<tokio::sync::Notify>,
+    /// Repères d'agent (OSC 7501, 9, 777) vers `Agents` (J6a), qui décide selon le premier plan.
+    pub agent: mpsc::UnboundedSender<AgentSignal>,
 }
+
+/// Repère d'agent lu dans le flux d'un terminal (J6a, spec §5.4), à juger côté asynchrone : seul un agent
+/// du catalogue au premier plan est cru.
+#[derive(Debug)]
+pub(crate) enum AgentSignal {
+    /// Sonde `OSC 7501 ; ?` numéro `seq` : réponse retenue jusqu'à `Cmd::StatusVerdict(seq, …)`.
+    StatusQuery(String, u64),
+    Status(String, osc::StatusReport),
+    Notify(String, Option<String>, String),
+}
+
+/// Réponses retenues derrière une sonde 7501 (spec §5.4 c) : la réponse à la sonde passe avant celles qui
+/// la suivent dans le flux (DA1), et aucune ne part avant que le premier plan soit connu.
+#[derive(Debug)]
+enum Held {
+    Bytes(Vec<u8>),
+    /// Sonde numéro `seq`, tenue pour refusée passé l'échéance.
+    Probe(u64, Instant),
+}
+
+/// Attente d'un verdict, au plus : passé ce délai, la sonde est tenue pour venue d'un simple shell.
+const PROBE_WAIT: Duration = Duration::from_millis(250);
 
 /// Persistance d'un terminal : son dossier `terminals_dir()/<id>`, son journal et l'état de son point de
 /// reprise. Tenue par le thread de l'émulateur.
@@ -375,6 +401,9 @@ impl Terminal {
             marks: Marks::default(),
             local_url: out.local_url,
             local_url_at: None,
+            agent: out.agent,
+            held: std::collections::VecDeque::new(),
+            probe_seq: 0,
         };
         std::thread::Builder::new()
             .name(format!("terminal-{id}"))
@@ -594,6 +623,11 @@ struct Session {
     local_url: Arc<tokio::sync::Notify>,
     /// Dernier signal d'URL locale de ce terminal.
     local_url_at: Option<Instant>,
+    agent: mpsc::UnboundedSender<AgentSignal>,
+    /// Réponses retenues derrière des sondes 7501 ; vide : rien de retenu.
+    held: std::collections::VecDeque<Held>,
+    /// Numéro de la prochaine sonde.
+    probe_seq: u64,
 }
 
 /// Repères de l'intégration au shell lus dans les octets du PTY. N'importe quel programme peut en écrire,
@@ -663,6 +697,8 @@ impl Session {
                     self.publish_ack();
                 }
                 Some(Cmd::Reborn(separator, reset)) => {
+                    // Un shell neuf : rien de l'ancien ne lui répond.
+                    self.held.clear();
                     self.reborn(&separator);
                     let _ = reset.send(());
                 }
@@ -683,6 +719,7 @@ impl Session {
                     self.emu.set_cell_size(width, height);
                 }
                 Some(Cmd::Mark(mark)) => self.transition(mark),
+                Some(Cmd::StatusVerdict(seq, agent)) => self.verdict(seq, agent),
                 Some(Cmd::Wake) | None => {}
                 Some(Cmd::Close) => {
                     self.forget();
@@ -803,6 +840,35 @@ impl Session {
     /// Un repère, l'émulateur nourri jusqu'à lui. C : début de la sortie (ligne du curseur) ; D : texte
     /// de cette sortie, et son code.
     fn note_mark(&mut self, mark: &osc::Mark) {
+        // Repères d'agent : jugés côté asynchrone, d'après le premier plan (spec §5.4).
+        match mark {
+            osc::Mark::StatusQuery => {
+                let seq = self.probe_seq;
+                self.probe_seq += 1;
+                self.held
+                    .push_back(Held::Probe(seq, Instant::now() + PROBE_WAIT));
+                if self
+                    .agent
+                    .send(AgentSignal::StatusQuery(self.id.clone(), seq))
+                    .is_err()
+                {
+                    self.verdict(seq, false);
+                }
+                return;
+            }
+            osc::Mark::Status(report) => {
+                let _ = self
+                    .agent
+                    .send(AgentSignal::Status(self.id.clone(), report.clone()));
+                return;
+            }
+            osc::Mark::Notify { title, body } => {
+                let signal = AgentSignal::Notify(self.id.clone(), title.clone(), body.clone());
+                let _ = self.agent.send(signal);
+                return;
+            }
+            _ => {}
+        }
         let finished = match mark {
             osc::Mark::Command(v1::CommandPhase::Running, _) => {
                 self.marks.started = Some(self.line());
@@ -827,6 +893,7 @@ impl Session {
                     self.marks.unsaved = true;
                 }
             }
+            osc::Mark::StatusQuery | osc::Mark::Status(_) | osc::Mark::Notify { .. } => {}
             &osc::Mark::Command(phase, exit_code) => {
                 meta.shell_ready |= phase == v1::CommandPhase::Prompt;
                 meta.last_phase = Some(phase);
@@ -1041,6 +1108,62 @@ impl Session {
 
         let replies = self.emu.take_replies();
         if !replies.is_empty() {
+            if self.held.is_empty() {
+                self.send_replies(replies);
+            } else {
+                self.held.push_back(Held::Bytes(replies));
+            }
+        }
+        self.after_step();
+    }
+
+    /// Verdict de la sonde `seq` : sa réponse prend sa place parmi les réponses retenues si un agent est au
+    /// premier plan ; puis ce qui n'attend plus aucune sonde part, dans l'ordre.
+    fn verdict(&mut self, seq: u64, agent: bool) {
+        let Some(at) = self
+            .held
+            .iter()
+            .position(|h| matches!(h, Held::Probe(s, _) if *s == seq))
+        else {
+            return;
+        };
+        self.held[at] = Held::Bytes(if agent {
+            crate::agents::status_osc::PROBE_REPLY.to_vec()
+        } else {
+            Vec::new()
+        });
+        self.release_held();
+    }
+
+    /// Réponses retenues qui ne suivent plus aucune sonde sans verdict : envoyées.
+    fn release_held(&mut self) {
+        while let Some(Held::Bytes(_)) = self.held.front() {
+            if let Some(Held::Bytes(bytes)) = self.held.pop_front()
+                && !bytes.is_empty()
+            {
+                self.send_replies(bytes);
+            }
+        }
+    }
+
+    /// Sondes sans verdict à leur échéance : tenues pour refusées.
+    fn expire_probes(&mut self, now: Instant) {
+        let expired: Vec<u64> = self
+            .held
+            .iter()
+            .filter_map(|h| match h {
+                Held::Probe(seq, at) if *at <= now => Some(*seq),
+                _ => None,
+            })
+            .collect();
+        for seq in expired {
+            self.verdict(seq, false);
+        }
+    }
+
+    /// Réponses de l'émulateur vers le PTY, comptées dans `MAX_REPLIES`.
+    fn send_replies(&mut self, replies: Vec<u8>) {
+        {
             let len = replies.len();
             let room = self.replies.load(Ordering::Acquire) + len <= MAX_REPLIES;
             let queued = room && {
@@ -1058,6 +1181,11 @@ impl Session {
                 );
             }
         }
+    }
+
+    /// Ce qui découle d'un pas de l'émulateur, hors réponses : sonnerie, presse-papiers, titre, nouvelle
+    /// génération.
+    fn after_step(&mut self) {
         if self.emu.take_bell() {
             let bell = v1::TerminalBell {
                 terminal_id: self.id.clone(),
@@ -1102,6 +1230,10 @@ impl Session {
             checkpoint,
             self.marks.publish_due(now),
             self.marks.save_due(now),
+            self.held.iter().find_map(|h| match h {
+                Held::Probe(_, at) => Some(*at),
+                Held::Bytes(_) => None,
+            }),
         ]
         .into_iter()
         .flatten()
@@ -1111,6 +1243,7 @@ impl Session {
     /// Ce qui est échu : fin de la mise à jour synchronisée, `fsync`, point de reprise.
     fn housekeeping(&mut self) {
         let now = Instant::now();
+        self.expire_probes(now);
         if self.emu.sync_deadline().is_some_and(|at| now >= at) {
             self.transition(Mark::FlushSync);
         }

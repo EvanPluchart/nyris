@@ -2,8 +2,6 @@
 //! pty-host par rapport OSC 7501 serait trop chère. Relu quand l'entrée est plus vieille que l'âge demandé
 //! (0 à chaque sonde 7501, 2 s pour un rapport, 1 s pour un changement de session), et à +500 ms et +3 s
 //! après un OSC 133 C (`Agents::after_command`) ; oublié sur 133 A et à la sortie du terminal.
-// Appelants hors test : tâches 8 (réception) et 9 (OSC) ; retiré à la tâche 9.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -111,7 +109,6 @@ impl ForegroundCache {
     }
 
     /// Terminal oublié pour de bon (sorti) : plus rien de lui n'est gardé.
-    #[allow(dead_code)] // Appelant : tâche 10 (retiré alors).
     pub(crate) fn drop_terminal(&self, id: &str) {
         self.forget(id);
         let mut forgotten = self.forgotten.lock().unwrap_or_else(|e| e.into_inner());

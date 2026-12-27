@@ -64,17 +64,6 @@ impl Home {
         connect(&self.paths, ClientKind::Desktop).await.unwrap()
     }
 
-    /// Démon seul redémarré, pty-host gardé (les shells vivent).
-    #[allow(dead_code)] // Tâche 8.
-    async fn restart_daemon(&mut self) {
-        let conn = connect(&self.paths, ClientKind::Cli).await.unwrap();
-        let _ = conn.shutdown().await;
-        if let Some(mut daemon) = self.daemon.take() {
-            daemon.exited().await;
-        }
-        self.daemon = Some(spawn_daemon(&self.paths, &self.home, &self.extra).await);
-    }
-
     /// Terminal du shell par défaut (`/bin/sh`) dans le `HOME`.
     async fn terminal(&self, conn: &Connection) -> String {
         let create = v1::TerminalCreate {
@@ -229,4 +218,290 @@ async fn inherited_nyris_vars_replaced() {
     assert_ne!(env["NYRIS_AGENT_TOKEN"], "y");
     assert_ne!(env["NYRIS_HOOK"], "/nulle/part");
     assert!(!env.contains_key("NYRIS_WORKSPACE_ID"), "{env:?}");
+}
+
+/// Commande figée des hooks (spec §5.5), telle qu'un agent la lance.
+const FROZEN: &str =
+    r#"[ -z "$NYRIS_HOOK" ] || "$NYRIS_HOOK" hook claude >/dev/null 2>&1 || : # nyris-agent-hook"#;
+
+/// Faux agent : une copie de `/bin/sh` nommée `claude` (le pty-host la lit au premier plan sous ce nom)
+/// qui joue `script`. `hook EV [SESSION]` y lance la commande figée avec l'événement EV sur stdin, comme
+/// un vrai agent ; `gate N` attend que le test crée `$HOME/gate-N`.
+fn fake_agent(home: &Path, script: &str) -> String {
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    if !claude.exists() {
+        std::fs::copy("/bin/sh", &claude).unwrap();
+    }
+    let frozen = FROZEN.replace('\'', r"'\''");
+    let body = format!(
+        "hook() {{ printf '{{\"session_id\":\"%s\",\"hook_event_name\":\"%s\",\"cwd\":\"%s\"}}' \"${{2:-s1}}\" \"$1\" \"$PWD\" | /bin/sh -c '{frozen}'; }}\n\
+         gate() {{ while [ ! -e \"$HOME/gate-$1\" ]; do sleep 0.02; done; }}\n\
+         {script}\n"
+    );
+    let file = home.join("agent.sh");
+    std::fs::write(&file, body).unwrap();
+    format!("'{}' '{}'\n", claude.display(), file.display())
+}
+
+/// État de l'agent de `id` jusqu'à ce que `want` le satisfasse, `WAIT` au plus.
+async fn state_until(
+    conn: &Connection,
+    id: &str,
+    what: &str,
+    want: impl Fn(Option<&v1::AgentState>) -> bool,
+) -> Option<v1::AgentState> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let states = conn.agent_states().await.unwrap();
+        let state = states
+            .iter()
+            .find(|t| t.terminal_id == id)
+            .and_then(|t| t.state.clone());
+        if want(state.as_ref()) {
+            return state;
+        }
+        assert!(Instant::now() < deadline, "{what} : jamais vu ; {state:?}");
+        sleep(Duration::from_millis(30)).await;
+    }
+}
+
+fn is(status: v1::AgentStatus, kind: v1::BlockKind) -> impl Fn(Option<&v1::AgentState>) -> bool {
+    move |s| s.is_some_and(|s| s.status() == status && s.kind() == kind)
+}
+
+fn gate(home: &Path, n: u32) {
+    std::fs::write(home.join(format!("gate-{n}")), "").unwrap();
+}
+
+/// Un faux agent `claude` au premier plan lance ses hooks par la commande figée : états publiés dans
+/// l'ordre (`UserPromptSubmit` → travaille, lu aussi par `TerminalList` ; `PermissionRequest` →
+/// permission ; `Stop` → fini) ; le jeton d'un autre terminal est refusé.
+#[tokio::test]
+async fn hook_end_to_end() {
+    use v1::{AgentStatus as S, BlockKind as K};
+    let home = Home::start(&[]).await;
+    let conn = home.conn().await;
+    let id = home.terminal(&conn).await;
+    let other = home.terminal(&conn).await;
+    let other_env = home.env_of(&conn, &other).await;
+    let line = fake_agent(
+        &home.home,
+        "hook SessionStart; hook UserPromptSubmit; gate 1; hook PermissionRequest; gate 2; hook Stop; gate 3",
+    );
+    conn.terminal_input(&id, line.as_bytes()).await.unwrap();
+    let s = state_until(&conn, &id, "travaille", is(S::Working, K::None))
+        .await
+        .unwrap();
+    assert_eq!((s.agent.as_str(), s.session_id.as_str()), ("claude", "s1"));
+    assert_eq!(s.source(), v1::StateSource::Hook);
+    let listed = conn.terminal_list().await.unwrap();
+    let info = listed.iter().find(|t| t.terminal_id == id).unwrap();
+    assert_eq!(info.agent.as_ref().unwrap().status(), S::Working);
+    gate(&home.home, 1);
+    state_until(&conn, &id, "permission", is(S::Blocked, K::Permission)).await;
+    gate(&home.home, 2);
+    state_until(&conn, &id, "fini", is(S::Done, K::None)).await;
+    // Jeton de l'autre terminal : refusé.
+    let ev = v1::AgentHookEvent {
+        terminal_id: id.clone(),
+        token: unhex(&other_env["NYRIS_AGENT_TOKEN"]),
+        agent: "claude".into(),
+        event: "UserPromptSubmit".into(),
+        stamp_ms: i64::MAX / 2,
+        ..Default::default()
+    };
+    match conn.agent_hook_event(ev).await {
+        Err(nyris_runtime::client::ClientError::Daemon(e)) => assert_eq!(e.code, "bad_agent_token"),
+        other => panic!("bad_agent_token attendu : {other:?}"),
+    }
+    gate(&home.home, 3);
+}
+
+/// Démon seul redémarré (pty-host et agent vivants) : un hook du même shell est accepté (empreinte du
+/// jeton en base) ; les hooks lancés pendant l'arrêt vont au dossier d'attente, rejoué au démarrage.
+#[tokio::test]
+async fn token_and_spool_survive_daemon_restart() {
+    use v1::{AgentStatus as S, BlockKind as K};
+    let mut home = Home::start(&[]).await;
+    let conn = home.conn().await;
+    let id = home.terminal(&conn).await;
+    let line = fake_agent(
+        &home.home,
+        "hook SessionStart; hook UserPromptSubmit; gate 1; hook PermissionRequest; touch \"$HOME/hooked\"; gate 2; hook Stop; gate 3",
+    );
+    conn.terminal_input(&id, line.as_bytes()).await.unwrap();
+    state_until(&conn, &id, "travaille", is(S::Working, K::None)).await;
+    drop(conn);
+    // Démon arrêté : le hook suivant va au dossier d'attente.
+    let stop = connect(&home.paths, ClientKind::Cli).await.unwrap();
+    let _ = stop.shutdown().await;
+    if let Some(mut daemon) = home.daemon.take() {
+        daemon.exited().await;
+    }
+    gate(&home.home, 1);
+    let spool = home
+        .paths
+        .data_dir
+        .join("agents/spool")
+        .join(format!("{id}.jsonl"));
+    let deadline = Instant::now() + WAIT;
+    while !home.home.join("hooked").exists() {
+        assert!(Instant::now() < deadline, "hook jamais lancé");
+        sleep(Duration::from_millis(30)).await;
+    }
+    assert!(spool.exists(), "dossier d'attente vide");
+    home.daemon = Some(spawn_daemon(&home.paths, &home.home, &home.extra).await);
+    let conn = home.conn().await;
+    state_until(
+        &conn,
+        &id,
+        "permission rejouée",
+        is(S::Blocked, K::Permission),
+    )
+    .await;
+    assert!(!spool.exists(), "dossier d'attente gardé");
+    // Le jeton du shell vivant vaut toujours.
+    gate(&home.home, 2);
+    state_until(&conn, &id, "fini", is(S::Done, K::None)).await;
+    gate(&home.home, 3);
+}
+
+/// Ligne déposée à la main au dossier d'attente pendant que le démon tourne : appliquée en moins de 6 s.
+#[tokio::test]
+async fn spool_drained_while_running() {
+    let home = Home::start(&[]).await;
+    let conn = home.conn().await;
+    let id = home.terminal(&conn).await;
+    let env = home.env_of(&conn, &id).await;
+    let ev = v1::AgentHookEvent {
+        terminal_id: id.clone(),
+        token: unhex(&env["NYRIS_AGENT_TOKEN"]),
+        agent: "claude".into(),
+        event: "Stop".into(),
+        session_id: "s".into(),
+        stamp_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64,
+        ..Default::default()
+    };
+    let dir = home.paths.data_dir.join("agents/spool");
+    std::fs::create_dir_all(&dir).unwrap();
+    let line = nyris_runtime::agents::spool_line(&ev) + "\n";
+    std::fs::write(dir.join(format!("{id}.jsonl")), line).unwrap();
+    let at = Instant::now();
+    state_until(&conn, &id, "fini", |s| {
+        s.is_some_and(|s| s.status() == v1::AgentStatus::Done)
+    })
+    .await;
+    assert!(at.elapsed() < Duration::from_secs(6), "{:?}", at.elapsed());
+}
+
+/// `cat` d'un fichier qui contient la sonde et un rapport 7501 dans un simple shell : aucun octet de
+/// réponse dans l'entrée du shell, aucun état.
+#[tokio::test]
+async fn forged_status_in_shell_ignored() {
+    let home = Home::start(&[]).await;
+    let conn = home.conn().await;
+    let id = home.terminal(&conn).await;
+    let forged = home.home.join("forge.txt");
+    std::fs::write(
+        &forged,
+        b"\x1b]7501;?\x1b\\\x1b]7501;state=blocked:kind=permission\x07\x1b]9;faux\x07",
+    )
+    .unwrap();
+    let got = home.home.join("lu.txt");
+    let line = format!(
+        "cat '{}'; IFS= read -r -t 1 x; printf '%s' \"$x\" > '{}'\n",
+        forged.display(),
+        got.display()
+    );
+    conn.terminal_input(&id, line.as_bytes()).await.unwrap();
+    let deadline = Instant::now() + WAIT;
+    while !got.exists() {
+        assert!(Instant::now() < deadline, "jamais lu");
+        sleep(Duration::from_millis(30)).await;
+    }
+    let read = std::fs::read(&got).unwrap();
+    assert!(!read.windows(4).any(|w| w == b"7501"), "{read:?}");
+    let states = conn.agent_states().await.unwrap();
+    let state = states.iter().find(|t| t.terminal_id == id);
+    // Seule la notification OSC 9 d'un simple shell reste (notice), jamais un état d'agent.
+    assert!(
+        state.is_none_or(|t| t.state.as_ref().is_some_and(|s| s.agent.is_empty())),
+        "{state:?}"
+    );
+}
+
+/// Un faux agent `claude` envoie la sonde et lit la réponse : exactement celle du protocole.
+#[tokio::test]
+async fn probe_answered_for_catalog_agent() {
+    let home = Home::start(&[]).await;
+    let conn = home.conn().await;
+    let id = home.terminal(&conn).await;
+    let got = home.home.join("reponse.bin");
+    let line = fake_agent(
+        &home.home,
+        &format!(
+            "stty -icanon -echo min 0 time 30; printf '\\033]7501;?\\033\\\\'; head -c 80 > '{}'; stty sane",
+            got.display()
+        ),
+    );
+    conn.terminal_input(&id, line.as_bytes()).await.unwrap();
+    let deadline = Instant::now() + WAIT;
+    while std::fs::metadata(&got).map_or(true, |m| m.len() < 80) {
+        assert!(Instant::now() < deadline, "réponse jamais lue");
+        sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        std::fs::read(&got).unwrap(),
+        b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\"
+    );
+}
+
+/// Hook reçu → `AgentChanged` en moins de 150 ms (médiane sur 20, regroupement de 100 ms compris).
+#[tokio::test]
+async fn event_to_state_budget() {
+    let home = Home::start(&[]).await;
+    let conn = home.conn().await;
+    let id = home.terminal(&conn).await;
+    let token = unhex(&home.env_of(&conn, &id).await["NYRIS_AGENT_TOKEN"]);
+    let mut events = conn.events();
+    let mut took = Vec::new();
+    for i in 0..20 {
+        let ev = v1::AgentHookEvent {
+            terminal_id: id.clone(),
+            token: token.clone(),
+            agent: "claude".into(),
+            event: if i % 2 == 0 {
+                "UserPromptSubmit"
+            } else {
+                "Stop"
+            }
+            .into(),
+            session_id: "s".into(),
+            stamp_ms: i64::MAX / 4 + i,
+            ..Default::default()
+        };
+        let at = Instant::now();
+        conn.agent_hook_event(ev).await.unwrap();
+        let changed = tokio::time::timeout(WAIT, async {
+            loop {
+                if let Ok(v1::Event {
+                    kind: Some(v1::event::Kind::AgentChanged(c)),
+                }) = events.recv().await
+                    && c.terminal_ids.contains(&id)
+                {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(changed.is_ok(), "AgentChanged jamais reçu");
+        took.push(at.elapsed());
+    }
+    took.sort();
+    assert!(took[10] < Duration::from_millis(150), "{took:?}");
 }

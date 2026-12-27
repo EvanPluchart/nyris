@@ -53,7 +53,7 @@ pub(crate) fn drain(dir: &Path, only: Option<&str>) -> Vec<v1::AgentHookEvent> {
             }
             continue;
         }
-        let text = std::fs::read(&taken);
+        let text = read_bounded(&taken);
         let _ = std::fs::remove_file(&taken);
         let Ok(text) = text else {
             continue;
@@ -66,6 +66,25 @@ pub(crate) fn drain(dir: &Path, only: Option<&str>) -> Vec<v1::AgentHookEvent> {
         );
     }
     out
+}
+
+/// Contenu d'un fichier ordinaire, `FILE_MAX` octets au plus, sans suivre de lien.
+fn read_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut out = Vec::new();
+    file.take(FILE_MAX).read_to_end(&mut out)?;
+    Ok(out)
 }
 
 /// `dir` contient au moins un fichier.

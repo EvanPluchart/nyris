@@ -46,6 +46,7 @@ use crate::db::Db;
 use crate::pty_host::{PtyEvent, PtyHostClient};
 use crate::server::{ConnHandle, response};
 use journal::Mark;
+pub(crate) use session::AgentSignal;
 use session::{Cmd, Op, Outputs, Store, Terminal};
 
 /// Pause de `supervise` entre deux connexions, doublée à chaque échec.
@@ -140,6 +141,8 @@ pub(crate) struct Terminals {
     login_env: watch::Receiver<LoginEnv>,
     /// `LOGIN_ENV_TIMEOUT` après le démarrage du démon.
     login_deadline: tokio::time::Instant,
+    /// Repères d'agent des terminaux (OSC 7501, 9, 777), pris une fois par `Agents` (J6a).
+    agent_signals: Mutex<Option<mpsc::UnboundedReceiver<session::AgentSignal>>>,
     /// Vrai une fois les terminaux connus restaurés (`restore`) : les requêtes qui lisent ou changent
     /// les terminaux ou la disposition l'attendent (`wait_restored`), sans quoi un client verrait une
     /// liste partielle et retirerait de sa disposition les terminaux pas encore restaurés.
@@ -246,6 +249,7 @@ pub(crate) fn start(
     let (events, _) = broadcast::channel(EVENTS);
     let (reap, mut reaped) = mpsc::unbounded_channel();
     let (login_tx, login) = watch::channel(LoginEnv::Pending);
+    let (agent_tx, agent_rx) = mpsc::unbounded_channel();
     // `NYRIS_LOGIN_ENV=0` (tests, `.cargo/config.toml`) : pas de shell de connexion lancé.
     if std::env::var_os("NYRIS_LOGIN_ENV").is_some_and(|v| v == "0") {
         login_tx.send_replace(LoginEnv::Failed);
@@ -289,6 +293,7 @@ pub(crate) fn start(
             db: Some(db.clone()),
             reap,
             local_url: Arc::default(),
+            agent: agent_tx,
         },
         clients: Mutex::new(HashMap::new()),
         streams: Arc::default(),
@@ -300,6 +305,7 @@ pub(crate) fn start(
         settings: paths.settings_path(),
         login_env: login,
         login_deadline: tokio::time::Instant::now() + LOGIN_ENV_TIMEOUT,
+        agent_signals: Mutex::new(Some(agent_rx)),
         restored: watch::Sender::new(false),
         activity: broadcast::channel(EVENTS).0,
         reborns: Notify::new(),
@@ -429,6 +435,23 @@ impl Terminals {
             })
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// Repères d'agent de tous les terminaux ; `None` après le premier appel.
+    pub(crate) fn take_agent_signals(
+        &self,
+    ) -> Option<mpsc::UnboundedReceiver<session::AgentSignal>> {
+        self.agent_signals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// Verdict de la sonde 7501 `seq` du terminal `id` (agent du catalogue au premier plan ou non).
+    pub(crate) fn status_verdict(&self, id: &str, seq: u64, agent: bool) {
+        if let Some(term) = self.get(id) {
+            term.send(Cmd::StatusVerdict(seq, agent));
+        }
     }
 
     /// Espace du terminal `terminal_id`, `None` hors espace ou s'il est inconnu.
@@ -1595,7 +1618,6 @@ impl Terminals {
 
     /// Groupe au premier plan du terminal `id` et son nom court ; `None` sans shell, sans la capacité,
     /// en cas d'échec, ou sans nom (pty-host d'avant J6, tenu pour inconnu sans erreur ; Windows).
-    #[allow(dead_code)] // Appelant : `Agents::foreground_agent`, appelé en tâches 8 et 9 (retiré alors).
     pub(crate) async fn foreground_name(&self, id: &str) -> Option<(u32, String)> {
         #[cfg(unix)]
         {
@@ -1867,6 +1889,7 @@ pub(crate) mod tests {
                 db: None,
                 reap: mpsc::unbounded_channel().0,
                 local_url: Arc::default(),
+                agent: mpsc::unbounded_channel().0,
             },
             clients: Mutex::default(),
             streams: Arc::default(),
@@ -1874,6 +1897,7 @@ pub(crate) mod tests {
             settings: PathBuf::new(),
             login_env: watch::channel(LoginEnv::Failed).1,
             login_deadline: tokio::time::Instant::now(),
+            agent_signals: Mutex::new(None),
             restored: watch::Sender::new(true),
             activity: broadcast::channel(EVENTS).0,
             reborns: Notify::new(),
@@ -1926,6 +1950,7 @@ pub(crate) mod tests {
 
     /// Sortie notée du terminal `id`, sans évènement.
     /// Terminal connu rattaché à l'espace `workspace_id`.
+    #[cfg(unix)]
     pub(crate) fn set_workspace(terminals: &Terminals, id: &str, workspace_id: &str) {
         terminals.get(id).unwrap().meta().workspace_id = Some(workspace_id.into());
     }
@@ -2811,6 +2836,124 @@ pub(crate) mod tests {
             }
         });
         (client, seen)
+    }
+
+    /// Faux pty-host qui garde les octets de chaque `Write` (réponses de l'émulateur), dans l'ordre.
+    fn fake_host_writes() -> (Arc<PtyHostClient>, Arc<Mutex<Vec<u8>>>) {
+        use nyris_protocol::v1::{
+            HostResponse, PtyHostFrame, host_request::Method, host_response, pty_host_frame::Kind,
+        };
+        use nyris_protocol::{read_frame, write_frame};
+        let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let client = Arc::new(PtyHostClient::start(ours, Vec::new()));
+        let log = written.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(frame)) = read_frame::<_, PtyHostFrame>(&mut theirs).await {
+                let Some(Kind::Request(req)) = frame.kind else {
+                    continue;
+                };
+                if let Some(Method::Write(w)) = req.method {
+                    lock(&log).extend_from_slice(&w.data);
+                }
+                let frame = PtyHostFrame {
+                    kind: Some(Kind::Response(HostResponse {
+                        id: req.id,
+                        result: Some(host_response::Result::Done(v1::Done {})),
+                    })),
+                };
+                if write_frame(&mut theirs, &frame).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (client, written)
+    }
+
+    /// Terminaux, terminal `t`, ses écritures, ses repères d'agent.
+    type Probed = (
+        Terminals,
+        Arc<Terminal>,
+        Arc<Mutex<Vec<u8>>>,
+        mpsc::UnboundedReceiver<AgentSignal>,
+    );
+
+    /// Terminal `t` derrière un faux pty-host qui garde ses écritures, ses repères d'agent sur le
+    /// récepteur rendu.
+    fn probed() -> Probed {
+        let (mut terminals, host) = bare();
+        let (tx, rx) = mpsc::unbounded_channel();
+        terminals.out.agent = tx;
+        let (client, written) = fake_host_writes();
+        host.send_replace(Some(client));
+        std::mem::forget(host);
+        let term = add(&terminals, "t");
+        (terminals, term, written, rx)
+    }
+
+    /// Sonde 7501 puis DA1 dans le même bloc, verdict « agent » : la réponse à la sonde part avant celle
+    /// à DA1 (Claude conclut sinon que le terminal ignore le protocole).
+    #[tokio::test]
+    async fn probe_reply_precedes_da1() {
+        let (terminals, term, written, mut rx) = probed();
+        let data = b"\x1b]7501;?\x1b\\\x1b[c".to_vec();
+        let end = data.len() as u64;
+        term.feed(data, end);
+        let Some(AgentSignal::StatusQuery(id, seq)) = rx.recv().await else {
+            panic!("sonde attendue")
+        };
+        assert_eq!(id, "t");
+        // Rien ne part avant le verdict.
+        sleep(Duration::from_millis(50)).await;
+        assert!(lock(&written).is_empty(), "réponse partie avant le verdict");
+        terminals.status_verdict("t", seq, true);
+        until("réponses écrites", || {
+            lock(&written).len() > crate::agents::status_osc::PROBE_REPLY.len()
+        })
+        .await;
+        let out = lock(&written).clone();
+        assert!(
+            out.starts_with(crate::agents::status_osc::PROBE_REPLY),
+            "{out:?}"
+        );
+        assert!(
+            out[crate::agents::status_osc::PROBE_REPLY.len()..].starts_with(b"\x1b[?"),
+            "{out:?}"
+        );
+    }
+
+    /// Aucun verdict en 250 ms (simple shell, démon occupé) : DA1 part seul, sans réponse à la sonde.
+    #[tokio::test]
+    async fn probe_timeout_releases_replies() {
+        let (_terminals, term, written, mut rx) = probed();
+        let data = b"\x1b]7501;?\x07\x1b[c".to_vec();
+        let end = data.len() as u64;
+        term.feed(data, end);
+        assert!(matches!(
+            rx.recv().await,
+            Some(AgentSignal::StatusQuery(..))
+        ));
+        until("DA1 écrit", || !lock(&written).is_empty()).await;
+        let out = lock(&written).clone();
+        assert!(out.starts_with(b"\x1b[?"), "{out:?}");
+        assert!(!out.windows(5).any(|w| w == b"7501;"), "{out:?}");
+    }
+
+    /// Verdict « pas un agent » (`cat` d'un fichier forgé dans un shell) : aucune réponse à la sonde, DA1
+    /// part ; un rapport et une notification passent au côté asynchrone, qui jugera.
+    #[tokio::test]
+    async fn forged_probe_in_shell_gets_no_reply() {
+        let (terminals, term, written, mut rx) = probed();
+        let data = b"\x1b]7501;?\x07\x1b]7501;state=blocked:kind=permission\x07\x1b[c".to_vec();
+        let end = data.len() as u64;
+        term.feed(data, end);
+        let Some(AgentSignal::StatusQuery(_, seq)) = rx.recv().await else {
+            panic!("sonde attendue")
+        };
+        assert!(matches!(rx.recv().await, Some(AgentSignal::Status(..))));
+        terminals.status_verdict("t", seq, false);
+        until("DA1 écrit", || !lock(&written).is_empty()).await;
+        assert!(!lock(&written).windows(5).any(|w| w == b"7501;"));
     }
 
     /// Relance différée (pty-host injoignable), puis l'hôte revient : `relaunch` lance le shell tout

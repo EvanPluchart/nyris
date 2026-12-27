@@ -6,19 +6,22 @@ pub(crate) mod foreground;
 pub(crate) mod hooks;
 pub(crate) mod settings;
 pub(crate) mod spool;
+pub(crate) mod state;
+pub(crate) mod status_osc;
 pub(crate) mod token;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nyris_protocol::v1;
 use nyris_runtime::agents::CATALOG;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::db::Db;
-use crate::terminals::Terminals;
+use crate::terminals::{AgentSignal, Terminals};
 use detect::Detection;
 
 /// Âge au-delà duquel une détection est refaite (spec §5.2).
@@ -28,6 +31,12 @@ pub(crate) const ORCA_SETTINGS_KEY: &str = "agents.orca";
 
 /// Vidage périodique du dossier d'attente, tant qu'il n'est pas vide.
 const SPOOL_EVERY: Duration = Duration::from_secs(5);
+/// Regroupement des `AgentChanged`.
+const PUBLISH_EVERY: Duration = Duration::from_millis(100);
+/// Relecture des états sans entrée (repli sur OSC 7501 après le silence des hooks).
+const TICK_EVERY: Duration = Duration::from_secs(10);
+/// Âge du premier plan lu pour accepter un rapport 7501.
+const STATUS_FOREGROUND_AGE: Duration = Duration::from_secs(2);
 
 /// Agents du démon (dans `State`).
 pub(crate) struct Agents {
@@ -37,10 +46,18 @@ pub(crate) struct Agents {
     spool_dir: PathBuf,
     /// Réception des hooks, par terminal.
     reception: Mutex<HashMap<String, hooks::Reception>>,
-    /// Dernier événement appliqué, par terminal (la machine d'état le reprend en tâche 10).
+    /// Dernier événement appliqué, par terminal (tests).
+    #[cfg(test)]
     last_event: Mutex<HashMap<String, v1::AgentHookEvent>>,
+    /// État de l'agent de chaque terminal.
+    trackers: Mutex<HashMap<String, state::Tracker>>,
+    /// Terminaux dont l'état a changé depuis le dernier `AgentChanged`.
+    dirty: Mutex<HashSet<String>>,
+    dirty_notify: Notify,
+    /// Terminaux dont le dossier d'attente est à vider (`after_hook`).
+    spool_asked: Mutex<HashSet<String>>,
+    spool_notify: Notify,
     /// Processus au premier plan de chaque terminal.
-    #[allow(dead_code)] // Lu en tâche 9 (retiré alors).
     pub(crate) foreground: foreground::ForegroundCache,
     /// Dernière détection, son instant (horloge de tokio) et si l'environnement de connexion était
     /// établi : une détection faite avant (`PATH` du démon, minimal pour une app lancée du Finder) est
@@ -59,7 +76,13 @@ impl Agents {
             db,
             spool_dir: data_dir.join("agents").join("spool"),
             reception: Mutex::default(),
+            #[cfg(test)]
             last_event: Mutex::default(),
+            trackers: Mutex::default(),
+            dirty: Mutex::default(),
+            dirty_notify: Notify::new(),
+            spool_asked: Mutex::default(),
+            spool_notify: Notify::new(),
             foreground: foreground::ForegroundCache::default(),
             detection: Mutex::new(None),
         })
@@ -164,15 +187,64 @@ impl Agents {
         self.foreground.pid(read, id, max_age).await
     }
 
-    /// Un événement appliqué passe à l'état du terminal (machine d'état : tâche 10).
-    fn apply(&self, ev: v1::AgentHookEvent, _now_ms: i64) {
-        let mut last = self.last_event.lock().unwrap_or_else(|e| e.into_inner());
-        last.insert(ev.terminal_id.clone(), ev);
+    /// Un événement de hook appliqué passe à l'état du terminal.
+    fn apply(&self, ev: v1::AgentHookEvent, now_ms: i64) {
+        #[cfg(test)]
+        self.last_event
+            .lock()
+            .unwrap()
+            .insert(ev.terminal_id.clone(), ev.clone());
+        let id = ev.terminal_id.clone();
+        self.step(&id, state::Input::Hook(Box::new(ev)), now_ms);
+    }
+
+    /// Applique `input` à l'état de `id` ; un changement est publié (regroupé sur 100 ms).
+    fn step(&self, id: &str, input: state::Input, now_ms: i64) {
+        let changed = {
+            let mut trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
+            let tracker = trackers.entry(id.to_owned()).or_default();
+            let changed = tracker.step(input, now_ms);
+            if tracker.state().is_none() {
+                trackers.remove(id);
+            }
+            changed
+        };
+        if changed {
+            self.mark_changed(id);
+        }
+    }
+
+    fn mark_changed(&self, id: &str) {
+        let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        dirty.insert(id.to_owned());
+        self.dirty_notify.notify_one();
+    }
+
+    /// État de l'agent de chaque terminal qui en a un (`AgentStatesGet`).
+    pub(crate) fn states(&self) -> Vec<v1::TerminalAgent> {
+        let trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<v1::TerminalAgent> = trackers
+            .iter()
+            .filter_map(|(id, t)| {
+                Some(v1::TerminalAgent {
+                    terminal_id: id.clone(),
+                    state: Some(t.state()?),
+                })
+            })
+            .collect();
+        items.sort_by(|a, b| a.terminal_id.cmp(&b.terminal_id));
+        items
+    }
+
+    /// État de l'agent du terminal `id` (`TerminalInfo.agent`).
+    pub(crate) fn state_of(&self, id: &str) -> Option<v1::AgentState> {
+        let trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
+        trackers.get(id)?.state()
     }
 
     /// Relit le dossier d'attente (seulement `only` s'il est donné) et passe chaque événement par
-    /// `accept` ; un refus est journalisé, jamais rejoué.
-    pub(crate) async fn drain_spool(self: &Arc<Self>, only: Option<String>) {
+    /// `accept` ; un refus est journalisé, jamais rejoué. Un vidage à la fois (`spool_loop` seule).
+    async fn drain_spool(self: &Arc<Self>, only: Option<String>) {
         let dir = self.spool_dir.clone();
         let Ok(events) =
             tokio::task::spawn_blocking(move || spool::drain(&dir, only.as_deref())).await
@@ -188,30 +260,46 @@ impl Agents {
         }
     }
 
-    /// Dossier d'attente : vidé au démarrage, puis toutes les 5 s tant qu'il n'est pas vide, jusqu'à
-    /// l'abandon de la tâche (arrêt du démon).
+    /// Dossier d'attente, seule tâche qui le vide : une fois les terminaux restaurés (un événement d'un
+    /// terminal pas encore restauré serait refusé), puis toutes les 5 s tant qu'il n'est pas vide, et
+    /// derrière chaque `AgentHookEvent` reçu (`after_hook`). Arrêtée avec le démon, avant la barrière
+    /// d'écriture.
     pub(crate) async fn spool_loop(self: Arc<Self>) {
+        self.terminals.wait_restored().await;
         let mut every = tokio::time::interval(SPOOL_EVERY);
         loop {
-            every.tick().await;
+            let only = tokio::select! {
+                _ = every.tick() => None,
+                () = self.spool_notify.notified() => {
+                    let mut asked = self.spool_asked.lock().unwrap_or_else(|e| e.into_inner());
+                    // Plusieurs terminaux demandés : un vidage complet.
+                    match asked.len() {
+                        1 => asked.drain().next(),
+                        _ => {
+                            asked.clear();
+                            None
+                        }
+                    }
+                }
+            };
             let dir = self.spool_dir.clone();
             let pending = tokio::task::spawn_blocking(move || spool::pending(&dir))
                 .await
                 .unwrap_or(false);
             if pending {
-                self.drain_spool(None).await;
+                self.drain_spool(only).await;
             }
         }
     }
 
-    /// Un `AgentHookEvent` de `id` vient d'être reçu : son dossier d'attente est vidé derrière lui.
-    pub(crate) fn after_hook(self: &Arc<Self>, id: &str) {
-        let (agents, id) = (self.clone(), id.to_owned());
-        tokio::spawn(async move { agents.drain_spool(Some(id)).await });
+    /// Un `AgentHookEvent` de `id` vient d'être reçu : son dossier d'attente sera vidé derrière lui.
+    pub(crate) fn after_hook(&self, id: &str) {
+        let mut asked = self.spool_asked.lock().unwrap_or_else(|e| e.into_inner());
+        asked.insert(id.to_owned());
+        self.spool_notify.notify_one();
     }
 
     /// Groupe au premier plan de `id` s'il est un agent du catalogue, lu au plus `max_age` plus tôt.
-    #[allow(dead_code)] // Appelants : tâches 8 et 9 (retiré alors).
     pub(crate) async fn foreground_agent(
         &self,
         id: &str,
@@ -223,9 +311,8 @@ impl Agents {
     }
 
     /// Un programme vient d'être lancé au shell de `id` (OSC 133 C) : premier plan relu à +500 ms et +3 s,
-    /// le temps qu'un agent remplace son lanceur.
-    #[allow(dead_code)] // Appelant : tâche 9 (retiré alors).
-    pub(crate) fn after_command(self: &Arc<Self>, id: &str) {
+    /// le temps qu'un agent remplace son lanceur, et passé à l'état.
+    fn after_command(self: &Arc<Self>, id: &str) {
         let (agents, id) = (self.clone(), id.to_owned());
         tokio::spawn(async move {
             for wait in [Duration::from_millis(500), Duration::from_millis(2500)] {
@@ -233,11 +320,132 @@ impl Agents {
                 if !agents.terminals.knows(&id) {
                     return;
                 }
-                let terminals = agents.terminals.clone();
-                let read = |id: String| async move { terminals.foreground_name(&id).await };
-                agents.foreground.refresh(read, &id).await;
+                let def = agents.foreground_agent(&id, Duration::ZERO).await;
+                agents.step(
+                    &id,
+                    state::Input::Foreground(def.map(|(_, d)| d)),
+                    crate::db::now_ms(),
+                );
             }
         });
+    }
+
+    /// Repères d'agent des terminaux (OSC 7501, 9, 777), titres, phases du shell et sorties, jusqu'à
+    /// l'abandon de la tâche (arrêt du démon) ; publication regroupée de `AgentChanged`.
+    pub(crate) async fn run(self: Arc<Self>) {
+        let Some(mut signals) = self.terminals.take_agent_signals() else {
+            return;
+        };
+        let mut events = self.terminals.events();
+        let publisher = tokio::spawn(self.clone().publish_loop());
+        let mut tick = tokio::time::interval(TICK_EVERY);
+        loop {
+            tokio::select! {
+                Some(signal) = signals.recv() => self.signal(signal).await,
+                event = events.recv() => match event {
+                    Ok(event) => self.terminal_event(event).await,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+                _ = tick.tick() => self.tick(),
+            }
+        }
+        publisher.abort();
+    }
+
+    /// Un repère d'agent lu dans le flux : la sonde et les rapports ne valent que pour un agent du
+    /// catalogue au premier plan (spec §5.4 a).
+    async fn signal(self: &Arc<Self>, signal: AgentSignal) {
+        let now = crate::db::now_ms();
+        match signal {
+            AgentSignal::StatusQuery(id, seq) => {
+                let agent = self.foreground_agent(&id, Duration::ZERO).await;
+                self.terminals.status_verdict(&id, seq, agent.is_some());
+                if let Some((_, def)) = agent {
+                    self.step(&id, state::Input::Foreground(Some(def)), now);
+                }
+            }
+            AgentSignal::Status(id, report) => {
+                // Racine seulement : les enregistrements `id=…` sont des tâches filles.
+                if report.id.is_some() {
+                    return;
+                }
+                if let Some((_, def)) = self.foreground_agent(&id, STATUS_FOREGROUND_AGE).await {
+                    self.step(&id, state::Input::Status(report, def), now);
+                }
+            }
+            AgentSignal::Notify(id, title, body) => {
+                self.step(&id, state::Input::Notify(title, body), now);
+            }
+        }
+    }
+
+    /// Titre, phase du shell, sortie d'un terminal.
+    async fn terminal_event(self: &Arc<Self>, event: v1::Event) {
+        use v1::event::Kind;
+        let now = crate::db::now_ms();
+        match event.kind {
+            Some(Kind::TerminalTitle(t)) => {
+                let title = t.title.unwrap_or_default();
+                self.step(&t.terminal_id, state::Input::Title(title), now);
+            }
+            Some(Kind::TerminalCommand(c)) => match c.phase() {
+                v1::CommandPhase::Running => self.after_command(&c.terminal_id),
+                // Une invite ne clôt l'état que si la sonde dit le shell revenu au premier plan : un
+                // OSC 133 A forgé pendant que l'agent travaille ne compte pas (spec §5.4 b).
+                v1::CommandPhase::Prompt => {
+                    self.foreground.forget(&c.terminal_id);
+                    if matches!(
+                        self.terminals.probe(&c.terminal_id).await,
+                        Ok(v1::ProbeState::Idle)
+                    ) {
+                        self.step(&c.terminal_id, state::Input::Prompt, now);
+                    }
+                }
+                _ => {}
+            },
+            Some(Kind::TerminalExited(e)) => {
+                self.step(&e.terminal_id, state::Input::Exited, now);
+                self.foreground.drop_terminal(&e.terminal_id);
+                self.forget_terminal(&e.terminal_id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Repli sur OSC 7501 après le silence des hooks : sans entrée nouvelle, l'état peut changer.
+    fn tick(&self) {
+        let now = crate::db::now_ms();
+        let changed: Vec<String> = {
+            let mut trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
+            trackers
+                .iter_mut()
+                .filter_map(|(id, t)| t.tick(now).then(|| id.clone()))
+                .collect()
+        };
+        for id in changed {
+            self.mark_changed(&id);
+        }
+    }
+
+    /// `AgentChanged`, au plus un toutes les 100 ms, avec chaque terminal changé une fois.
+    async fn publish_loop(self: Arc<Self>) {
+        loop {
+            self.dirty_notify.notified().await;
+            tokio::time::sleep(PUBLISH_EVERY).await;
+            let mut terminal_ids: Vec<String> = {
+                let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                dirty.drain().collect()
+            };
+            if terminal_ids.is_empty() {
+                continue;
+            }
+            terminal_ids.sort();
+            self.terminals
+                .publish(v1::event::Kind::AgentChanged(v1::AgentChanged {
+                    terminal_ids,
+                }));
+        }
     }
 
     /// Une app se connecte : redétection si la dernière a plus de 5 min (hors du runtime).
@@ -305,6 +513,34 @@ pub(crate) mod tests {
         assert_eq!(agents.catalog(false).detected_at, first);
         tokio::time::advance(Duration::from_secs(2 * 60)).await;
         assert!(agents.catalog(false).detected_at > first);
+    }
+
+    /// Dix changements en 50 ms : un seul `AgentChanged`, le terminal une fois.
+    #[tokio::test(start_paused = true)]
+    async fn agent_changed_batched() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        let mut events = agents.terminals.events();
+        tokio::spawn(agents.clone().publish_loop());
+        for i in 0..10 {
+            let ev = if i % 2 == 0 { "UserPromptSubmit" } else { "Stop" };
+            let ev = v1::AgentHookEvent {
+                terminal_id: "t".into(),
+                agent: "claude".into(),
+                event: ev.into(),
+                ..Default::default()
+            };
+            agents.step("t", state::Input::Hook(Box::new(ev)), i);
+            tokio::time::advance(Duration::from_millis(5)).await;
+        }
+        tokio::time::advance(Duration::from_millis(200)).await;
+        let first = events.recv().await.unwrap();
+        let Some(v1::event::Kind::AgentChanged(c)) = first.kind else {
+            panic!("{first:?}")
+        };
+        assert_eq!(c.terminal_ids, ["t"]);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert!(events.try_recv().is_err(), "un seul AgentChanged");
     }
 
     #[tokio::test(start_paused = true)]

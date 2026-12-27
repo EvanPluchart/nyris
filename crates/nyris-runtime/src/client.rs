@@ -1291,6 +1291,7 @@ async fn handshake(
             nyris_protocol::CAP_LAYOUT_TABS.into(),
             nyris_protocol::CAP_GIT.into(),
             nyris_protocol::CAP_UPKEEP.into(),
+            nyris_protocol::CAP_AGENT.into(),
         ],
         auth: Some(Auth::LocalToken(token.to_vec())),
     });
