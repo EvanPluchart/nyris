@@ -62,7 +62,7 @@ Ordre : **(1 → 2) → (voie D : 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10 �
 | Message | J6a | Libre après J6a (J6b et J6c partent de là) |
 |---|---|---|
 | `Request` (oneof) | 85 `agent_catalog_get`, 86 `agent_detect`, 87 `agent_states_get`, 88 `agent_hook_event` | 89 |
-| `Response` (oneof) | 44 `agent_catalog`, 45 `agent_states` | 46 |
+| `Response` (oneof) | 45 `agent_reply` (`AgentReply { oneof catalog, states }` ; 44 est pris par J5e, `cleanup_started`) | 46 |
 | `Event` (oneof) | 14 `agent_changed` | 15 |
 | `Workspace` / `WorkspaceUpdate` / `WorkspaceCreate` | aucun | 41 / 14 / 13 |
 | `TerminalCreate` | aucun | 10 |
@@ -350,7 +350,7 @@ Règles du dépôt et de la machine :
     `agents.default` s'il est installé et activé, sinon `claude` s'il l'est, sinon le premier installé et activé ;
     désactivés : `agents.disabled` sinon ceux d'Orca `default_disabled`) ; `Agents::on_app_connected(&self)` (appelée
     par `server.rs` à un `Hello` de `ClientKind::App`, redétection si la dernière a plus de 5 min).
-  - `server.rs` : bras 85 (`AgentCatalogGet` → `catalog(false)`) et 86 (`AgentDetect` → `catalog(force)`) ; réponse 44.
+  - `server.rs` : bras 85 (`AgentCatalogGet` → `catalog(false)`) et 86 (`AgentDetect` → `catalog(force)`) ; réponse 45 (`AgentReply::Catalog`).
 - [ ] **Step 1 : tests rouges** :
   - `settings.rs` : `settings_win_over_orca_import` (`settings.json` `{"agents":{"default":"codex"}}` + import
     `{"default":"claude","disabled":["gemini"]}` → défaut `codex`, désactivés `["gemini"]`) ; `bad_types_ignored`
@@ -593,7 +593,7 @@ terminals/mod.rs (list remplit TerminalInfo.agent),server.rs}` ; Test : `#[cfg(t
       `Prompt` (vérifié `IDLE` par le côté asynchrone) → plus d'état, sauf un `done` non vu gardé jusqu'à `Seen`.
   - `mod.rs` : `Agents::states(&self) -> Vec<v1::TerminalAgent>` ; publication de `AgentChanged` regroupée sur 100 ms ;
     `TerminalInfo.agent` rempli par `Terminals::list`.
-  - `server.rs` : bras 87 → `states()`, réponse 45 ; `CAPABILITIES` gagne `CAP_AGENT`.
+  - `server.rs` : bras 87 → `states()`, réponse 45 (`AgentReply::States`) ; `CAPABILITIES` gagne `CAP_AGENT`.
 - [ ] **Step 1 : tests rouges** :
   - `state.rs` : `hook_table` (une ligne par ligne de la table §5.4, dont `PostToolBatch` qui libère un `blocked` et
     `Interrupt` → `idle`) ; `hooks_beat_osc` (`blocked` par hook puis rapport 7501 `working` → reste `blocked` ; après

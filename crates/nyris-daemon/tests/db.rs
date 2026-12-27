@@ -563,3 +563,117 @@ fn meta_and_layout_delete() {
     db.layout_delete("ws:x").unwrap();
     assert_eq!(db.layout_get("ws:x").unwrap(), (String::new(), 0));
 }
+
+/// Base de J5 (migrations 1 à 9 ; `0010` de J5d n'est pas encore dans l'arbre) avec un terminal et un
+/// espace : la 11 s'applique ; `muted` vaut 0 et `agent_token_hash` NULL ; les huit tables de J6 sont là ;
+/// une session sans terminal (chat de J7) est acceptée ; `usage_scan` porte ses colonnes de session et son
+/// index `(cwd)` ; `usage_keys` refuse un second `(provider, account_id, key)`.
+#[test]
+fn migration_0011_applies_on_j5_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nyris.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")
+        .unwrap();
+    for (version, sql) in [
+        (1, include_str!("../migrations/0001_init.sql")),
+        (2, include_str!("../migrations/0002_terminals.sql")),
+        (3, include_str!("../migrations/0003_terminal_marks.sql")),
+        (4, include_str!("../migrations/0004_layout_version.sql")),
+        (5, include_str!("../migrations/0005_named_layouts.sql")),
+        (6, include_str!("../migrations/0006_projects.sql")),
+        (7, include_str!("../migrations/0007_worktrees.sql")),
+        (8, include_str!("../migrations/0008_tab_hints.sql")),
+        (9, include_str!("../migrations/0009_git.sql")),
+    ] {
+        conn.execute_batch(sql).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version) VALUES (?1)",
+            [version],
+        )
+        .unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO terminals (id, cwd, background, created_at, workspace_id) \
+         VALUES ('t', '/tmp', 0, 1, 'w'); \
+         INSERT INTO projects (id, name, kind, badge_color, created_at, updated_at) \
+         VALUES ('p', 'P', 'git', 'blue', 1, 1); \
+         INSERT INTO checkouts (id, project_id, host_id, path, setup_method) \
+         VALUES ('c', 'p', 'h', '/r', 'none'); \
+         INSERT INTO workspaces (id, checkout_id, path, kind, instance_id, origin, last_activity_at, \
+         created_at) VALUES ('w', 'c', '/r', 'main', 'w', 'nyris', 1, 1);",
+    )
+    .unwrap();
+    drop(conn);
+
+    let db = db::open(&path).unwrap();
+    assert_eq!(db.terminals().unwrap().len(), 1);
+    assert_eq!(db.workspaces().unwrap().len(), 1);
+    drop(db);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let muted: i64 = conn
+        .query_row("SELECT muted FROM workspaces WHERE id = 'w'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(muted, 0);
+    let hash: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT agent_token_hash FROM terminals WHERE id = 't'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(hash, None);
+    for table in [
+        "agent_sessions",
+        "agent_lines",
+        "agent_generated",
+        "agent_accounts",
+        "usage_readings",
+        "usage_scan",
+        "usage_daily",
+        "usage_keys",
+    ] {
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "table {table}");
+    }
+    conn.execute(
+        "INSERT INTO agent_sessions (id, agent, session_id, cwd, state, started_at, last_event_at) \
+         VALUES ('s', 'claude', 'abc', '/r', 'idle', 1, 1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO usage_scan (path, provider, account_id, session_id, cwd, started_at, title) \
+         VALUES ('/t.jsonl', 'claude', 'a', 's', '/r', 1, 'T')",
+        [],
+    )
+    .unwrap();
+    let index: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM pragma_index_info('usage_scan_cwd') WHERE name = 'cwd'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(index, 1, "index (cwd) de usage_scan");
+    conn.execute(
+        "INSERT INTO usage_readings (provider, account_id, window, observed_at, source) \
+         VALUES ('claude', 'a', 'five_hour', 1, 'statusline')",
+        [],
+    )
+    .unwrap();
+    let key = "INSERT INTO usage_keys (provider, account_id, key) VALUES ('claude', 'a', 'k')";
+    conn.execute(key, []).unwrap();
+    assert!(conn.execute(key, []).is_err(), "clé d'usage unique");
+    // Rouvrir ne réapplique rien.
+    drop(conn);
+    drop(db::open(&path).unwrap());
+}

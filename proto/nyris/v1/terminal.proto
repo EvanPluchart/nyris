@@ -147,7 +147,8 @@ message TerminalInfo {
   // Ceux de `TerminalCreate` ; vides : aucun.
   string tab_title = 10;
   string tab_color = 11;
-  // État de l'agent reconnu dans ce terminal (`agent.v1`) ; absent hors agent.
+  // État de l'agent reconnu dans ce terminal (`agent.v1`) ; absent : ni agent ni notification ; `agent.agent`
+  // vide : seulement un `notice` (OSC 9 / 777).
   AgentState agent = 12;
 }
 message Terminals { repeated TerminalInfo items = 1; }

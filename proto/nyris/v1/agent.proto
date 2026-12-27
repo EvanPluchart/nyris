@@ -35,9 +35,10 @@ enum StateSource {
   STATE_SOURCE_PROCESS = 4;
 }
 
-// État de l'agent d'un terminal. `agent` : identifiant du catalogue. `line` : `msg` d'OSC 7501 ou message de
-// hook (sans contrôles C0, C1 ni bidi). `resumed_at` : ms, rempli en J6b. `since_ms` : entrée dans `status`.
-// `notice` : dernier OSC 9 ou 777 (J6c le notifie).
+// État de l'agent d'un terminal. `agent` : identifiant du catalogue ; vide : aucun agent reconnu, seulement
+// un `notice`. `line` : `msg` d'OSC 7501, message de hook, ou OSC 9 / 777 d'un agent (sans contrôles C0, C1
+// ni bidi). `resumed_at` : ms depuis l'epoch, rempli en J6b. `since_ms` : ms depuis l'epoch de l'entrée dans
+// `status`. `notice` : dernier OSC 9 ou 777 hors agent (J6c le notifie).
 message AgentState {
   string agent = 1;
   AgentStatus status = 2;
@@ -80,7 +81,7 @@ message LineHashes {
 }
 // Événement de hook réduit par `nyris hook`. `token` : `NYRIS_AGENT_TOKEN` décodé (16 octets). `event` : nom de
 // l'agent tel quel, ou `StatusLine` pour `nyris hook <agent> statusline`. `stamp_ms` : horloge au lancement
-// du hook. `agent_pid` : pid de l'agent (parent du `sh -c` qui a lancé le hook). `prompt_hash` : SHA-256 de
+// du hook, en ms depuis l'epoch. `agent_pid` : pid de l'agent (parent du `sh -c` qui a lancé le hook). `prompt_hash` : SHA-256 de
 // l'invite normalisée. `config_dir` : `CLAUDE_CONFIG_DIR` ou `CODEX_HOME`.
 message AgentHookEvent {
   string terminal_id = 1;
