@@ -20,7 +20,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogFooter, DialogId};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Root, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use nyris_protocol::v1;
 use nyris_ui::zoom::scaled;
@@ -36,8 +36,6 @@ use gpui_kit::component::notification::Notification;
 /// « Supprimer définitivement » n'obéit qu'une fois affiché depuis ce délai : le dialogue s'ouvre de
 /// lui-même, peut-être sous une frappe destinée à autre chose (comme `ARMING` de J3c).
 const ARMING: Duration = Duration::from_millis(500);
-/// Un autre dialogue est ouvert : nouvel essai après ce délai.
-const RETRY: Duration = Duration::from_millis(500);
 /// Caractères au plus d'un nom, d'un chemin ou d'un fichier montré (l'ellipse coupe aussi à l'écran).
 const SHOWN: usize = 120;
 const DAY_MS: i64 = 86_400_000;
@@ -976,12 +974,12 @@ pub(crate) fn preview_now(window: &mut Window, cx: &mut App) {
         .detach();
 }
 
-/// Ouverture d'elle-même : le dernier plan montré (`evaluated_at`) et l'essai suivant tant qu'un autre
-/// dialogue est ouvert.
+/// Ouverture d'elle-même : le dernier plan montré (`evaluated_at`) et, tant qu'un autre dialogue est
+/// ouvert, l'observation de la racine de sa fenêtre (elle se redessine à la fermeture d'un dialogue).
 #[derive(Default)]
 struct Watch {
     shown: Option<i64>,
-    retry: Option<gpui::Task<()>>,
+    waiting: Option<Subscription>,
 }
 
 impl Global for Watch {}
@@ -1016,8 +1014,8 @@ fn check(cx: &mut App) {
     .detach();
 }
 
-/// Un plan qui attend, pas encore montré : le dialogue, ou un nouvel essai si un autre dialogue est
-/// ouvert (le plan est relu alors : il a pu recevoir sa réponse entre-temps).
+/// Un plan qui attend, pas encore montré : le dialogue ; si un autre dialogue est ouvert, le plan est
+/// relu à sa fermeture (il a pu recevoir sa réponse entre-temps), sans minuterie.
 fn offer(plan: v1::CleanupPlan, cx: &mut App) {
     if !plan.pending || cx.global::<Watch>().shown == Some(plan.evaluated_at) {
         return;
@@ -1038,16 +1036,22 @@ fn offer(plan: v1::CleanupPlan, cx: &mut App) {
     if opened {
         let watch = cx.global_mut::<Watch>();
         watch.shown = Some(at);
-        watch.retry = None;
+        watch.waiting = None;
         return;
     }
-    // ponytail: un essai toutes les 500 ms tant qu'un autre dialogue est ouvert ; un rappel du kit à la
-    // fermeture d'un dialogue s'en passerait.
-    let retry = cx.spawn(async move |cx| {
-        cx.background_executor().timer(RETRY).await;
-        cx.update(check);
+    // La racine (`gpui_base::Root`) est notifiée par l'état de la fenêtre à chaque dialogue fermé.
+    let root = handle.update(cx, |_, window, _| window.root::<Root>().flatten());
+    let Some(root) = root.ok().flatten() else {
+        return;
+    };
+    let waiting = cx.observe(&root, move |_, cx| {
+        let free = handle.update(cx, |_, window, cx| !window.has_active_dialog(cx));
+        if free.unwrap_or(true) {
+            cx.global_mut::<Watch>().waiting = None;
+            check(cx);
+        }
     });
-    cx.global_mut::<Watch>().retry = Some(retry);
+    cx.global_mut::<Watch>().waiting = Some(waiting);
 }
 
 #[cfg(test)]
@@ -1675,12 +1679,15 @@ mod tests {
             frame(cx, win.1);
             fake.asked("CleanupPreview") > asked
         });
-        cx.executor().advance_clock(RETRY * 2);
+        // Aucune relecture tant que l'autre dialogue reste ouvert : pas de minuterie.
+        let read = fake.asked("CleanupPreview");
+        cx.executor().advance_clock(Duration::from_secs(10));
         frame(cx, win.1);
         assert_eq!(opened_count(), 0, "pas par-dessus un autre dialogue");
+        assert_eq!(fake.asked("CleanupPreview"), read, "relu sans évènement");
+        // Sa fermeture suffit, sans avancer l'horloge.
         frame(cx, win.1).update(|window, cx| window.close_dialog(cx));
         until(cx, "ouvert après la fermeture", |cx| {
-            cx.executor().advance_clock(RETRY);
             frame(cx, win.1);
             opened_count() == 1
         });
