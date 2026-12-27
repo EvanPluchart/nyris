@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use nyris_daemon::db::{self, GroupRow, WorkspaceRow};
+use nyris_daemon::db::{self, CheckoutRow, GroupRow, ProjectRow, WorkspaceRow};
 use nyris_runtime::client::{ClientError, Connection};
 
 /// Fichier où l'écouteur écrit son port ; absent : `listen_helper` ne fait rien. Jamais dans la ligne
@@ -226,4 +226,109 @@ async fn space_scan_reports_and_snapshots() {
     let snapshot = conn.project_list().await.unwrap();
     let w = snapshot.workspaces.iter().find(|w| w.id == "w").unwrap();
     assert_eq!(w.disk_bytes, Some(entry.bytes));
+}
+
+/// Dépôt `repo` (`.env*` et `notes.txt` ignorés), son worktree lié `lie` sans commit au-delà de `main`
+/// (espace `w`, inactif depuis deux jours), `.env` et `notes.txt` ignorés dedans ; démon lancé ensuite.
+async fn worktree_setup() -> (common::Home, Connection) {
+    let mut home = common::Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    std::fs::write(repo.join(".gitignore"), ".env*\nnotes.txt\n").unwrap();
+    common::git(&repo, &["add", ".gitignore"]);
+    common::git(&repo, &["commit", "-q", "--no-verify", "-m", "ignore"]);
+    let wt = root.join("lie");
+    common::git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "lie", wt.to_str().unwrap()],
+    );
+    std::fs::write(wt.join("notes.txt"), "a").unwrap();
+    std::fs::write(wt.join(".env"), "SECRET=1").unwrap();
+    let two_days_ago = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        - 2 * 24 * 3600 * 1000;
+    {
+        let db = db::open(&home.paths.db_path).unwrap();
+        let host = db.host_id();
+        db.project_upsert(&ProjectRow {
+            id: "p".into(),
+            name: "P".into(),
+            kind: "git".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        db.checkout_upsert(&CheckoutRow {
+            id: "c".into(),
+            project_id: "p".into(),
+            host_id: host,
+            path: repo.display().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        db.workspace_upsert(&WorkspaceRow {
+            id: "w".into(),
+            checkout_id: Some("c".into()),
+            path: wt.display().to_string(),
+            kind: "worktree".into(),
+            instance_id: "w-i".into(),
+            origin: "nyris".into(),
+            last_activity_at: two_days_ago,
+            created_at: two_days_ago,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    let conn = home.desktop_git().await;
+    (home, conn)
+}
+
+/// Règle « Inactif » à 1 jour : l'espace inactif reste, gardé par ses fichiers ignorés, `.env` d'abord.
+#[tokio::test]
+async fn preview_names_env_first() {
+    let (_home, conn) = worktree_setup().await;
+    let mut policy = conn.cleanup_preview(false).await.unwrap().policy.unwrap();
+    let inactive = policy.inactive.as_mut().unwrap();
+    inactive.enabled = true;
+    inactive.after_days = 1;
+    conn.cleanup_policy_set(policy).await.unwrap();
+    let plan = conn.cleanup_preview(true).await.unwrap();
+    let c = plan
+        .items
+        .iter()
+        .find(|c| c.workspace_id == "w")
+        .unwrap_or_else(|| panic!("espace évalué : {plan:?}"));
+    assert_eq!(
+        (c.action.as_str(), c.reason.as_str(), c.keep_cause.as_str()),
+        ("keep", "inactive", "ignored-files"),
+        "{c:?}"
+    );
+    assert_eq!(c.ignored_paths, [".env", "notes.txt"]);
+    assert_eq!((c.ignored_count, c.ignored_complete), (2, true));
+    // Rangé : relu sans git.
+    assert_eq!(conn.cleanup_preview(false).await.unwrap(), plan);
+}
+
+/// Politique rangée puis relue ; hors bornes : `invalid_argument`, rien de changé.
+#[tokio::test]
+async fn policy_set_round_trip() {
+    let (_home, conn, _root, _space) = setup().await;
+    let mut policy = conn.cleanup_preview(false).await.unwrap().policy.unwrap();
+    assert_eq!(policy.keep_when, "any-local-files");
+    policy.merged = true;
+    policy.inactive_action = "sleep".into();
+    policy.unchanged.as_mut().unwrap().after_days = 7;
+    conn.cleanup_policy_set(policy.clone()).await.unwrap();
+    assert_eq!(
+        conn.cleanup_preview(false).await.unwrap().policy,
+        Some(policy.clone())
+    );
+    let mut bad = policy.clone();
+    bad.inactive.as_mut().unwrap().after_days = 0;
+    assert_eq!(code(conn.cleanup_policy_set(bad).await), "invalid_argument");
+    assert_eq!(
+        conn.cleanup_preview(false).await.unwrap().policy,
+        Some(policy)
+    );
 }

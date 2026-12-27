@@ -1,0 +1,407 @@
+//! Nettoyage automatique, côté lecture : politique (`policy`), règles d'Orca (`rules`), fichiers ignorés à
+//! risque (`at_risk`), preuves d'un espace (`evidence`), et l'aperçu (`CleanupPreview`), gardé en mémoire.
+//! Rien n'est supprimé ici : `CleanupRun` (tâche 5) le fait, sur demande d'un client.
+
+pub(crate) mod at_risk;
+pub(crate) mod evidence;
+pub(crate) mod policy;
+pub(crate) mod rules;
+
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
+
+use nyris_protocol::upkeep::{BLOCKERS_MAX, CANDIDATES_MAX, IGNORED_SHOWN, TEXT_MAX};
+use nyris_protocol::v1;
+use serde_json::Value;
+
+use self::evidence::{Candidate, Limits, Scope, Target};
+use self::policy::Rules;
+use self::rules::{Blocker, Dismissal, Verdict};
+use crate::db::Db;
+use crate::projects::discovery::db_err;
+use crate::projects::err;
+use crate::projects::operations::OpCtx;
+use crate::upkeep::ports::scan::cut;
+
+/// Clé de `daemon_settings` des refus (`CleanupRun.dismiss`, tâche 5) : `{ espace: { fingerprint,
+/// classifier_version } }`.
+pub(crate) const DISMISSED_KEY: &str = "cleanup.dismissed";
+
+/// Dernier plan, en mémoire (vide après un redémarrage : `evaluated_at = 0`).
+#[derive(Default)]
+pub(crate) struct CleanupService {
+    plan: Mutex<v1::CleanupPlan>,
+    /// Une évaluation à la fois.
+    turn: tokio::sync::Mutex<()>,
+}
+
+impl CleanupService {
+    fn plan(&self) -> MutexGuard<'_, v1::CleanupPlan> {
+        self.plan.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Plan périmé par une nouvelle politique : vidé jusqu'à la prochaine évaluation.
+    pub(crate) fn forget(&self) {
+        *self.plan() = v1::CleanupPlan::default();
+    }
+}
+
+/// Refus rangés ; illisibles : aucun (rien n'est alors masqué, tout reste montré).
+fn dismissed(db: &Db) -> HashMap<String, Dismissal> {
+    let Ok(Some(Value::Object(map))) = db.setting_get(DISMISSED_KEY) else {
+        return HashMap::new();
+    };
+    map.into_iter()
+        .filter_map(|(ws, d)| {
+            let fingerprint = d.get("fingerprint")?.as_str()?.to_owned();
+            let version = u32::try_from(d.get("classifier_version")?.as_u64()?).ok()?;
+            Some((
+                ws,
+                Dismissal {
+                    fingerprint,
+                    classifier_version: version,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// `CleanupPolicySet` : vérifiée, rangée ; le plan gardé est vidé et les clients prévenus.
+pub(crate) fn policy_set(ctx: &OpCtx, req: v1::CleanupPolicySet) -> Result<(), v1::Error> {
+    let p = req
+        .policy
+        .ok_or_else(|| err("invalid_argument", "cleanup policy missing"))?;
+    let rules = Rules::from_proto(&p)?;
+    rules.store(&ctx.projects.db()).map_err(db_err)?;
+    ctx.projects.upkeep.cleanup.forget();
+    announce(ctx);
+    Ok(())
+}
+
+fn announce(ctx: &OpCtx) {
+    ctx.projects
+        .publish(v1::event::Kind::UpkeepChanged(v1::UpkeepChanged {
+            kinds: vec!["cleanup".into()],
+            workspace_ids: Vec::new(),
+        }));
+}
+
+/// `CleanupPreview`. `refresh` faux : le dernier plan, sans lancer git. Vrai : chaque espace évalué, un
+/// à un ; le plan est gardé. Aucune règle générale et aucun espace de bot : rien n'est évalué. Arrêt du
+/// démon pendant l'évaluation : `db`.
+pub(crate) async fn preview(ctx: &OpCtx, refresh: bool) -> Result<v1::CleanupPlan, v1::Error> {
+    preview_with(ctx, refresh, &Limits::default()).await
+}
+
+async fn preview_with(
+    ctx: &OpCtx,
+    refresh: bool,
+    limits: &Limits,
+) -> Result<v1::CleanupPlan, v1::Error> {
+    let service = &ctx.projects.upkeep.cleanup;
+    let rules = Rules::load(&ctx.projects.db());
+    if !refresh {
+        let mut plan = service.plan().clone();
+        plan.policy = Some(rules.to_proto());
+        return Ok(plan);
+    }
+    let shutdown = || err("db", "daemon shutting down");
+    let _turn = tokio::select! {
+        biased;
+        () = ctx.writes.closing() => return Err(shutdown()),
+        turn = service.turn.lock() => turn,
+    };
+    let mut plan = v1::CleanupPlan {
+        policy: Some(rules.to_proto()),
+        evaluated_at: crate::db::now_ms(),
+        ..Default::default()
+    };
+    // Aucun espace n'est d'un bot avant J13.
+    if rules.has_enabled_general() {
+        let (targets, dismissed, reclaimable) = {
+            let db = ctx.projects.db();
+            let checkouts = db.checkouts().map_err(db_err)?;
+            let projects = db.projects().map_err(db_err)?;
+            let targets: Vec<Target> = db
+                .workspaces()
+                .map_err(db_err)?
+                .into_iter()
+                .filter(|w| w.gone_at.is_none())
+                .map(|ws| {
+                    let checkout = checkouts
+                        .iter()
+                        .find(|c| Some(&c.id) == ws.checkout_id.as_ref())
+                        .cloned();
+                    let project = checkout
+                        .as_ref()
+                        .and_then(|c| projects.iter().find(|p| p.id == c.project_id))
+                        .cloned();
+                    Target {
+                        ws,
+                        checkout,
+                        project,
+                    }
+                })
+                .collect();
+            let space = db.space_all().map_err(db_err)?;
+            let reclaimable: HashMap<String, u64> =
+                space.into_iter().map(|(ws, _, r, _)| (ws, r)).collect();
+            (targets, dismissed(&db), reclaimable)
+        };
+        let shown = crate::upkeep::shown(&ctx.projects);
+        let scope = Scope {
+            rules: &rules,
+            shown: &shown,
+            dismissed: &dismissed,
+            limits,
+        };
+        for t in &targets {
+            if plan.items.len() == CANDIDATES_MAX {
+                plan.items_truncated = true;
+                break;
+            }
+            let c = tokio::select! {
+                biased;
+                () = ctx.writes.closing() => return Err(shutdown()),
+                c = evidence::collect(ctx, t, &scope) => c,
+            };
+            let verdict = rules::evaluate(&c.input, &rules, crate::db::now_ms());
+            let bytes = reclaimable.get(&t.ws.id).copied().unwrap_or(0);
+            plan.items.push(candidate(&c, &verdict, bytes));
+        }
+    }
+    *service.plan() = plan.clone();
+    announce(ctx);
+    Ok(plan)
+}
+
+/// Ligne de l'aperçu, chaque liste et chaque texte plafonnés.
+fn candidate(c: &Candidate, v: &Verdict, reclaimable_bytes: u64) -> v1::CleanupCandidate {
+    let (action, reason, cause, waiting) = match v {
+        Verdict::Delete(r) => ("delete", Some(*r), None, None),
+        Verdict::Sleep(r) => ("sleep", Some(*r), None, None),
+        Verdict::Keep {
+            cause,
+            reason,
+            waiting,
+        } => ("keep", *reason, Some(*cause), *waiting),
+    };
+    let blockers = &c.input.blockers;
+    let (elapsed, after) = waiting.unwrap_or_default();
+    let mut out = v1::CleanupCandidate {
+        workspace_id: c.workspace_id.clone(),
+        action: action.into(),
+        reason: reason.map(|r| r.id().into()).unwrap_or_default(),
+        keep_cause: cause.map(|k| k.id().into()).unwrap_or_default(),
+        blockers: blockers
+            .iter()
+            .take(BLOCKERS_MAX)
+            .map(|b| b.id().into())
+            .collect(),
+        blockers_truncated: blockers.len() > BLOCKERS_MAX,
+        fingerprint: cut(&c.fingerprint, TEXT_MAX),
+        waiting_elapsed_days: elapsed,
+        waiting_after_days: after,
+        dismissed: blockers.contains(&Blocker::Dismissed),
+        reclaimable_bytes,
+        ..Default::default()
+    };
+    if let Some(a) = &c.at_risk {
+        out.ignored_paths = a
+            .paths
+            .iter()
+            .take(IGNORED_SHOWN)
+            .map(|p| cut(p, TEXT_MAX))
+            .collect();
+        out.ignored_count = a.count;
+        out.ignored_complete = a.complete;
+        out.ignored_truncated = a.count as usize > out.ignored_paths.len();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::projects::create::tests::{ctx, project};
+    use crate::projects::git::set_env;
+    use crate::projects::test_git::{isolated_env, repo};
+
+    /// Faux `git` en tête du `PATH` de ce fil : note chaque appel dans `<bin>/calls`, puis lance le vrai.
+    #[cfg(unix)]
+    fn counting_git(dir: &Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let out = std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        let real = String::from_utf8(out.stdout).unwrap();
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let calls = bin.join("calls");
+        let script = format!(
+            "#!/bin/sh\necho x >> '{}'\nexec '{}' \"$@\"\n",
+            calls.display(),
+            real.trim()
+        );
+        std::fs::write(bin.join("git"), script).unwrap();
+        std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = isolated_env(dir);
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        env.push(("PATH".into(), path));
+        set_env(env);
+        calls
+    }
+
+    #[cfg(unix)]
+    fn calls(file: &Path) -> usize {
+        std::fs::read_to_string(file).map_or(0, |s| s.lines().count())
+    }
+
+    /// Espace worktree `w` du projet `p`, dans un dossier hors dépôt : son statut ne se lit pas.
+    fn seeded(dir: &Path) -> OpCtx {
+        let main = repo(dir);
+        std::fs::create_dir(dir.join("ailleurs")).unwrap();
+        let projects = project(dir, "git", &main);
+        projects
+            .db()
+            .workspace_upsert(&crate::db::WorkspaceRow {
+                id: "w".into(),
+                checkout_id: Some("c".into()),
+                path: dir.join("ailleurs").display().to_string(),
+                kind: "worktree".into(),
+                instance_id: "w".into(),
+                origin: "nyris".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        ctx(&projects, dir)
+    }
+
+    fn enable_merged(ctx: &OpCtx) {
+        Rules {
+            merged: true,
+            ..Rules::default()
+        }
+        .store(&ctx.projects.db())
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_git_when_rules_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = seeded(dir.path());
+        let calls_file = counting_git(dir.path());
+        let plan = preview(&ctx, true).await.unwrap();
+        assert!(plan.items.is_empty() && plan.evaluated_at > 0, "{plan:?}");
+        assert_eq!(calls(&calls_file), 0, "aucun git, politique par défaut");
+        // Une règle générale active : évalué (le compteur voit les git).
+        enable_merged(&ctx);
+        let plan = preview(&ctx, true).await.unwrap();
+        assert_eq!(plan.items.len(), 1);
+        assert!(calls(&calls_file) > 0, "le faux git compte bien");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preview_cached_without_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = seeded(dir.path());
+        let empty = preview(&ctx, false).await.unwrap();
+        assert_eq!(empty.evaluated_at, 0, "rien avant la première évaluation");
+        assert_eq!(empty.policy, Some(Rules::default().to_proto()));
+        enable_merged(&ctx);
+        let fresh = preview(&ctx, true).await.unwrap();
+        let calls_file = counting_git(dir.path());
+        let once = preview(&ctx, false).await.unwrap();
+        let twice = preview(&ctx, false).await.unwrap();
+        assert_eq!((&once, &twice), (&fresh, &fresh));
+        assert_eq!(calls(&calls_file), 0);
+    }
+
+    /// Dossier hors dépôt : statut illisible, `git-status-error`, jamais supprimable.
+    #[tokio::test]
+    async fn unreadable_workspace_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = seeded(dir.path());
+        set_env(isolated_env(dir.path()));
+        enable_merged(&ctx);
+        let plan = preview(&ctx, true).await.unwrap();
+        let c = &plan.items[0];
+        assert_eq!(
+            (c.action.as_str(), c.keep_cause.as_str()),
+            ("keep", "no-rule-matched")
+        );
+        assert_eq!(c.blockers, ["git-status-error"]);
+    }
+
+    #[test]
+    fn candidate_caps_lists_and_texts() {
+        let long = "é".repeat(TEXT_MAX);
+        let c = Candidate {
+            workspace_id: "w".into(),
+            input: rules::Input {
+                blockers: vec![Blocker::DirtyFiles; BLOCKERS_MAX + 2],
+                ..Default::default()
+            },
+            fingerprint: long.clone(),
+            at_risk: Some(at_risk::AtRisk {
+                count: 50,
+                sample: Vec::new(),
+                paths: vec![long; 50],
+                complete: true,
+            }),
+        };
+        let v = Verdict::Keep {
+            cause: rules::KeepCause::Waiting,
+            reason: None,
+            waiting: Some((3, 5)),
+        };
+        let out = candidate(&c, &v, 7);
+        assert_eq!(out.blockers.len(), BLOCKERS_MAX);
+        assert!(out.blockers_truncated && out.ignored_truncated);
+        assert_eq!(
+            (out.ignored_paths.len(), out.ignored_count),
+            (IGNORED_SHOWN, 50)
+        );
+        assert!(out.ignored_paths.iter().all(|p| p.len() <= TEXT_MAX));
+        assert!(out.fingerprint.len() <= TEXT_MAX);
+        assert_eq!((out.waiting_elapsed_days, out.waiting_after_days), (3, 5));
+        assert_eq!(
+            (out.action.as_str(), out.keep_cause.as_str()),
+            ("keep", "waiting")
+        );
+    }
+
+    /// Nouvelle politique : le plan gardé, évalué sous l'ancienne, est vidé ; `UpkeepChanged{cleanup}`.
+    #[tokio::test]
+    async fn policy_set_forgets_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = seeded(dir.path());
+        set_env(isolated_env(dir.path()));
+        enable_merged(&ctx);
+        preview(&ctx, true).await.unwrap();
+        let mut events = ctx.projects.events();
+        let mut p = Rules::default().to_proto();
+        p.inactive.as_mut().unwrap().enabled = true;
+        policy_set(
+            &ctx,
+            v1::CleanupPolicySet {
+                policy: Some(p.clone()),
+            },
+        )
+        .unwrap();
+        let plan = preview(&ctx, false).await.unwrap();
+        assert_eq!((plan.evaluated_at, plan.items.len()), (0, 0));
+        assert_eq!(plan.policy, Some(p));
+        assert!(matches!(
+            events.recv().await.unwrap().kind,
+            Some(v1::event::Kind::UpkeepChanged(u)) if u.kinds == ["cleanup"]
+        ));
+        let bad = v1::CleanupPolicySet { policy: None };
+        assert_eq!(policy_set(&ctx, bad).unwrap_err().code, "invalid_argument");
+    }
+}

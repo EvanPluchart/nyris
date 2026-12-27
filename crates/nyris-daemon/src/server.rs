@@ -754,6 +754,7 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::GitConflictResolve(_)
                 | Method::PortKill(_)
                 | Method::SpaceScan(_)
+                | Method::CleanupPolicySet(_)
         )
     )
 }
@@ -1056,13 +1057,21 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         Some(Method::SpaceScan(r)) => op(crate::upkeep::space::scan(&state.op_ctx(), r)),
         Some(Method::SpaceReportGet(_)) => crate::upkeep::space::report(&state.projects)
             .map_or_else(Error, response::Result::SpaceReport),
-        // Nettoyage : tâches 4 et 5.
-        Some(Method::CleanupPolicySet(_) | Method::CleanupPreview(_) | Method::CleanupRun(_)) => {
-            response::Result::Error(v1::Error {
-                code: "unknown_method".into(),
-                message: "méthode inconnue".into(),
-            })
+        // Nettoyage (tâche 4) : la politique s'écrit sous la barrière ; l'aperçu lit, hors d'elle (son
+        // évaluation cède à l'arrêt).
+        Some(Method::CleanupPolicySet(r)) => {
+            ok(crate::upkeep::cleanup::policy_set(&state.op_ctx(), r))
         }
+        Some(Method::CleanupPreview(r)) => {
+            crate::upkeep::cleanup::preview(&state.op_ctx(), r.refresh)
+                .await
+                .map_or_else(Error, response::Result::CleanupPlan)
+        }
+        // Tâche 5.
+        Some(Method::CleanupRun(_)) => response::Result::Error(v1::Error {
+            code: "unknown_method".into(),
+            message: "méthode inconnue".into(),
+        }),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {

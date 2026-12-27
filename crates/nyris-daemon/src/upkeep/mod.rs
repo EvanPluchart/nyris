@@ -1,7 +1,8 @@
 //! Entretien des espaces (`workspace.upkeep.v1`) : ports à l'écoute (tâche 2), espace disque (tâche 3) ;
-//! le nettoyage vient ensuite. Porté par `Projects` (comme `scm`) : l'instantané lit les ports de chaque
+//! nettoyage côté lecture (tâche 4). Porté par `Projects` (comme `scm`) : l'instantané lit les ports de chaque
 //! espace sans que ses appelants changent.
 
+pub(crate) mod cleanup;
 pub(crate) mod ports;
 pub(crate) mod space;
 
@@ -14,6 +15,7 @@ use crate::projects::Projects;
 pub(crate) struct Upkeep {
     pub(crate) ports: ports::PortService,
     pub(crate) space: space::SpaceService,
+    pub(crate) cleanup: cleanup::CleanupService,
 }
 
 /// Espaces montrés : l'espace actif de chaque connexion (J3), plus les ensembles `GitWatch` (J5a).

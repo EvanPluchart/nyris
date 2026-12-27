@@ -22,7 +22,7 @@ use super::operations::{self, OpCtx, OpHandle};
 use super::runner::{ARCHIVE_TIMEOUT, ArchiveError, run_archive};
 use super::trust::Setup;
 use super::{bases, err, path_key, shared_files};
-use crate::db::{CheckoutRow, WorkspaceRow};
+use crate::db::{CheckoutRow, ProjectRow, WorkspaceRow};
 use crate::scm;
 use crate::scm::admission::Queue;
 use crate::server::close_workspaces;
@@ -59,19 +59,28 @@ fn target(ctx: &OpCtx, workspace_id: &str) -> Result<Target, v1::Error> {
     let checkout = checkouts
         .into_iter()
         .find(|c| Some(&c.id) == ws.checkout_id.as_ref());
-    let folder = checkout.as_ref().is_some_and(|c| {
-        projects
-            .iter()
-            .any(|p| p.id == c.project_id && p.kind == "folder")
-    });
+    let project = checkout
+        .as_ref()
+        .and_then(|c| projects.iter().find(|p| p.id == c.project_id));
+    let mode = mode_of(&ws, checkout.as_ref(), project);
+    Ok(Target { ws, checkout, mode })
+}
+
+/// `main`, `folder` ou `worktree`, d'après les lignes de la base (et `path_key`, qui lit le disque) :
+/// hors emplacement, ou d'un projet dossier, `folder` ; au chemin de l'emplacement, `main`.
+pub(crate) fn mode_of(
+    ws: &WorkspaceRow,
+    checkout: Option<&CheckoutRow>,
+    project: Option<&ProjectRow>,
+) -> &'static str {
+    let folder = project.is_some_and(|p| p.kind == "folder");
     let root = |c: &CheckoutRow| path_key(Path::new(&c.path)) == path_key(Path::new(&ws.path));
-    let mode = match &checkout {
+    match checkout {
         None => "folder",
         _ if folder || ws.kind == "folder" => "folder",
         Some(c) if ws.kind == "main" || root(c) => "main",
         Some(_) => "worktree",
-    };
-    Ok(Target { ws, checkout, mode })
+    }
 }
 
 /// Worktree lié de `t` tel que git le liste, et les autres ; dossier disparu ou inconnu de git :

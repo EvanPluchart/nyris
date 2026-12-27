@@ -414,6 +414,18 @@ impl Terminals {
         live
     }
 
+    /// Terminaux non sortis de l'espace `ws`.
+    pub(crate) fn live_in(&self, ws: &str) -> Vec<String> {
+        self.map()
+            .iter()
+            .filter(|(_, term)| {
+                let meta = term.meta();
+                meta.workspace_id.as_deref() == Some(ws) && meta.exit.is_none()
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// Espace du terminal `terminal_id`, `None` hors espace ou s'il est inconnu.
     pub(crate) fn workspace_of(&self, terminal_id: &str) -> Option<String> {
         self.get(terminal_id)?.meta().workspace_id.clone()
@@ -1801,6 +1813,20 @@ pub(crate) mod tests {
     ) {
         host.send_replace(Some(fake_host(Fake::Spawns).0));
         add(terminals, id).meta().workspace_id = Some(workspace_id.into());
+    }
+
+    /// Terminal vivant de l'espace `workspace_id`, sans PTY ni pty-host, au dernier repère `phase` :
+    /// sa sonde rend `Busy` (`Running`), `Idle` ou `Unknown` (aucun repère).
+    pub(crate) fn add_in_phase(
+        terminals: &Terminals,
+        id: &str,
+        workspace_id: &str,
+        phase: Option<v1::CommandPhase>,
+    ) {
+        let term = add(terminals, id);
+        let mut meta = term.meta();
+        meta.workspace_id = Some(workspace_id.into());
+        meta.last_phase = phase;
     }
 
     pub(crate) fn kill_requested(terminals: &Terminals, id: &str) -> bool {

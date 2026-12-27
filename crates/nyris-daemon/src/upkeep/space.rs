@@ -38,6 +38,11 @@ pub(crate) const MAX_ENTRIES: u64 = 2_000_000;
 pub(crate) const MAX_DEPTH: usize = 64;
 /// Échéance, arrêt et disparition de l'espace relus toutes les `CHECK_EVERY` entrées.
 const CHECK_EVERY: u64 = 1024;
+/// Premier passage quotidien, après le démarrage : jamais pendant la vie d'un démon de test (quelques
+/// secondes), ni au moment où la machine ouvre sa session. Calendrier de la spec pour l'entretien.
+// ponytail: un démon de test qui vivrait plus de 2 min mesurerait ses espaces (des dossiers temporaires) ;
+// un réglage explicite si un tel test apparaît.
+const START_DELAY: Duration = Duration::from_secs(120);
 /// Passage quotidien : espaces mesurés il y a plus longtemps.
 const DAILY: Duration = Duration::from_secs(24 * 3600);
 /// Message du refus `db` de `WriteGate` à l'arrêt.
@@ -557,10 +562,11 @@ pub(crate) fn report(projects: &Projects) -> Result<v1::SpaceReport, v1::Error> 
     Ok(v1::SpaceReport { items, total_bytes })
 }
 
-/// Passage quotidien : au démarrage puis toutes les 24 h, chaque espace vivant jamais mesuré ou mesuré il
-/// y a plus de 24 h. Un refus `db` (arrêt) arrête le passage.
+/// Passage quotidien : `START_DELAY` après le démarrage puis toutes les 24 h, chaque espace vivant jamais
+/// mesuré ou mesuré il y a plus de 24 h. Un refus `db` (arrêt) arrête le passage.
 pub(crate) async fn run(ctx: OpCtx) {
-    let mut every = tokio::time::interval(DAILY);
+    let first = tokio::time::Instant::now() + START_DELAY;
+    let mut every = tokio::time::interval_at(first, DAILY);
     // Jamais levé : seule l'opération `SpaceScan` s'annule.
     let (_never, mut cancel) = watch::channel(false);
     loop {
@@ -1049,6 +1055,25 @@ mod tests {
             ctx.projects.upkeep.space.turn.try_lock().is_ok(),
             "tour rendu"
         );
+    }
+
+    /// Démon qui vient de démarrer (démon de test compris) : aucun passage quotidien avant `START_DELAY`.
+    #[tokio::test(start_paused = true)]
+    async fn daily_pass_waits_after_start() {
+        let (_dir, root, space) = tmp();
+        let ctx = ctx_with(&root, &space);
+        // Une mesure commencée resterait en cours (tour pris) jusqu'à la fin du test.
+        *ctx.projects.upkeep.space.walker.lock().unwrap() = Walker {
+            walk: blocked,
+            limit: DAILY,
+        };
+        let pass = tokio::spawn(super::run(ctx.clone()));
+        tokio::time::sleep(START_DELAY - Duration::from_secs(1)).await;
+        assert!(
+            ctx.projects.upkeep.space.turn.try_lock().is_ok(),
+            "mesure lancée"
+        );
+        pass.abort();
     }
 
     /// Passage quotidien : jamais mesuré, ou il y a plus de 24 h.
