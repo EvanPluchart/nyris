@@ -771,7 +771,6 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::ReviewCreate(_)
                 | Method::ReviewNoteSet(_)
                 | Method::GitConflictResolve(_)
-                | Method::WorkspaceHooks(_)
         )
     )
 }
@@ -1076,12 +1075,6 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             Err(e) => Err(e),
         }
         .map_or_else(Error, response::Result::WorkItems),
-        // Sous la barrière : réactiver les crochets d'un espace de fork écrit sa marque.
-        Some(Method::WorkspaceHooks(r)) => match git_ready(&state) {
-            Ok(()) => crate::scm::workspace_hooks(&state.op_ctx(), r).await,
-            Err(e) => Err(e),
-        }
-        .map_or_else(Error, response::Result::WorkspaceHooksInfo),
         // Hors de la barrière : demande la lecture et rend aussitôt (la cadence lit en fond).
         Some(Method::ForgeRefresh(r)) => ok(crate::forge::cadence::refresh(
             &state.projects,

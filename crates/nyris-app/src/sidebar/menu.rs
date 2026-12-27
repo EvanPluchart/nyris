@@ -51,8 +51,6 @@ pub enum MenuItem {
     /// Bouton d'une ligne en attente (J3c), envoyé par la barre et non par une commande.
     Pending(super::pending::Button),
     RunSetup,
-    /// Espace créé depuis la PR d'un fork, crochets coupés (J5d T11 tour 1).
-    EnableHooks,
     DeleteWorkspace,
     ProjectSettings,
     /// Organisation (J3d).
@@ -82,7 +80,6 @@ impl MenuItem {
             MenuItem::Forget => "Oublier…",
             MenuItem::Pending(button) => button.label(),
             MenuItem::RunSetup => "Relancer le setup",
-            MenuItem::EnableHooks => "Activer les hooks git de cet espace…",
             MenuItem::DeleteWorkspace => "Supprimer l'espace…",
             MenuItem::ProjectSettings => "Réglages du projet…",
             MenuItem::Org(item) => item.label(),
@@ -108,7 +105,6 @@ impl MenuItem {
             MenuItem::Forget => Box::new(cmd::ForgetWorkspace),
             MenuItem::Pending(_) => Box::new(gpui::NoAction),
             MenuItem::RunSetup => Box::new(cmd::RunSetup),
-            MenuItem::EnableHooks => Box::new(cmd::EnableWorkspaceHooks),
             MenuItem::DeleteWorkspace => Box::new(cmd::DeleteWorkspace),
             MenuItem::ProjectSettings => Box::new(cmd::ProjectSettings),
             MenuItem::Org(item) => item.command(),
@@ -172,7 +168,6 @@ pub fn workspace_items(ws: &v1::Workspace, snapshot: &v1::ProjectSnapshot) -> Ve
             && ws.kind == "worktree"
             && matches!(ws.setup_state.as_str(), "succeeded" | "failed"))
         .then_some(RunSetup),
-        (!gone && ws.review_hooks == "off").then_some(EnableHooks),
         (!root
             && !gone
             && ws.kind == "worktree"
@@ -316,70 +311,6 @@ pub(crate) fn update_space(shell: &Shell, cx: &mut App, update: v1::WorkspaceUpd
         async move { conn.workspace_update(update).await },
         |_| {},
     );
-}
-
-/// « Activer les hooks git de cet espace » (J5d T11 tour 1) : espace créé depuis la PR d'un fork, crochets
-/// coupés pour tout git de Nyris qui écrit. Leurs fichiers, lus au démon, sont montrés (échappés) dans une
-/// confirmation dont « Annuler » est le défaut ; « Activer » renvoie l'empreinte montrée : des crochets
-/// changés entre-temps sont refusés (`hooks_changed`).
-pub fn enable_hooks(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
-    let Some(ws) = space(shell, window, cx).filter(|w| w.review_hooks == "off") else {
-        let text = "Aucun hook git coupé dans cet espace";
-        return show_toast(Notification::info(text), cx);
-    };
-    let Some(conn) = project_conn(shell, cx) else {
-        return;
-    };
-    let ask = v1::WorkspaceHooks {
-        workspace_id: ws.id.clone(),
-        ..Default::default()
-    };
-    let listed = call(cx, {
-        let conn = conn.clone();
-        async move { conn.workspace_hooks(ask).await }
-    });
-    cx.spawn_in(window, async move |_, cx| {
-        let info = match listed.await {
-            Ok(info) => info,
-            Err(e) => {
-                let note = Notification::error(error_text(&e));
-                cx.update(|_, cx| show_toast(note, cx)).ok();
-                return;
-            }
-        };
-        let files: Vec<String> = info
-            .files
-            .iter()
-            .map(|f| format!("• {}", crate::terminal::hyperlink::display(f)))
-            .collect();
-        let listed = match files.is_empty() {
-            true => "Aucun fichier de crochet pour l'instant.".into(),
-            false => files.join("\n"),
-        };
-        let description = format!(
-            "Ces crochets viennent de la PR d'un fork. Un crochet peut lancer n'importe quel code de \
-             cet espace. L'approbation ne vaut que tant que ce code reste celui montré : un commit ou un \
-             changement du dossier des crochets la retire. Ils tourneront aux commits et poussées de \
-             Nyris dans cet espace :\n{listed}"
-        );
-        let (id, hash) = (ws.id.clone(), info.hash.clone());
-        let run = move |_: &mut Window, cx: &mut App| {
-            let (conn, req) = (conn.clone(), v1::WorkspaceHooks {
-                workspace_id: id.clone(),
-                enable: true,
-                hash: hash.clone(),
-            });
-            request(cx, async move { conn.workspace_hooks(req).await }, |cx| {
-                show_toast(Notification::success("Hooks git activés pour cet espace"), cx)
-            });
-        };
-        let title = format!("Activer les hooks git de « {} » ?", label(&ws));
-        cx.update(|window, cx| {
-            crate::source_control::confirm(window, cx, title, description, "Activer", run)
-        })
-        .ok();
-    })
-    .detach();
 }
 
 /// « Renommer l'espace » (F2) : barre ouverte, liste focalisée, ligne sélectionnée, édition
@@ -647,72 +578,6 @@ mod tests {
         let snap = fixture();
         let ws = snap.workspaces.iter().find(|w| w.id == id).unwrap();
         workspace_items(ws, &snap)
-    }
-
-    /// « Activer les hooks git de cet espace… » : seulement sur un espace de fork aux crochets coupés.
-    #[test]
-    fn enable_hooks_only_when_off() {
-        let mut snap = fixture();
-        let at = |snap: &v1::ProjectSnapshot| {
-            let ws = snap.workspaces.iter().find(|w| w.id == "w2").unwrap();
-            workspace_items(ws, snap)
-        };
-        assert!(!at(&snap).contains(&EnableHooks));
-        for (state, shown) in [("off", true), ("on", false), ("", false)] {
-            let w2 = snap.workspaces.iter_mut().find(|w| w.id == "w2").unwrap();
-            w2.review_hooks = state.into();
-            assert_eq!(at(&snap).contains(&EnableHooks), shown, "{state:?}");
-        }
-    }
-
-    /// La commande sur un espace de fork : les fichiers lus au démon, échappés dans la confirmation ;
-    /// « Activer » renvoie l'empreinte montrée.
-    #[gpui::test]
-    fn enable_hooks_confirms_the_listed_files(cx: &mut gpui::TestAppContext) {
-        use nyris_protocol::v1::request::Method;
-        use nyris_protocol::v1::response::Result as Reply;
-
-        use crate::sidebar::new_workspace::tests::{
-            WORKTREE, click, fake_with, round_trip, shell_on, wait_for,
-        };
-        let mut caps = WORKTREE.to_vec();
-        caps.extend([nyris_protocol::CAP_GIT, nyris_protocol::CAP_FORGE]);
-        let (conn, _dir, asked) = fake_with(cx, &caps, |m| match m {
-            Method::WorkspaceHooks(h) if !h.enable => {
-                Some(Reply::WorkspaceHooksInfo(v1::WorkspaceHooksInfo {
-                    files: vec![".hooks/pre-commit\u{202e}".into()],
-                    hash: "h1".into(),
-                }))
-            }
-            _ => None,
-        });
-        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
-        let mut snap = fixture();
-        let w2 = snap.workspaces.iter_mut().find(|w| w.id == "w2").unwrap();
-        w2.review_hooks = "off".into();
-        let projects = shell.read_with(cx, |s, _| s.projects.clone());
-        projects.update(cx, |m, cx| m.set_snapshot(snap, cx));
-        cx.dispatch_action(crate::commands::EnableWorkspaceHooks);
-        round_trip(cx, &conn, &asked);
-        wait_for(cx, "confirmation", |_| {
-            !crate::source_control::tests::confirms().is_empty()
-        });
-        let (_, description) = crate::source_control::tests::confirms().pop().unwrap();
-        assert!(
-            description.contains("• .hooks/pre-commit\\u{202e}"),
-            "{description}"
-        );
-        assert!(!description.contains('\u{202e}'));
-        let enabled = |asked: &crate::sidebar::new_workspace::tests::Asked| {
-            asked.lock().unwrap().iter().any(|m| {
-                matches!(m, Method::WorkspaceHooks(h)
-                    if h.enable && h.hash == "h1" && h.workspace_id == "w2")
-            })
-        };
-        assert!(!enabled(&asked), "rien d'activé avant « Activer »");
-        click(cx, "scm-confirm-ok");
-        round_trip(cx, &conn, &asked);
-        assert!(enabled(&asked));
     }
 
     /// `orca` est au chemin de l'emplacement de son projet : « Retirer le projet… », jamais

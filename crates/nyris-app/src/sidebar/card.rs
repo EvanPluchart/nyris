@@ -124,15 +124,15 @@ pub struct ReviewBadge {
     pub aria: String,
 }
 
-/// Crochets git d'un espace créé depuis la PR d'un fork (`review_hooks`, J5d T11 tour 1) ; autre espace :
-/// aucun texte. Jamais en ambre : un état, pas une alerte.
+/// Crochets git d'un espace créé depuis la PR d'un fork (`review_hooks`, J5d T11 tour 1), coupés pour tout
+/// git de Nyris ; autre espace : aucun texte. Jamais en ambre : un état, pas une alerte.
 pub fn hooks_text(ws: &v1::Workspace) -> Option<&'static str> {
-    match ws.review_hooks.as_str() {
-        "off" => Some("hooks git coupés"),
-        "on" => Some("hooks git activés"),
-        _ => None,
-    }
+    (ws.review_hooks == "off").then_some("Hooks git coupés (PR d'un fork)")
 }
+
+/// Infobulle de `hooks_text`.
+pub const HOOKS_TIP: &str = "Nyris ne lance aucun hook git dans cet espace : le code d'un fork peut tout \
+     faire. Si vous en avez besoin, lancez git vous-même dans le terminal.";
 
 /// Titre d'une PR dans l'infobulle, au plus.
 const BADGE_TITLE_MAX: usize = 80;
@@ -238,8 +238,11 @@ mod tests {
             review_hooks: state.into(),
             ..Default::default()
         };
-        assert_eq!(hooks_text(&ws("off")), Some("hooks git coupés"));
-        assert_eq!(hooks_text(&ws("on")), Some("hooks git activés"));
+        assert_eq!(
+            hooks_text(&ws("off")),
+            Some("Hooks git coupés (PR d'un fork)")
+        );
+        assert_eq!(hooks_text(&ws("on")), None);
         assert_eq!(hooks_text(&ws("")), None);
     }
 

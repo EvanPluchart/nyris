@@ -705,20 +705,25 @@ mod cadence {
             assert!(Instant::now() < deadline, "espace principal jamais vu");
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        f.conn.git_status_get(&ws).await.unwrap();
+        approve_location(f, &id, &checkout, &ws).await;
+        f.conn.forge_status(&id).await.unwrap();
+        (id, ws)
+    }
+
+    /// Emplacement `checkout` du projet `id` (espace principal `ws`) relevé puis approuvé.
+    async fn approve_location(f: &Forged, id: &str, checkout: &str, ws: &str) {
+        f.conn.git_status_get(ws).await.unwrap();
         let s = snapshot(&f.conn).await;
         let p = s.projects.iter().find(|p| p.id == id).unwrap();
         let trust = p.checkouts[0].git_trust.clone().expect("relevé fait");
         let req = v1::HookTrust {
-            project_id: id.clone(),
-            file: checkout,
+            project_id: id.to_owned(),
+            file: checkout.to_owned(),
             kind: "git-checkout".into(),
             hash: trust.hash,
             always: false,
         };
         f.conn.hook_trust(req).await.unwrap();
-        f.conn.forge_status(&id).await.unwrap();
-        (id, ws)
     }
 
     async fn select(conn: &Connection, ws: &str) {
@@ -1588,7 +1593,10 @@ mod cadence {
             "HEAD:refs/heads/feat",
             "HEAD:refs/pull/7/head",
         ];
-        common::git(&repo, &[&["push", "-q", to][..], &refs[..]].concat());
+        common::git(
+            &repo,
+            &[&["push", "-q", "--no-verify", to][..], &refs[..]].concat(),
+        );
         common::git(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
         (p, sha)
     }
@@ -1999,69 +2007,85 @@ mod cadence {
         .expect("commit jamais fini")
     }
 
-    /// Espace créé depuis la PR d'un fork, dépôt approuvé dont `core.hooksPath` vise l'arbre (husky) :
-    /// les crochets de la PR ne tournent sur aucun git de Nyris qui écrit.
-    #[tokio::test]
-    async fn fork_review_workspace_runs_no_hooks() {
+    /// Espace d'une PR (`fork` : d'un fork) dont les crochets (`husky` : `core.hooksPath=.husky` de la PR ;
+    /// sinon `.git/hooks` du dépôt, approuvé) posent un témoin ; un commit puis une poussée de Nyris : les
+    /// témoins (pre-commit, pre-push) posés.
+    async fn hooks_ran(fork: bool, husky: bool) -> (bool, bool) {
+        use std::os::unix::fs::PermissionsExt as _;
         let f = forged(gh_rules(json!([]))).await;
-        let marker = f.root.join("crochet");
-        let hook = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
-        let hooks = [(".hooks/pre-commit", hook.as_str())];
+        let (on_commit, on_push) = (
+            f.root.join("pre-commit-lance"),
+            f.root.join("pre-push-lance"),
+        );
+        let hook = |m: &Path| format!("#!/bin/sh\ntouch '{}'\n", m.display());
+        let (hc, hp) = (hook(&on_commit), hook(&on_push));
         let fetch = "+refs/heads/*:refs/remotes/origin/*";
-        let config = [("core.hooksPath", ".hooks")];
-        let (p, sha) = review_project_with(&f, None, fetch, &config, &hooks).await;
-        f.rules(with_first(pull7("pirate/r", &sha)));
+        let tracked = [
+            (".husky/pre-commit", hc.as_str()),
+            (".husky/pre-push", hp.as_str()),
+        ];
+        let (config, files): (&[(&str, &str)], &[(&str, &str)]) = match husky {
+            true => (&[("core.hooksPath", ".husky")], &tracked),
+            false => (&[], &[]),
+        };
+        let (p, sha) = review_project_with(&f, None, fetch, config, files).await;
+        if !husky {
+            let dir = f.root.join("app").join("repo").join(".git").join("hooks");
+            for (name, text) in [("pre-commit", &hc), ("pre-push", &hp)] {
+                std::fs::write(dir.join(name), text).unwrap();
+                std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            let s = snapshot(&f.conn).await;
+            let main = (s.workspaces.iter())
+                .find(|w| w.project_id == p && w.kind == "main")
+                .unwrap();
+            approve_location(&f, &p, &main.checkout_id, &main.id).await;
+        }
+        f.rules(with_first(pull7(
+            if fork { "pirate/r" } else { "o/r" },
+            &sha,
+        )));
         let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
         let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
-        assert!(Path::new(&w.path).join(".hooks/pre-commit").exists());
-        assert_eq!(w.review_hooks, "off");
+        assert_eq!(w.review_hooks, if fork { "off" } else { "" });
         let done = nyris_commit(&f, &w, "un").await;
         assert!(
             matches!(done, v1::operation_done::Outcome::Result(_)),
             "{done:?}"
         );
-        assert!(!marker.exists(), "crochet du fork lancé");
-        // « Activer les hooks git de cet espace » : la liste montrée, puis son empreinte exacte.
-        let ask = |enable: bool, hash: &str| v1::WorkspaceHooks {
-            workspace_id: w.id.clone(),
-            enable,
-            hash: hash.into(),
+        let mut events = f.conn.events();
+        let kind = match fork {
+            true => v1::GitRemoteKind::Publish,
+            false => v1::GitRemoteKind::Push,
         };
-        let shown = f.conn.workspace_hooks(ask(false, "")).await.unwrap();
-        assert_eq!(shown.files, [".hooks/pre-commit"], "{shown:?}");
-        match f.conn.workspace_hooks(ask(true, "autre")).await {
-            Err(nyris_runtime::client::ClientError::Daemon(e)) => {
-                assert_eq!(e.code, "hooks_changed")
-            }
-            other => panic!("refus attendu : {other:?}"),
-        }
-        f.conn
-            .workspace_hooks(ask(true, &shown.hash))
-            .await
-            .unwrap();
-        let w = workspace(&snapshot(&f.conn).await, &w.id);
-        assert_eq!(w.review_hooks, "on");
-        let done = nyris_commit(&f, &w, "deux").await;
+        let req = v1::GitRemoteOp {
+            workspace_id: w.id.clone(),
+            kind: kind.into(),
+            ..Default::default()
+        };
+        let op = f.conn.git_remote_op(req).await.unwrap();
+        let done = op_done(&mut events, &op).await;
         assert!(
             matches!(done, v1::operation_done::Outcome::Result(_)),
             "{done:?}"
         );
-        assert!(marker.exists(), "crochets réactivés : lancés");
-        // Crochet changé après l'approbation (par un agent, un tirer) : coupé de nouveau, à revoir.
-        let changed = f.root.join("crochet-change");
-        std::fs::write(
-            Path::new(&w.path).join(".hooks/pre-commit"),
-            format!("#!/bin/sh\ntouch '{}'\n", changed.display()),
-        )
-        .unwrap();
-        let done = nyris_commit(&f, &w, "trois").await;
-        assert!(
-            matches!(done, v1::operation_done::Outcome::Result(_)),
-            "{done:?}"
-        );
-        assert!(!changed.exists(), "crochet changé lancé sans revue");
-        let w = workspace(&snapshot(&f.conn).await, &w.id);
-        assert_eq!(w.review_hooks, "off");
+        (on_commit.exists(), on_push.exists())
+    }
+
+    /// Espace créé depuis la PR d'un fork, dépôt approuvé : ni les crochets de la PR (husky) ni ceux du
+    /// dépôt (`.git/hooks`) ne tournent sur un commit ni une poussée de Nyris, toujours.
+    #[tokio::test]
+    async fn fork_review_workspace_runs_no_hooks() {
+        assert_eq!(hooks_ran(true, true).await, (false, false), "husky");
+        assert_eq!(hooks_ran(true, false).await, (false, false), ".git/hooks");
+    }
+
+    /// Espace créé depuis une PR du même dépôt : les crochets du dépôt approuvé tournent comme ailleurs.
+    #[tokio::test]
+    async fn same_repo_review_runs_repo_hooks() {
+        assert_eq!(hooks_ran(false, true).await, (true, true), "husky");
+        assert_eq!(hooks_ran(false, false).await, (true, true), ".git/hooks");
     }
 
     /// Fin d'une opération `op` de `f` : son issue.
@@ -2082,74 +2106,7 @@ mod cadence {
         .expect("jamais fini")
     }
 
-    /// Réactive les crochets de l'espace `w` sur la liste montrée.
-    async fn enable_hooks(f: &Forged, w: &v1::Workspace) {
-        let ask = |enable: bool, hash: &str| v1::WorkspaceHooks {
-            workspace_id: w.id.clone(),
-            enable,
-            hash: hash.into(),
-        };
-        let shown = f.conn.workspace_hooks(ask(false, "")).await.unwrap();
-        f.conn
-            .workspace_hooks(ask(true, &shown.hash))
-            .await
-            .unwrap();
-        let w = workspace(&snapshot(&f.conn).await, &w.id);
-        assert_eq!(w.review_hooks, "on");
-    }
-
-    /// L'approbation des crochets d'un fork tient à l'arbre de HEAD et au dossier des crochets (non suivis
-    /// compris) : un script suivi qu'ils lancent changé et validé, ou un fichier ajouté au dossier, les
-    /// recoupe (husky délègue à des scripts hors du dossier, jamais suivis un à un).
-    #[tokio::test]
-    async fn fork_review_hooks_follow_the_code() {
-        let f = forged(gh_rules(json!([]))).await;
-        let marker = f.root.join("script-change");
-        let hooks = [
-            (".hooks/pre-commit", "#!/bin/sh\nsh ./run.sh\n"),
-            ("run.sh", "#!/bin/sh\ntrue\n"),
-        ];
-        let fetch = "+refs/heads/*:refs/remotes/origin/*";
-        let config = [("core.hooksPath", ".hooks")];
-        let (p, sha) = review_project_with(&f, None, fetch, &config, &hooks).await;
-        f.rules(with_first(pull7("pirate/r", &sha)));
-        let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
-        let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
-        enable_hooks(&f, &w).await;
-        let script = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
-        std::fs::write(Path::new(&w.path).join("run.sh"), script).unwrap();
-        in_ws(&w, &["commit", "-q", "--no-verify", "-am", "script"]).expect("validé");
-        let done = nyris_commit(&f, &w, "un").await;
-        assert!(
-            matches!(done, v1::operation_done::Outcome::Result(_)),
-            "{done:?}"
-        );
-        assert!(!marker.exists(), "script changé lancé sans revue");
-        assert_eq!(
-            workspace(&snapshot(&f.conn).await, &w.id).review_hooks,
-            "off"
-        );
-        // Réactivés, puis un fichier non suivi ajouté au dossier des crochets : recoupés.
-        enable_hooks(&f, &w).await;
-        let helper = Path::new(&w.path).join(".hooks/_/helper");
-        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
-        std::fs::write(&helper, "x").unwrap();
-        let done = nyris_commit(&f, &w, "deux").await;
-        assert!(
-            matches!(done, v1::operation_done::Outcome::Result(_)),
-            "{done:?}"
-        );
-        assert!(
-            !marker.exists(),
-            "dossier des crochets changé : lancés sans revue"
-        );
-        assert_eq!(
-            workspace(&snapshot(&f.conn).await, &w.id).review_hooks,
-            "off"
-        );
-    }
-
-    /// Crochets réactivés : une récupération (hors verrou d'écriture) n'en lance aucun
+    /// Espace d'un fork : une récupération (hors verrou d'écriture) ne lance aucun crochet
     /// (`reference-transaction` à la mise à jour des références distantes).
     #[tokio::test]
     async fn fork_review_fetch_runs_no_hooks() {
@@ -2163,7 +2120,6 @@ mod cadence {
         f.rules(with_first(pull7("pirate/r", &sha)));
         let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
         let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
-        enable_hooks(&f, &w).await;
         let _ = std::fs::remove_file(&marker);
         // Une branche de plus au distant : la récupération écrit une référence.
         let bare = f.root.join("distant.git");
@@ -2199,8 +2155,8 @@ mod cadence {
         );
     }
 
-    /// Crochets réactivés : un geste qui change l'arbre (passer sur une branche) les coupe quand même,
-    /// l'arbre pouvant les changer en route (`post-checkout` lancé après l'arbre changé).
+    /// Espace d'un fork : un geste qui change l'arbre (passer sur une branche) ne lance aucun crochet
+    /// (`post-checkout`, lancé après l'arbre changé).
     #[tokio::test]
     async fn fork_review_tree_moves_run_no_hooks() {
         let f = forged(gh_rules(json!([]))).await;
@@ -2213,16 +2169,6 @@ mod cadence {
         f.rules(with_first(pull7("pirate/r", &sha)));
         let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
         let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
-        let ask = |enable: bool, hash: &str| v1::WorkspaceHooks {
-            workspace_id: w.id.clone(),
-            enable,
-            hash: hash.into(),
-        };
-        let shown = f.conn.workspace_hooks(ask(false, "")).await.unwrap();
-        f.conn
-            .workspace_hooks(ask(true, &shown.hash))
-            .await
-            .unwrap();
         let _ = std::fs::remove_file(&marker);
         let mut events = f.conn.events();
         let req = v1::GitRefOp {
@@ -2253,54 +2199,6 @@ mod cadence {
             "refs/heads/autre"
         );
         assert!(!marker.exists(), "post-checkout du fork lancé");
-    }
-
-    /// Plus de crochets que la liste n'en montre : refus, rien d'approuvé sans avoir été montré.
-    #[tokio::test]
-    async fn fork_review_hooks_too_many_to_show() {
-        let f = forged(gh_rules(json!([]))).await;
-        let names: Vec<String> = (0..70).map(|i| format!(".hooks/h{i:02}")).collect();
-        let hooks: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "#!/bin/sh\n")).collect();
-        let fetch = "+refs/heads/*:refs/remotes/origin/*";
-        let config = [("core.hooksPath", ".hooks")];
-        let (p, sha) = review_project_with(&f, None, fetch, &config, &hooks).await;
-        f.rules(with_first(pull7("pirate/r", &sha)));
-        let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
-        for enable in [false, true] {
-            let ask = v1::WorkspaceHooks {
-                workspace_id: r.workspace_id.clone(),
-                enable,
-                hash: String::new(),
-            };
-            match f.conn.workspace_hooks(ask).await {
-                Err(nyris_runtime::client::ClientError::Daemon(e)) => {
-                    assert_eq!(e.code, "hooks_too_many", "{e:?}");
-                    assert!(e.message.contains("70"), "{e:?}");
-                }
-                other => panic!("refus attendu : {other:?}"),
-            }
-        }
-    }
-
-    /// PR du même dépôt : l'espace garde les crochets du dépôt approuvé (collaborateurs) ; rien à activer.
-    #[tokio::test]
-    async fn same_repo_review_workspace_keeps_repo_hooks() {
-        let f = forged(gh_rules(json!([]))).await;
-        let (p, sha) = review_project(&f, None).await;
-        f.rules(with_first(pull7("o/r", &sha)));
-        let r = ws_result(ws_until_done(&f, from(&p, "github:7", "")).await);
-        let w = workspace(&snapshot(&f.conn).await, &r.workspace_id);
-        assert_eq!(w.review_hooks, "");
-        let ask = v1::WorkspaceHooks {
-            workspace_id: w.id.clone(),
-            ..Default::default()
-        };
-        match f.conn.workspace_hooks(ask).await {
-            Err(nyris_runtime::client::ClientError::Daemon(e)) => {
-                assert_eq!(e.code, "invalid_argument")
-            }
-            other => panic!("refus attendu : {other:?}"),
-        }
     }
 
     fn issue_rule(n: u32, url: &str) -> Value {

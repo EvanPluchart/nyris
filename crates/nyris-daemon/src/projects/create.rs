@@ -374,8 +374,8 @@ async fn create(
 
 /// Clé d'`extra_json` d'un espace créé depuis une PR (T11 tour 1) : `{"fork": …, "hooks": …}`. Son setup ne
 /// part que sur l'empreinte exacte de son contenu, jamais « toujours » (`runner::setup_run`, l'aperçu) ; fork,
-/// tout git de Nyris qui y écrit coupe ses crochets sauf tant que leurs fichiers ont l'empreinte approuvée
-/// (`hooks`, relue sous le verrou de chaque geste : `scm::gesture_guard`). Seule la création la pose
+/// tout git de Nyris qui y écrit coupe ses crochets, toujours (ruling I4 révisé : lier une approbation à tout
+/// le code qu'un crochet peut lancer n'est pas tenable ; git au terminal reste libre). Seule la création la pose
 /// (l'import d'Orca ne la connaît pas ; posée à la main, elle ne fait que restreindre).
 const REVIEW_KEY: &str = "nyrisReview";
 
@@ -383,16 +383,12 @@ const REVIEW_KEY: &str = "nyrisReview";
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ReviewMark {
     pub fork: bool,
-    /// Empreinte des crochets réactivés par l'utilisateur (`WorkspaceHooks`) : ils ne tournent que tant
-    /// que leurs fichiers l'ont.
-    pub hooks: Option<String>,
 }
 
 impl ReviewMark {
-    /// `Workspace.review_hooks` : `off`, `on`, ou vide (même dépôt).
+    /// `Workspace.review_hooks` : `off` (fork), ou vide (même dépôt).
     pub(crate) fn shown(mark: Option<ReviewMark>) -> String {
         match mark {
-            Some(m) if m.fork && m.hooks.is_some() => "on".into(),
             Some(m) if m.fork => "off".into(),
             _ => String::new(),
         }
@@ -405,9 +401,6 @@ pub(crate) fn review_mark(extra_json: &str) -> Option<ReviewMark> {
     let mark = extra.get(REVIEW_KEY)?;
     Some(ReviewMark {
         fork: mark.get("fork").and_then(serde_json::Value::as_bool) != Some(false),
-        hooks: (mark.get("hooks").and_then(serde_json::Value::as_str))
-            .filter(|h| !h.is_empty())
-            .map(str::to_owned),
     })
 }
 
@@ -417,7 +410,7 @@ pub(crate) fn with_review_mark(extra_json: &str, mark: &ReviewMark) -> String {
     if !extra.is_object() {
         extra = serde_json::json!({});
     }
-    extra[REVIEW_KEY] = serde_json::json!({ "fork": mark.fork, "hooks": mark.hooks });
+    extra[REVIEW_KEY] = serde_json::json!({ "fork": mark.fork });
     extra.to_string()
 }
 
@@ -910,10 +903,7 @@ async fn create_worktree(
         // d'une PR : sa marque (`review_mark`).
         extra_json: match item {
             Some(Item::Review(s, _)) => {
-                let mark = ReviewMark {
-                    fork: s.fork,
-                    hooks: None,
-                };
+                let mark = ReviewMark { fork: s.fork };
                 with_review_mark(&shared_files::links_json(&made.shared), &mark)
             }
             _ => shared_files::links_json(&made.shared),

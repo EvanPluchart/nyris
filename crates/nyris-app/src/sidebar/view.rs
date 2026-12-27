@@ -1445,11 +1445,13 @@ impl SidebarView {
             .children(card::hooks_text(ws).map(|text| {
                 let key = format!("card-hooks-ws:{}", ws.id);
                 div()
+                    .id(SharedString::from(key.clone()))
                     .debug_selector(move || key)
                     .flex_none()
                     .text_xs()
                     .text_color(muted)
                     .child(text)
+                    .tooltip(|window, cx| Tooltip::new(card::HOOKS_TIP).build(window, cx))
             }))
             .when(ws.kind == "main", |l| {
                 l.child(div().text_xs().text_color(muted).child("★"))

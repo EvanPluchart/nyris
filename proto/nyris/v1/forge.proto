@@ -125,11 +125,6 @@ message CheckLogGet { string project_id = 1; string check_id = 2; uint32 tail_li
 message WorkItemSearch { string project_id = 1; string query = 2; repeated string kinds = 3; }
 // Réponse : `Empty`, aussitôt ; la lecture se fait hors de la requête.
 message ForgeRefresh { string workspace_id = 1; string project_id = 2; }
-// T11 tour 1 : crochets git d'un espace créé depuis la PR d'un fork (`Workspace.review_hooks`), coupés pour
-// tout git de Nyris qui écrit. Sans `enable` : leurs fichiers et leur empreinte, à montrer ; `enable` avec
-// `hash` (l'empreinte montrée) : réactivés pour cet espace. Autre espace : `invalid_argument` ; crochets
-// changés depuis : `hooks_changed`.
-message WorkspaceHooks { string workspace_id = 1; bool enable = 2; string hash = 3; }
 
 // Réponses.
 
@@ -241,6 +236,3 @@ message WorkItem {
   string author = 9;
 }
 message WorkItems { repeated WorkItem items = 1; }
-// Fichiers de crochets (chemin, relatif à l'espace s'il y est) et commandes `hook.<n>.command`, bruts : l'app
-// les échappe ; 64 au plus.
-message WorkspaceHooksInfo { repeated string files = 1; string hash = 2; }
