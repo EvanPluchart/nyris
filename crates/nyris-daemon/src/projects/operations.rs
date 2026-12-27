@@ -69,6 +69,10 @@ pub(crate) struct Operations {
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(crate) before_guard: Mutex<Option<(u8, Arc<Notify>, Arc<Notify>)>>,
+    /// Tests : la réévaluation d'un espace par le nettoyage signale ce `Notify` juste avant d'attendre son
+    /// verrou (`evidence::git_evidence`) ; une fois.
+    #[cfg(test)]
+    pub(crate) before_lock: Mutex<Option<Arc<Notify>>>,
 }
 
 #[derive(Default)]

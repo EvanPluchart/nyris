@@ -916,7 +916,8 @@ async fn shutdown_during_cleanup_run_returns_within_budget() {
         })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Le lot peut ne pas encore attendre le verrou : l'attente elle-même est prouvée dans le crate
+    // (`cleanup_run_does_not_hold_the_gate`, signal `before_lock`).
     let at = Instant::now();
     let Cleanup {
         mut home,

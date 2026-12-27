@@ -1806,6 +1806,9 @@ mod tests {
         });
         assert!(!mutates(Some(&run)));
         let held = crate::projects::git::write_lock(&wt).await;
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        *state.projects.operations.before_lock.lock().unwrap() = Some(waiting.clone());
+        let mut events = state.projects.events();
         let (request, mut rx) = request_of(&state, run).await;
         tokio::time::timeout(Duration::from_secs(5), request)
             .await
@@ -1815,11 +1818,29 @@ mod tests {
             response::Result::CleanupStarted(s) if !s.batch_id.is_empty()
         ));
         // Le lot attend le verrou de l'espace, dans sa réévaluation.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::timeout(Duration::from_secs(20), waiting.notified())
+            .await
+            .expect("verrou de l'espace attendu");
         assert!(state.projects.db().workspace("w").unwrap().is_some());
         let gate = tokio::time::timeout(Duration::from_secs(1), state.writes.hold()).await;
         assert!(gate.is_ok(), "barrière retenue par le lot");
-        drop((gate, held));
+        drop(gate);
+        // Arrêt pendant l'attente : le lot finit aussitôt (`select!` contre `closing()`), rien de supprimé.
+        state.writes.close().await;
+        let ended = async {
+            loop {
+                if let Some(v1::event::Kind::UpkeepChanged(u)) = events.recv().await.unwrap().kind
+                    && !u.batch_id.is_empty()
+                {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(4), ended)
+            .await
+            .expect("lot fini dans le budget");
+        assert!(state.projects.db().workspace("w").unwrap().is_some());
+        drop(held);
     }
 
     /// `RankUpdate` dans `mutates()` (C11) : arrêt commencé, refusé en `db`, aucun rang posé.

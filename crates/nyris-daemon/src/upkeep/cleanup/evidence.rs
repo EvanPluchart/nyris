@@ -212,6 +212,10 @@ async fn git_evidence(ctx: &OpCtx, ws: &WorkspaceRow, checkout: &CheckoutRow, l:
         return Git::error();
     }
     let path = PathBuf::from(&ws.path);
+    #[cfg(test)]
+    if let Some(reached) = ctx.projects.operations.before_lock.lock().unwrap().take() {
+        reached.notify_one();
+    }
     // Jamais sous un autre `write_lock` ; occupé au-delà de son délai : gardé.
     let held = tokio::select! {
         biased;
