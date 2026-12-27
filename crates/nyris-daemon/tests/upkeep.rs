@@ -351,6 +351,16 @@ struct Cleanup {
 
 impl Cleanup {
     async fn new(names: &[&str], prepare: impl FnOnce(&Path), env: &[(&str, &OsStr)]) -> Cleanup {
+        Self::with_base(names, prepare, env, None).await
+    }
+
+    /// `new`, l'emplacement rangé avec la base `base_ref`.
+    async fn with_base(
+        names: &[&str],
+        prepare: impl FnOnce(&Path),
+        env: &[(&str, &OsStr)],
+        base_ref: Option<&str>,
+    ) -> Cleanup {
         let mut home = common::Home::new().await;
         let root = std::fs::canonicalize(home.dir.path()).unwrap();
         let repo = common::git_repo(&root);
@@ -372,6 +382,7 @@ impl Cleanup {
                 project_id: "p".into(),
                 host_id: "local".into(),
                 path: repo.display().to_string(),
+                base_ref: base_ref.map(Into::into),
                 ..Default::default()
             })
             .unwrap();
@@ -519,6 +530,31 @@ async fn run_skips_changed_fingerprint() {
     assert_eq!(b.kept("w").await.action, "keep");
 }
 
+/// Verdict toujours `delete`, seule l'empreinte confirmée diffère de la fraîche : rien n'est supprimé, la
+/// cause est `changed`.
+#[tokio::test]
+async fn run_skips_when_only_fingerprint_differs() {
+    let b = Cleanup::new(&["w"], |_| {}, &[]).await;
+    b.unchanged_rule().await;
+    let mut target = b.target("w").await;
+    target.fingerprint = format!("{}-autre", target.fingerprint);
+    b.run(delete_of(vec![target])).await;
+    // `run` peut rendre sur l'annonce de l'aperçu, arrivée en retard : le plan est attendu.
+    let kept = tokio::time::timeout(common::GUARD, async {
+        loop {
+            let kept = b.kept("w").await;
+            if kept.action == "keep" {
+                return kept;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cible sautée");
+    assert_eq!(kept.keep_cause, "changed");
+    assert!(b.alive("w").await && b.space("w").is_dir());
+}
+
 /// Script d'archive non approuvé : cible sautée, cause `archive-script`, rien de lancé.
 #[tokio::test]
 async fn untrusted_archive_skipped() {
@@ -617,6 +653,32 @@ async fn unmerged_branch_never_listed() {
     assert!(b.branch("encours").is_some());
     let plan = b.conn.cleanup_preview(true).await.unwrap();
     assert!(plan.branches.is_empty(), "{:?}", plan.branches);
+}
+
+/// Branche par défaut non extraite (le principal sur une autre branche) et base rangée sous un nom complet,
+/// local ou distant, fusionnées : jamais listées ; seule `fini` l'est.
+#[tokio::test]
+async fn protected_branches_never_listed() {
+    for base in ["refs/heads/develop", "refs/remotes/origin/develop"] {
+        let b = Cleanup::with_base(
+            &[],
+            |repo| {
+                common::git(repo, &["branch", "develop"]);
+                common::git(repo, &["branch", "fini"]);
+                common::git(repo, &["checkout", "-q", "-b", "autre"]);
+                common::git(
+                    repo,
+                    &["commit", "-q", "--allow-empty", "--no-verify", "-m", "x"],
+                );
+            },
+            &[],
+            Some(base),
+        )
+        .await;
+        let plan = b.conn.cleanup_preview(true).await.unwrap();
+        let names: Vec<&str> = plan.branches.iter().map(|k| k.branch.as_str()).collect();
+        assert_eq!(names, ["fini"], "{base}");
+    }
 }
 
 /// Faux `ssh` qui dort jusqu'à `release` ou la disparition de son dossier (copie réduite de `tests/git.rs`) ;

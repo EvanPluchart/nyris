@@ -209,6 +209,16 @@ pub(crate) async fn start(
     ctx: &OpCtx,
     req: v1::WorkspaceDelete,
 ) -> Result<v1::response::Result, v1::Error> {
+    start_guarded(ctx, req, false).await
+}
+
+/// `start` ; `guarded` (nettoyage automatique, J5e) : un terminal vivant dans l'espace arrête la suppression
+/// (`conflict`) au lieu d'être fermé. Le dialogue de J3c, lui, les ferme.
+pub(crate) async fn start_guarded(
+    ctx: &OpCtx,
+    req: v1::WorkspaceDelete,
+    guarded: bool,
+) -> Result<v1::response::Result, v1::Error> {
     let t = target(ctx, &req.workspace_id)?;
     let Some(checkout) = t.checkout.clone().filter(|_| t.mode == "worktree") else {
         let message = "the main checkout and folder spaces are removed from Nyris, never deleted";
@@ -254,7 +264,7 @@ pub(crate) async fn start(
     let ctx = ctx.clone();
     // Hors de la requête, qui tient la barrière d'écriture : la tâche la prend à chaque écriture.
     tokio::spawn(async move {
-        let outcome = delete(&ctx, &op, &req).await;
+        let outcome = delete(&ctx, &op, &req, guarded).await;
         match &outcome {
             // Le message porte la sortie du script, qui peut contenir un secret : au client seulement.
             Err(e) if e.code == "archive_hook_failed" => {
@@ -299,7 +309,17 @@ async fn delete(
     ctx: &OpCtx,
     op: &OpHandle,
     req: &v1::WorkspaceDelete,
+    guarded: bool,
 ) -> Result<v1::OperationResult, v1::Error> {
+    // Gardée : refusée s'il reste un terminal vivant, sinon il n'y a rien à fermer.
+    let close = |id: String| async move {
+        if !guarded {
+            close_terminals(ctx, &id).await;
+        } else if !ctx.terminals.live_in(&id).is_empty() {
+            return Err(err("conflict", "a terminal is live in this workspace"));
+        }
+        Ok(())
+    };
     op.progress("Préparation", None, "");
     let checkout = target(ctx, &req.workspace_id)?.checkout;
     let checkout_id = checkout.map(|c| c.id).unwrap_or_default();
@@ -322,7 +342,7 @@ async fn delete(
         ..Default::default()
     };
     // Avant l'archive : plus personne ne change le worktree pendant qu'elle tourne.
-    close_terminals(ctx, &ws.id).await;
+    close(ws.id.clone()).await?;
     archive(ctx, op, req, checkout, ws, &mut result).await?;
 
     // Dernière occasion d'annuler : ensuite, tout va au bout.
@@ -330,7 +350,7 @@ async fn delete(
     op.check()?;
     // Fermés encore (le terminal de l'archive, un shell ouvert entre-temps) avant de relire HEAD : plus
     // rien ne commite ensuite.
-    close_terminals(ctx, &ws.id).await;
+    close(ws.id.clone()).await?;
     // Relu après l'archive, qui a pu commiter, détacher HEAD ou changer de branche.
     let entry = settled(&t, repo).await?;
     let name = path.file_name().unwrap_or_default();
@@ -348,6 +368,11 @@ async fn delete(
         }
         e
     };
+    // ponytail: gardée, un terminal ouvert pendant `git worktree remove` est encore fermé par `forget` ;
+    // fenêtre de la durée de `remove`.
+    if guarded {
+        close(ws.id.clone()).await.map_err(saved_on)?;
+    }
     remove(req, repo, path, &shared(repo, ws), &env)
         .await
         .map_err(saved_on)?;
@@ -1288,6 +1313,43 @@ mod tests {
         assert!(row(&ctx, "w").is_none() && row(&ctx, "w2").is_none());
         let closed = ["t", "t2", "hors"].map(|id| kill_requested(&ctx.terminals, id));
         assert_eq!(closed, [true, true, false]);
+    }
+
+    /// Suppression gardée (nettoyage) avec un terminal vivant dans l'espace : refusée (`conflict`), le
+    /// terminal n'est pas fermé, le worktree et la ligne restent.
+    #[tokio::test]
+    async fn guarded_delete_spares_live_terminal() {
+        use crate::terminals::tests::{add_live_in, bare, kill_requested};
+        let f = fixture("wt", "b");
+        let (terminals, host) = bare();
+        add_live_in(&terminals, &host, "t", "w");
+        let ctx = OpCtx {
+            terminals: std::sync::Arc::new(terminals),
+            ..f.ctx.clone()
+        };
+        let mut events = ctx.projects.events();
+        let op_id = match start_guarded(&ctx, req(false), true).await.unwrap() {
+            v1::response::Result::OperationStarted(s) => s.op_id,
+            other => panic!("OperationStarted attendu : {other:?}"),
+        };
+        let done = async {
+            loop {
+                if let Some(v1::event::Kind::OperationDone(d)) = events.recv().await.unwrap().kind
+                    && d.op_id == op_id
+                {
+                    return d.outcome;
+                }
+            }
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(20), done)
+            .await
+            .unwrap();
+        let Some(v1::operation_done::Outcome::Error(e)) = outcome else {
+            panic!("refus attendu : {outcome:?}");
+        };
+        assert_eq!(e.code, "conflict");
+        assert!(!kill_requested(&ctx.terminals, "t"), "terminal épargné");
+        assert!(f.path.is_dir() && row(&ctx, "w").is_some());
     }
 
     /// Nom généré : retiré, la création suivante ne le reprend pas ; nom saisi : jamais retiré.

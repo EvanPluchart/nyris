@@ -321,9 +321,17 @@ async fn snooze(ctx: &OpCtx) -> Result<(), v1::Error> {
     .await
 }
 
-/// Une opération vit sur l'espace `ws` (`git-*` abandonnée comprise, J5a la garde jusqu'à la fin de git).
-fn busy(ctx: &OpCtx, ws: &str) -> bool {
-    let running = |o: &v1::Operation| o.workspace_id == ws && o.error.is_none();
+/// Une opération vit sur l'espace `ws` (`git-*` abandonnée comprise, J5a la garde jusqu'à la fin de git), ou
+/// une création ou une suppression sur son projet `project` : elle tiendrait le `serial` de l'emplacement, et
+/// la suppression attendrait sur une preuve qui se périme.
+fn busy(ctx: &OpCtx, ws: &str, project: &str) -> bool {
+    let running = |o: &v1::Operation| {
+        o.error.is_none()
+            && (o.workspace_id == ws
+                || (!project.is_empty()
+                    && o.project_id == project
+                    && matches!(o.kind.as_str(), "create" | "delete")))
+    };
     ctx.projects.operations.list().iter().any(running)
 }
 
@@ -367,7 +375,8 @@ async fn delete_target(ctx: &OpCtx, t: &v1::CleanupTarget) -> Result<(), v1::Err
         forget_item(ctx, ws);
         return Ok(());
     };
-    if busy(ctx, ws) {
+    let project = target.checkout.as_ref().map(|c| c.project_id.as_str());
+    if busy(ctx, ws, project.unwrap_or_default()) {
         return skip(ctx, t, None, KeepCause::Busy);
     }
     if !inside_root(ctx, &target) {
@@ -443,13 +452,17 @@ async fn delete_target(ctx: &OpCtx, t: &v1::CleanupTarget) -> Result<(), v1::Err
         ignore_archive_failure: false,
         approved_archive_hash: check.archive_hash,
     };
+    // Relu juste avant : un espace montré ou un terminal ouvert depuis l'aperçu garde l'espace.
+    if crate::upkeep::shown(&ctx.projects).contains(ws) || !ctx.terminals.live_in(ws).is_empty() {
+        return skip(ctx, t, Some(fresh), KeepCause::Busy);
+    }
     tracing::info!(workspace = ws, "nettoyage : suppression confirmée");
     let mut events = ctx.projects.events();
     // Sous la barrière, `start` seul : sa tâche prend `enter()` à chaque écriture, l'attendre ici en la tenant
-    // interbloquerait l'arrêt.
+    // interbloquerait l'arrêt. Gardée : un terminal vivant arrête la suppression (`conflict`), jamais tué.
     let started = {
         let _gate = ctx.writes.enter().await?;
-        delete::start(ctx, req).await
+        delete::start_guarded(ctx, req, true).await
     };
     let op = match started {
         Ok(v1::response::Result::OperationStarted(s)) => s.op_id,
@@ -467,6 +480,11 @@ async fn delete_target(ctx: &OpCtx, t: &v1::CleanupTarget) -> Result<(), v1::Err
             Ok(())
         }
         Some(Err(e)) => refused(ctx, t, fresh, e),
+        // Issue perdue, mais l'espace est parti : sa ligne aussi.
+        None if matches!(ctx.projects.db().workspace(ws), Ok(None)) => {
+            forget_item(ctx, ws);
+            Ok(())
+        }
         None => skip(ctx, t, Some(fresh), KeepCause::GitUnknown),
     }
 }
@@ -623,19 +641,17 @@ async fn repo(ctx: &OpCtx, checkout: &CheckoutRow) -> Option<Repo> {
         .into_iter()
         .filter_map(|e| e.branch)
         .collect();
-    let mut protected = HashSet::from([default]);
+    let mut protected = HashSet::new();
     let rows = ctx.projects.db().workspaces().ok()?;
     let ours = rows
         .into_iter()
         .filter(|w| w.checkout_id.as_ref() == Some(&checkout.id));
-    for name in ours
+    let bases = ours
         .filter_map(|w| w.base_ref)
-        .chain(checkout.base_ref.clone())
-    {
-        if let Some((_, b)) = name.split_once('/') {
-            protected.insert(b.to_owned());
-        }
-        protected.insert(name);
+        .chain(checkout.base_ref.clone());
+    // Une base illisible : impossible de dire quelle branche elle protège, aucune n'est proposée.
+    for name in bases.filter(|b| !b.is_empty()).chain([default]) {
+        protected.extend(protected_names(&name)?);
     }
     Some(Repo {
         r,
@@ -643,6 +659,31 @@ async fn repo(ctx: &OpCtx, checkout: &CheckoutRow) -> Option<Repo> {
         protected,
         checked_out,
     })
+}
+
+/// Noms courts que la base `name` protège : rangée sous un nom complet (`refs/heads/x`,
+/// `refs/remotes/<distant>/x`) ou court (`x`, `origin/x`), chaque suffixe après un `/` (un distant peut
+/// contenir `/` ; protéger trop est le sens sûr). `None` : pas un nom de branche (`HEAD`, `refs/tags/…`,
+/// révision `x~1`, `-x`…).
+fn protected_names(name: &str) -> Option<Vec<String>> {
+    let short = name
+        .strip_prefix("refs/heads/")
+        .or_else(|| name.strip_prefix("refs/remotes/"))
+        .unwrap_or(name);
+    let odd = |c: char| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c);
+    let ok = !short.contains(odd)
+        && !short.contains("..")
+        && !short.contains("@{")
+        && short != "HEAD"
+        && !short.starts_with("refs/")
+        && ref_ok(&format!("refs/heads/{short}"));
+    if !ok {
+        return None;
+    }
+    let suffixes = short
+        .match_indices('/')
+        .map(|(at, _)| short[at + 1..].to_owned());
+    Some(std::iter::once(short.to_owned()).chain(suffixes).collect())
 }
 
 /// Branches locales fusionnées dans la base de `repo` et proposables : (nom, sha). Sortie hors plafond :
@@ -802,7 +843,8 @@ async fn delete_branch(ctx: &OpCtx, b: &v1::KeptBranch) -> Result<(), v1::Error>
         git::git_locked(None, &path, &["branch", "-D"], &operands, Mode::Write, &env).await;
     // Refusée par git, rien n'a bougé : aucune ligne.
     if let Err(e) = pending.finish(ctx).await {
-        tracing::warn!(code = %e.code, "nettoyage : ligne du journal non écrite");
+        // Le sha (vérifié) permet de rendre la branche à la main.
+        tracing::warn!(code = %e.code, sha = %b.sha, "nettoyage : ligne du journal non écrite");
     }
     drop(lock);
     if let Err(e) = deleted {
@@ -913,6 +955,68 @@ mod tests {
 
     async fn pending(ctx: &OpCtx) -> bool {
         preview(ctx, false).await.unwrap().pending
+    }
+
+    /// Base rangée sous toutes ses formes : le nom court protégé (et chaque suffixe) ; une forme illisible
+    /// ne protège rien de précis, donc `None`.
+    #[test]
+    fn protected_names_forms() {
+        let names = |n: &str| protected_names(n);
+        let set = |v: &[&str]| Some(v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert_eq!(names("develop"), set(&["develop"]));
+        assert_eq!(names("refs/heads/develop"), set(&["develop"]));
+        assert_eq!(names("origin/develop"), set(&["origin/develop", "develop"]));
+        assert_eq!(
+            names("refs/remotes/origin/develop"),
+            set(&["origin/develop", "develop"])
+        );
+        assert_eq!(names("refs/heads/feat/x"), set(&["feat/x", "x"]));
+        for odd in [
+            "HEAD",
+            "refs/tags/v1",
+            "refs/heads/",
+            "main~1",
+            "main^",
+            "-x",
+            "a..b",
+            "x@{u}",
+            "a b",
+            "refs/remotes/",
+        ] {
+            assert_eq!(names(odd), None, "{odd}");
+        }
+    }
+
+    /// Une création ou une suppression en cours sur le projet de l'espace le rend occupé (elle tiendrait
+    /// le `serial`) ; une opération git d'un autre espace, ou une création d'un autre projet, non.
+    #[tokio::test]
+    async fn busy_counts_project_creates_and_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = seeded(dir.path(), &["w", "v"]);
+        let start = |kind: &str, project: &str, ws: &str| {
+            crate::projects::operations::start(
+                &ctx.projects,
+                v1::Operation {
+                    kind: kind.into(),
+                    project_id: project.into(),
+                    workspace_id: ws.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        assert!(!busy(&ctx, "w", "p"));
+        let other = start("create", "autre", "");
+        let git = start("git-commit", "p", "v");
+        assert!(!busy(&ctx, "w", "p"), "autre projet, autre espace");
+        let create = start("create", "p", "");
+        assert!(busy(&ctx, "w", "p"), "création sur le projet");
+        create.done(Ok(v1::OperationResult::default()));
+        assert!(!busy(&ctx, "w", "p"));
+        let delete = start("delete", "p", "x");
+        assert!(busy(&ctx, "w", "p"), "suppression sur le projet");
+        delete.done(Ok(v1::OperationResult::default()));
+        drop((other, git));
     }
 
     /// Verdict `delete` : le plan attend une réponse ; rien n'est supprimé, aucune opération lancée.
