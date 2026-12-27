@@ -665,7 +665,7 @@ async fn repo(ctx: &OpCtx, checkout: &CheckoutRow) -> Option<Repo> {
     )
     .await
     .ok()?;
-    if !r.classified.is_empty() && !r.approved {
+    if r.unapproved_commands() {
         return None;
     }
     let read = Limits::default().read;

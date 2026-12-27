@@ -372,7 +372,7 @@ async fn base(
     }
     // Le git de J3 (`detect`) n'est pas neutralisé : jamais sur un dépôt non approuvé qui ferait tourner une
     // commande (même garde que `plan::repo`) ; sans base, l'espace est gardé.
-    if !r.classified.is_empty() && !r.approved {
+    if r.unapproved_commands() {
         return None;
     }
     let detected = bases::detect(Path::new(&checkout.path)).await;

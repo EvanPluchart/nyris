@@ -592,7 +592,8 @@ async fn save_commits(
 
 /// `branch` est contenue dans la base de l'espace (rangée, sinon détectée, relue par `pin`), et n'est ni
 /// la branche par défaut ni la base rangée de l'emplacement ou d'un autre espace (`bases::protected`, les
-/// noms normalisés). Base introuvable, ou une base illisible : non.
+/// noms normalisés). Base introuvable, une base illisible, ou un dépôt non approuvé qui lancerait une commande
+/// (le git de J3 n'y tourne pas, `Reader::unapproved_commands`) : non, la branche est gardée.
 async fn merged(
     ctx: &OpCtx,
     repo: &Path,
@@ -600,6 +601,17 @@ async fn merged(
     ws: &WorkspaceRow,
     branch: &str,
 ) -> bool {
+    let location = scm::read_location(
+        &ctx.projects,
+        repo.to_path_buf(),
+        checkout.id.clone(),
+        Queue::Interactive,
+    );
+    // Relevé refusé (clé que Nyris ne sait pas neutraliser) : gardée aussi.
+    if !location.await.is_ok_and(|r| !r.unapproved_commands()) {
+        tracing::info!("branche gardée : dépôt non approuvé");
+        return false;
+    }
     let detected = match bases::detect(repo).await.as_str() {
         "" => None,
         d => bases::pin(repo, d).await.ok(),
@@ -1177,6 +1189,19 @@ mod tests {
         );
         assert_eq!(rev(&f.repo, "refs/heads/b").await, None);
         assert!(rev(&f.repo, "refs/heads/main").await.is_some());
+    }
+
+    /// Dépôt non approuvé dont la configuration lancerait une commande : `merged` ne lance pas le git de J3
+    /// (détection, `pin`, `merge-base`, non neutralisés), la branche est gardée (comme m3).
+    #[tokio::test]
+    async fn unapproved_repo_keeps_branch() {
+        let f = fixture("wt", "b");
+        let witness = f.repo.with_file_name("temoin");
+        let driver = format!("touch {} ; false", witness.display());
+        sh_git(&f.repo, &["config", "merge.x.driver", &driver]);
+        let result = deleted(&f.ctx, req(false)).await.unwrap();
+        assert!(result.branch_kept, "{result:?}");
+        assert!(rev(&f.repo, "refs/heads/b").await.is_some());
     }
 
     /// Branche fusionnée qui sert de base rangée à un autre espace (nom complet ou court) : gardée, l'espace
