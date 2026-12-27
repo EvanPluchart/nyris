@@ -1952,6 +1952,7 @@ J14l2 et J14l3 de J14a ; J14m2, J14m3 de J14m1 ; J14m4 de J14a et J14d.
 | `Request` 408, `ExtrasResult` 10–14, `ExtrasChanged` 10–14 | J14m1 (J14m2, J14m3 ajoutent des variantes à `AgentsExtraOp`, numérotées dans le message : m2 20–39, m3 40–59) |
 | `Request` 409, `ExtrasResult` 15–19 | J14m4 |
 | `Spawn` 48 (`pty_host.proto`) | J14j (R13) |
+| `ExtrasChanged` 31–39 | J14j (variante `wsl` ; 30 = `reserved_none`) |
 | `0019` | gagne `schema_migrations.applied_at` (R5) |
 | `ProjectSettingsSet` 52, 53 | `optional EnvVars`, `optional SparsePresets` (R12) |
 
