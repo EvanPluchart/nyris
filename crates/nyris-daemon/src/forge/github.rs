@@ -704,10 +704,10 @@ fn graphql(query: &str, variables: Value) -> Write {
     }
 }
 
-fn pr_cmd(args: &[&str], stdin: Option<&str>) -> Write {
+fn pr_cmd(args: &[&str]) -> Write {
     Write {
         args: args.iter().map(|a| (*a).to_owned()).collect(),
-        stdin: stdin.map(|s| s.as_bytes().to_vec()),
+        stdin: None,
         api: false,
     }
 }
@@ -746,22 +746,19 @@ pub(crate) fn write_of(repo: &str, a: &v1::ReviewAction, full: &Full) -> Option<
                 api: false,
             }
         }
-        K::Ready => pr_cmd(&["pr", "ready", &num], None),
-        K::Approve => pr_cmd(
-            &["pr", "review", &num, "--approve", "--body-file", "-"],
-            Some(&a.body),
-        ),
-        K::RequestChanges => pr_cmd(
-            &[
-                "pr",
-                "review",
-                &num,
-                "--request-changes",
-                "--body-file",
-                "-",
-            ],
-            Some(&a.body),
-        ),
+        K::Ready => pr_cmd(&["pr", "ready", &num]),
+        // Lié au commit que l'utilisateur a vu : une poussée entre-temps ne reçoit jamais cet avis.
+        K::Approve | K::RequestChanges => {
+            let event = match a.kind() {
+                K::Approve => "APPROVE",
+                _ => "REQUEST_CHANGES",
+            };
+            let mut review = json!({ "commit_id": a.expected_head, "event": event });
+            if !a.body.is_empty() {
+                review["body"] = json!(a.body);
+            }
+            api(format!("{pulls}/reviews"), "POST", &review)
+        }
         K::Merge => api(
             format!("{pulls}/merge"),
             "PUT",

@@ -143,7 +143,17 @@ async fn act(
         include: w.api,
         ..gh_call(bin, key, w.args, bucket)
     };
-    ctx.forge.run(call).await?;
+    if let Err(e) = ctx.forge.run(call).await {
+        // Un avis ou une fusion liés à la tête vue (`commit_id`, `sha`) refusés par l'hébergeur : la tête a
+        // pu bouger entre-temps. Relue (lecture), une autre tête donne « head moved » ; rien n'est réessayé.
+        if !req.expected_head.is_empty()
+            && let Ok(now) = pull(ctx, bin, key, req.number).await
+            && !req.expected_head.eq_ignore_ascii_case(&now.pr.head_sha)
+        {
+            return Err(err("invalid_argument", "head moved"));
+        }
+        return Err(e);
+    }
     // Relecture hors cadence : le cache et les résumés suivent l'action.
     if let Ok(after) = pull(ctx, bin, key, req.number).await {
         let s = summary(ctx, key, &after);
@@ -194,6 +204,10 @@ fn check(a: &v1::ReviewAction) -> Result<(), v1::Error> {
                 true => bad("reviewers: GitHub logins"),
                 false => Ok(()),
             }
+        }
+        // Avis lié au commit vu (`commit_id`) : jamais posé sur des commits poussés depuis.
+        K::Approve | K::RequestChanges if a.expected_head.is_empty() => {
+            bad("expected_head required")
         }
         K::Merge | K::AutoMerge => {
             if !matches!(a.merge_method.as_str(), "merge" | "squash" | "rebase") {
@@ -715,15 +729,25 @@ pub(crate) mod tests {
         push(K::Ready, &|_| {}, &["ready", "--repo=github.com/o/r"], &[]);
         push(
             K::Approve,
-            &|r| r.body = body(7),
-            &["review", "--approve", "--body-file"],
-            &["CORPS-7"],
+            &|r| {
+                r.body = body(7);
+                r.expected_head = A.into()
+            },
+            &["repos/o/r/pulls/7/reviews", "--method=POST", "--input"],
+            &["CORPS-7", "\"event\":\"APPROVE\"", "\"commit_id\":\"aaaa"],
         );
         push(
             K::RequestChanges,
-            &|r| r.body = body(8),
-            &["review", "--request-changes"],
-            &["CORPS-8"],
+            &|r| {
+                r.body = body(8);
+                r.expected_head = A.into()
+            },
+            &["repos/o/r/pulls/7/reviews", "--method=POST"],
+            &[
+                "CORPS-8",
+                "\"event\":\"REQUEST_CHANGES\"",
+                "\"commit_id\":\"aaaa",
+            ],
         );
         push(
             K::Merge,
@@ -835,6 +859,61 @@ pub(crate) mod tests {
             ("invalid_argument", "head moved")
         );
         assert_eq!(e.calls().len(), before + 1, "relecture seule");
+    }
+
+    /// Approuver ou demander des changements sans la tête vue : refusé avant tout appel (l'avis serait posé
+    /// sur des commits que l'utilisateur n'a pas vus).
+    #[tokio::test]
+    async fn review_verdict_requires_expected_head() {
+        let e = ready(json!({})).await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        let before = e.calls().len();
+        for kind in [K::Approve, K::RequestChanges] {
+            let mut req = act_req(kind);
+            req.body = "ok".into();
+            let refused = action(&ctx, req).await.unwrap_err();
+            assert_eq!(refused.code, "invalid_argument", "{kind:?}");
+        }
+        assert_eq!(e.calls().len(), before, "aucun appel");
+    }
+
+    /// La tête bouge entre la relecture et l'avis : GitHub refuse le `commit_id` (422), la PR relue a une
+    /// autre tête → « head moved », jamais un avis posé ailleurs ni réessayé.
+    #[tokio::test]
+    async fn approve_head_moved_during_write() {
+        let e = ready(json!({ "wait_for": "suite", "exit": 1, "status": 422,
+                              "stderr": "gh: Unprocessable Entity (HTTP 422)" }))
+        .await;
+        let ctx = ctx_of(&e, WriteGate::default());
+        let mut req = act_req(K::Approve);
+        req.expected_head = A.into();
+        let pending = tokio::spawn(async move { action(&ctx, req).await });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !e
+            .calls()
+            .iter()
+            .any(|c| args(c).iter().any(|a| a == "--method=POST"))
+        {
+            assert!(std::time::Instant::now() < deadline, "POST jamais lancé");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let mut moved = full(7, "feat");
+        moved["head"]["sha"] = json!(B);
+        let mut r = rules(json!({ "exit": 1, "status": 422 }));
+        r[3] = json!({ "args": ["repos/o/r/pulls/7"], "status": 200, "stdout": moved.to_string() });
+        e.rules(r);
+        std::fs::write(e.fake.path("suite"), "").unwrap();
+        let refused = pending.await.unwrap().unwrap_err();
+        assert_eq!(
+            (refused.code.as_str(), refused.message.as_str()),
+            ("invalid_argument", "head moved")
+        );
+        let posts = e
+            .calls()
+            .iter()
+            .filter(|c| args(c).iter().any(|a| a == "--method=POST"))
+            .count();
+        assert_eq!(posts, 1, "jamais réessayé");
     }
 
     /// Fusion : la tête a bougé → `invalid_argument` « head moved », aucun `PUT`.

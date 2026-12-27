@@ -128,7 +128,7 @@ impl Env {
         calls.iter().filter(hit).count()
     }
 
-    fn rules(&self, rules: Value) {
+    pub(crate) fn rules(&self, rules: Value) {
         let path = self.fake.path("scenario.json");
         std::fs::write(path, json!({ "rules": rules }).to_string()).unwrap();
     }
