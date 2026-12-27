@@ -526,7 +526,7 @@ impl TabArea {
             for (tab, probes) in probes {
                 let mut busy = false;
                 for probe in probes {
-                    busy |= probe.await == v1::ProbeState::Busy;
+                    busy |= probe.await.0 == v1::ProbeState::Busy;
                 }
                 found.push((tab, busy));
             }

@@ -381,8 +381,8 @@ terminals/mod.rs}` ; Create `crates/nyris-daemon/src/agents/foreground.rs` ; Tes
     `None`, cas d'un pty-host d'avant J6).
   - `terminals/mod.rs` : `Terminals::foreground_name(&self, id: &str) -> Option<(u32, String)>` (groupe au premier
     plan et son nom ; `None` sans shell, sans capacité, sans nom) ; `probe` rend aussi le nom : `Probe { state,
-    command }` (nom vide si inconnu). La confirmation de fermeture de J4a lit `Probe.command` sans changement côté app
-    (elle l'affiche déjà quand il est rempli).
+    command }` (nom vide si inconnu). La confirmation de fermeture de J4a lit `Probe.command`
+    (`close_guard::probe` → `terminal_probe_full`) : « Claude travaille » pour un agent du catalogue, sinon la commande.
   - `foreground.rs` : `pub(crate) struct ForegroundCache` (par terminal : `(pid, nom, lu_à)`) ;
     `ForegroundCache::agent(&self, terms: &Terminals, id: &str, max_age: Duration) -> Option<(u32, &'static
     AgentDef)>` (relit si plus vieux que `max_age`) ; `ForegroundCache::schedule_after_command(&self, id)` (relecture
