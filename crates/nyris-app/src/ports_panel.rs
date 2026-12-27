@@ -127,6 +127,12 @@ fn groups<'a>(
     out
 }
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
 fn conn(cx: &App) -> Option<Arc<Connection>> {
     Link::global(cx)?.read(cx).connection()
 }
@@ -144,6 +150,8 @@ pub(crate) struct PortsPanel {
     needs: bool,
     _subs: Vec<Subscription>,
     _read: Task<()>,
+    /// Repeint à l'heure de fin du recul : la note part sans attendre d'évènement.
+    _backoff: Option<Task<()>>,
 }
 
 impl PortsPanel {
@@ -178,7 +186,27 @@ impl PortsPanel {
             needs: true,
             _subs: subs,
             _read: Task::ready(()),
+            _backoff: None,
         }
+    }
+
+    /// Une minuterie, une fois, jusqu'à la fin du recul de la liste reçue ; remplacée à chaque lecture.
+    fn expire_backoff(&mut self, cx: &mut Context<Self>) {
+        let until = self.ports.as_ref().map_or(0, |p| p.backoff_until);
+        let left = until - now_ms();
+        self._backoff = (left > 0).then(|| {
+            cx.spawn(async move |this, cx| {
+                let left = std::time::Duration::from_millis(left.unsigned_abs());
+                cx.background_executor().timer(left).await;
+                this.update(cx, |p, cx| {
+                    if let Some(ports) = p.ports.as_mut().filter(|p| p.backoff_until == until) {
+                        ports.backoff_until = 0;
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+        });
     }
 
     /// La barre de droite de la fenêtre montre ce panneau.
@@ -209,6 +237,7 @@ impl PortsPanel {
                     Ok(ports) => {
                         p.ports = Some(ports);
                         p.error = None;
+                        p.expire_backoff(cx);
                     }
                     Err(e) => p.error = Some(error_text(&e)),
                 }
@@ -413,9 +442,7 @@ impl Render for PortsPanel {
                 .map_or_else(|| display(ws), |(_, n)| n.clone())
         };
         let groups = groups(&ports.items, &current, &order);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
+        let now = now_ms();
         let empty = if !current.is_empty() && groups.first().is_none_or(|(ws, _)| *ws != current) {
             Some("Aucun serveur à l'écoute dans cet espace")
         } else if groups.is_empty() {
@@ -672,6 +699,26 @@ mod tests {
         let mut vcx = frame(cx, win.1);
         assert!(vcx.debug_bounds("ports-empty").is_some());
         assert!(vcx.debug_bounds("ports-truncated").is_some());
+    }
+
+    /// La note de recul part à son heure, sans attendre d'évènement du démon (T6 m3).
+    #[gpui::test]
+    fn backoff_note_leaves_at_its_time(cx: &mut TestAppContext) {
+        let fake = fake(cx, &CAPS, Vec::new());
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let until = now.unwrap().as_millis() as i64 + 60_000;
+        *fake.answer.lock().unwrap() = Some(Box::new(move |m| match m {
+            Method::PortsList(_) => Some(response::Result::Ports(v1::Ports {
+                backoff_until: until,
+                ..Default::default()
+            })),
+            _ => None,
+        }));
+        let win = opened(cx, &fake, "lab");
+        assert!(frame(cx, win.1).debug_bounds("ports-backoff").is_some());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(61));
+        assert!(frame(cx, win.1).debug_bounds("ports-backoff").is_none());
     }
 
     /// À 200 % : ligne et en-tête au double.
