@@ -113,10 +113,11 @@ un `NYRIS_HOME` et une fausse racine d'installation temporaires, avec un faux `c
 - Produces (`update.proto`, section `// J14c (update.v1)`) :
   - `UpdateOp { oneof op { UpdateStatusReq status = 1; UpdateCheck check = 2; UpdateDownload download = 3; UpdateApply
     apply = 4; UpdateRollback rollback = 5; UpdateSetChannel set_channel = 6; UpdateMarkOk mark_ok = 7;
-    UpdateInstallLocal install_local = 8; } }` ; `UpdateCheck { bool manual = 1; }` ; `UpdateDownload { string version =
+    UpdateInstallLocal install_local = 8; UpdateIdle idle = 9; } }` ; `UpdateCheck { bool manual = 1; }` ; `UpdateDownload { string version =
     1; }` ; `UpdateApply { string version = 1; bool restart_app = 2; }` ; `UpdateRollback { bool restore_db = 1; }` ;
     `UpdateSetChannel { string channel = 1; }` ; `UpdateMarkOk { string who = 1; }` (`"app"`) ; `UpdateInstallLocal {
-    string app_path = 1; bool accept_unsigned = 2; }` ;
+    string app_path = 1; bool accept_unsigned = 2; }` ; `UpdateIdle { int64 idle_since_ms = 1; }` (envoyé
+    par l'app, mode `auto`) ;
   - `UpdateState { string installed = 1; string channel = 2; string mode = 3; uint32 delay_days = 4; string phase = 5; /*
     idle | checking | available | downloading | verifying | ready | applying | failed | blocked_os | security_required */
     string available = 6; string notes_url = 7; uint64 bytes_done = 8; uint64 bytes_total = 9; string error_code = 10;
@@ -313,9 +314,9 @@ stable.rs` (J14b : seuil de trois échecs, ici branché sur `pending.json`) ; Te
     ;
   - `blocking.rs` (mode `auto`, Orca `automatic-install-blocking-work`) : `fn blocked(state: &WorkState) ->
     Option<&'static str>` — brouillon de composer non vide (J7), tampon d'éditeur modifié (`EditorBuffersDirty` de J9b),
-    opération longue en cours, programme autre que le shell au premier plan de l'espace actif ; inactivité 10 min (l'app
-    envoie `UpdateMarkOk`… non : elle envoie son dernier instant d'entrée dans `TerminalSetClientInfo` existant si un
-    champ le porte, sinon la tâche ajoute `idle_since_ms` à `UpdateMarkOk`, écart à écrire) ;
+    opération longue en cours, programme autre que le shell au premier plan de l'espace actif ; inactivité 10 min : l'app
+    envoie `UpdateIdle { idle_since_ms }` (variante 9 d'`UpdateOp`, tâche 1) une fois par minute tant qu'aucune entrée
+    clavier ni souris n'arrive, et le démon pose quand `now - idle_since_ms ≥ 10 min` et que rien ne bloque ;
   - verrou `<NYRIS_HOME>/daemon/db.lock` (`flock` / `LockFileEx`) pris avant la base ; un second démon attend ;
   - `UpdateInstallLocal` (macOS) : vérifie protocole du démon et du pty-host du `.app` choisi (lecture de
     `Contents/Resources/install.json` et `nyris-daemon --protocol-version`), signature (ad hoc seulement avec
@@ -398,6 +399,5 @@ humains : sortie 3 depuis un agent ; `--pty-host` sans `--yes` montre le `dry_ru
   5, 8, 12.
 - **Types** : `UpdateState` (T1) seul état montré par l'app et la CLI ; `Pending` (T4) lu par T8 ; `ApplyCtx` (T5) repris
   par T6, T7 ; `os_verify` (T5, T6) appelé par T3.
-- **Écart à surveiller** : l'instant d'inactivité pour le mode `auto` (tâche 9) : si aucun message existant ne le porte,
-  la tâche ajoute `idle_since_ms` à `UpdateMarkOk` (champ 2) et l'écrit dans la section J14c d'`update.proto`.
+- **Inactivité** : portée par `UpdateIdle` (variante 9, tâche 1), seule source de l'instant d'inactivité du mode `auto`.
 - **Proportion** : signatures, valeurs, assertions ; aucun corps.
