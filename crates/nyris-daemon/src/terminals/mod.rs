@@ -478,9 +478,16 @@ impl Terminals {
     pub(crate) fn login_path(&self) -> Option<std::ffi::OsString> {
         if let LoginEnv::Resolved(env) = &*self.login_env.borrow() {
             let path = env.iter().rev().find(|(k, _)| k == "PATH");
-            return path.map(|(_, v)| v.into());
+            if let Some((_, v)) = path {
+                return Some(v.into());
+            }
         }
         std::env::var_os("PATH")
+    }
+
+    /// L'environnement de connexion est résolu ou en échec : `login_path` ne changera plus.
+    pub(crate) fn login_settled(&self) -> bool {
+        !matches!(&*self.login_env.borrow(), LoginEnv::Pending)
     }
 
     /// Diffuse `kind` à toutes les connexions.
@@ -1520,12 +1527,18 @@ impl Terminals {
 
     /// Un programme tourne-t-il dans le terminal (voir `TerminalProbe`) ?
     pub(crate) async fn probe(&self, id: &str) -> Result<v1::ProbeState, v1::Error> {
+        Ok(self.probe_full(id).await?.0)
+    }
+
+    /// `probe`, et le nom court du processus au premier plan quand ce n'est pas le shell (`Probe.command`,
+    /// vide : inconnu, pty-host d'avant J6).
+    pub(crate) async fn probe_full(&self, id: &str) -> Result<(v1::ProbeState, String), v1::Error> {
         self.wait_restored().await;
         let term = self.get(id).ok_or_else(|| not_found(id))?;
         let (pid, phase) = {
             let meta = term.meta();
             if meta.exit.is_some() {
-                return Ok(v1::ProbeState::Idle);
+                return Ok((v1::ProbeState::Idle, String::new()));
             }
             (meta.pid, meta.last_phase)
         };
@@ -1533,14 +1546,36 @@ impl Terminals {
         #[cfg(unix)]
         let foreground = self.foreground(id, pid).await;
         #[cfg(not(unix))]
-        let foreground = None;
-        Ok(probe_state(foreground, pid, phase))
+        let foreground: Option<(u32, String)> = None;
+        let command = match &foreground {
+            Some((fg, name)) if *fg != pid => name.clone(),
+            _ => String::new(),
+        };
+        let state = probe_state(foreground.map(|(fg, _)| fg), pid, phase);
+        Ok((state, command))
     }
 
-    /// Groupe au premier plan du PTY `id` (`pty.inspect.v1`) ; `None` sans shell lancé (`pid` 0), sans
-    /// la capacité, en cas d'échec, ou une fois l'enfant récolté (pid 0).
+    /// Groupe au premier plan du terminal `id` et son nom court ; `None` sans shell, sans la capacité,
+    /// en cas d'échec, ou sans nom (pty-host d'avant J6, tenu pour inconnu sans erreur ; Windows).
+    #[allow(dead_code)] // Appelant : `Agents::foreground_agent`, appelé en tâches 8 et 9 (retiré alors).
+    pub(crate) async fn foreground_name(&self, id: &str) -> Option<(u32, String)> {
+        #[cfg(unix)]
+        {
+            let pid = self.get(id)?.meta().pid;
+            let (fg, name) = self.foreground(id, pid).await?;
+            (!name.is_empty()).then_some((fg, name))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = id;
+            None
+        }
+    }
+
+    /// Groupe au premier plan du PTY `id` (`pty.inspect.v1`) et son nom (vide : inconnu) ; `None` sans
+    /// shell lancé (`pid` 0), sans la capacité, en cas d'échec, ou une fois l'enfant récolté (pid 0).
     #[cfg(unix)]
-    async fn foreground(&self, id: &str, pid: u32) -> Option<u32> {
+    async fn foreground(&self, id: &str, pid: u32) -> Option<(u32, String)> {
         if pid == 0 {
             return None;
         }
@@ -1549,7 +1584,7 @@ impl Terminals {
             return None;
         }
         match client.inspect(id).await {
-            Ok(found) => (found.pid != 0).then_some(found.pid),
+            Ok(found) => (found.pid != 0).then_some((found.pid, found.name)),
             Err(e) => {
                 tracing::debug!(pty_id = id, error = %e, "sonde");
                 None
@@ -1809,6 +1844,7 @@ pub(crate) mod tests {
     }
 
     /// `bare`, avec `settings` pour `settings.json`.
+    #[cfg(unix)]
     pub(crate) fn bare_with_settings(settings: PathBuf) -> Terminals {
         let (mut terminals, _) = bare();
         terminals.settings = settings;

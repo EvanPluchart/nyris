@@ -2,6 +2,7 @@
 //! `nyris_runtime::agents`.
 
 pub(crate) mod detect;
+pub(crate) mod foreground;
 pub(crate) mod settings;
 
 use std::sync::{Arc, Mutex};
@@ -24,8 +25,13 @@ pub(crate) const ORCA_SETTINGS_KEY: &str = "agents.orca";
 pub(crate) struct Agents {
     terminals: Arc<Terminals>,
     db: Arc<Mutex<Db>>,
-    /// Dernière détection et son instant (horloge de tokio).
-    detection: Mutex<Option<(Instant, Detection)>>,
+    /// Processus au premier plan de chaque terminal.
+    #[allow(dead_code)] // Lu en tâches 8 et 9 (retiré alors).
+    pub(crate) foreground: foreground::ForegroundCache,
+    /// Dernière détection, son instant (horloge de tokio) et si l'environnement de connexion était
+    /// établi : une détection faite avant (`PATH` du démon, minimal pour une app lancée du Finder) est
+    /// refaite à la lecture suivante.
+    detection: Mutex<Option<(Instant, Detection, bool)>>,
 }
 
 impl Agents {
@@ -33,6 +39,7 @@ impl Agents {
         Arc::new(Agents {
             terminals,
             db,
+            foreground: foreground::ForegroundCache::default(),
             detection: Mutex::new(None),
         })
     }
@@ -50,23 +57,26 @@ impl Agents {
         settings::read(self.terminals.settings_path(), imported.as_ref())
     }
 
-    /// Détection : refaite si `force`, si jamais faite ou si elle a plus de 5 min ; sinon la dernière.
+    /// Détection : refaite si `force`, si jamais faite, si elle a plus de 5 min ou si elle précède
+    /// l'environnement de connexion ; sinon la dernière. Bloquant (verrou tenu pendant les lectures du
+    /// disque, une détection à la fois) : hors du runtime.
     fn detection(&self, force: bool) -> Detection {
         let mut last = self.detection.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let fresh = last
             .as_ref()
-            .is_some_and(|(at, _)| now.duration_since(*at) < DETECT_MAX_AGE);
+            .is_some_and(|(at, _, settled)| *settled && now.duration_since(*at) < DETECT_MAX_AGE);
         if force || !fresh {
+            let settled = self.terminals.login_settled();
             let path = self.terminals.login_path().unwrap_or_default();
             let mut ms = crate::db::now_ms();
             // Toujours croissant : deux détections dans la même milliseconde se distinguent.
-            if let Some((_, prev)) = last.as_ref() {
+            if let Some((_, prev, _)) = last.as_ref() {
                 ms = ms.max(prev.at + 1);
             }
-            *last = Some((now, detect::detect(&path, ms)));
+            *last = Some((now, detect::detect(&path, ms), settled));
         }
-        last.as_ref().map(|(_, d)| d.clone()).unwrap_or_default()
+        last.as_ref().map(|(_, d, _)| d.clone()).unwrap_or_default()
     }
 
     /// Catalogue effectif (`AgentCatalogGet`, `AgentDetect`) : installés, activés, commande effective, défaut
@@ -126,6 +136,33 @@ impl Agents {
         }
     }
 
+    /// Groupe au premier plan de `id` s'il est un agent du catalogue, lu au plus `max_age` plus tôt.
+    #[allow(dead_code)] // Appelants : tâches 8 et 9 (retiré alors).
+    pub(crate) async fn foreground_agent(
+        &self,
+        id: &str,
+        max_age: Duration,
+    ) -> Option<(u32, &'static nyris_runtime::agents::AgentDef)> {
+        let terminals = self.terminals.clone();
+        let read = |id: String| async move { terminals.foreground_name(&id).await };
+        self.foreground.agent(read, id, max_age).await
+    }
+
+    /// Un programme vient d'être lancé au shell de `id` (OSC 133 C) : premier plan relu à +500 ms et +3 s,
+    /// le temps qu'un agent remplace son lanceur.
+    #[allow(dead_code)] // Appelant : tâche 9 (retiré alors).
+    pub(crate) fn after_command(self: &Arc<Self>, id: &str) {
+        let (agents, id) = (self.clone(), id.to_owned());
+        tokio::spawn(async move {
+            for wait in [Duration::from_millis(500), Duration::from_millis(2500)] {
+                tokio::time::sleep(wait).await;
+                let terminals = agents.terminals.clone();
+                let read = |id: String| async move { terminals.foreground_name(&id).await };
+                agents.foreground.refresh(read, &id).await;
+            }
+        });
+    }
+
     /// Une app se connecte : redétection si la dernière a plus de 5 min (hors du runtime).
     pub(crate) fn on_app_connected(self: &Arc<Self>) {
         let agents = self.clone();
@@ -159,7 +196,7 @@ pub(crate) mod tests {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let path = bin.as_os_str().to_owned();
-        *agents.detection.lock().unwrap() = Some((Instant::now(), detect::detect(&path, 1)));
+        *agents.detection.lock().unwrap() = Some((Instant::now(), detect::detect(&path, 1), true));
         let catalog = agents.catalog(false);
         assert_eq!(catalog.default_agent, "codex", "premier installé");
         let settings = agents.terminals.settings_path().to_owned();

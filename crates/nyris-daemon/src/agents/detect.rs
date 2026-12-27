@@ -40,8 +40,9 @@ pub(crate) fn which(cmd: &str, path_var: &OsStr) -> Option<PathBuf> {
     } else {
         Vec::new()
     };
+    // Le nom tel quel, puis avec chaque extension (un nom à point, `gemini-2.5`, en a besoin aussi).
     let find = |base: PathBuf| {
-        if (exts.is_empty() || base.extension().is_some()) && executable(&base) {
+        if executable(&base) {
             return Some(base);
         }
         exts.iter()

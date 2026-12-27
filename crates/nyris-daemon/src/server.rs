@@ -818,12 +818,12 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             .await
             .map_or_else(Error, response::Result::SearchResult),
         Some(Method::TerminalProbe(probe)) => terminals
-            .probe(&probe.terminal_id)
+            .probe_full(&probe.terminal_id)
             .await
-            .map_or_else(Error, |state| {
+            .map_or_else(Error, |(state, command)| {
                 response::Result::Probe(v1::Probe {
                     state: state.into(),
-                    command: String::new(),
+                    command,
                 })
             }),
         Some(Method::TerminalKill(kill)) => ok(terminals.kill(kill).await),
@@ -1112,7 +1112,7 @@ async fn agent_catalog(state: &Arc<State>, force: bool) -> response::Result {
         Ok(catalog) => response::Result::AgentReply(v1::AgentReply {
             kind: Some(v1::agent_reply::Kind::Catalog(catalog)),
         }),
-        Err(e) => response::Result::Error(projects::err("internal", e.to_string())),
+        Err(e) => response::Result::Error(projects::err("io", e.to_string())),
     }
 }
 

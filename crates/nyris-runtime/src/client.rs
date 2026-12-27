@@ -262,6 +262,12 @@ impl Connection {
     /// Un programme tourne-t-il dans le terminal (voir `TerminalProbe`) ? Démon sans la capacité
     /// `terminal.probe.v1` : erreur `unknown_method`, sans rien envoyer.
     pub async fn terminal_probe(&self, terminal_id: &str) -> Result<v1::ProbeState, ClientError> {
+        Ok(self.terminal_probe_full(terminal_id).await?.state())
+    }
+
+    /// `terminal_probe`, avec le nom court du processus au premier plan (`Probe.command`, J6a ; vide :
+    /// inconnu ou démon plus ancien).
+    pub async fn terminal_probe_full(&self, terminal_id: &str) -> Result<v1::Probe, ClientError> {
         if !self.supports(nyris_protocol::CAP_TERMINAL_PROBE) {
             return Err(ClientError::Daemon(v1::Error {
                 code: "unknown_method".into(),
@@ -272,7 +278,7 @@ impl Connection {
             terminal_id: terminal_id.into(),
         };
         match self.request(Method::TerminalProbe(probe)).await? {
-            Reply::Probe(probe) => Ok(probe.state()),
+            Reply::Probe(probe) => Ok(probe),
             other => Err(unexpected("Probe", other)),
         }
     }
