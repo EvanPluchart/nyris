@@ -400,14 +400,15 @@ mod tests {
         let ctx = seeded(dir.path());
         set_env(isolated_env(dir.path()));
         enable_merged(&ctx);
-        let db = ctx.projects.db();
-        let mut row = db.projects().unwrap().remove(0);
-        row.id = "p-cleanup-forge".into();
-        db.project_upsert(&row).unwrap();
-        let mut checkout = db.checkouts().unwrap().remove(0);
-        checkout.project_id = "p-cleanup-forge".into();
-        db.checkout_upsert(&checkout).unwrap();
-        drop(db);
+        {
+            let db = ctx.projects.db();
+            let mut row = db.projects().unwrap().remove(0);
+            row.id = "p-cleanup-forge".into();
+            db.project_upsert(&row).unwrap();
+            let mut checkout = db.checkouts().unwrap().remove(0);
+            checkout.project_id = "p-cleanup-forge".into();
+            db.checkout_upsert(&checkout).unwrap();
+        }
         let forge = v1::ForgeRef {
             provider: "github".into(),
             host: "github.com".into(),
