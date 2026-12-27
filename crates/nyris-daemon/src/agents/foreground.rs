@@ -24,6 +24,8 @@ struct Entry {
 #[derive(Debug, Default)]
 pub(crate) struct ForegroundCache {
     entries: Mutex<HashMap<String, Entry>>,
+    /// Génération par terminal, avancée par `forget` : une lecture commencée avant n'est pas rangée.
+    forgotten: Mutex<HashMap<String, u64>>,
 }
 
 impl ForegroundCache {
@@ -60,20 +62,39 @@ impl ForegroundCache {
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Option<(u32, String)>>,
     {
+        let generation = self.generation(id);
         let found = read(id.to_owned()).await.filter(|(_, n)| !n.is_empty());
-        let entry = Entry {
-            found: found.clone(),
-            at: Instant::now(),
-        };
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.insert(id.to_owned(), entry);
+        if self.generation(id) == generation {
+            let entry = Entry {
+                found: found.clone(),
+                at: Instant::now(),
+            };
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.insert(id.to_owned(), entry);
+        }
         found
+    }
+
+    fn generation(&self, id: &str) -> u64 {
+        let forgotten = self.forgotten.lock().unwrap_or_else(|e| e.into_inner());
+        forgotten.get(id).copied().unwrap_or_default()
     }
 
     /// Oublie `id` (OSC 133 A, sortie du terminal) : la prochaine question relit.
     pub(crate) fn forget(&self, id: &str) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.remove(id);
+        drop(entries);
+        let mut forgotten = self.forgotten.lock().unwrap_or_else(|e| e.into_inner());
+        *forgotten.entry(id.to_owned()).or_default() += 1;
+    }
+
+    /// Terminal oublié pour de bon (sorti) : plus rien de lui n'est gardé.
+    #[allow(dead_code)] // Appelant : tâche 10 (retiré alors).
+    pub(crate) fn drop_terminal(&self, id: &str) {
+        self.forget(id);
+        let mut forgotten = self.forgotten.lock().unwrap_or_else(|e| e.into_inner());
+        forgotten.remove(id);
     }
 }
 
@@ -105,6 +126,13 @@ mod tests {
         cache.forget("t");
         cache.agent(read, "t", two).await.unwrap();
         assert_eq!(reads.load(Ordering::SeqCst), 4);
+        // Une lecture commencée avant un `forget` n'est pas rangée.
+        let late = |_: String| {
+            cache.forget("t");
+            async { Some((9, "codex".to_owned())) }
+        };
+        cache.refresh(late, "t").await;
+        assert!(cache.entries.lock().unwrap().get("t").is_none());
     }
 
     #[tokio::test]

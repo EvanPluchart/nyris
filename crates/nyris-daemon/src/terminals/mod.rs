@@ -380,6 +380,11 @@ impl Terminals {
         lock(&self.map)
     }
 
+    /// Le terminal `id` est connu (vivant ou sorti, pas encore oublié).
+    pub(crate) fn knows(&self, id: &str) -> bool {
+        self.get(id).is_some()
+    }
+
     fn get(&self, id: &str) -> Option<Arc<Terminal>> {
         self.map().get(id).cloned()
     }
@@ -525,11 +530,13 @@ impl Terminals {
     /// attendu en même temps (`HOST_WAIT` au plus) : un hôte d'avant `pty.batch.v1` ne reçoit
     /// jamais un script `.cmd`/`.bat` réglé, le shell par défaut part à sa place. `workspace_id` : son
     /// historique du shell (`history::apply`), le même à la création et à chaque relance.
+    /// `identity` (`agents::token::terminal_env`) est posée en dernier.
     fn command(
         &self,
         argv: Vec<String>,
         env: Vec<String>,
         workspace_id: Option<String>,
+        identity: Vec<String>,
     ) -> impl Future<Output = (Vec<String>, Vec<String>, Option<String>)> + Send + 'static {
         let integration = self
             .integration
@@ -583,6 +590,7 @@ impl Terminals {
             };
             let scope = history::Scope::read(&settings);
             history::apply(&mut env, &shell, workspace_id, root, scope);
+            env.extend(identity);
             (argv, env, notice)
         }
     }
@@ -792,7 +800,17 @@ impl Terminals {
             home_dir()
         };
         let workspace_id = term.meta().workspace_id.clone();
-        let command = self.command(Vec::new(), Vec::new(), workspace_id);
+        // Shell neuf, jeton neuf : son empreinte est rangée avant le `Spawn`.
+        let (identity, hash) =
+            crate::agents::token::terminal_env(&term.id, workspace_id.as_deref());
+        if let Some(p) = &self.persist {
+            logged(
+                "jeton d'agent",
+                &term.id,
+                p.db().agent_token_set(&term.id, &hash),
+            );
+        }
+        let command = self.command(Vec::new(), Vec::new(), workspace_id, identity);
         let host = self.host.clone();
         let reap = self.out.reap.clone();
         tokio::spawn(async move {
@@ -1164,8 +1182,11 @@ impl Terminals {
         // 10 s au pire (connexion tombée pendant l'attente), le délai du CLI.
         self.wait_restored().await;
         let workspace_id = workspace.as_ref().map(|(id, _)| id.clone());
+        let id = uuid::Uuid::now_v7().to_string();
+        let (identity, token_hash) =
+            crate::agents::token::terminal_env(&id, workspace_id.as_deref());
         let ((argv, env, notice), client) = tokio::join!(
-            self.command(req.argv, req.env, workspace_id),
+            self.command(req.argv, req.env, workspace_id, identity),
             self.wait_host()
         );
         client?;
@@ -1178,7 +1199,6 @@ impl Terminals {
         )?;
         // Plus aucune attente d'ici l'inscription : la réservation ne survit pas à un demandeur parti.
         let reserved = self.reserve()?;
-        let id = uuid::Uuid::now_v7().to_string();
         let (cols, rows) = size(
             if req.cols == 0 { 80 } else { req.cols },
             if req.rows == 0 { 24 } else { req.rows },
@@ -1202,6 +1222,7 @@ impl Terminals {
             p.db()
                 .in_transaction(|db| {
                     db.terminal_insert_in(&id, &cwd, background, workspace_id.as_deref())?;
+                    db.agent_token_set(&id, &token_hash)?;
                     if tab_title.is_some() || tab_color.is_some() {
                         db.terminal_set_tab_hints(&id, tab_title.as_deref(), tab_color.as_deref())?;
                     }

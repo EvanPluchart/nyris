@@ -83,7 +83,7 @@ pub fn process_name(pid: i32) -> Option<String> {
         )
     };
     let n = usize::try_from(n).ok().filter(|&n| n > 0)?;
-    let name = String::from_utf8(buf[..n.min(buf.len())].to_vec()).ok()?;
+    let name = String::from_utf8_lossy(&buf[..n.min(buf.len())]).into_owned();
     let name = name.trim_end_matches('\0').to_owned();
     (!name.is_empty()).then_some(name)
 }
@@ -94,7 +94,8 @@ pub fn process_name(pid: i32) -> Option<String> {
     if pid <= 0 {
         return None;
     }
-    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    let comm = std::fs::read(format!("/proc/{pid}/comm")).ok()?;
+    let comm = String::from_utf8_lossy(&comm);
     let name = comm.trim_end_matches('\n');
     (!name.is_empty()).then(|| name.to_owned())
 }

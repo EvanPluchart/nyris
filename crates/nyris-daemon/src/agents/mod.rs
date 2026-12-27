@@ -4,6 +4,7 @@
 pub(crate) mod detect;
 pub(crate) mod foreground;
 pub(crate) mod settings;
+pub(crate) mod token;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -156,6 +157,9 @@ impl Agents {
         tokio::spawn(async move {
             for wait in [Duration::from_millis(500), Duration::from_millis(2500)] {
                 tokio::time::sleep(wait).await;
+                if !agents.terminals.knows(&id) {
+                    return;
+                }
                 let terminals = agents.terminals.clone();
                 let read = |id: String| async move { terminals.foreground_name(&id).await };
                 agents.foreground.refresh(read, &id).await;

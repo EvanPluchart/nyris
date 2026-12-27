@@ -1377,6 +1377,16 @@ pub fn spawn_detached(paths: &Paths, bin: &Path) -> io::Result<Arc<OnceLock<Exit
         return Err(io::ErrorKind::NotFound.into());
     }
     let mut command = Command::new(bin);
+    // Lancé depuis un terminal Nyris (démon par la CLI, pty-host par le démon) : son identité de
+    // terminal ne suit pas, sinon les hooks de ses enfants parleraient au nom de ce terminal (J6a).
+    for var in [
+        "NYRIS_TERMINAL_ID",
+        "NYRIS_AGENT_TOKEN",
+        "NYRIS_HOOK",
+        "NYRIS_WORKSPACE_ID",
+    ] {
+        command.env_remove(var);
+    }
     command
         .env("NYRIS_HOME", &paths.data_dir)
         // Ne retient pas le dossier courant du lanceur (démontage, suppression).

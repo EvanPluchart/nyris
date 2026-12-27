@@ -218,7 +218,9 @@ pub(crate) fn parse_netstat(out: &str) -> Vec<(u16, String, u32)> {
 async fn run(bin: &std::path::Path, args: &[&str]) -> Result<String, ScanError> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
-    let mut child = tokio::process::Command::new(bin)
+    let mut command = tokio::process::Command::new(bin);
+    crate::agents::token::scrub_nyris_env_tokio(&mut command);
+    let mut child = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -40,17 +40,23 @@ pub(crate) fn which(cmd: &str, path_var: &OsStr) -> Option<PathBuf> {
     } else {
         Vec::new()
     };
-    // Le nom tel quel, puis avec chaque extension (un nom à point, `gemini-2.5`, en a besoin aussi).
+    // Unix : le nom tel quel. Windows, ordre de `cmd.exe` : le nom suivi de chaque extension de
+    // `PATHEXT` (un nom à point, `gemini-2.5`, aussi), puis le nom nu seulement si son extension en est
+    // une (le script sh `claude` que npm pose à côté de `claude.cmd` ne se lance pas).
     let find = |base: PathBuf| {
-        if executable(&base) {
-            return Some(base);
+        if exts.is_empty() {
+            return executable(&base).then_some(base);
         }
-        exts.iter()
-            .map(|ext| {
-                let mut with_ext = base.clone().into_os_string();
-                with_ext.push(ext);
-                PathBuf::from(with_ext)
-            })
+        let with = exts.iter().map(|ext| {
+            let mut with_ext = base.clone().into_os_string();
+            with_ext.push(ext);
+            PathBuf::from(with_ext)
+        });
+        let bare_ok = base.extension().is_some_and(|e| {
+            let e = format!(".{}", e.to_string_lossy());
+            exts.iter().any(|x| x.eq_ignore_ascii_case(&e))
+        });
+        with.chain(bare_ok.then(|| base.clone()))
             .find(|p| executable(p))
     };
     if Path::new(cmd).is_absolute() {

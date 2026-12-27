@@ -52,7 +52,9 @@ pub(crate) fn require_git(found: Option<(u32, u32, u32)>) -> Result<(), v1::Erro
 /// `git --version` du `PATH` du démon, une fois (au démarrage) ; un avertissement si `GIT_NO_LAZY_FETCH` y
 /// est ignoré.
 pub(crate) fn detect() -> Option<(u32, u32, u32)> {
-    let out = std::process::Command::new("git")
+    let mut git = std::process::Command::new("git");
+    crate::agents::token::scrub_nyris_env(&mut git);
+    let out = git
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .output()

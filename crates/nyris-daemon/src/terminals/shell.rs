@@ -475,8 +475,11 @@ pub(crate) fn command(
             .filter_map(|(k, v)| Some(format!("{}={}", k.to_str()?, v.to_str()?)))
             .collect(),
     };
+    // Identité d'un terminal Nyris héritée (démon lancé depuis l'un d'eux) : jamais transmise, le
+    // terminal reçoit la sienne en dernier (`agents::token::terminal_env`).
     let mut env: Vec<String> = base
         .into_iter()
+        .filter(|kv| !crate::agents::token::is_identity(kv))
         .chain(env)
         .chain(
             [
