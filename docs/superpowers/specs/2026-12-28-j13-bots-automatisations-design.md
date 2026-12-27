@@ -4,7 +4,7 @@ Date : 2026-12-28. Remplace `2026-12-24-j13-bots-automatisations-design.md` et s
 ont été écrits avant que le coordinateur fixe les numéros de J10 à J14 et avant le code de J5 et J6 ; leurs idées
 justes (accord par empreinte, courtier, profil fermé, filtre de secrets) sont reprises ici, citées par section, et
 leurs numéros (`Request` 514–631…) sont caducs. Rien n'est retiré de `main` par cette spec : la PR qui la fusionne
-marque l'ancienne spec « remplacée » en tête (tâche de documentation de J13a).
+marque l'ancienne spec « remplacée » en tête (tâche finale de J13i).
 
 Spec parente : `2026-12-17-nyris-architecture-design.md` (§2 rien d'hébergé, §4 le démon seul propriétaire de l'état,
 l'app client mince, §5 `nyris` « pour l'humain et pour les agents », §7 aucun secret en clair : « jetons d'API et
@@ -60,7 +60,8 @@ la conception ; chacune est **imposée par le code du démon**, jamais seulement
 1. **Rien ne tourne sans règle explicite** : aucune exécution sans un accord humain lié à l'empreinte de la définition
    exacte ; toute modification efface l'accord (§5.3).
 2. **Pas d'accès complet sur texte de tiers** : jamais pour un bot, jamais pour une exécution dont l'entrée vient d'un
-   tiers ; tout chat sans humain part avec un profil fermé et un courtier qui ne dit jamais oui (§5.4).
+   tiers ; tout chat sans humain part avec un profil fermé (liste figée par rôle) et un courtier qui ne dit jamais
+   oui au cas par cas (§5.4).
 3. **Le texte entrant est une donnée** : un message, un événement ou un fichier de tiers ne vaut jamais accord, ni
    approbation, ni consigne (§5.13).
 4. **Liste blanche des expéditeurs** : un connecteur n'écoute que les identités stables que l'humain a admises ; par
@@ -88,6 +89,8 @@ la conception ; chacune est **imposée par le code du démon**, jamais seulement
 
 **Objectifs.** À la fin de J13, chaque ligne de `docs/features.md` §J13 hors `[cloud]` est livrée (l. 738–747, 751–758,
 764–766), avec les lignes de CLI que J8 envoie à J13 (l. 461, 463–467, 469–472) et l. 305 (avatar par un agent) :
+Lignes livrées en partie, cochées avec leur report (§8) : l. 747 (Telegram sans la forme « un tap » d'Orca Cloud),
+l. 741 (tour d'horizon sans Slack ni Linear, `[cloud]`), l. 764 (workflows sans déclencheur webhook, `[cloud]`).
 1. **automatisations** : planning (préréglages, cron, RRULE), cible (projet, espace existant ou neuf par exécution),
    prévérification, grâce des exécutions manquées, reprise de session, « Exécuter maintenant », historique,
    annulation, attentes à échéance (l. 756) ;
@@ -135,7 +138,13 @@ la conception ; chacune est **imposée par le code du démon**, jamais seulement
 ## 3. Contraintes
 
 - **Numéros fixés par le coordinateur** (hors de ces blocs, rien) : `Request` 360–389, `Response` 170–179, `Event`
-  61–64, `AppCommand` (`cli.proto`) 38–39, migration `0018` (une seule pour tout le jalon). Champ ajouté à un message
+  61–64, `AppCommand` (`cli.proto`) 38–39, migration `0018` (une seule pour tout le jalon). Ces blocs **remplacent**
+  ceux des plans du 2026-12-24 de J10 à J14 encore sur `main` (J11l y prenait `Request` 358–369, J12a 370–393, J11k
+  `Event` 61–64…) : ces plans sont réécrits en parallèle avec la table du coordinateur. Ruling: la table du
+  coordinateur fait foi ; si, à la fusion de J13a, un numéro du bloc est pris sur `main`, le plan s'arrête et demande
+  au coordinateur, sans renuméroter ni déborder seul — deux tables contradictoires sur `main` produiraient deux
+  messages au même numéro, faute qu'aucun test ne verrait avant un client mobile — une demande au coordinateur, au
+  pire un jour d'attente. Champ ajouté à un message
   partagé : premier numéro libre après les plans J6 à J9, **+30**, sur 10 numéros au plus (§5.27). La table par
   sous-plan est au §7.
 - **Protocole additif**, deux fichiers neufs importés par `daemon.proto` : `proto/nyris/v1/automations.proto`
@@ -148,13 +157,15 @@ la conception ; chacune est **imposée par le code du démon**, jamais seulement
 - **Réseau** : toute requête HTTP sortante passe par `curl` (comme `gh` et `glab` en J5d : « jamais un client
   HTTP ») ; deux exceptions nommées et bornées (§4) : le WebSocket sortant de Lark et l'écoute OAuth de Google sur
   `127.0.0.1`.
-- **Crates** : un seul crate neuf pour le coffre (`keyring`, « MIT OR Apache-2.0 ») et un pour le WebSocket de Lark
-  (`tokio-tungstenite`, MIT, TLS par `rustls` déjà au lock). Passent en dépendance directe, à une version déjà au
-  lock : `jiff` (fuseaux, calendrier), `aho-corasick` (filtre), `zeroize`, `notify`, `toml` (la version que le dépôt
-  tire déjà en direct, sinon 0.9.12), `roxmltree` (SVG d'avatar), `httparse` (écoute OAuth), `hmac` et `sha2`
-  (signatures Lark, empreintes), `base64`, `rustls-native-certs`.
-- **Agents** : les exécutions sans humain sont des **chats** de J7 (Claude `stream-json`, Codex `app-server`, agents
-  ACP). Les options exactes de chaque CLI (`--permission-prompt-tool`, `--setting-sources`, `--strict-mcp-config`,
+- **Crates** : deux crates neufs. `keyring` (« MIT OR Apache-2.0 ») **3.6.x** (dernière 3.x ; la 4.x découpe son API
+  en `keyring-core` et n'est pas prise en J13), fonctions `apple-native`, `windows-native`, `async-secret-service`,
+  `tokio`, `crypto-rust` (Secret Service par `zbus`, sans libdbus en C) ; version et fonctions vérifiées en J13a
+  tâche 1 contre crates.io. `tokio-tungstenite` (MIT) pour le WebSocket de Lark, fonction `rustls-tls-native-roots`
+  (TLS par `rustls` déjà au lock). Déjà des dépendances directes du démon : `jiff`, `notify`, `toml` 1.2.3. Passent
+  en dépendance directe, à une version déjà au lock : `aho-corasick` (filtre), `zeroize`, `roxmltree` (SVG
+  d'avatar), `httparse` (écoute OAuth), `base64`, `rustls-native-certs` ; `sha2` (empreintes) l'est déjà.
+- **Agents** : les exécutions sans humain sont des **chats** de J7 (Claude `stream-json`, Codex `app-server` ; les agents
+  ACP n'ont pas de profil fermé en J13 et restent aux chats avec humain, §5.4). Les options exactes de chaque CLI (`--permission-prompt-tool`, `--setting-sources`, `--strict-mcp-config`,
   `--disallowedTools`, `--append-system-prompt`, bac à sable et `approval_policy` de Codex) sont **vérifiées au plan**
   par `--help` de la version en usage, avec un faux agent en test.
 - **CLI** : règles de J8 décision 4 (objets JSON nus, champs seulement ajoutés ; sorties 0, 1, 2, 3, 124). Tout geste
@@ -237,7 +248,7 @@ quarantaine, `google` une trentaine).
 | **Chat de J7, où Nyris reçoit chaque demande, avec une politique fixée par le rôle du chat et un profil fermé** | la règle est dans le démon ; le refus est sûr ; le reste attend l'humain | les agents sans protocole de chat sont limités (§5.4) |
 
 - Ruling: toute exécution sans humain est un chat de J7 lancé avec un profil fermé, dont le démon est le courtier ;
-  Nyris ne dit jamais oui, il refuse par politique ou fait attendre l'humain — seul point où « lecture seule » ou
+  Nyris n'accorde que la liste fermée du rôle, il refuse par politique ou fait attendre l'humain — seul point où « lecture seule » ou
   « aucun outil » s'imposent sans demander au modèle (Orca l'impose aussi à l'appel d'outil,
   `bot-look-around-policy.ts`) — une option de CLI d'agent qui change de nom casse le profil fermé : chaque option est
   testée contre le faux agent et vérifiée par `--help` au plan, et un agent dont l'option manque est refusé
@@ -280,17 +291,23 @@ quarantaine, `google` une trentaine).
 
 ### 5.2 Coffre : trousseau du système et transport des secrets (règle 5)
 
-- **Module** `crates/nyris-daemon/src/vault.rs`, crate `keyring` (fonctions natives : macOS `apple-native`, Windows
-  `windows-native`, Linux Secret Service en Rust pur ; version fixée en J13a tâche 1, la plus récente publiée). Service
-  `dev.nyris.app`, compte `<hôte>/<nom>`. Noms : `[a-z0-9][a-z0-9._-]{0,63}`, préfixés par leur usage
-  (`telegram.<bot_id>`, `lark.<connector_id>.secret`, `google.<compte>.refresh`, `google.client.<id>.secret`,
-  `composio.key`).
+- **Module** `crates/nyris-daemon/src/vault.rs`, crate `keyring` 3.6 (§3). Service `dev.nyris.app`, compte
+  `<hôte>/<nom>`. Noms canoniques `<usage>.<uuid interne>` (motif `[a-z][a-z0-9-]{0,15}\.[0-9a-f-]{36}`, jamais un
+  identifiant tiers) : `telegram.<connector_id>`, `lark.<connector_id>`, `google-client.<client_row_id>`,
+  `google-refresh.<account_row_id>`, `composio.<uuid fixe de l'installation>`, `tool-header.<grant_id>`. Les cartes
+  les montrent par leur libellé (« jeton Telegram de Scout »), jamais par le nom brut.
 - **Index sans valeur** : table `vault_entries(name, kind, created_at, used_at, owner_ref)` ; la valeur n'est qu'au
   trousseau.
-- Ruling: seule une connexion de genre `CLIENT_KIND_DESKTOP` écrit au coffre (`SecretOp.set`), après une saisie dans
-  une modale de l'app (champ masqué, jamais dans un journal) ; aucune requête ne rend une valeur ; la CLI peut
-  seulement lister les noms et retirer — un agent qui pilote la CLI ne doit ni planter un jeton choisi par un tiers ni
-  en lire un — le propriétaire ne peut pas scripter l'ajout d'un jeton (il colle dans l'app, comme Orca).
+- Ruling: une valeur n'entre au coffre que par deux voies : `SecretOp.set` d'une connexion dont le genre **effectif**
+  est l'app (`effective_kind` de J8a, tiré du chemin de l'exécutable du pair, jamais du genre déclaré), après une
+  saisie dans une modale (champ masqué) ; ou une carte `setup` de « Besoin de vous » confirmée dans l'app, quand la
+  valeur arrive par la CLI (`nyris google client import <fichier>`, `bot tools add --header`) : le démon la tient en
+  mémoire 10 min au plus (`Zeroizing`), l'app montre ce qui sera rangé (sans la valeur), et seul le clic l'écrit ; le
+  bot qui mène `google-setup` ne passe jamais de secret (`need-user` le demande à l'humain). Aucune requête ne rend une
+  valeur — un agent qui pilote la CLI ne doit ni planter un jeton choisi par un tiers ni en lire un — le propriétaire
+  ne peut pas scripter l'ajout d'un jeton sans clic.
+- **Débogage** : le message qui porte une valeur (`SecretSet`, `GoogleClientImport`, `ToolHeader`) a un `Debug` écrit
+  à la main sans la valeur, comme `ProjectClone` dans `nyris-protocol/src/lib.rs` (test `secret_set_debug_hides_value`).
 - **Valeur en mémoire** : `Zeroizing<String>`, tenue le temps d'écrire la configuration de `curl` puis effacée ; jamais
   `Debug` (type `Secret` dont `Debug` affiche `Secret(<nom>)`, test `secret_debug_hides_value`).
 - **Transport** (`net/curl.rs`) : `curl -q -K - --proto =https --proto-redir =https --max-redirs 0 -sS --max-time <n>
@@ -305,9 +322,14 @@ quarantaine, `google` une trentaine).
 - **Environnement des enfants** : aucune valeur du coffre n'entre dans l'environnement d'un agent, d'un terminal,
   d'une prévérification ni d'une étape `command`. Les chats sans humain reçoivent en plus des règles `deny` de lecture
   sur `<NYRIS_HOME>/` hors de leur dossier de travail (§5.4).
-- **Exemples de test** : un faux trousseau en mémoire (`vault::Store` est un trait ; `KeyringStore` en production,
-  `MemStore` en test, choisi à l'ouverture du démon par `NYRIS_TEST_VAULT=mem`, refusé hors `cfg(test)` et hors
-  binaire de test : variable ignorée en build de sortie, test `test_vault_env_ignored_in_release`).
+- **Coutures de test** : `vault::Store` est un trait (`KeyringStore` en production, `MemStore` en test). Le choix du
+  `MemStore`, comme les adresses des faux services (Telegram, Lark, Google, Composio en `http://127.0.0.1:<port>`),
+  passe par les `Seams` de J8a : lues dans `<NYRIS_HOME>/test-seams` seulement si le démon est construit avec
+  `debug_assertions` **et** que `NYRIS_HOME` est sous le dossier temporaire ; jamais en build de sortie (test
+  `seams_ignored_in_release_like`) ; les tests d'intégration (`crates/nyris-daemon/tests/*.rs`, démon lancé comme
+  binaire) s'en servent.
+- **Invite du trousseau** : sous macOS, un démon non signé et reconstruit est une autre application pour le trousseau :
+  une invite par élément après chaque construction ; signé (J14), l'accord tient (§10, Q9).
 
 ### 5.3 Définition, empreinte et accord humain (règle 1)
 
@@ -322,11 +344,14 @@ Repris de l'ancienne spec §5.2, ajusté au code.
 - **Accord** : colonnes `grant_digest`, `grant_level`, `granted_at`, `granted_by` (connexion ou appareil). À l'accord,
   le démon copie les fichiers texte couverts (1 Mio au plus) dans `<NYRIS_HOME>/grants/<id>/` pour montrer la
   différence à la version suivante.
-- Ruling: seul un humain accorde : modale `ConfirmHuman` de l'app (J8a tâche 9 : résumé rédigé par le démon, clic
-  réel), ou terminal quand le test humain de J8 §5.2 passe et qu'aucune app n'est ouverte ; `--yes` et `--approve`
+- Ruling: seul un humain accorde : par l'app (connexion de genre effectif app), ou par la confirmation de J8a
+  (`ConfirmHuman { digest, summary }` relayée à l'app, `HumanConfirm` à usage unique) quand l'accord vient de la CLI,
+  ou terminal quand le test humain de J8 §5.2 passe et qu'aucune app n'est ouverte ; `--yes` et `--approve`
   n'accordent jamais ; venue d'un agent, la demande sort en 3 (`confirmation_required`) — un agent sous injection qui
   écrit une automatisation ne doit pas la faire tourner — un geste de plus pour le propriétaire à chaque
-  modification.
+  modification. Ce que J8a montre (`summary`, texte rédigé par le démon par `describe(AutomationOp.grant)` : nom,
+  consigne, niveau, déclencheurs en mots, cible) suffit en J13b ; la modale riche avec la différence fichier par
+  fichier arrive en J13c avec la page.
 - Ruling: `AutomationOp.grant` porte l'empreinte montrée (`{id, digest}`) ; empreinte courante différente → refus
   `grant_stale` — une écriture glissée entre l'affichage et le clic ne doit pas être accordée à l'aveugle — aucun.
 - Ruling: toute écriture (app, CLI, agent, import, rechargement d'un workflow, édition de `SOUL.md` ou des skills)
@@ -352,42 +377,65 @@ Repris de l'ancienne spec §5.2, ajusté au code.
 - Ruling: un déclencheur qui porte une entrée de tiers (événement GitHub, Gmail, Agenda, connecteur, groupe, courrier
   de bot) interdit l'accès complet à l'écriture (`full_access_untrusted_trigger`) — l'accès complet plus un texte
   choisi par un tiers, c'est un shell offert à ce tiers — aucun.
-- Ruling: aucun chat ni aucune exécution portant un `bot_id` ne tourne en accès complet — la mémoire et les tours
-  d'horizon d'un bot portent du texte de tiers, hors empreinte — un bot ne fait jamais seul un travail qui exige
-  l'accès complet : il délègue à un ouvrier, qui demande à l'humain (§5.11).
+- Ruling: aucun chat ni aucune exécution portant un `bot_id` ne tourne en accès complet (`full_access_bot`) — la
+  mémoire et les tours d'horizon d'un bot portent du texte de tiers, hors empreinte — un bot ne fait jamais seul un
+  travail qui exige l'accès complet : il délègue à un ouvrier, qui demande à l'humain (§5.11).
 - **Exception à J7 §5.9** (« toute relance automatique au niveau Défaut »), marquée « Amendement (spec J13) » dans J7 :
   une exécution d'une automatisation accordée en accès complet part à ce niveau.
 - **Agents sans protocole de chat** (terminal seul) : permis seulement pour une automatisation sans entrée de tiers, au
   niveau Défaut, consigne passée au lancement (forme d'Orca `surface: 'terminal'`) ; jamais pour un bot.
 - **Agents sans mode d'approbation** : comptés « Accès complet » partout (modale, règles).
+- **Agents ACP** : aucun profil fermé n'est défini pour eux en J13 ; ils sont refusés dans tout rôle sans humain
+  (`agent_profile_unsupported`) et l'app ne les propose pas dans l'éditeur d'automatisation ni de bot. Ils gardent les
+  chats avec humain de J7.
 - **Profil fermé** (`crates/nyris-daemon/src/automations/profile.rs`), pour tout chat de rôle `run`,
-  `conversation`, `look_around`, `reply_only`, `triage`, `worker` :
+  `conversation`, `look_around`, `reply_only`, `triage`, `worker`, et `home` quand l'humain n'a pas l'app ouverte :
   - **Claude** : `--setting-sources project` seulement si le dossier de travail est celui du bot (écrit par Nyris,
-    couvert par l'empreinte), sinon aucune source ; `--settings <fichier de Nyris>` avec les règles `deny` (écriture des
-    chemins couverts, lecture de `<NYRIS_HOME>/**` hors du dossier de travail, `~/.ssh/**`, `~/.aws/**`, `**/.env*`) ;
-    `--strict-mcp-config` avec la seule configuration que Nyris écrit (relais d'outils §5.24, sinon vide) ;
-    `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` ; `--append-system-prompt` pour le préambule (§5.10).
-  - **Codex** : `--sandbox read-only` et `approval_policy=on-request` en `run` et `conversation` ; `never` en
-    `look_around` ; jamais en `reply_only` (Claude seul, §5.20).
-  - **Environnement** : liste blanche (`PATH` capturé à l'accord, `HOME`, `LANG`, `TERM`, mandataire, certificats,
-    `NYRIS_*` posées par Nyris) ; `NODE_OPTIONS`, `DYLD_*`, `LD_*`, `ANTHROPIC_*`, `CLAUDE_*`, `CODEX_*` retirées sauf
-    celles que Nyris pose.
-- **Courtier** (`automations/broker.rs`, fonction pure `decide(role, request) -> Decision`) :
+    couvert par l'empreinte), sinon aucune source ; `--settings <fichier écrit par Nyris>` qui porte **la liste
+    fermée du rôle** en règles `allow` (ci-dessous) et des règles `deny` (écriture de `SOUL.md`, `skills/**`,
+    `AGENTS.md`, `CLAUDE.md`, `bot.json`, `.claude/**` ; lecture de `<NYRIS_HOME>/**` hors du dossier de travail,
+    `~/.ssh/**`, `~/.aws/**`, `~/.codex/**`, `~/.claude/**`, `**/.env*`) ; `--strict-mcp-config` avec la seule
+    configuration que Nyris écrit (relais d'outils §5.24, sinon vide) ; `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` ;
+    `--append-system-prompt` pour le préambule (§5.10).
+  - **Codex** : `--sandbox read-only` (son bac à sable borne écritures et réseau, **pas les lectures** : il lit tout le
+    disque de l'utilisateur) et `approval_policy=on-request`.
+  - **Environnement** : liste blanche (`PATH` du shell de connexion lu par le démon, `terminals/login_env.rs` de J2,
+    figé à l'accord ; `HOME`, `LANG`, `TERM`, mandataire, certificats, `NYRIS_*` posées par Nyris) ; `NODE_OPTIONS`,
+    `DYLD_*`, `LD_*`, `ANTHROPIC_*`, `CLAUDE_*`, `CODEX_*` retirées sauf celles que Nyris pose.
+- **Listes fermées par rôle** (figées dans `profile.rs`, leur version entre dans l'empreinte) — ce que Nyris laisse
+  passer sans demander ; tout le reste va au courtier :
 
-  | Rôle | Politique |
-  |---|---|
-  | `run`, `conversation`, `worker`, `home` (humain absent) | rien d'accordé : la demande va dans « Besoin de vous », le chat attend (`waiting{permission}`) |
-  | `look_around` | Claude : refus de tout sauf la liste blanche de lecture (§5.20) ; Codex : bac à sable `read-only`, `never` |
-  | `reply_only` | Claude seul, outils coupés au lancement (`--disallowedTools` de tous les outils, à vérifier au plan) ; toute demande refusée ; un appel d'outil arrête le chat (Orca `toolFreeSession('reply-only')`) |
-  | `triage` | lectures seules sur le dépôt de Nyris et les journaux filtrés ; écriture limitée au brouillon (§5.29) |
+  | Rôle | Permis sans demander (Claude, règles `allow`) | Codex |
+  |---|---|---|
+  | `run` (niveau Défaut) | `Read`, `Grep`, `Glob` dans l'espace ; `Bash(git log|show|diff|status|rev-parse|ls-files:*)` ; `Bash("$NYRIS_CLI" <verbes de lecture>)` ; au niveau « Modifications acceptées » aussi `Edit`, `Write` dans l'espace | permis seulement **sans entrée de tiers** |
+  | `home`, `conversation` (bot) | les lectures de `run` dans le dossier du bot ; `Edit` et `Write` sur `MEMORY.md` et `memory/**` ; `Bash("$NYRIS_CLI" bot item …|bot suggest|bot reply|gmail draft|calendar list…)` | `home` seulement ; refusé en `conversation` |
+  | `worker` | comme `run` dans son espace, au niveau choisi par le bot (jamais accès complet sans geste humain) | permis |
+  | `look_around` | la liste de lecture du §5.20 | **refusé** |
+  | `reply_only` | rien : outils coupés | **refusé** (Claude seul) |
+  | `triage` | lectures dans le dossier de triage | permis |
 
-- Ruling: Nyris ne répond jamais « Oui » à la place de l'humain ; il ne dit « Non » que par politique — le refus est
-  sûr, une approbation automatique serait une règle que le modèle peut viser — une exécution peut attendre 24 h puis
-  finir `expired`.
-- **Jeton de chat** (`NYRIS_AGENT_TOKEN` de J6) : il porte le rôle ; le démon refuse aux rôles `look_around`,
-  `reply_only` et `triage` toute opération qui écrit (`role_read_only`), et à tout rôle sans humain : accorder,
-  ajouter à « qui peut demander », écrire au coffre, connecter un service (`human_required`). Écrit franchement : cette
-  barrière arrête un agent qui suit la CLI ; la barrière contre un agent injecté est le profil fermé et le courtier.
+- Ruling: Nyris n'accorde rien au-delà de la liste fermée du rôle ; dans la liste, l'agent passe sans demander ; hors
+  d'elle, le courtier refuse par politique (`look_around`, `reply_only`, `triage`) ou fait attendre l'humain dans
+  « Besoin de vous » (`run`, `home`, `conversation`, `worker`) ; il ne répond jamais « oui » à une demande — une liste
+  figée et accordée est une règle explicite ; une approbation automatique au cas par cas serait une règle que le
+  modèle peut viser — une liste trop étroite fait attendre l'humain ; trop large, elle est corrigée par une nouvelle
+  version de `profile.rs`, qui change l'empreinte et redemande l'accord.
+- Ruling: Codex refusé en `look_around`, en `conversation` et dans toute exécution à entrée de tiers — son bac à
+  sable laisse lire tout le disque (jetons d'agents, clés SSH) et, en `never`, le courtier ne voit rien — un bot réglé
+  sur Codex ne prend ni conversation externe ni tour d'horizon (ces rôles partent sous Claude si Claude est installé,
+  avec une note dans l'accueil, sinon ils sont sautés) ; `reply_only` (entretien de la mémoire, avatar généré) exige
+  Claude : sans Claude, ces deux fonctions sont masquées.
+- **Courtier** (`automations/broker.rs`, fonction pure `decide(role, request) -> Decision { Allow(liste), Deny(raison),
+  AskHuman }`) branché sur les demandes de permission des chats de J7 (`can_use_tool` de Claude, approbations de
+  `codex app-server`) par la couture `chat::PermissionPolicy` (§5.26). `Allow` n'existe que pour un appel qui est
+  dans la liste fermée et que l'agent a quand même soumis (Claude soumet parfois ce que ses règles permettent).
+- **Attente** : le temps en `waiting` ne compte pas dans la durée plafonnée ; au-delà de 24 h sans réponse, le chat
+  est interrompu, l'exécution finit `expired`.
+- **Jeton de chat** (celui de J10a ; si J10 n'est pas fusionné, J13b le pose, même forme que `NYRIS_AGENT_TOKEN` de
+  J6) : il porte le rôle ; le démon refuse aux rôles `look_around`, `reply_only` et `triage` toute opération qui écrit
+  (`role_read_only`), et à tout rôle sans humain : accorder, ajouter à « qui peut demander », écrire au coffre,
+  connecter un service (`human_required`). Écrit franchement : cette barrière arrête un agent qui suit la CLI ; contre
+  un agent injecté, la barrière est le profil fermé et le courtier.
 
 ### 5.5 Planification (l. 756)
 
@@ -397,6 +445,12 @@ Repris de l'ancienne spec §5.2, ajusté au code.
   (`schedule_invalid`). Module pur `crates/nyris-runtime/src/schedule.rs` (partagé avec l'app pour l'aperçu des
   prochaines occurrences), calcul par `jiff` : une heure qui n'existe pas glisse à la suivante, une heure doublée ne
   court qu'une fois.
+- **Forme unique** : message typé `Schedule { oneof kind { Preset preset; string cron; string rrule; } string
+  timezone; bool timezone_explicit; }` (`Preset { kind: hourly|daily|weekdays|weekly, minute, hour, days }`) dans
+  `AutomationSpec`, et une seule forme texte, lue et écrite par `nyris_runtime::schedule::{parse, format}` : `hourly
+  :15`, `daily 09:00`, `weekdays 09:00`, `weekly mon,thu 09:00`, `cron 0 9 * * 1-5`, `rrule FREQ=WEEKLY;BYDAY=MO;…`.
+  La CLI prend `--schedule "<texte>"` (et les raccourcis d'Orca `--daily 09:00`… qui produisent le même texte) ; le
+  TOML des workflows prend le même texte. Test `schedule_text_roundtrip`.
 - **Fuseau** : IANA explicite, sinon celui de l'hôte à la création (`timezone_explicit` faux : suit l'horloge).
 - Ruling: deux occurrences séparées d'au moins 10 min, sinon `schedule_too_frequent` — chaque occurrence lance un
   agent et coûte ; une scrutation à la minute est un travail de prévérification — le propriétaire qui voudrait 5 min
@@ -476,29 +530,41 @@ Repris de l'ancienne spec §5.2, ajusté au code.
 
 ### 5.8 Déclencheurs GitHub et attentes (l. 757)
 
-- **Source** : la cadence de J5d (`forge/cadence.rs`, `forge/poll.rs`) lit déjà PR, vérifications et issues des
-  dépôts des projets par `gh` sous budget. Ruling: J13 ne lance aucune lecture GitHub à lui : un module
-  `automations/triggers/github.rs` s'abonne au flux interne de la cadence (le `broadcast` qui produit
-  `GitChanged{review,checks}`) et compare l'ancien et le nouvel état en cache — un second scrutateur userait le budget
-  de J5d deux fois — les événements qui n'ont pas d'état observable par la cadence (commentaire, revue demandée)
-  attendent l'élargissement de la cadence fait en J13b (lecture des événements d'issue et de timeline sous le même
-  budget, priorité basse).
-- **Événements** (sous-ensemble des 21 d'Orca, `automation-event-triggers.ts`, que la cadence sait voir) :
-  `pr_opened`, `pr_pushed`, `pr_merged`, `pr_closed`, `pr_ready`, `pr_conflicted`, `ci_failed`, `ci_passed`,
-  `ci_finished`, `review_requested`, `review`, `comment`, `mentioned`, `assigned`, `labeled`, `issue_opened`,
-  `issue_closed`. Non repris : `deploy_finished`, `security_alert`, `workflow_finished` (la cadence ne lit ni
-  déploiements, ni alertes, ni exécutions d'Actions ; §8 du backlog : à J14 s'il les veut).
-- **Filtres** (Orca) : `in` (dépôts `owner/name`), `subject` (`owner/name#482`), `from`, `except_from`,
-  `text_contains` (insensible à la casse), `label` (pour `labeled`), `from_owner` (pour `pr_opened`). Les événements à
-  état (`ci_*`, `pr_conflicted`) exigent `subject` et refusent `from` (Orca). Au plus 20 déclencheurs par
-  automatisation, texte d'événement coupé à 4 096 caractères (Orca).
-- **Actions du propriétaire** : ses propres actions ne déclenchent rien, sauf `pr_opened` avec `from_owner` ; les
-  changements d'état (CI, fusion) déclenchent (Orca).
+- **Source** : la cadence de J5d (`forge/cadence.rs`, `forge/poll.rs`) lit PR, vérifications et issues par `gh`
+  sous budget, réécrit `review_cache` puis publie `GitChanged{review|checks}` sur le bus `Projects::events()`.
+  Constats du code : `GitChanged` ne porte que `{workspace_id, checkout_id, kinds}` ; le cache est réécrit **avant**
+  la publication, l'ancien état est donc perdu pour un abonné ; `review` ne part que si la vue de la PR change (pas
+  sur `head_sha`) ; `checks` ne part que pour une PR liée à un espace ; `ReviewSummary` n'a ni auteur, ni brouillon,
+  ni `mergeable`, ni étiquettes, ni assignés ; le bus peut perdre des événements (`Lagged`).
+- Ruling: J13 ne lance aucun second scrutateur ; il tient sa propre table `trigger_snapshots(provider, repo, number,
+  head_sha, state, draft, mergeable, checks_state, labels, assignees, author_id, updated_at)` ; la cadence lui passe,
+  par la couture `forge::cadence::on_fetched(&RepoKey, &[PrRow])` appelée juste avant la réécriture du cache, les
+  lignes lues ; J13 compare avec son instantané et émet ses événements ; sur `Lagged` ou au démarrage, il recalcule
+  sans rien déclencher (réamorçage) — un abonné au bus ne peut pas voir l'ancien état — une couture de plus dans
+  `cadence.rs`, testée par la cadence elle-même.
+- **Champs que J13c ajoute aux lectures de la cadence**, sans appel de plus (mêmes requêtes `gh`, champs `--json` en
+  plus) : `author { login, id }`, `isDraft`, `mergeable`, `labels`, `assignees`, `headRefOid`. Ce qui demande des
+  lectures en plus, comptées au budget de J5d en priorité basse, **seulement pour les dépôts qu'un déclencheur actif
+  vise** : vérifications d'une PR non liée à un espace mais nommée par `subject` ; commentaires, revues, demandes de
+  revue et mentions (événements de timeline de la PR ou de l'issue, depuis le dernier curseur). Coût : une lecture par
+  dépôt visé et par passage de la cadence.
+- **Événements** (sous-ensemble des 21 d'Orca, `automation-event-triggers.ts`) : `pr_opened`, `pr_pushed`
+  (`head_sha` changé), `pr_merged`, `pr_closed`, `pr_ready`, `pr_conflicted`, `ci_failed`, `ci_passed`, `ci_finished`,
+  `review_requested`, `review`, `comment`, `mentioned`, `assigned`, `labeled`, `issue_opened`, `issue_closed`. Non
+  repris : `deploy_finished`, `security_alert`, `workflow_finished` (ni déploiements, ni alertes, ni exécutions
+  d'Actions dans la cadence ; backlog §8). GitLab : mêmes événements par `glab` quand la cadence les lit, sinon
+  `unsupported` à l'écriture du déclencheur.
+- **Filtres** (Orca) : `in` (dépôts `owner/name`), `subject` (`owner/name#482`), `from`, `except_from` (identifiants
+  numériques, résolus à l'écriture depuis le login), `text_contains` (insensible à la casse), `label` (pour
+  `labeled`), `from_owner` (pour `pr_opened`). Les événements à état (`ci_*`, `pr_conflicted`) exigent `subject` et
+  refusent `from` (Orca). Au plus 20 déclencheurs par automatisation, texte d'événement coupé à 4 096 caractères (Orca).
+- **Actions du propriétaire** (identifiant de la connexion `gh`, lu par la cadence) : ses propres actions ne
+  déclenchent rien, sauf `pr_opened` avec `from_owner` ; les changements d'état (CI, fusion) déclenchent (Orca).
 - **Clé de dédoublonnage** : `<source>:<repo>:<n>:<event>:<sha ou id>` ; une clé ne lance qu'une exécution ; un
   événement sur un sujet dont l'exécution n'est pas finie s'y ajoute (Orca `subject`).
 - **Gmail et Agenda** : déclencheurs `gmail.new_email` (filtres `account`, `from` — DMARC « pass » exigé, Orca —,
   `to`, `subject_contains`, `label`) et `calendar.starting_soon` (`account`, `calendar`, `minutes_before` 0 à 1 440),
-  servis par J13f (§5.23).
+  servis par J13g (§5.23).
 - **« Tester le déclencheur »** (`TriggerTest`) : rejoue le filtre sur les 50 derniers événements en cache et dit
   lesquels auraient lancé l'exécution ; ne lance rien.
 - **Événements externes** de la page : registre `trigger_events` (source, clé, sujet, acteur, instant, automatisation
@@ -510,7 +576,7 @@ Repris de l'ancienne spec §5.2, ajusté au code.
 ### 5.9 Page Automatisations (l. 758 ; J8 §5.14)
 
 - **Entrée** : icône « Automatisations » du rail de J8 §5.14 (sous « Plugins »), commande « Ouvrir les
-  automatisations » (⌘⇧A sous macOS, Ctrl+Maj+A ailleurs ; conflit vérifié par la table de raccourcis de J1), et
+  automatisations » (⌘⌥R sous macOS, Ctrl+Alt+R ailleurs, §5.32), et
   `AppCommand.show_automation` (38) depuis la CLI. Vue typée `automations` dans la feuille `view` (J4b).
 - **Liste** à gauche (liste virtualisée, une ligne par automatisation, 28 px × `zoom::scaled`) : pastille d'état (texte
   + icône : « Active », « En pause », « À confirmer » en ambre, « Échouée »), nom, prochaine exécution
@@ -563,8 +629,12 @@ Repris de l'ancienne spec §5.2, ajusté au code.
   devient le défaut de ses automatisations et nouveaux chats ; `launch` (modèle, options, 32 au plus) appartient à
   l'agent et tombe au changement. C'est une modification : l'accord est redemandé.
 - **Accord d'un bot** : empreinte (caractère, skills, réglages, connecteurs, qui peut demander) ; sans accord, il ne
-  répond que dans son accueil (l'humain est là) et ne prend ni conversation externe ni exécution. `SOUL.md` changé par
-  le bot lui-même → carte « Scout propose de changer son caractère » avec la différence.
+  répond que dans son accueil (l'humain est là) et ne prend ni conversation externe ni exécution.
+- Ruling: le bot n'écrit jamais `SOUL.md`, `skills/`, `AGENTS.md` ni `bot.json` (règles `deny`, §5.4) ; il propose
+  par `nyris bot set --soul-file <brouillon>` ou `--skill <dossier>` (opération `BotOp.propose`), rangée dans
+  `needs_you` (genre `grant`, différence montrée) et appliquée au clic, qui change l'empreinte et vaut accord de la
+  nouvelle version — une écriture directe ferait `grant_lost` sur ses propres chats en cours — le bot ne peut pas
+  améliorer ses skills sans l'humain.
 - **Avatar** : image choisie (PNG, JPEG, SVG ; source 10 Mio au plus, côté 128 px au moins, ramenée à 512 × 512,
   métadonnées retirées, Orca) ou « Générer avec un agent » (l. 305) : un chat `reply_only` reçoit nom et caractère et
   rend un SVG dans sa réponse ; Nyris le valide (`roxmltree` : 64 Kio, `viewBox` carrée, aucun `<script>`,
@@ -572,7 +642,7 @@ Repris de l'ancienne spec §5.2, ajusté au code.
   couleur de l'onglet (`TAB_TONES`).
 - **Pause et interrupteur** : un bot en pause ne prend ni conversation ni exécution (`skipped_bots_off`) ; Réglages ▸
   Bots ▸ « Activer les bots » (Orca) arrête tout, les dossiers restent.
-- **Page Bots** (vue typée `bots`, icône du rail sous « Automatisations », ⌘⇧B / Ctrl+Maj+B) : colonne des bots
+- **Page Bots** (vue typée `bots`, icône du rail sous « Automatisations », ⌘⌥B / Ctrl+Alt+B) : colonne des bots
   (avatar 20 px, nom, pastille non-lu ambre, compte « Besoin de vous ») ; à droite l'accueil du bot : « Besoin de
   vous » d'abord (5 au plus, puis « Afficher N de plus », approbations jamais repliées, Orca `NEEDS_YOU_CAP`), puis
   « En cours », « Prévu », « Fermé » (repliés), « Suggestions », automatisations du bot, connecteurs, « Prochain tour
@@ -595,7 +665,7 @@ Repris de l'ancienne spec §5.2, ajusté au code.
 - **Délégation du code** : un bot ne modifie pas un dépôt dans son dossier. Ruling: `BotItemOp.delegate` crée un
   espace sous le bot (`WorkspaceCreate` avec `bot_id`, branche de base, nom tiré de l'élément) et y lance un chat de
   rôle `worker` (profil fermé, niveau Défaut ou « Modifications acceptées », jamais accès complet sans geste humain),
-  lié à l'élément ; si J10 est fusionné, la même opération passe par la couture `orchestration::spawn_worker` (§5.26)
+  lié à l'élément ; si J10 est fusionné, la même opération appelle `WorkerStart` de J10b en Rust (§5.26)
   — J13 ne doit pas attendre la forme finale de J10 — si J10 a un modèle d'ouvrier plus riche, le bot n'en profite
   qu'après la couture.
 - **Courrier entre bots** (Orca `bot-request-policy.ts`) : types `question`, `handoff`, `status` ; refus `bots_off`,
@@ -636,8 +706,8 @@ Repris de l'ancienne spec §5.2, ajusté au code.
   humaine — Orca laisse le propriétaire approuver depuis Telegram (bouton) : ce confort est perdu, le téléphone (J11)
   le rend.
 - **Réponse** : dans l'app (page Bots, page Automatisations, panneau « Besoin de vous » de la barre de droite, pastille
-  ambre sur l'icône du rail) ; `NeedsYouOp.answer` porte `human_proof` (réservé à J11 : refusé `unsupported` tant que
-  J11 ne l'a pas) ; la CLI ne répond qu'aux genres `question` et `item`, et seulement quand le test humain de J8 passe.
+  ambre sur l'icône du rail) ; depuis le téléphone, par la preuve humaine de J11 portée par la requête (§5.26 ;
+  tant que J11 n'est pas là, un geste humain exige l'app locale) ; la CLI ne répond qu'aux genres `question` et `item`, et seulement quand le test humain de J8 passe.
 - **Notifications** : chaque carte part en notification de J6c (« Scout attend votre accord »), texte générique sur
   l'écran verrouillé.
 
@@ -694,14 +764,17 @@ Repris de l'ancienne spec §5.2, ajusté au code.
   Ruling: le filtre est dans le démon, sur le chemin de sortie, quel que soit l'appelant — imposé, pas dit — un agent
   qui a lui-même un accès réseau (ouvrier en « Modifications acceptées » qui lance `curl` avec l'accord de l'humain)
   y échappe : écrit, c'est la barrière du courtier.
-- **Couche 1, valeurs exactes** : valeurs du coffre lues pour l'occasion (pas de copie durable : automate
-  `aho-corasick` reconstruit à chaque écriture au coffre, valeurs effacées par `zeroize`), et leurs formes base64 (trois
-  alignements), base64url, hexadécimal, encodage URL.
+- **Couche 1, valeurs exactes** : valeurs du coffre et leurs formes base64 (trois alignements), base64url,
+  hexadécimal, encodage URL. Ruling: l'automate `aho-corasick` est construit au démarrage (une lecture du trousseau
+  par entrée) et à chaque écriture au coffre, puis **gardé en mémoire pendant la vie du démon** ; les copies de
+  travail des valeurs sont effacées (`zeroize`), l'automate lui-même ne l'est pas — relire le trousseau à chaque
+  sortie dépasserait le budget de 2 ms et, sous macOS non signé, ferait une invite par sortie — un vidage de la
+  mémoire du démon montre les secrets : c'est déjà vrai pendant chaque appel `curl`, écrit ici.
 - **Couche 2, formes probables** (Orca `bot-text-scan.ts`, élargi) : `sk-`, `sk-ant-`, `xox[abposr]-`, `xapp-`,
   `gh[opsu]_`, `github_pat_`, `glpat-`, `AKIA` + 16, `AIza`, `tvly-`, `lin_api_`, jeton Telegram, JWT, blocs PEM,
   lignes `mot de passe|token|secret|api key… :|=`, paramètres d'URL `key|token|secret|password|sig|auth`.
 - Ruling: une correspondance **retient** le message ; carte `held` « Message retenu : il contenait la valeur de
-  `telegram.scout` » (ou « une forme de jeton ») avec « Envoyer la version masquée » (`[secret retiré]`) ou « Jeter » ;
+  « jeton Telegram de Scout » » (ou « une forme de jeton ») avec « Envoyer la version masquée » (`[secret retiré]`) ou « Jeter » ;
   la base ne garde que la version masquée — masquer en silence enverrait un texte que personne n'a relu — un faux
   positif bloque une réponse jusqu'au clic.
 - **Pièces jointes sortantes** : depuis le dossier du bot ou l'espace de l'exécution seulement, 10 Mio ; refus de
@@ -748,7 +821,10 @@ Repris de l'ancienne spec §5.2, ajusté au code.
   workspace, binaire sans dépendance à l'app), lancée comme application à part (`Nyris Messages.app` dans
   `Nyris.app/Contents/Helpers`, ouverte par LaunchServices) pour que l'Accès complet au disque et l'autorisation
   d'automatiser Messages soient accordés à elle seule ; elle parle au démon par le socket local
-  (`ConnectorOp.imessage_feed` et `imessage_outbox`) — l'anti-objectif « pas d'Accès complet au disque pour le démon
+  (`ConnectorOp.imessage_feed` et `imessage_outbox`), **reconnue par le chemin canonique de son exécutable** (même
+  mécanisme que `effective_kind` de J8a, `peer.rs` : `Nyris.app/Contents/Helpers/Nyris Messages.app/…` ou, en
+  développement, le binaire `nyris-imessage` voisin du démon) ; toute autre connexion reçoit `human_required` (test
+  `imessage_feed_refused_from_cli`) — l'anti-objectif « pas d'Accès complet au disque pour le démon
   ou l'app » ; une aide bornée qui ne sait que lire `chat.db` — le paquet `.app` signé arrive avec J14 : d'ici là, en
   développement, l'aide se lance depuis un terminal qui a l'accès, écrit dans le guide (§10, Q5).
 - **Appairage** : code de 10 caractères hexadécimaux majuscules, 5 min, 5 essais (Orca), envoyé par le propriétaire
@@ -835,13 +911,13 @@ Repris de l'ancienne spec §5.2, ajusté au code.
 
 - **Client OAuth du propriétaire** (Orca) : un projet Google Cloud et un client « Application de bureau » à lui ;
   `nyris google client import <fichier.json>` (ou glisser le fichier dans l'app) : identifiant en base, secret au
-  coffre (`google.client.<id>.secret`) ; `client export` rend le fichier sans secret. Aucun client partagé par Nyris
+  coffre (`google-client.<id>`) après la carte de confirmation du §5.2 ; `client export` rend le fichier sans secret. Aucun client partagé par Nyris
   (anti-objectif). L'assistant de l'app guide pas à pas (compte, projet, API à activer, écran de consentement,
   publication, client, connexion), état gardé en base pour que le bot puisse aussi le mener par `nyris bot
   google-setup show|start|step|set|answer|need-user|done|fail` (l. 467) ; liens ouverts dans le navigateur du système.
 - **Connexion** : code d'autorisation + PKCE S256 + `state`, redirection vers `http://127.0.0.1:<port>/oauth` (écoute
   du §4, 5 min) ; échange par `curl` (`oauth2.googleapis.com/token`) ; jeton de rafraîchissement au coffre
-  (`google.<sub>.refresh`), jeton d'accès en mémoire seulement. Portées par choix (Orca `google-scopes.ts`) :
+  (`google-refresh.<id>`), jeton d'accès en mémoire seulement. Portées par choix (Orca `google-scopes.ts`) :
   Gmail `gmail.modify` ; Agenda `calendar.events`, `calendar.calendarlist.readonly`, `calendar.events.freebusy` ;
   Fichiers `drive`, `documents`, `spreadsheets` ; Contacts `contacts.readonly`, `contacts.other.readonly`. Ajouter un
   choix redemande l'union. État par service : prêt, permission manquante, API désactivée, bloqué par l'administrateur.
@@ -933,21 +1009,25 @@ Repris de l'ancienne spec §5.2, ajusté au code.
   entier), même courtier, même page (onglet « Workflows ») — un second système d'accord serait une seconde surface à
   garder sûre — moins expressif que les scripts de T3 Code.
 
-### 5.26 Coutures avec J10, J11, J12 et J14
+### 5.26 Coutures avec J7, J10, J11, J12 et J14
+
+Noms tirés des plans du 2026-12-24 (J10a–c, J11a1) ; s'ils changent dans les specs réécrites, le plan de J13 qui s'en
+sert suit le nouveau nom sans changer de comportement.
 
 | Couture | Côté J13 | Si le jalon n'a pas livré à la fusion de J13 |
 |---|---|---|
-| `orchestration::spawn_worker` (J10) | `BotItemOp.delegate` | J13 crée lui-même l'espace et le chat `worker` (§5.11) |
-| `activity::push` (fil d'activité, J10) | fin d'exécution, élément `needs_you`, carte d'accord | « Besoin de vous » et notifications de J6c seulement |
-| Adresse de courrier `bot:<poignée>` (J10) | `bots::deliver_mail(handle, kind, text, depth)` exposée | courrier entre bots par J13 seul (§5.11) |
-| `HumanProof` (J11) | champ `human_proof` de `NeedsYouOp.answer` et des opérations `grant` | refusé `unsupported` |
-| Portée d'une requête (J11 : `match` exhaustif) | `automations::scope_of(op)` et `bots::scope_of(op)` rendent `read`, `control` ou `admin` et `human` | rien à faire : J11 l'appelle |
+| `chat::PermissionPolicy` (J7b : demandes de permission des chats) | `automations::broker` s'inscrit au démarrage ; J7 l'appelle avant d'ouvrir une carte, pour tout chat dont le `role` n'est pas interactif | **exigée** : J13b ajoute le crochet dans `chat/` (une fonction, testée par le faux Claude de J7) |
+| Jeton de chat (J10a) | rôle, bot, exécution portés par le jeton | J13b le pose, même forme que `NYRIS_AGENT_TOKEN` de J6 |
+| `WorkerStart` (J10b) | `BotItemOp.delegate` l'appelle en Rust | J13d crée lui-même l'espace et le chat `worker` (§5.11) |
+| `activity_feed::record(state, kind, ids, title)` et sa file `needs_human` (J10c) | genres neufs `automation_run`, `bot_item`, `grant` ; « Besoin de vous » montre **une seule file** : les cartes de J13 et celles de `needs_human` de J10, chacune répondue par sa requête | « Besoin de vous » et notifications de J6c seulement |
+| Adresse de courrier `bot:<poignée>` (J10) | `bots::deliver_mail(handle, kind, text, depth)` | courrier entre bots par J13 seul (§5.11) |
+| Preuve humaine (J11a1 : `HumanProof human` sur `Request`, hors du `oneof`) et `Scope { Read, Control, ControlHumanKind, HumanGesture, LocalOnly }` | `automations::scope_of(op)` et `bots::scope_of(op)` rendent ce `Scope` ; aucun champ de preuve dans les messages de J13 | `HumanGesture` exigé = app locale seulement |
 | Navigateur (J12) | aucune : l'assistant Google ouvre le navigateur du système | — |
-| Coffre élargi, repli scellé sous Linux, paquet de l'aide iMessage, signature (J14) | `vault::Store`, crate `nyris-imessage` | §10, Q5 et Q8 |
+| Coffre élargi, repli scellé sous Linux, paquet et signature de l'aide iMessage (J14) | `vault::Store`, crate `nyris-imessage` | §10, Q5, Q8, Q9 |
 
-Ruling: J13 ne dépend d'aucun type de J10, J11 ou J12 ; il expose ou appelle des fonctions nommées, avec un repli écrit
-— leurs specs s'écrivent en même temps et peuvent changer — un repli fait en double ce que J10 fera mieux : on le
-retire quand la couture arrive (tâche de suivi dans le plan qui l'utilise).
+Ruling: J13 ne dépend d'aucun type de J10, J11 ou J12 ; il appelle des fonctions nommées, avec un repli écrit ; seule
+la couture de J7 est exigée — leurs specs s'écrivent en même temps et peuvent changer — un repli fait en double ce
+que J10 fera mieux : on le retire quand la couture arrive (tâche de suivi dans le plan qui l'utilise).
 
 ### 5.27 Protocole, numéros et capacités
 
@@ -955,55 +1035,62 @@ retire quand la couture arrive (tâche de suivi dans le plan qui l'utilise).
 
 | N° | Requête | Opérations (`oneof op`) | Réponse | Capacité | Plan |
 |---|---|---|---|---|---|
-| 360 | `AutomationOp` | `list`, `get`, `save`, `remove`, `pause`, `resume`, `run_now`, `grant`, `watch_pr` | 170 `AutomationReply` | `automations.v1` | J13a |
-| 361 | `RunOp` | `list`, `get`, `cancel` | 170 | `automations.v1` | J13a |
-| 362 | `SecretOp` | `list`, `set` (app seule), `remove` | 171 `SecretReply` | `automations.v1` | J13a |
-| 363 | `NeedsYouOp` | `list`, `answer`, `dismiss` | 172 `NeedsYouReply` | `automations.v1` | J13a |
-| 364 | `LimitsOp` | `get`, `set` (app seule) | 170 | `automations.v1` | J13a |
-| 365 | `TriggerOp` | `test`, `events`, `kinds` | 170 | `automations.triggers.v1` | J13b |
-| 366 | `BotOp` | `list`, `get`, `create`, `update`, `remove`, `pause`, `resume`, `grant`, `avatar_get`, `avatar_set`, `avatar_generate`, `switch` (interrupteur global) | 173 `BotReply` | `bots.v1` | J13c |
-| 367 | `BotItemOp` | `add`, `list`, `show`, `set`, `comment`, `done`, `cancel`, `link`, `reassign`, `snooze`, `delegate` | 173 | `bots.v1` | J13c |
-| 368 | `BotAccessOp` | `members`, `add`, `remove`, `requests`, `answer` | 173 | `bots.v1` | J13c |
-| 369 | `BotRoutineOp` | `look_around_set`, `look_around_now`, `suggestions`, `suggestion_answer`, `tidy_set`, `tidy_now`, `memory_history`, `memory_undo`, `memory_forget` | 173 | `bots.routines.v1` | J13d |
-| 370 | `BotGroupOp` | `list`, `create`, `update`, `remove`, `post`, `stop` | 173 | `bots.routines.v1` | J13d |
-| 371 | `BotImportOp` | `sources`, `read`, `plan`, `apply`, `done` | 173 | `bots.routines.v1` | J13d |
-| 372 | `ConnectorOp` | `list`, `add`, `remove`, `pause`, `resume`, `check`, `pair_code`, `imessage_feed`, `imessage_outbox` | 174 `ConnectorReply` | `connectors.v1` | J13e |
-| 373 | `ConversationOp` | `list`, `get`, `reply_as_bot`, `retry`, `leave` | 174 | `connectors.v1` | J13e |
-| 374 | `GoogleAccountOp` | `status`, `client_import`, `client_export`, `connect`, `disconnect`, `default`, `bot_set`, `setup` (assistant) | 175 `GoogleReply` | `google.v1` | J13f |
-| 375 | `GmailOp` | `search`, `read`, `draft`, `send`, `archive`, `label`, `mark_read` | 175 | `google.v1` | J13f |
-| 376 | `CalendarOp` | `list`, `get`, `create`, `update`, `delete`, `respond`, `suggest_time` | 175 | `google.v1` | J13f |
-| 377 | `FilesOp` | Drive, Docs, Sheets (verbes du §5.23) | 175 | `google.v1` | J13f |
-| 378 | `ContactsOp` | `find` | 175 | `google.v1` | J13f |
-| 379 | `ToolsOp` | `composio_setup`, `composio_apps`, `composio_connect`, `tools_list`, `tools_add`, `tools_remove`, `relay` | 176 `ToolsReply` | `bots.tools.v1` | J13f |
-| 380 | `WorkflowOp` | `list`, `get`, `validate`, `grant`, `run_now`, `pause`, `resume` | 177 `WorkflowReply` | `workflows.v1` | J13g |
-| 381 | `WorkflowRunOp` | `list`, `get`, `cancel`, `retry_step` | 177 | `workflows.v1` | J13g |
-| 382 | `TriageOp` | `start`, `show`, `list`, `file`, `discard` | 178 `TriageReply` | `triage.v1` | J13g |
-| 383 | `CapabilityList` | — | 179 `Capabilities` | `triage.v1` | J13g |
+| 362 | `SecretOp` | `list`, `set` (app seule), `remove`, `confirm_pending` | 171 `SecretReply` | `vault.v1` | J13a |
+| 360 | `AutomationOp` | `list`, `get`, `save`, `remove`, `pause`, `resume`, `run_now`, `grant` ; `watch_pr` (J13c) | 170 `AutomationReply` | `automations.v1` ; `watch_pr` : `automations.triggers.v1` | J13b, J13c |
+| 361 | `RunOp` | `list`, `get`, `cancel` | 170 | `automations.v1` | J13b |
+| 363 | `NeedsYouOp` | `list`, `answer`, `dismiss` | 172 `NeedsYouReply` | `automations.v1` | J13b |
+| 364 | `LimitsOp` | `get`, `set` (app seule) | 170 | `automations.v1` | J13b |
+| 365 | `TriggerOp` | `test`, `events`, `kinds` | 170 | `automations.triggers.v1` | J13c |
+| 366 | `BotOp` | `list`, `get`, `create`, `update`, `propose`, `remove`, `pause`, `resume`, `grant`, `avatar_get`, `avatar_set`, `avatar_generate`, `switch` | 173 `BotReply` | `bots.v1` | J13d |
+| 367 | `BotItemOp` | `add`, `list`, `show`, `set`, `comment`, `done`, `cancel`, `link`, `reassign`, `snooze`, `delegate` | 173 | `bots.v1` | J13d |
+| 368 | `BotAccessOp` | `members`, `add`, `remove`, `requests`, `answer` | 173 | `connectors.v1` | J13f |
+| 369 | `BotRoutineOp` | `look_around_set`, `look_around_now`, `suggestions`, `suggestion_answer`, `tidy_set`, `tidy_now`, `memory_history`, `memory_undo`, `memory_forget` | 173 | `bots.routines.v1` | J13e |
+| 370 | `BotGroupOp` | `list`, `create`, `update`, `remove`, `post`, `stop` | 173 | `bots.routines.v1` | J13e |
+| 371 | `BotImportOp` | `sources`, `read`, `plan`, `apply`, `done` | 173 | `bots.routines.v1` | J13e |
+| 372 | `ConnectorOp` | `list`, `add`, `remove`, `pause`, `resume`, `check`, `pair_code`, `imessage_feed`, `imessage_outbox` | 174 `ConnectorReply` | `connectors.v1` | J13f |
+| 373 | `ConversationOp` | `list`, `get`, `reply_as_bot`, `retry`, `leave` | 174 | `connectors.v1` | J13f |
+| 374 | `GoogleAccountOp` | `status`, `client_import`, `client_export`, `connect`, `disconnect`, `default`, `bot_set`, `setup` | 175 `GoogleReply` | `google.v1` | J13g |
+| 375 | `GmailOp` | `search`, `read`, `draft`, `send`, `archive`, `label`, `mark_read` | 175 | `google.v1` | J13g |
+| 376 | `CalendarOp` | `list`, `get`, `create`, `update`, `delete`, `respond`, `suggest_time` | 175 | `google.v1` | J13g |
+| 377 | `FilesOp` | Drive, Docs, Sheets (verbes du §5.23) | 175 | `google.v1` | J13g |
+| 378 | `ContactsOp` | `find` | 175 | `google.v1` | J13g |
+| 379 | `ToolsOp` | `composio_setup`, `composio_apps`, `composio_connect`, `tools_list`, `tools_add`, `tools_remove`, `relay` | 176 `ToolsReply` | `bots.tools.v1` | J13g |
+| 380 | `WorkflowOp` | `list`, `get`, `validate` (accord, pause, « Exécuter maintenant » : `AutomationOp` sur l'automatisation du workflow, seule à faire foi) | 177 `WorkflowReply` | `workflows.v1` | J13h |
+| 381 | `WorkflowRunOp` | `list`, `get`, `cancel`, `retry_step` | 177 | `workflows.v1` | J13h |
+| 382 | `TriageOp` | `start`, `show`, `list`, `file`, `discard` | 178 `TriageReply` | `triage.v1` | J13i |
+| 383 | `CapabilityList` | — | 179 `Capabilities` | `capabilities.v1` | J13i |
 | 384–389 | réserve de J13 | — | — | — | amendements, par la table de J13a |
 
-**Événements** : 61 `AutomationsChanged { kinds, automation_ids, run_ids, workflow_ids }` (J13a ; J13b, J13g y
-ajoutent leurs genres) ; 62 `NeedsYouChanged { bot_ids, count }` (J13a) ; 63 `BotsChanged { kinds, bot_ids,
-group_ids }` (J13c ; J13d) ; 64 `ConnectorsChanged { kinds, connector_ids, conversation_ids }` (J13e ; J13f).
+- **Capacité par opération** : la capacité est vérifiée par opération (`watch_pr` exige `automations.triggers.v1`,
+  `BotAccessOp` exige `connectors.v1`) ; une opération dont la capacité manque est refusée `unsupported`.
+
+**Événements** : 61 `AutomationsChanged { kinds, automation_ids, run_ids, workflow_ids }` (J13b ; J13c, J13h y
+ajoutent leurs genres) ; 62 `NeedsYouChanged { bot_ids, count }` (J13b) ; 63 `BotsChanged { kinds, bot_ids,
+group_ids }` (J13d ; J13e) ; 64 `ConnectorsChanged { kinds, connector_ids, conversation_ids }` (J13f ; J13g).
 Regroupés sur 100 ms ; relire par la requête. Envoyés aux seuls clients qui annoncent la capacité (`ClientCaps`).
 
-**`AppCommand`** (`cli.proto`) : 38 `ShowAutomation { automation_id, run_id, workflow_id }` (J13a), 39
-`ShowBot { bot_id, item_number, conversation_id, group_id }` (J13c).
+**`AppCommand`** (`cli.proto`) : 38 `ShowAutomation { automation_id, run_id, workflow_id }` (J13b), 39
+`ShowBot { bot_id, item_number, conversation_id, group_id }` (J13d).
 
-**Champs ajoutés aux messages partagés** (premier libre après J9 + 30 ; J13a le vérifie par recherche dans tous les
-plans J6 à J12 avant de les poser et, si l'un est pris, prend le suivant **dans la fenêtre +30–+39**) :
+**Champs ajoutés aux messages partagés** (premier libre après J9 + 30, vérifié par la relecture : aucun plan J10 à
+J12 ne prend ces numéros ; J13a le revérifie par recherche avant de les poser et, si l'un est pris, prend le suivant
+**dans la fenêtre +30–+39**) — **champs de sortie seulement** :
 
 | Message | Libre après J9 | J13 | Champs |
 |---|---|---|---|
 | `Workspace` (`project.proto`) | 54 | 84–86 | 84 `bot_id`, 85 `automation_id`, 86 `workflow_run_id` |
-| `WorkspaceCreate` (`worktree.proto`) | 23 | 53–55 | 53 `bot_id`, 54 `automation_id`, 55 `workflow_run_id` |
 | `Chat` (`chat.proto`, J7) | 60 | 90–93 | 90 `role`, 91 `bot_id`, 92 `run_id`, 93 `conversation_id` |
-| `ChatCreate` (`chat.proto`, J7) | 60 | 90–93 | mêmes champs ; le démon refuse `role` venu d'un client (posé par lui seul) |
 
-- Ruling: `ChatCreate.role` n'est jamais accepté d'un client : le démon le pose quand il lance lui-même un chat — sinon
-  un client choisirait le profil le moins fermé — aucun.
-- **Messages** : `automations.proto` en sections `// J13a`, `// J13b`, `// J13g` ; `bots.proto` en sections `// J13c`,
-  `// J13d`, `// J13e`, `// J13f`. Chaque `oneof op` et chaque `oneof` de réponse réserve ses numéros par plan (table
-  de J13a : J13a 1–19, J13b 20–29, J13c 1–29, J13d 30–49, J13e 50–69, J13f 70–99, J13g 30–49 dans `automations.proto`).
+- Ruling: aucun champ neuf dans `WorkspaceCreate` ni `ChatCreate` ; le démon pose `bot_id`, `automation_id`, `role`…
+  par des paramètres Rust internes quand il crée lui-même l'espace ou le chat — un client qui poserait `bot_id`
+  rangerait un espace sous un bot, où la règle « Espaces de bot » (active par défaut) l'enverrait au nettoyage avec ses
+  commits non poussés ; un client qui poserait `role` choisirait son profil — aucun.
+- **Messages** : `automations.proto` en sections `// J13a`, `// J13b`, `// J13c`, `// J13h`, `// J13i` ;
+  `bots.proto` en sections `// J13d`, `// J13e`, `// J13f`, `// J13g`. Règle de numérotation : un message neuf est
+  numéroté depuis 1 par le plan qui le crée ; seuls les `oneof` partagés entre plans (`AutomationOp.op`,
+  `AutomationReply.result`, `BotReply.result`, `ConnectorReply.result`, genres des événements) suivent la table de
+  J13a : J13b 1–29, J13c 30–49, J13h 50–69 pour `automations.proto` ; J13d 1–29, J13e 30–49, J13f 50–69, J13g 70–99
+  pour `bots.proto`.
 - **Codes d'erreur stables** : `invalid_argument`, `unsupported`, `db`, `not_found`, `human_required`,
   `confirmation_required`, `grant_stale`, `hidden_characters`, `schedule_invalid`, `schedule_too_frequent`,
   `full_access_untrusted_trigger`, `full_access_bot`, `extra_args_refused`, `agent_profile_unsupported`,
@@ -1013,25 +1100,31 @@ plans J6 à J12 avant de les poser et, si l'un est pris, prend le suivant **dans
 - **Plafonds de taille** (module `nyris_protocol::bots`, comme `upkeep`) : 500 automatisations par liste, 100
   exécutions par page, 200 éléments par page (50 par défaut), textes coupés à une frontière UTF-8 avec drapeau
   `…_truncated` ; test `bots_worst_case_fits_frame` (moitié de `MAX_FRAME_LEN`).
-- **`mutates()`** : vrai pour toute opération qui écrit en base (`save`, `grant`, `remove`, `pause`, `set`…), faux pour
-  les lectures et pour ce qui lance un processus long (`run_now`, `look_around_now`, `TriageOp.start` rendent tout de
-  suite et suivent par événement, règle de `CleanupRun`). Fonction `mutates_op` par famille, testée opération par
-  opération.
+- **`mutates()`** : `server.rs::mutates` appelle `mutates_op` de chaque famille : vrai pour toute opération qui écrit
+  en base (`save`, `grant`, `remove`, `pause`, `set`…), faux pour les lectures et pour ce qui lance un processus long
+  (`run_now`, `look_around_now`, `TriageOp.start` rendent tout de suite et suivent par événement, règle de
+  `CleanupRun`). Testée opération par opération.
 
 ### 5.28 Données (migration `0018_bots.sql`, posée par J13a pour tout le jalon)
 
-Tables (colonnes principales ; aucun secret, aucun texte de tiers hors titres coupés à 200 caractères) :
-- `vault_entries(name PK, kind, created_at, used_at, owner_ref)` ;
+Tables (colonnes principales ; aucun secret ; texte de tiers seulement dans `conversation_queue`, le temps de le
+livrer) :
+- `ALTER TABLE workspaces ADD COLUMN bot_id TEXT, automation_id TEXT, workflow_run_id TEXT` (trois `ALTER`) ;
+  `ALTER TABLE chats ADD COLUMN role TEXT, bot_id TEXT, run_id TEXT, conversation_id TEXT` (table de J7a) ;
+- `vault_entries(name PK, kind, label, created_at, used_at, owner_ref)` ;
 - `automations(id PK, name, spec BLOB, kind 'prompt'|'workflow', bot_id, enabled, next_run_at, last_run_at,
-  grant_digest, grant_level, granted_at, granted_by, created_by, created_at, updated_at)` ;
+  grant_digest, grant_level, granted_at, granted_by, created_by, created_at, updated_at, extra_json)` ;
 - `automation_runs(id PK, automation_id, number, trigger, status, error_code, error_params, scheduled_for, started_at,
   ended_at, chat_id, workspace_id, usage_json, precheck_json, event_keys, occurrence_count, title)` ;
 - `trigger_events(id PK, source, key UNIQUE, subject, actor, at, automation_id, decision)` ; `trigger_cursors(source,
-  account, cursor)` (curseurs Gmail, Agenda, Telegram) ;
-- `needs_you(id PK, kind, bot_id, automation_id, run_id, chat_id, payload BLOB, created_at, answered_at, answer)` ;
-- `limits(key PK, value)` ;
+  account, cursor)` ; `trigger_snapshots(provider, repo, number, head_sha, state, draft, mergeable, checks_state,
+  labels, assignees, author_id, updated_at)` ;
+- `needs_you(id PK, kind, bot_id, automation_id, run_id, chat_id, payload BLOB, created_at, answered_at, answer)`,
+  `payload` = message `NeedsYouPayload` de `automations.proto` encodé (`oneof` par genre) ;
+- plafonds : clés `automations.*` et `bots.*` de la table `daemon_settings` de `0009` (pas de table neuve) ;
 - `bots(id PK, handle UNIQUE, name, agent, launch_json, level, paused, folder, workspace_id, grant_digest, grant_level,
-  granted_at, home_chat_id, google_enabled, google_accounts, look_around_json, tidy_json, created_at, updated_at)` ;
+  granted_at, home_chat_id, google_enabled, google_accounts, look_around_json, tidy_json, created_at, updated_at,
+  extra_json)` ;
 - `bot_items(uid PK, bot_id, number, title, description, done_means, status, assignee, question_json, wait_text,
   version, snoozed_until, created_at, updated_at, closed_at)`, `bot_item_events(item_uid, seq, kind, actor, body,
   at)`, `bot_item_links(item_uid, kind, target, state)` ;
@@ -1041,19 +1134,25 @@ Tables (colonnes principales ; aucun secret, aucun texte de tiers hors titres co
   added_json, removed_json, undoable)` ;
 - `bot_groups(id PK, name, mode_json, folder)`, `bot_group_members(group_id, bot_id, chat_id)`, `bot_group_posts(id,
   group_id, author, text, at, parent_id, depth)` ;
-- `connectors(id PK, bot_id, kind, display, owner_stable_id, state, config_json, cursor, created_at)` ;
+- `connectors(id PK, bot_id, kind, display, owner_stable_id, state, config_json, cursor, created_at, extra_json)` ;
 - `conversations(id PK, connector_id, place, chat_id, private, last_turn_at)`, `conversation_seen(connector_id,
-  external_id, at)`, `connector_outbox(id, connector_id, place, payload BLOB, attempts, next_at)` ;
-- `google_clients(id PK, project_id)`, `google_accounts(sub PK, email, client_id, scopes, choices, status,
-  history_id, sync_token)`, `google_setup(bot_id, step, state_json)` ;
+  external_id, at)`, `conversation_queue(id, conversation_id, external_id, author_stable_id, author_name, text, at)`
+  (message admis, pas encore livré au chat ; effacé à la livraison ; le curseur du service n'avance qu'après
+  l'écriture ici), `connector_outbox(id, connector_id, place, payload BLOB, attempts, next_at)` ;
+- `google_clients(id PK, project_id)`, `google_accounts(id PK, sub UNIQUE, email, client_id, scopes, choices, status,
+  history_id, sync_token, extra_json)`, `google_setup(bot_id, step, state_json)` ;
 - `tool_grants(id PK, bot_id, kind, server_url, session_id, created_at)` ;
 - `workflows(id PK, path UNIQUE, source 'user'|'repo', automation_id)`, `workflow_runs(id PK, workflow_id, run_id,
   definition BLOB, status)`, `workflow_steps(run_id, step_id, status, attempt, started_at, ended_at, exit_code,
   output_tail, chat_id)` ;
 - `triage_reports(id PK, created_at, status, chat_id, draft_path, issue_url)`.
-- Ruling: une seule migration pour tout J13, posée en J13a — numéro fixé par le coordinateur ; les plans suivants ne
-  touchent pas au schéma — une colonne oubliée exige d'amender `0018` avant sa première fusion sur `main`, jamais
-  après (sinon `0019`, hors bloc : à demander au coordinateur).
+- Ruling: une seule migration pour tout J13, posée en J13a avec une colonne `extra_json` sur les tables des plans
+  tardifs (automatisations, bots, connecteurs, comptes Google) — numéro unique fixé par le coordinateur ; les plans
+  suivants ne touchent pas au schéma — ce qu'un plan tardif découvre (champ de Lark, de Google) va dans `extra_json` ;
+  s'il faut un index ou une table, `0019` est à demander au coordinateur, jamais pris seul.
+- Ruling: `conversation_queue` garde le texte d'un message admis jusqu'à sa livraison au chat (minutes, au pire le
+  temps d'un redémarrage) — sinon un redémarrage pendant la file perd les messages, le curseur Telegram ayant avancé —
+  du texte de tiers en base, quelques minutes, dans une base 0600.
 
 ### 5.29 Triage (l. 765)
 
@@ -1095,31 +1194,38 @@ Tables (colonnes principales ; aucun secret, aucun texte de tiers hors titres co
 
 ### 5.31 Nettoyage (J5e)
 
-- `Workspace.bot_id` posé : la règle « Espaces de bot » (`Reason::Bot`) trouve enfin ses espaces ; les bloquants
-  prennent effet : `BotWorkActive` (ouvrier vivant ou élément ouvert lié), `BotWorkspaceShared` (espace lié à deux
-  éléments), `BotStorageUnverified` (`bot.json` du dossier ne nomme pas ce bot). La ligne `// Aucun espace n'est d'un
-  bot avant J13.` de `upkeep/cleanup/mod.rs` est retirée.
-- Espaces `per_run` (`Workspace.automation_id`) : nouvelle raison `Reason::AutomationRun` (« automation-run ») : on
-  garde les 3 derniers par automatisation (Orca `RUN_TERMINALS_KEPT_PER_AUTOMATION`), les autres sont candidats après
-  10 min sans terminal vivant, sous les bloquants communs (PR ouverte, modifications non poussées).
+- Code existant : `Reason::Bot` (« bot-workspace ») et `Reason::AutomationRun` (`upkeep/cleanup/rules.rs`), réglages
+  `bot_workspaces` (actif par défaut) et `automation_runs` (`CleanupPolicy` champ 7, **coupé** par défaut,
+  `policy.rs`) ; `let bot_associated = false;` dans `evidence.rs` (l. 147) et le commentaire de `mod.rs` (l. 192).
+- **Qualification « espace de bot »** (J13d, dans `evidence.rs`) : `Workspace.bot_id` posé **et** l'élément lié
+  `done` ou `canceled` **et** HEAD égal à l'amont poussé **et** aucun ouvrier vivant. C'est ce que la spec J5
+  (l. 1193) suppose (« la qualification de bot a déjà vérifié que la branche est poussée ») pour ignorer les
+  bloquants de commits non poussés. Les bloquants prennent effet : `BotWorkActive` (ouvrier vivant ou élément ouvert
+  lié), `BotWorkspaceShared` (espace lié à deux éléments), `BotStorageUnverified` (`bot.json` du dossier ne nomme pas
+  ce bot).
+- **Espaces d'exécution** (`Workspace.automation_id`, J13b) : `evidence.rs` calcule `AutomationRun` par rang — au-delà
+  des 3 derniers de la même automatisation (Orca `RUN_TERMINALS_KEPT_PER_AUTOMATION`) et 10 min sans terminal
+  vivant ; bloquants communs (PR ouverte, modifications non poussées). Le réglage reste **coupé par défaut** (choix de
+  J5) ; la page Automatisations propose de l'activer quand une automatisation `per_run` est créée.
 
 ### 5.32 Clavier, commandes, menus
 
 | Action | macOS | Ailleurs | Contexte |
 |---|---|---|---|
-| Ouvrir les automatisations | ⌘⇧A | Ctrl+Maj+A | global |
-| Ouvrir les bots | ⌘⇧B | Ctrl+Maj+B | global |
-| Besoin de vous (panneau) | ⌘⇧Y | Ctrl+Maj+Y | global |
-| Nouvelle automatisation | ⌘N | Ctrl+N | page Automatisations |
+| Ouvrir les automatisations | ⌘⌥R | Ctrl+Alt+R | global |
+| Ouvrir les bots | ⌘⌥B | Ctrl+Alt+B | global |
+| Besoin de vous (panneau) | ⌘⌥Y | Ctrl+Alt+Y | global |
+| Nouvelle automatisation, nouvel élément | ⌘⌥N | Ctrl+Alt+N | page Automatisations, accueil d'un bot |
 | Exécuter maintenant | ⌘↩ | Ctrl+Entrée | détail d'automatisation |
 | Modifier | ⌘E | Ctrl+E | détail |
 | Exécution suivante / précédente | J / K | J / K | liste des exécutions |
 | Autoriser cette version | ⌘↩ | Ctrl+Entrée | modale d'accord (Échap annule) |
-| Nouvel élément | ⌘⇧N | Ctrl+Maj+N | accueil d'un bot |
 
-Raccourcis vérifiés contre la table de J1 (conflits rendus par le test de la table) ; si un raccourci est pris, le
-plan choisit le suivant libre et met à jour cette table. Toutes les actions sont dans la palette (« Automatisations :
-… », « Bot : … »), et `@` restreint la palette aux bots.
+Libres sur `main` (`keymap/defaults.rs` : `cmd-shift-a`, `cmd-shift-n`, `ctrl-shift-a|b|n` sont pris). « Global »
+veut dire : actif aussi quand le focus est dans un terminal (Ctrl+Alt+lettre n'est pas transmis au shell pour ces
+trois touches ; le réglage de J1 « envoyer Alt au terminal » les rend au terminal si l'humain le veut). Raccourcis
+revérifiés contre la table de J1 au plan ; s'il y a conflit, le plan prend le suivant libre et met à jour cette table.
+Toutes les actions sont dans la palette (« Automatisations : … », « Bot : … ») ; `@` restreint la palette aux bots.
 
 ### 5.33 Apparence (« Atelier »)
 
@@ -1136,7 +1242,7 @@ plan choisit le suivant libre et met à jour cette table. Toutes les actions son
 
 | Mesure | Budget | Test |
 |---|---|---|
-| Démon au repos, 50 automatisations, aucune échéance | 0 réveil par minute hors échéances (une vérification d'horloge par 30 s) | `scheduler_sleeps_until_due` (horloge simulée) |
+| Démon au repos, 50 automatisations, aucune échéance | 2 réveils par minute au plus hors échéances (la vérification d'horloge de 30 s) | `scheduler_sleeps_until_due` (horloge simulée) |
 | Retard d'une exécution sur son échéance (hors étalement) | ≤ 1 s | `run_starts_within_1s` |
 | `AutomationOp.list` 500 automatisations | ≤ 20 ms | banc `automation_list_500` |
 | Page Automatisations, 500 lignes, défilement | une image ≤ 16 ms | liste virtualisée, test de rendu |
@@ -1162,7 +1268,7 @@ plan choisit le suivant libre et met à jour cette table. Toutes les actions son
 | Menace | Ce que Nyris impose | Où |
 |---|---|---|
 | Un agent crée ou modifie une automatisation pour se donner du pouvoir | accord humain par empreinte ; toute écriture efface l'accord ; `--yes`/`--approve` n'accordent pas | §5.3 |
-| Un tiers dirige un agent par un message, une issue, un courriel | entrée encadrée ; jamais d'accès complet ; courtier qui ne dit jamais oui ; bots jamais en accès complet | §5.4, §5.13 |
+| Un tiers dirige un agent par un message, une issue, un courriel | entrée encadrée ; jamais d'accès complet ; liste fermée par rôle et courtier ; bots jamais en accès complet ; Codex hors des rôles à texte de tiers | §5.4, §5.13 |
 | Un inconnu écrit au bot | liste blanche d'identités stables ; par défaut le seul propriétaire ; carte d'accès | §5.12 |
 | Une approbation glissée par la messagerie | aucune carte ne se répond hors de Nyris | §5.13 |
 | Un jeton fuit | trousseau seulement ; `curl -K -` ; environnement réduit ; aucun retour de valeur ; filtre des valeurs exactes sur les journaux et les sorties | §5.2, §5.16 |
@@ -1183,38 +1289,43 @@ l'autorisation du système.
 
 ## 7. Découpage en sous-plans, ordre et dépendances
 
-Ordre : **J13a → (J13b ∥ J13c) → (J13d ∥ J13e) → (J13f ∥ J13g)**, deux agents lourds au plus. Chaque plan part de
-`main` après la fusion du précédent de sa colonne ; J13g finit par la tâche de couverture qui exige tous les autres.
+Ordre : **J13a → J13b → (J13c ∥ J13d) → (J13e ∥ J13f) → (J13g ∥ J13h) → J13i**, deux agents lourds au plus. Neuf
+plans (la relecture de constructibilité a scindé l'ancien socle en deux et la fin en deux, et déplacé `BotAccessOp` vers
+les connecteurs, seuls à fournir des identités).
 
 | Plan | Sujet | Dépend de | Livré (vérifiable) |
 |---|---|---|---|
-| **J13a** `socle-automatisations` | contrats et migration de tout J13, coffre, `net::curl`, filtre de sortie, planificateur, exécutions, accord, profil fermé et courtier, « Besoin de vous », plafonds, CLI `automation`/`secret`/`needs-you`, raison de nettoyage `automation-run` | J6–J9 fusionnés | une automatisation créée par la CLI, accordée dans l'app, tourne à l'heure avec un faux Claude, se refuse après modification ; un jeton du coffre n'apparaît dans aucun journal |
-| **J13b** `page-declencheurs` | page Automatisations, éditeur, modale d'accord, `ShowAutomation`, déclencheurs GitHub par la cadence de J5d, attentes et `watch-pr`, registre des événements, `TriggerOp` | J13a | une PR dont la CI échoue (faux `gh`) lance une exécution ; la page liste, filtre, édite, accorde au clavier |
-| **J13c** `bots-socle` | modèle et dossier du bot, préambule, réglages de lancement, avatar (fichier et généré), page Bots et accueil, éléments, délégation, courrier entre bots, qui peut demander, cartes d'accès, nettoyage « Espaces de bot », `ShowBot` | J13a | un bot créé dans l'app répond dans son accueil, tient ses éléments, délègue un ouvrier dans un espace rangé sous lui |
-| **J13d** `routines-groupes-import` | tour d'horizon en lecture seule, suggestions, entretien de la mémoire et historique avec annulation, oublier, groupes, import (Orca, OpenClaw, Hermes, OpenBot, dossier) | J13c | un tour d'horizon refuse une écriture ; un entretien range la mémoire et s'annule ; un bot d'Orca s'importe avec ses automatisations en pause |
-| **J13e** `connecteurs` | trait `Connector`, moteur des conversations, file d'envoi, Telegram, Lark (WebSocket), iMessage et l'aide `nyris-imessage`, avatars des connecteurs, appairages | J13c | un faux serveur Telegram : message du propriétaire → tour → réponse filtrée ; un inconnu → carte d'accès ; un secret → message retenu |
-| **J13f** `google-composio` | client OAuth importé, connexion PKCE, verbes Gmail/Agenda/Drive/Docs/Sheets/Contacts, envoi sous carte, déclencheurs Gmail et Agenda, assistant `google-setup`, Composio, relais MCP en stdio, `bot tools` | J13b, J13c | un faux serveur Google : connexion, brouillon, `send` → carte, nouveau courriel → exécution ; un appel d'outil Composio passe par le relais sans que la clé quitte le démon |
-| **J13g** `workflows-triage-couverture` | workflows TOML et leur moteur durable, onglet Workflows, guide `nyris-workflows`, triage, `CapabilityList` et test de couverture, cases de `docs/features.md`, notices | J13a, J13b ; tâche finale après J13c–J13f | un workflow à 3 étapes survit à un redémarrage au milieu ; un triage rend un brouillon filtré ; toute méthode de `Request` a un verbe |
+| **J13a** `contrats-coffre-filtre` | `automations.proto` et `bots.proto` (squelettes, sections, réserves), tous les numéros, migration `0018` de tout J13, `SecretOp`, `vault.rs` (`keyring`), `net/curl.rs`, filtre de sortie, `Seams` de test | J6–J9 fusionnés | un secret posé par l'app n'apparaît ni dans un journal, ni dans `argv`, ni dans l'environnement d'un enfant ; un texte qui le contient est retenu |
+| **J13b** `automatisations-courtier` | `Schedule` et planificateur, exécutions, accord par empreinte, profil fermé et courtier (couture J7), jeton de chat, « Besoin de vous », plafonds, CLI `automation`/`secret`/`needs-you`, `ShowAutomation`, espaces `per_run` | J13a | une automatisation créée par la CLI, accordée par la confirmation de J8a, tourne à l'heure avec un faux Claude, attend dans « Besoin de vous » hors de sa liste, se refuse après modification |
+| **J13c** `page-declencheurs` | page Automatisations, éditeur, modale d'accord riche, déclencheurs GitHub (`trigger_snapshots`, couture de la cadence), attentes et `watch-pr`, registre, `TriggerOp` | J13b | une PR dont la CI échoue (faux `gh`) lance une exécution ; la page liste, filtre, édite, accorde au clavier |
+| **J13d** `bots-socle` | modèle et dossier du bot, préambule, propositions, réglages de lancement, avatar, page Bots et accueil, éléments, délégation, courrier entre bots, nettoyage « Espaces de bot », `ShowBot` | J13b | un bot répond dans son accueil, tient ses éléments, délègue un ouvrier rangé sous lui |
+| **J13e** `routines-groupes-import` | tour d'horizon, suggestions, entretien de la mémoire et historique, oublier, groupes, import | J13d | un tour d'horizon refuse une écriture ; un entretien range la mémoire et s'annule ; un bot d'Orca s'importe, ses automatisations en pause |
+| **J13f** `connecteurs` | trait `Connector`, conversations et file durable, `BotAccessOp`, cartes d'accès, Telegram, Lark, iMessage et l'aide `nyris-imessage`, avatars des connecteurs | J13d | faux Telegram : message du propriétaire → tour → réponse filtrée ; inconnu → carte d'accès ; secret → message retenu ; redémarrage pendant la file → rien de perdu |
+| **J13g** `google-composio` | client OAuth, PKCE, verbes Google, envoi sous carte, déclencheurs Gmail et Agenda, assistant, Composio, relais MCP en stdio, `bot tools` | J13c, J13d | faux Google : connexion, brouillon, `send` → carte, nouveau courriel → exécution ; un appel Composio passe par le relais sans que la clé quitte le démon |
+| **J13h** `workflows` | workflows TOML, moteur durable, onglet Workflows, guide `nyris-workflows` | J13c | un workflow à 3 étapes survit à un redémarrage au milieu ; un fichier du dépôt n'est jamais lancé sans accord |
+| **J13i** `triage-couverture` | triage, `CapabilityList`, test de couverture de toutes les méthodes, cases de `docs/features.md`, notices, ancienne spec marquée remplacée, bout en bout | tous | un triage rend un brouillon filtré ; toute méthode de `Request` a un verbe ou une exception datée |
 
 **Numéros par sous-plan** (repris en tête de chaque plan) :
 
-| Ressource | J13a | J13b | J13c | J13d | J13e | J13f | J13g |
-|---|---|---|---|---|---|---|---|
-| `Request` | 360–364 | 365 | 366–368 | 369–371 | 372–373 | 374–379 | 380–383 |
-| `Response` | 170–172 | (170) | 173 | (173) | 174 | 175–176 | 177–179 |
-| `Event` | 61–62 | (61) | 63 | (63) | 64 | (64) | (61) |
-| `AppCommand` | 38 | (38) | 39 | — | — | — | — |
-| Champs partagés | `Workspace` 84–86, `WorkspaceCreate` 53–55, `Chat`/`ChatCreate` 90–93 | — | — | — | — | — | — |
-| Migration | `0018_bots.sql` (tout J13) | — | — | — | — | — | — |
-| Capacité | `automations.v1` | `automations.triggers.v1` | `bots.v1` | `bots.routines.v1` | `connectors.v1` | `google.v1`, `bots.tools.v1` | `workflows.v1`, `triage.v1` |
+| Ressource | J13a | J13b | J13c | J13d | J13e | J13f | J13g | J13h | J13i |
+|---|---|---|---|---|---|---|---|---|---|
+| `Request` | 362 | 360, 361, 363, 364 | 365 | 366, 367 | 369–371 | 368, 372, 373 | 374–379 | 380, 381 | 382, 383 |
+| `Response` | 171 | 170, 172 | (170) | 173 | (173) | 174 | 175, 176 | 177 | 178, 179 |
+| `Event` | — | 61, 62 | (61) | 63 | (63) | 64 | (64) | (61) | — |
+| `AppCommand` | — | 38 | (38) | 39 | — | — | — | — | — |
+| Champs partagés | `Workspace` 84–86, `Chat` 90–93 (posés, remplis par les plans suivants) | — | — | — | — | — | — | — | — |
+| Migration | `0018_bots.sql` (tout J13) | — | — | — | — | — | — | — | — |
+| Capacité | `vault.v1` | `automations.v1` | `automations.triggers.v1` | `bots.v1` | `bots.routines.v1` | `connectors.v1` | `google.v1`, `bots.tools.v1` | `workflows.v1` | `triage.v1`, `capabilities.v1` |
 
 Réserve : `Request` 384–389, à donner par amendement de la table de J13a. Entre parenthèses : variante ou genre ajouté
-à un message d'un plan précédent, dans la section réservée à ce plan.
+à un message d'un plan précédent, dans la section réservée à ce plan. J13a écrit dans les `.proto` les seuls messages
+qu'il sert (`SecretOp`, `SecretReply`) et des **réserves commentées** pour les autres (`// 360 AutomationOp : J13b`) ;
+chaque plan ajoute les siens.
 
-**Tests transverses** (chaque plan les nomme avec leurs assertions) : faux agents (`fake-claude`, `fake-codex`, scripts
-de test de J7 qui rejouent `stream-json` et `app-server` et enregistrent `argv` et environnement) ; faux `gh` de J5d
-(`nyris-fake-forge`) ; faux services HTTP en boucle locale (Telegram, Lark, Google, Composio) avec `curl` autorisé en
-`http://127.0.0.1` seulement sous `cfg(test)` ou variable de test refusée en build de sortie ; faux trousseau
+**Tests transverses** (chaque plan les nomme avec leurs assertions) : faux agents (`fake-claude`, `fake-codex`,
+scripts de test de J7 qui rejouent `stream-json` et `app-server` et enregistrent `argv` et environnement) ; faux `gh`
+de J5d (`nyris-fake-forge`) ; faux services HTTP en boucle locale (Telegram, Lark, Google, Composio), leurs adresses
+et le `curl` en `http://127.0.0.1` permis par les `Seams` de J8a (§5.2), jamais en build de sortie ; faux trousseau
 `MemStore` ; fixture `chat.db` ; faux `osascript`. Aucun test ne touche un vrai service ni un vrai trousseau.
 
 ## 8. Backlog : ce que J13 laisse
@@ -1226,9 +1337,9 @@ de test de J7 qui rejouent `stream-json` et `app-server` et enregistrent `argv` 
 - Création de l'application Lark par QR si le flux d'appareil ne se vérifie pas (§5.17) → J14.
 - Paquet signé de l'aide iMessage, repli scellé du coffre sous Linux sans session → J14.
 - Membres distants d'un groupe, partage de bots → J11 s'il le décide, sinon `[cloud]`.
-- Méthodes de J0 à J12 sans verbe de CLI à la fusion de J13g : exceptions datées dans `capabilities.rs`, chacune avec
+- Méthodes de J0 à J12 sans verbe de CLI à la fusion de J13i : exceptions datées dans `capabilities.rs`, chacune avec
   son jalon.
-- L'ancienne spec `2026-12-24-j13-…` et ses dix plans : marqués « remplacés par la spec du 2026-12-28 » (J13a).
+- L'ancienne spec `2026-12-24-j13-…` et ses dix plans : marqués « remplacés par la spec du 2026-12-28 » (J13i).
 
 ## 9. Index des Rulings
 
@@ -1239,7 +1350,7 @@ de test de J7 qui rejouent `stream-json` et `app-server` et enregistrent `argv` 
 | §4 | coffre dans le trousseau par `keyring`, sans repli en clair |
 | §4 | `curl` en sous-processus, configuration sur l'entrée standard |
 | §4 | deux exceptions réseau : WebSocket de Lark, écoute OAuth sur `127.0.0.1` |
-| §4 | exécutions sans humain = chats de J7 au profil fermé, courtier qui ne dit jamais oui |
+| §4 | exécutions sans humain = chats de J7 au profil fermé, courtier |
 | §4 | workflows en TOML |
 | §5.2 | seule l'app écrit au coffre ; aucune requête ne rend une valeur |
 | §5.3 | seul un humain accorde ; `--yes`/`--approve` jamais |
@@ -1248,7 +1359,8 @@ de test de J7 qui rejouent `stream-json` et `app-server` et enregistrent `argv` 
 | §5.3 | empreinte recalculée au départ ; surveillance pendant l'exécution |
 | §5.4 | pas d'accès complet sur déclencheur de tiers |
 | §5.4 | aucun chat de bot en accès complet |
-| §5.4 | Nyris ne dit jamais oui |
+| §5.4 | liste fermée par rôle, rien au-delà ; jamais un oui au cas par cas |
+| §5.4 | Codex refusé en `look_around`, `conversation` et sur entrée de tiers |
 | §5.5 | 10 min d'écart minimal |
 | §5.5 | le planificateur dort jusqu'à l'échéance |
 | §5.6 | « Annuler » arrête vraiment le chat |
@@ -1275,6 +1387,14 @@ de test de J7 qui rejouent `stream-json` et `app-server` et enregistrent `argv` 
 | §5.28 | une seule migration posée en J13a |
 | §5.29 | aucune issue envoyée sans clic humain |
 | §5.30 | toute méthode a un verbe de CLI, test de couverture |
+| §3 | la table du coordinateur fait foi ; numéro pris → arrêt et question, jamais de débordement |
+| §5.2 | une valeur n'entre au coffre que par l'app ou par une carte confirmée dans l'app |
+| §5.8 | `trigger_snapshots` tenue par J13, couture `on_fetched` de la cadence |
+| §5.10 | le bot propose, l'humain applique (`SOUL.md`, skills) |
+| §5.16 | automate du filtre gardé en mémoire pendant la vie du démon |
+| §5.18 | l'aide iMessage reconnue par le chemin de son exécutable |
+| §5.27 | aucun champ d'entrée neuf dans `WorkspaceCreate` ni `ChatCreate` |
+| §5.28 | `extra_json` sur les tables tardives ; `conversation_queue` durable |
 
 ## 10. Questions au propriétaire
 
@@ -1306,3 +1426,35 @@ réel.
 - **Q8 — Serveur Linux sans session graphique** : sans Secret Service, aucun connecteur à jeton ne démarre en J13.
   *Recommandation* : l'accepter pour J13 ; J14 ajoute le repli scellé (forme d'Orca `orcad` : AES-256-GCM, clé liée à
   l'hôte), si vous faites tourner Nyris sur un serveur.
+- **Q9 — Invites du trousseau sous macOS** : tant que le démon n'est pas signé (J14), chaque reconstruction est une
+  autre application pour le trousseau : une invite par secret au premier démarrage. *Recommandation* : répondre
+  « Toujours autoriser » pendant le développement ; la signature de J14 (compte Apple Developer, déjà en question)
+  règle le reste.
+
+## 11. Relecture de constructibilité (intégrée)
+
+Un sous-agent neuf a lu la spec comme un constructeur, contre `main` et les plans J6 à J12 ; ses vingt points sont
+intégrés :
+
+| # | Point | Réponse dans la spec |
+|---|---|---|
+| 1 | blocs du coordinateur en collision avec les plans J11 et J12 du 2026-12-24 | §3 : la table du coordinateur remplace ces plans ; arrêt et question si un numéro est pris |
+| 2 | « jamais oui » empêchait toute exécution de finir ; Codex lit tout le disque | §5.4 : listes fermées par rôle en règles `allow` ; Codex hors des rôles à texte de tiers |
+| 3 | la cadence de J5d ne permet pas d'observer les transitions | §5.8 : `trigger_snapshots`, couture `on_fetched`, champs `gh` ajoutés, réamorçage sur `Lagged` |
+| 4 | l'aide iMessage n'était pas authentifiée | §5.18 : chemin canonique de l'exécutable, `imessage_feed_refused_from_cli` |
+| 5 | champs d'entrée `WorkspaceCreate`/`ChatCreate` dangereux | §5.27 : retirés, paramètres internes |
+| 6 | coffre contradictoire, noms incohérents, `Debug` | §5.2 : deux voies d'entrée, noms `<usage>.<uuid>`, `Debug` sans valeur |
+| 7 | nettoyage : qualification non définie, `AutomationRun` existe déjà | §5.31 réécrit |
+| 8 | coutures ne correspondant pas à J10/J11 | §5.26 : `WorkerStart`, `activity_feed::record`, preuve sur `Request`, `Scope` de J11, jeton de J10a |
+| 9 | tests impossibles sous `cfg(test)` | §5.2 : `Seams` de J8a |
+| 10 | filtre : copie durable niée, invites du trousseau | §5.16, §10 Q9 |
+| 11 | `SOUL.md` ne pouvait pas changer | §5.10 : `BotOp.propose` |
+| 12 | modale d'accord hors de `ConfirmHuman` | §5.3 : `describe` en J13b, modale riche en J13c |
+| 13 | migration figée trop tôt, colonnes manquantes, file perdue | §5.28 : `ALTER`, `extra_json`, `conversation_queue`, `daemon_settings`, `NeedsYouPayload` |
+| 14 | socle démesuré, fin mélangée, `BotAccessOp` mal placé | §7 : neuf plans |
+| 15 | raccourcis déjà pris | §5.32 : ⌘⌥R, ⌘⌥B, ⌘⌥Y, ⌘⌥N |
+| 16 | formats à inventer | §5.5 `Schedule` et forme texte unique ; `PATH` du shell de connexion ; workflows par `AutomationOp` ; budget de réveils |
+| 17 | agents ACP et rôles réservés à Claude | §3, §5.4 |
+| 18 | capacités et numérotation interne | §5.27 : capacité par opération, `capabilities.v1`, règle de numérotation |
+| 19 | crates mal décrits | §3 : `keyring` 3.6 et ses fonctions, dépendances déjà directes |
+| 20 | couverture de `docs/features.md` | §2 : lignes partielles cochées avec report |
