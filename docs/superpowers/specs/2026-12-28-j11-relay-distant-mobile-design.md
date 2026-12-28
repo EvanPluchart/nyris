@@ -1298,6 +1298,7 @@ tables et colonnes du jalon** — pourquoi : consigne du coordinateur ; les plan
 | `quick_commands` | `id`, `kind` (`terminal`, `agent`), `title`, `body`, `agent`, `submit`, `sort`, `updated_at_ms` |
 | `environments` | `id`, `workspace_id`, `project_id`, `recipe`, `recipe_hash`, `state`, `connect` (JSON), `host_id`, `last_error`, `created_at_ms`, `suspended_at_ms` |
 | `checkouts` (J3) | `+ remote_project_id`, `setup_error` |
+| ajouts par `ensure_j11_columns` (§16) | `devices.last_route` (J11a2) ; `remote_hosts.os` (J11b) ; `orch_dispatches.coordinator_device` (J11h) ; `environments.remote_workspace_id` (J11j) |
 | tables de J10 | affectations de travailleurs `+ host_id`, `coordinator_host` ; événements d'activité `+ snoozed_until`, `settled_at` (noms exacts relus sur J10 fusionné par la tâche 1 de J11a2) |
 
 Réglages du démon dans `daemon_settings` (J5a) : `link.*` (partage, adresses, port, public, nom de machine), `relay.*`
@@ -1802,6 +1803,8 @@ Chaque Ruling est écrit en entier à sa section ; ici, la liste pour relecture.
 71. Une seule migration `0016_link_hosts.sql` posée par J11a2 (§5.30).
 72. Aucun raccourci global par défaut (§5.32).
 73. Ordre des sous-plans (§10).
+75. Amendements venus des plans (§16).
+74. Réponses R1 à R40 du contrôle de constructibilité, dont les Rulings de R1, R2, R3, R6, R7, R8, R10, R11, R14, R15, R26 (§15).
 
 ## 14. Questions au propriétaire
 
@@ -1997,3 +2000,58 @@ read | settle | snooze(until) }` ; une cible terminal s'applique à tous ses év
 « vu » de J6c. **R38** : `PairRequest.proof` (clé de lien) et `PairRequest.human_proof` (clé humaine). **R39** :
 `oom_score_adj` posé dans le `pre_exec` du pty-host, par un champ du message de lancement de `pty_host.proto` (§3).
 **R40** : `zoom::scaled(px, cx)`, corrigé au §5.33.
+
+## 16. Amendements venus des plans (normatif)
+
+Les seize plans ont été écrits contre cette spec ; en les écrivant, leurs auteurs ont tranché des détails que la spec
+laissait ouverts ou qu'un fait du code contredisait. Ceux qui touchent un autre plan ou la spec sont recopiés ici ;
+chacun est écrit en entier, avec son pourquoi et son coût, dans la section « Écarts du plan avec la spec » du plan cité.
+
+**Faits du code.**
+- J3 écrit `checkouts.host_id = 'local'` (constante `LOCAL_HOST` de `projects/add.rs`), pas `meta.host_id` :
+  `Db::local_checkouts()` accepte les deux (J11a2, corrige R10) ; un `clippy.toml` interdit `Db::checkouts` hors des
+  sites permis.
+- La dictée et la mise à jour des CLI d'agents sont renvoyées à J14 par la spec J6 : `speech_transcribe` n'est servi que
+  si un moteur est inscrit (capacité `speech.host.v1`, J11d) ; le bouton « Mettre à jour les CLI d'agents » reste masqué
+  et la l. 650 reste `[~]` (J11m, J11n).
+- Aucun serveur MCP de Nyris n'existe dans J8 : J11h l'écrit à la main (tâche 7).
+
+**Protocole** (tous dans les blocs de J11, aucun numéro de réserve pris) :
+- `ClientKind` passe dans `link.proto`, `daemon.proto` fait `import public` (J11a2) ; énumération `LinkScope { READ = 1,
+  CONTROL = 2 }` sans `admin` dans `link.proto` (J11a1) ; message `PairDeviceConfirm { accepted }` du canal
+  d'appairage (J11a1) ; `RelayRoute.pin` = SHA-256 du SPKI du relais (J11a1, J11c).
+- Un tunnel qui ne s'ouvre pas répond `Response { id: 0, error }` à la place du `HelloAck` (J11b) ; `Delegation.depth`
+  (J11b) ; l'événement 46 a pour type `PairNotice` (le nom `PairPending` est pris par le canal, J11b).
+- `RemoteHost.traces` 30, `RemoteHost.better_path` 31, `RemoteHostList.with_traces` 30 (J11c) ; `RemoteHost.state`
+  gagne `stopped` (J11g).
+- `HostTransfer` (299) porte un `oneof { start, read, write }` (J11f) ; `AgentSessionImport.workspace_id` 5 (J11h).
+- `ExternalEditorOpen` (`files.proto`, J9a, libre après J9 : 5) gagne `ssh_host_id` 15 et `remote_path` 16 (J11f,
+  règle du §3).
+- Message de lancement du pty-host : `Spawn.oom_score_adj = 18`, capacité du pty-host `pty.oom_score_adj.v1` (J11i).
+- `AttentionSet` gagne l'action `reopen` (« Annuler », J11d).
+- Interface C : rappels avec `void *ctx`, `NyrisCallbacks.abi_version`, fonction pure `nyris_link_human_message`,
+  `generation` de session (J11k1).
+
+**Règles.**
+- Une signature d'appareil fausse rend `DEVICE_UNKNOWN`, comme un appareil inconnu ; `DEVICE_REVOKED` seulement après
+  une signature valide (J11a2).
+- Un `LinkSettingsSet` qui élargit l'exposition exige un geste humain local ; restreindre reste libre (J11a2).
+- Les interdits de lecture s'étendent aux identifiants courants (`gh`, `.git-credentials`, `.netrc`, `.gnupg`, AWS,
+  Docker, Kubernetes) et se vérifient aussi par `(dev, inode)` (J11a2).
+- `device_action { revoke }` visant l'appareil appelant lui-même est `Control` sans preuve (`nyris auth logout`, J11b).
+- Le démon ne coupe jamais un tunnel qui marche pour changer de chemin : il pose `better_path`, l'app ouvre un tunnel
+  neuf, se rattache, puis ferme l'ancien (J11c, précise §5.14).
+- Le secret d'admission du relais est dérivé de sa clé (HKDF) ; un seul élément `relay/server` (J11c).
+- `curl` reçoit URL et en-têtes par `-K -` sur stdin et le corps par un fichier 0600 éphémère, le point UnifiedPush et le
+  sujet ntfy étant des secrets (J11d, remplace « corps sur stdin » du §5.16).
+- `PresenceReport` est réservé au genre `desktop` : un rapport toutes les 30 s, périmé à 90 s (J11d).
+- Un dossier de transfert `<NYRIS_HOME>/transfer/` est la seule écriture absolue admise d'une connexion distante dans
+  la garde de J9, purgé à 24 h (J11h, sert R22 et J11m).
+- `skills install --host --approve` et `skills copy --approve` depuis une CLI distante sortent avec 3 (§5.11 l'emporte
+  sur la phrase du §5.25, J11h).
+- Un espace distant se nomme `host_id:workspace_id` dans les documents locaux (J11e, précise R25).
+- `profile export` écrit un dossier, pas une archive (J11i) ; un environnement garde son espace dans le démon du projet
+  et désigne l'espace réel sur la machine par `environments.remote_workspace_id` (J11j).
+
+**Ordre.** Ruling: **les parties « app » des tâches 9 à 11 de J11f et sa tâche 12 partent après la fusion de J11e** —
+pourquoi : elles ont besoin de `Hosts` — coût si faux : J11f et J11e ne sont parallèles que pour le démon.
