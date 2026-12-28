@@ -208,7 +208,7 @@ est public : aucun chemin, compte, site, appareil ni réglage du propriétaire n
   la phrase de J8a (« Ce démon ne gère pas <capacité> … »).
 - **Dépendances de jalons.** J12 suppose fusionnés J6a (jeton d'agent), J7a et J7d (chat, pièces jointes), J8a à J8e
   (CLI, `AppCommand`, test humain, classement de l'appelant, skills, MCP, plugins), J9a à J9d (garde de chemin,
-  ouverture de fichiers, aperçu Markdown), J10 (appel `curl` gardé) ; J12m, J12n et J12o supposent J11. Aucun de ces
+  ouverture de fichiers, aperçu Markdown), J10 (appel `curl` gardé) et J11 en entier : tout J12 démarre après la fusion de J11. Aucun de ces
   plans n'est fusionné à la date de cette spec : chaque plan J12 le dit dans son en-tête et sa tâche 1 relève les noms
   réels.
 - **Outils du système**, comme `git`, `gh` et `curl` (architecture §3) : un navigateur Chromium installé, `xcrun
@@ -329,7 +329,7 @@ rien de l'humain sans accord » tient par le profil `ask` — si faux (le propri
 | | Pour | Contre |
 |---|---|---|
 | Un élément du trousseau du système par mot de passe | aucune cryptographie à nous | le démon, signé ad hoc, change de signature à chaque version : une invite du trousseau par élément après chaque mise à jour |
-| **Une clé maîtresse dans le magasin du système (Trousseau macOS, DPAPI Windows, Secret Service Linux), un fichier coffre chiffré par AES-256-GCM, index et chaque mot de passe scellés à part (forme d'Orca)** | une seule invite par version ; un remplissage ne descelle qu'un mot de passe | `aes-gcm` à ajouter ; une clé à faire tourner |
+| **Une clé maîtresse dans le magasin du système (`keyring-core` de J10e : Trousseau macOS, Gestionnaire d'identifiants Windows, Secret Service Linux), un fichier coffre chiffré par AES-256-GCM, index et chaque mot de passe scellés à part (forme d'Orca)** | une seule invite par version ; un remplissage ne descelle qu'un mot de passe | `aes-gcm` à ajouter ; une clé à faire tourner |
 
 Ruling R6: **clé maîtresse dans le magasin du système, coffre chiffré par Nyris, un scellé par entrée** — une invite
 par mise à jour plutôt qu'une par mot de passe ; la forme d'Orca a fait ses preuves — si faux (le coffre de J14 en

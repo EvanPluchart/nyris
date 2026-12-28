@@ -524,8 +524,9 @@ suivant remplit ses tables sans migration.
 - **Homebrew** (l. 821) : un tap du projet avec les casks `nyris` et `nyris@rc` (`auto_updates true`, `binary` qui
   expose `nyris`, `depends_on macos:`), mis à jour par la CI ; forme du cask d'Orca, créditée. L'entrée dans
   `homebrew/cask` reste après la v1 (§11.4).
-- **Archive serveur** : `nyris-server-<version>-linux-<arch>.tar.gz` (démon, pty-host, CLI), déjà prévue par J11 pour
-  les hôtes distants ; J14b la publie et la décrit dans le manifeste (`kind: server-tar`) sans s'en servir.
+- **Archive serveur** : `nyris-server-<version>-<plateforme>.tar.gz` (démon, pty-host, CLI ; Linux x64 et arm64, macOS
+  x64 et arm64 de J11f, Linux musl de J11j), déjà publiée par J11 pour les hôtes distants ; J14b la publie et la décrit
+  dans le manifeste (`kind: server`, J11f) sans s'en servir.
 - **Notices** : `THIRD_PARTY_NOTICES.md` produit par la CI depuis `cargo about` et les notices écrites à la main (Orca,
   T3Code, Windows Terminal) ; la publication échoue si un crate porte une licence hors liste (MIT, Apache-2.0, BSD-2/3,
   ISC, Zlib, 0BSD, Unicode-3.0, MPL-2.0 non modifiée).
@@ -1056,18 +1057,8 @@ navigation au clavier et les tests listent les pages — coût si faux : aucun.
     `nyris` du démon invité posé par J11g (`~/.nyris/bin/nyris`), et l'ajoute au `PATH` par `~/.profile` (ligne marquée
     « Nyris », retirée par la désinstallation) ; distribution sans démon invité → refus « Ajoutez d'abord cette
     distribution (Machines > WSL) » ;
-  - **agents** *(servis par le démon invité de J11g ; ce qui suit est remplacé)* : la détection de J6a tourne aussi dans chaque distribution en marche (`wsl.exe -d <distro> --exec sh -lc
-    'command -v claude codex …'`) ; le catalogue montre « Claude (Ubuntu) » ; le lancement passe par le shell WSL de
-    J2c2 ; les hooks posés dans `~/.claude/settings.json` **de la distribution** appellent `nyris hook` (le script
-    ci-dessus), qui atteint le démon Windows par `nyris.exe` ;
-  - **Codex sous WSL** (J6 §8 l. 270, « enveloppe de Codex » ; *servi par le démon invité de J11g*) : `CODEX_HOME` de la distribution (chemin Linux), le verrou
-    de J6d pris côté Windows par le chemin `\\wsl.localhost\<distro>\…` ;
-  - les projets ajoutés par `\\wsl.localhost\<distro>\…` gardent ce chemin ; git y tourne par `wsl.exe -d <distro> --cd
-    <chemin linux> git …` quand le dépôt est dans la distribution (bien plus rapide que git Windows sur le partage 9P) ;
-    Ruling: **git d'un dépôt WSL exécuté dans la distribution** — pourquoi : git Windows sur `\\wsl.localhost` est lent et
-    se trompe sur les droits — coût si faux : un chemin d'exécution de plus à maintenir dans `scm/exec.rs`.
-  - Les parties de WSL qui relèvent des hôtes distants (démon dans la distribution, relais vers le téléphone) restent à
-    J11 ; J14k les rattache si J11 les a laissées.
+  - agents, Codex, hooks et git d'un dépôt dans une distribution : servis par le démon invité de J11g (spec J11 §5.24) ;
+    J14 n'y ajoute rien.
 
 ### 5.17 Dette et reports (J14k)
 

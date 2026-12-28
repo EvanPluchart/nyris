@@ -270,24 +270,6 @@ Windows : installez Nyris ».
 
 ### Task 8 : *(retirée par la réconciliation du 2026-12-28 : agents, Codex et git dans une distribution sont servis par le démon invité de J11g)*
 
-**Files (retirés, ne pas construire : la suite de cette tâche reste comme trace) :** `crates/nyris-daemon/src/wsl/agents.rs` ; Modify la détection d'agents de J6a, la pose des hooks de
-J6b (configuration de la distribution), le verrou de `CODEX_HOME` de J6d, `crates/nyris-daemon/src/scm/exec.rs` ; Test :
-`tests/wsl.rs`.
-
-**Interfaces :** détection : pour chaque distribution en marche, `exec::run(d, ["sh", "-lc", "for a in \"$@\"; do
-command -v \"$a\"; done", "sh", <noms du catalogue>…])` ; agents montrés « Claude (Ubuntu) » ; lancement par le shell
-WSL de J2c2 (`terminal.windows_shell = wsl`, `wsl_distro`) ; hooks : `~/.claude/settings.json` et configuration de Codex
-**de la distribution**, lus et écrits par `wsl.exe --exec` (`cat`, écriture par `tee` d'un fichier temporaire puis `mv`,
-entrées marquées « Nyris » comme J6b) appelant `nyris hook` (script de la tâche 7) ; Codex : `CODEX_HOME` Linux de la
-distribution, verrou pris côté Windows par `\\wsl.localhost\<distro>\<chemin>` ; git : `scm::exec` choisit, pour un
-dépôt dont le chemin commence par `\\wsl.localhost\<distro>\` ou `\\wsl$\<distro>\`, `wsl.exe -d <distro> --cd <chemin
-linux> --exec git …` (chemin traduit par une fonction pure `unc_to_linux`) avec la neutralisation de J5 (variables
-`GIT_*` de l'environnement Windows non transmises).
-- [ ] **Step 1 : tests rouges** : `wsl_agents_detected_per_distro` ; `wsl_hooks_written_in_distro_marked` ;
-  `codex_home_linux_lock_windows_path` ; `unc_to_linux` (`\\wsl.localhost\Ubuntu\home\x\p` → `/home/x/p`, `\\wsl$\…`
-  aussi) ; `git_in_wsl_repo_runs_in_distro` ; `git_neutralization_kept_in_wsl`.
-- [ ] **Step 2–4 :** → FAIL ; implémenter ; → PASS ; porte Windows. **Step 5 :** commit « WSL : agents, Codex, git ».
-
 ### Task 9 : page Windows, page Terminal, `nyris wsl register` (ajouté à la CLI de J11g)
 
 **Files :** Modify les blocs `Page::Windows` et `Page::Terminal` (`register_block` de J14a) ; Modify

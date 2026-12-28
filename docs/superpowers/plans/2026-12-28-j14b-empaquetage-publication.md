@@ -16,8 +16,9 @@ publication où aucun secret ne fuit, et un démon qui sait comment il a été i
 **Architecture :**
 - **Runtime** : `crates/nyris-runtime/src/release/{mod.rs,manifest.rs,keys.rs,verify.rs,version.rs}` (format du
   manifeste, clés publiques compilées, vérification pure, comparaison de versions) — J14c les consomme.
-- **Outil de publication** (jamais livré) : crate neuf `crates/nyris-release` (binaire `nyris-release`) : `manifest`
-  (écrit `nyris-release.json` et `SHA256SUMS` depuis un dossier d'artefacts), `verify` (vérifie un manifeste et sa
+- **Outil de publication** (jamais livré) : crate `crates/nyris-release` **posé par J11f** (binaire `nyris-release` :
+  `manifest` réduit aux archives serveur, `signed-bytes`, `verify`), que J14b étend : `manifest` (tous les artefacts,
+  écrit `nyris-release.json`, et `SHA256SUMS` ajouté ici), `verify` (vérifie un manifeste et sa
   signature avec les clés compilées), `freshness`, `keys` (écrit `keys.json`).
 - **Empaquetage** : `packaging/{macos,windows,linux,homebrew}/`, scripts `scripts/package/{macos.sh,windows.ps1,
   linux.sh}`, `scripts/release/gen-keys.sh`.
@@ -194,7 +195,8 @@ Test : `crates/nyris-release/tests/cli.rs` (J11f, complété).
   - `nyris-release manifest --dir <artefacts> --version <v> --channel <c> --notes-url <u> --pty-protocol <n>
     --min-pty-protocol <n> --min-os-macos <v> --min-os-windows <v> --min-glibc <v> [--security] [--min-safe <v>] --out
     <fichier>` : liste les artefacts par motif de nom (`Nyris-<v>-macos-universal.{dmg,zip}`, `Nyris-<v>-windows-x64-
-    setup.exe`, `Nyris-<v>-linux-<arch>.{AppImage,deb,rpm}`, `nyris-server-<v>-linux-<arch>.tar.gz`), lit `signing` dans
+    setup.exe`, `Nyris-<v>-linux-<arch>.{AppImage,deb,rpm}`, `nyris-server-<v>-<plateforme>.tar.gz` de J11f et J11j : `linux-x64`,
+    `linux-arm64`, `macos-x64`, `macos-arm64`, `linux-x64-musl`, `linux-arm64-musl`), lit `signing` dans
     `<artefact>.signing` écrit par l'étape de signature, écrit le JSON (clés triées) et `SHA256SUMS` ;
   - `nyris-release signed-bytes --usage <u> <fichier>` : écrit sur stdout les octets à signer (préfixe + corps), pour
     `openssl dgst -sha256 -sign` ;

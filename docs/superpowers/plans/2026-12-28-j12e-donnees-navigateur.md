@@ -915,7 +915,9 @@ Windows (Gestionnaire d'identifiants) et Linux (Secret Service) : il n'y a ni DP
 pour la clé maîtresse. `security-framework`, `oo7` et `windows` restent pour `keys.rs` (clés des navigateurs sources).
 
 **Files :** Create `crates/nyris-daemon/src/secrets/keystore.rs` ; Modify `crates/nyris-daemon/{Cargo.toml,
-src/secrets/{mod.rs,vault.rs},src/vault/store.rs}`, `crates/nyris-app/src/setup_guide.rs` (une source enregistrée) ; Test : `#[cfg(test)]`
+src/secrets/{mod.rs,vault.rs},src/vault/{mod.rs,store.rs},src/trackers/{sources.rs,linear.rs,jira.rs},src/link/mod.rs}`
+(appelants de `Vault::put/get/delete` : sources de tickets de J10e et `KeyringOps` délégué de J11a2 T3, qui passent
+`Fallback::File`), `crates/nyris-app/src/setup_guide.rs` (une source enregistrée) ; Test : `#[cfg(test)]`
 de `keystore.rs`, `tests/browser_vault.rs`, CI par OS (`live-engines`).
 
 **Interfaces :**

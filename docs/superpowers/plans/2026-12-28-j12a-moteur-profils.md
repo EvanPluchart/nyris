@@ -1195,8 +1195,8 @@ Cette tâche avance par paliers de tests : chaque groupe rouge puis vert avant l
       agent_session_id)` (fin de session : ses cartes `withdrawn`) ; au démarrage du démon, toute ligne `pending` passe
       `withdrawn` (sa session est morte) ;
     - `pub(crate) fn may_answer(kind: EffectiveKind, human_proof: bool) -> bool` (pur : `Desktop` effectif → vrai ;
-      `Mobile` avec preuve humaine de J11 §5.10 → vrai si `ClientKind::Mobile` existe (tâche 1, Step 0), sinon branche
-      absente ; tout autre genre, `Cli` compris, même avec `--yes`, `PeerKind::Plugin` de J12h, ou une connexion qui
+      `Mobile` avec preuve humaine de J11 §5.10 → vrai (`ClientKind::Mobile` de J11a1 et preuve humaine
+      de J11a2, fusionnés avant J12) ; tout autre genre, `Cli` compris, même avec `--yes`, `PeerKind::Plugin` de J12h, ou une connexion qui
       déclare `Desktop` depuis un terminal → faux) ;
     - `pub(crate) fn consent_error(code: &str, message: &str, card: &v1::ConsentCard) -> v1::Error` (`consent_id` = id
       de la carte ; sortie 3 côté CLI).
@@ -1686,7 +1686,7 @@ server.rs,db/browser.rs}` ; Test : `#[cfg(test)]` de `downloads.rs`, `tests/brow
 | `access::range_of` pour la garde de destination de `net::fetch` | J12i |
 | `spawn::isolated` pour l'aide hors macOS ; `ConsentKind` 30–39 ; `consent_cards.rs` pour les cartes d'app ; `Status.computer_helper` (33) | J12j, J12k |
 | `spawn::isolated` pour `idb`, `adb`, `emulator`, `scrcpy` ; `chunk` et la voie basse priorité pour les images d'émulateur (256 Kio) ; `ConsentKind` 40–49 ; `emulator_groups`, `emulator_leases`, `emulator_device_grants` | J12l |
-| Branche « mobile à preuve humaine » de `may_answer` (si absente) ; bras de `link::scope::rule` des requêtes de J12 qu'un plan aurait omis ; `range_of` pour le préfiltre du mode SSH (R51) ; `browser_profiles.remote_route` ; `spawn::isolated` pour `ssh -D` ; `ConsentKind` 50–59 | J12m |
+| Bras de `link::scope::rule` des requêtes de J12 qu'un plan aurait omis ; `range_of` pour le préfiltre du mode SSH (R51) ; `browser_profiles.remote_route` ; `spawn::isolated` pour `ssh -D` ; `ConsentKind` 50–59 | J12m |
 | Diffusion vers le téléphone par `Screencast::subscribe` et `StreamChunk` | J12n, J12o |
 | Lignes de report vers J14 écrites par J12a T14 ; une colonne oubliée d'une table de J12 → `<table>_extra`, jamais une migration de plus | tous |
 

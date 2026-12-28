@@ -400,7 +400,7 @@ Modify `proto/nyris/v1/{link.proto,daemon.proto,orchestration.proto}`, `crates/n
 ### Task 2 : envoi par l'appel `curl` gardé, file, regroupement, plafonds, révocation
 
 **Files :** Create `crates/nyris-daemon/src/notify/queue.rs` ; Modify `crates/nyris-daemon/src/{net/curl.rs,
-notify/mod.rs,activity_feed.rs,link/devices.rs,main.rs}`, `crates/nyris-fake-tracker/src/main.rs` ; Test :
+vault/curl_stdin.rs,notify/mod.rs,activity_feed.rs,link/devices.rs,main.rs}`, `crates/nyris-fake-tracker/src/main.rs` ; Test :
 `#[cfg(test)]` de `queue.rs`, `curl.rs`, `tests/notify.rs`.
 
 **Interfaces :**
@@ -413,15 +413,19 @@ notify/mod.rs,activity_feed.rs,link/devices.rs,main.rs}`, `crates/nyris-fake-tra
   - `net/curl.rs` (J10e) — même fonction `call`, rien de dupliqué :
     - `Provider::Notify` (sémaphore de 4 comme les autres fournisseurs) ; *(réconciliation du 2026-12-28 : un en-tête
       secret — jeton ntfy, `Authorization` VAPID — passe par `Call.auth: Auth` de J10e (`Auth::Header`), écrit par
-      `curl_stdin::config` ; `Target::Secret.headers` ne porte que des en-têtes non secrets, et `secret_config` appelle
-      `curl_stdin::config` pour l'URL et l'autorisation au lieu de les écrire lui-même)* ;
+      `curl_stdin::config` ; `Target::Secret.headers` ne porte que des en-têtes non secrets ; pas de `secret_config` : la configuration est
+      rendue par `curl_stdin::config`, étendu ci-dessous)* ;
+  - `vault/curl_stdin.rs` (J10e, étendu ici, premier jalon qui en a besoin) : `config(url: &str, auth: &Auth, method:
+    &str, headers: &[(String, String)], body: Body<'_>) -> Result<Zeroizing<String>, v1::Error>` avec `pub(crate) enum
+    Body<'a> { None, Json(&'a str), File(&'a Path) }` ; `Content-Type: application/json` seulement avec `Body::Json` ;
+    `Accept: application/json` n'est plus forcé : `call` le passe dans `headers` pour `Linear` et `Jira` (configuration
+    des tickets identique ; J11d adapte les appels des tests de J10e à la signature, mêmes lignes attendues) ; `Body::File` → `data-binary = "@<chemin>"` ; nom d'en-tête
+    `^[A-Za-z0-9-]{1,40}$`, `\r`, `\n`, NUL refusés → `invalid_argument`. J12i (`fetch_args`), J13a (`headers`, `form`)
+    et J14a l'appellent, aucun ne réécrit ces lignes ;
     - `pub(crate) enum Target<'a> { Argv(&'a str), Secret { url: &'a str, headers: Vec<(String, String)>, body_file:
       Option<&'a Path> } }` (champ `Call.target`) : `Secret` → argv `-q -K - --proto =https --tlsv1.2 -sS --max-time
       <s> --max-filesize <n> -o - -w "\n%{http_code}"` sans URL ni en-tête, et sur stdin la configuration rendue par
-      `pub(crate) fn secret_config(url: &str, headers: &[(String, String)], body_file: Option<&Path>, method: &str) ->
-      Result<String, v1::Error>` (pur : lignes `url = "…"`, `header = "Nom: valeur"`, `request = "DELETE"` hors POST,
-      `data-binary = "@<chemin>"` ; `\` et `"` échappés ; nom d'en-tête `^[A-Za-z0-9-]{1,40}$` ; `\r`, `\n`, NUL refusés
-      → `invalid_argument`) ;
+      `curl_stdin::config(url, &c.auth, method, &headers, body_file.map_or(Body::None, Body::File))` ;
     - `Call.max_time_s` (20 pour les tickets, **10** pour `Notify`) ; `Call.retries: &'static [Duration]` (vide pour
       les tickets ; `Notify` : `[1 s, 4 s]`, soit 3 essais) : nouvel essai sur échec réseau de `curl` (codes 6, 7, 28,
       35, 52, 56), 5xx ou 429 ; jamais sur un autre 4xx ; 3xx → refus comme J10e (aucun `-L`).

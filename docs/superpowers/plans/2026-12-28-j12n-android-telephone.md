@@ -56,7 +56,7 @@ par `HumanGesture`) ; **aucune bibliothèque neuve** ; versions celles de `gradl
 (API 30) et plus ; aucun Google Play Services.
 
 **Spec :** `docs/superpowers/specs/2026-12-28-j12-navigateur-emulateur-computer-use-design.md`. Sections utilisées :
-§1 ; §2 objectif 12 ; §3 (dépendances : « J12m, J12n et J12o supposent J11 » ; secrets ; licences ; Atelier) ; §5.5
+§1 ; §2 objectif 12 ; §3 (dépendances : « tout J12 démarre après la fusion de J11 » ; secrets ; licences ; Atelier) ; §5.5
 (image diffusée, saisie, accusés, deux images en vol) ; §5.20 (gestes en coordonnées, boutons, appareils physiques
 sous carte R49) ; **§5.22 « Téléphone »** (session de navigateur diffusée, l. 646 ; simulateur ou émulateur avec
 « secouer », l. 667 ; aperçu flottant, l. 668 ; réglages Navigateur, l. 651 ; R52 ; portées) ; §5.24 (« carte de J12

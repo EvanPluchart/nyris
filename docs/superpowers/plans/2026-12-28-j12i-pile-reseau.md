@@ -378,8 +378,9 @@ fichiers nommés, message en français, lignes d'attribution du dispatch ; jamai
     max_bytes: u64, pub resolve: (&'a str, u16, IpAddr), pub http: bool, pub sse: bool }` ; `pub(crate) fn fetch_args(a:
     &CurlArgs) -> Vec<String>` (nommée ainsi : `args` est celle de J10e) (pur ; ordre : `-q`, `--proto` `=https` (`=http` si `http`), `--tlsv1.2`, `-sS`,
     `--max-time 10`, `--max-filesize <max_bytes>`, `--noproxy '*'`, `--resolve <hôte>:<port>:<adresse>` (IPv6 entre
-    crochets), `-K -` (configuration sur stdin : `url`, `header` de `headers`, ligne d'autorisation de `curl_stdin::config` si
-    `auth`, `request = "POST"` et `data-binary = "@<body_file>"` si corps ; réconciliation du 2026-12-28 : plus de
+    crochets), `-K -` (configuration sur stdin rendue par `curl_stdin::config(url, auth, method, headers,
+    Body::File(body_file))` de J10e étendu par J11d : `url`, `headers`, autorisation si `auth`, `request = "POST"` et
+    `data-binary = "@<body_file>"` si corps ; réconciliation du 2026-12-28 : plus de
     `--variable`/`--expand-header`, ni de `-H` en `argv`, ni de corps sur stdin), `-N` si `sse`, `-o -`, `-w '%{stderr}%{json}\n'` (métadonnées sur stderr,
     corps propre sur stdout), sans l'URL (elle est dans la configuration) ; **jamais** `-L`, `--location`, `-k`, `--insecure`) ; `pub(crate) struct CurlOut {
     pub status: u16, pub content_type: String, pub redirect_url: Option<String>, pub body: Vec<u8> }` ; `pub(crate)

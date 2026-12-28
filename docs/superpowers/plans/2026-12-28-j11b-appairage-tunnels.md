@@ -182,8 +182,9 @@ Ordre : **1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10**, un seul ag
 **Fichiers que J11b crée :**
 `crates/nyris-daemon/src/link/{offers.rs,pairing.rs,devices.rs,human.rs,machine.rs,outbound.rs,hosts.rs,tunnel.rs,
 delegation.rs}`, `crates/nyris-daemon/src/db/hosts.rs`, `crates/nyris-daemon/tests/{pairing.rs,tunnels.rs,
-link_e2e.rs,common/link.rs}` ; `crates/nyris-runtime/src/qr.rs` ; `crates/nyris-cli/src/{pair.rs,auth.rs,host_opt.rs}`,
-`crates/nyris-cli/tests/{pair.rs,host.rs}` ; `crates/nyris-app/src/{settings_window/devices.rs,pair_dialog.rs}`.
+common/link.rs}` ; `crates/nyris-runtime/src/qr.rs` ; `crates/nyris-cli/src/{pair.rs,auth.rs,host_opt.rs}`,
+`crates/nyris-cli/tests/{pair.rs,host.rs}` ; `crates/nyris-app/src/{settings_window/devices.rs,pair_dialog.rs}`. Modifie (sans le créer) `crates/nyris-daemon/tests/link_e2e.rs`,
+posé par J11a2.
 
 ## Global Constraints
 

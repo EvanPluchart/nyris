@@ -58,7 +58,7 @@ décodage matériel H.264, plateforme) ; `UIImage(data:)` (JPEG, PNG) ; secousse
 celles de J11l.
 
 **Spec :** `docs/superpowers/specs/2026-12-28-j12-navigateur-emulateur-computer-use-design.md`. Sections utilisées :
-§1 ; §2 objectif 12 ; §3 (dépendances : « J12m, J12n et J12o supposent J11 » ; secrets ; licences ; Atelier) ; §5.5
+§1 ; §2 objectif 12 ; §3 (dépendances : « tout J12 démarre après la fusion de J11 » ; secrets ; licences ; Atelier) ; §5.5
 (image diffusée, saisie, accusés, deux images en vol) ; §5.20 (gestes en coordonnées, boutons, R47 : pas de rotation
 iOS, R49) ; **§5.22 « Téléphone »** (l. 646, 667, 668, 651 ; R52 ; portées) ; §5.24 (« carte de J12 depuis le
 téléphone | preuve humaine (J11 §5.10) ») ; §5.28 R40 ; §5.30 ; §7 ; §8. Rulings : **R52**, **R53**, R13, R40, R47,

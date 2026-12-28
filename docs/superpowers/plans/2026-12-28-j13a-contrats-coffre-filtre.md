@@ -232,12 +232,13 @@ pour ses secrets), les sources de tickets de J10e gardent `File`.
 
 ### Task 4 : `net/curl.rs` étendu (posé par J10e)
 
-**Files :** Modify `crates/nyris-daemon/src/net/curl.rs` (J10e T3, étendu par J11d T2) ; Create
+**Files :** Modify `crates/nyris-daemon/src/net/curl.rs` (J10e T3, étendu par J11d T2), `crates/nyris-daemon/src/vault/curl_stdin.rs`
+(J10e T3, étendu par J11d T2 : `Auth::header`, variante `Body::Form`) ; Create
 `crates/nyris-daemon/tests/common/fake_http.rs` ; Test : `#[cfg(test)]` de `curl.rs`, `crates/nyris-daemon/tests/curl.rs`.
 
 **Réconciliation (2026-12-28).** `net/curl.rs` existe : J13a ne le crée pas et ne crée pas de seconde fonction
 d'appel. Les types ci-dessous sont ajoutés à ceux de J10e et J11d (`Call`, `Provider`, `Auth`, `Target::Secret`,
-`secret_config`, `max_time_s`) ou les réutilisent quand ils existent déjà ; la fonction reste
+`max_time_s`, `curl_stdin::config` étendu par J11d) ou les réutilisent quand ils existent déjà ; la fonction reste
 `pub(crate) async fn call(net: &Net, c: Call<'_>)` de J10e. `Provider` gagne `Service(&'static str)` (sémaphore de 4
 par service ; 3xx rendu tel quel, jamais suivi ; codes d'erreur de J13 au lieu des `tracker_*`). Le faux `curl` est
 celui de `nyris-fake-tracker` (J10e), et non un second binaire.
@@ -247,7 +248,8 @@ celui de `nyris-fake-tracker` (J10e), et non un second binaire.
   - *(réconciliation du 2026-12-28 : pas de second `Call`.)* `Call<'a>` de J10e et J11d (`provider`, `url: &str`,
     `method`, `body`, `auth: Auth`, `max_bytes`, `cache`, `target`, `max_time_s`, `retries`) gagne seulement
     `headers: &'a [(String, String)]` (en-têtes **non secrets**, écrits dans la configuration) et `form: Option<&'a
-    [(String, String)]>` (formulaire écrit dans la configuration) ; un corps JSON passe par `body`, un fichier par
+    [(String, String)]>` (formulaire écrit dans la configuration par la variante `Body::Form(&[(String, String)])` ajoutée
+    au `Body` de `curl_stdin::config` : une ligne `data-urlencode = "nom=valeur"` par champ) ; un corps JSON passe par `body`, un fichier par
     `Target::Secret { body_file }` de J11d ; **le secret passe par `auth: Auth` de J10e** (`Auth::Header("Authorization:
     Bearer …")`, ou `Auth::User`), jamais par un en-tête ni une `HeaderValue::Secret`. `Secret` (tâche 3) se convertit en
     `Auth` par `Auth::header(name, &Secret)`, ajouté à `vault/curl_stdin.rs`.
