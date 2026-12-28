@@ -178,7 +178,7 @@ Départs retenus (vérifiés dans `proto/` de `main` et les tables des plans J6a
   `match` imbriqué de plus dans `server.rs`, aucun coût de fil.
 - Capacités (une par sous-plan qui touche le démon) : `settings.v1` (J14a), `install.v1` (J14b), `update.v1` (J14c),
   `vault.v1` (constante de J10e, annoncée par J13a, étendue par J14d), `themes.catalog.v1` (J14e), `import.orca.v2` (J14f), `diag.v1` (J14g), `lifecycle.v1` (J14h),
-  `wsl.v1` et `terminal.shell_kind.v1` (J14j), `profile.state.v1` (J14k), `lsp.v1` et `git.rebase.v1` (J14l),
+  `terminal.shell_kind.v1` (J14j ; `wsl.v1` est de J11g), `profile.state.v1` (J14k), `lsp.v1` et `git.rebase.v1` (J14l),
   `agents.extra.v1` et `speech.v1` (J14m), `forges.extra.v1` (J14n). Sans elle côté démon, l'app masque la page ou le
   geste et la CLI refuse avec la phrase de J8a (« le démon ne sait pas encore faire ça ; mettez Nyris à jour »). Sans
   elle côté client (annoncée dans `Hello`), le démon ne lui pousse pas l'événement correspondant.
@@ -340,14 +340,13 @@ faux : J14 attend J13 ; aucun plan de J14 ne peut prendre de l'avance sur la cha
 
 ### 4.8 WSL
 
-| | Pour | Contre |
-|---|---|---|
-| Un démon géré dans chaque distribution, rejoint par un pont | parité d'Orca (`orcad` dans WSL) | dépend des hôtes distants de J11, en cours d'écriture |
-| **Le démon Windows exécute dans la distribution par `wsl.exe -d <distro> --` ; les hooks de la distribution appellent `nyris.exe` par l'interopérabilité de WSL** | aucune dépendance à J11 ; `nyris.exe` parle au tube nommé nativement | l'interopérabilité peut être coupée (`/etc/wsl.conf`) |
-
-Ruling: **la seconde** — pourquoi : J2c2 lance déjà les shells WSL par `wsl.exe` ; l'interopérabilité est active par
-défaut ; un hook n'a besoin que d'atteindre le démon — coût si faux : passer au démon géré de J11 quand il existe (J14k
-le note), sans changer l'interface.
+*(Réconciliation du 2026-12-28, §15 : remplace le tableau et le Ruling d'origine.)* Ruling: **WSL appartient à J11g
+(spec J11 §5.24) : un démon géré dans chaque distribution, rejoint par un pont, qui relaie les hooks des agents de la
+distribution et y lance agents, Codex et git ; J14j n'ajoute que ce que J11g ne couvre pas : le genre de shell
+(`shell_kind`), le ConPTY livré (`Spawn.bundled_conpty`) et l'inscription de la commande `nyris` dans la distribution
+(variante `register_cli` de `wsl_host_action`, l. 805)** — pourquoi : J11 passe avant J14 et a déjà choisi le démon
+invité ; deux architectures (interopérabilité et démon invité) se contrediraient sur le chemin des hooks — coût si
+faux : une distribution sans démon invité n'a pas de hooks ; c'est le cas que J11g traite (« Ajouter »).
 
 ## 5. Design détaillé
 
@@ -1047,18 +1046,18 @@ navigation au clavier et les tests listent les pages — coût si faux : aucun.
   posé par l'installateur ; clic → argument d'activation qui ouvre l'espace (AppCommand 40) ; badge de la barre des
   tâches (agents qui ont besoin de vous) par `ITaskbarList3::SetOverlayIcon`. Hors installateur (binaire nu), avis
   unique « Notifications Windows : installez Nyris », comme le toast de J6c sous macOS.
-- **WSL** (§4.8 ; J6 §8 l. 256, 270) : `WslOp` (Request 402 → `MachineState.wsl`) : `List` (`wsl.exe -l -v`, sortie
-  UTF-16 décodée ; nom, état, version ; WSL 1 listé « non pris en charge »), `Start { distro }`, `RegisterCli { distro }`
-  (geste humain). Dans une distribution :
-  - **CLI** (l. 805 « WSL CLI registration ») : `RegisterCli` écrit `~/.local/bin/nyris`, un script `sh` de trois lignes
-    qui exécute `"$(wslpath '<bin\nyris.exe>')" "$@"` (interopérabilité), et l'ajoute au `PATH` par `~/.profile` (ligne
-    marquée « Nyris », retirée par la désinstallation) ; interopérabilité coupée (`/etc/wsl.conf`, `[interop]
-    enabled=false`) → refus avec la raison ;
-  - **agents** : la détection de J6a tourne aussi dans chaque distribution en marche (`wsl.exe -d <distro> --exec sh -lc
+- **WSL** (§4.8 ; J6 §8 l. 256, 270) *(réconciliation du 2026-12-28 : liste, démarrage, arrêt, agents, Codex, git et
+  hooks dans une distribution sont servis par J11g, spec J11 §5.24 ; pas de `WslOp`, Request 402 `reserved`, pas de
+  `MachineState.wsl`)* : J14j ajoute `wsl_host_action { register_cli }` (geste humain). Dans une distribution :
+  - **CLI** (l. 805 « WSL CLI registration ») : `register_cli` écrit `~/.local/bin/nyris`, un lien vers la commande
+    `nyris` du démon invité posé par J11g (`~/.nyris/bin/nyris`), et l'ajoute au `PATH` par `~/.profile` (ligne marquée
+    « Nyris », retirée par la désinstallation) ; distribution sans démon invité → refus « Ajoutez d'abord cette
+    distribution (Machines > WSL) » ;
+  - **agents** *(servis par le démon invité de J11g ; ce qui suit est remplacé)* : la détection de J6a tourne aussi dans chaque distribution en marche (`wsl.exe -d <distro> --exec sh -lc
     'command -v claude codex …'`) ; le catalogue montre « Claude (Ubuntu) » ; le lancement passe par le shell WSL de
     J2c2 ; les hooks posés dans `~/.claude/settings.json` **de la distribution** appellent `nyris hook` (le script
     ci-dessus), qui atteint le démon Windows par `nyris.exe` ;
-  - **Codex sous WSL** (J6 §8 l. 270, « enveloppe de Codex ») : `CODEX_HOME` de la distribution (chemin Linux), le verrou
+  - **Codex sous WSL** (J6 §8 l. 270, « enveloppe de Codex » ; *servi par le démon invité de J11g*) : `CODEX_HOME` de la distribution (chemin Linux), le verrou
     de J6d pris côté Windows par le chemin `\\wsl.localhost\<distro>\…` ;
   - les projets ajoutés par `\\wsl.localhost\<distro>\…` gardent ce chemin ; git y tourne par `wsl.exe -d <distro> --cd
     <chemin linux> git …` quand le dépôt est dans la distribution (bien plus rapide que git Windows sur le partage 9P) ;
@@ -1284,7 +1283,7 @@ Formes de J8 (objets nus en `--json`, codes 0, 1, 2, 3, 124 ; « geste humain »
 - `nyris logs`, `nyris trace list|show|export`, `nyris diagnostics bundle <fichier>` (aperçu dans l'app, humain),
   `nyris doctor` complété : signature, `PATH`, coffre, mises à jour, politique (J14g) ;
 - `nyris open <chemin|URL>`, `nyris uninstall [--plan] [--yes]` (humain), `nyris cli install` (humain) (J14h) ;
-- `nyris wsl list|start|register <distro>` (J14j) ; `nyris profile state export|import|snapshots|rollback` (J14k) ;
+- `nyris wsl register <distro>` (J14j, ajouté à la commande `nyris wsl` de J11g) ; `nyris profile state export|import|snapshots|rollback` (J14k) ;
 - `nyris agent cli-updates [--apply <agent>]`, `nyris speech models|install|remove` (J14m) ; `nyris forge accounts
   list|add|rm|test` (`add` ouvre la saisie du jeton dans l'app) (J14n).
 Chaque sous-commande a son guide `crates/nyris-cli/guides/nyris-cli/<groupe>.md` (forme de J8b) et ses textes traduits
@@ -1359,7 +1358,7 @@ exige une migration `0020` hors bloc (interdit) : le plan s'arrête et le signal
 | Request 399 | `import_conductor` | `ImportConductor { bool dry_run = 1; string root = 2; }` | J14f |
 | Request 400 | `diag_op` | `DiagOp { oneof op { CrashList, CrashGet, CrashDismiss, TraceList, TraceGet, BundlePreview, BundleWrite } }` | J14g |
 | Request 401 | `lifecycle_op` | `LifecycleOp { oneof op { CliPathStatus, CliPathInstall, UninstallPlan, UninstallApply, OpenInApps, OpenInSet, PowerStatus } }` | J14h |
-| Request 402 | `wsl_op` | `WslOp { oneof op { List, Start, RegisterCli } }` (`extras.proto`) | J14j |
+| Request 402 | `reserved` (réconciliation du 2026-12-28) | WSL est servi par J11g ; `register_cli` est une variante de `wsl_host_action` 301 | — |
 | Request 403 | `profile_state_op` | `ProfileStateOp { oneof op { Export, Import, Snapshots, Rollback } }` | J14k |
 | Request 404 | réserve J14k | — | J14k |
 | Request 405 | `lsp_op` | `LspOp { oneof op { Open, Close, Hover, Complete, Definition, References, Rename, Format } }` | J14l |
@@ -1504,7 +1503,7 @@ Départs (§3.1) : `TerminalInfo` 28, `WorkspaceCreate` 23, `ProjectSettings` 23
 
 | Ressource | a | b | c | d | e | f | g | h | i | j | k | l | m | n | o |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `Request` | 390–393 | 394 | 395–396 | 397 | 398 | 399 | 400 | 401 | — | 402 | 403–404, 411–419 | 405–407 | 408–409 | 410 | — |
+| `Request` | 390–393 | 394 | 395–396 | — (397 `reserved`) | 398 | 399 | 400 | 401 | — | — (402 `reserved`) | 403–404, 411–419 | 405–407 | 408–409 | 410 | — |
 | `Response` | 180–182 | 183 | 184 | 185 | 186 | — (15) | 187 | 188 | — | 188 (variante `wsl`) | 188 (variante `profile`) | 189 (`lsp`, `replace`, `rebase`) | 189 (`agents`, `speech`) | 189 (`forge_accounts`) | — |
 | `Event` | 65 | — | 66 | — (65) | — (65) | — | 67 | — | — | 69 (`wsl`) | — | 68 | 69 (`agent_cli_update`) | 69 (`forge_account`) | — |
 | `AppCommand` | — | — | — | — (41) | 41 | — | — | 40 | — | — | — | — | — | — | — |
@@ -1516,7 +1515,7 @@ Départs (§3.1) : `TerminalInfo` 28, `WorkspaceCreate` 23, `ProjectSettings` 23
 | `Check` / `ForgeHost` | — | — | — | — | — | — | — | — | — | — | — | — | — | 48–49 / 53 | — |
 | Fichier proto (section) | `settings.proto` (`// J14a`), `update.proto`, `vault.proto`, `extras.proto` créés vides de messages hors J14a | `update.proto` | `update.proto` | `vault.proto` | `settings.proto` | `settings.proto` | `settings.proto` | `settings.proto` | — | `extras.proto`, `pty_host.proto` (message neuf) | `settings.proto` | `extras.proto` | `extras.proto` | `extras.proto` | — |
 | Migration | `0019_j14.sql` (toutes les tables) | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune |
-| Capacité | `settings.v1` | `install.v1` | `update.v1` | `vault.v1` | `themes.catalog.v1` | `import.orca.v2` | `diag.v1` | `lifecycle.v1` | — | `wsl.v1`, `terminal.shell_kind.v1` | `profile.state.v1` | `lsp.v1`, `git.rebase.v1` | `agents.extra.v1`, `speech.v1` | `forges.extra.v1` | — |
+| Capacité | `settings.v1` | `install.v1` | `update.v1` | `vault.v1` | `themes.catalog.v1` | `import.orca.v2` | `diag.v1` | `lifecycle.v1` | — | `terminal.shell_kind.v1` | `profile.state.v1` | `lsp.v1`, `git.rebase.v1` | `agents.extra.v1`, `speech.v1` | `forges.extra.v1` | — |
 
 Règles (celles des tables de J7a à J9a) : une case vide n'ajoute rien ; un plan qui manque de place dans son bloc
 s'arrête et le signale, il ne déborde jamais ; dans un fichier partagé, chaque plan écrit dans sa section commentée ; les
@@ -1678,7 +1677,7 @@ Chaque décision de la spec, dans l'ordre :
 9. Ruling: coffre par le trousseau, tenu par le démon, aucune valeur en réponse (§4.5, §5.8).
 10. Ruling: chaîne de sortie d'abord, Nightly et RC pendant la parité, `1.0.0` à la fin (§4.6).
 11. Ruling: J14 part après J13 et étend, sous leurs noms, les modules que J10 à J13 possèdent (§4.7, corrigé le 2026-12-28).
-12. Ruling: WSL par `wsl.exe` et l'interopérabilité, sans démon dans la distribution (§4.8).
+12. Ruling: WSL par le démon invité de J11g ; J14j n'ajoute que `shell_kind`, le ConPTY livré et `register_cli` (§4.8, corrigé le 2026-12-28).
 13. Ruling: une politique n'est lue que d'un fichier non inscriptible par l'utilisateur (§5.2).
 14. Ruling: un seul nettoyeur `scrub` dans `nyris-runtime` (§5.2).
 15. Ruling: quatre clés P-256 aux rôles séparés (§5.3).
