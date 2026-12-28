@@ -169,7 +169,11 @@ impl Tracker {
         if let Some(def) = find(&ev.agent) {
             self.agent = Some(def.id);
         }
-        self.hook_at = Some(now_ms);
+        // `statusLine` (toutes les 15 s) ne dit rien de l'état : il ne retient ni le repli sur OSC 7501
+        // après 2 min de silence des hooks, ni l'effacement à la sortie de l'agent.
+        if ev.event != "StatusLine" {
+            self.hook_at = Some(now_ms);
+        }
         if !ev.session_id.is_empty() && ev.event != "StatusLine" {
             if ev.session_id != self.session_id {
                 self.session_title.clear();
@@ -448,6 +452,18 @@ mod tests {
         // Un hook reparle : il reprend la main.
         t.step(hook("Stop"), HOOK_SILENCE_MS + 2);
         assert_eq!(status(&t), Some((S::Done, K::None)));
+    }
+
+    /// `StatusLine` ne compte pas comme un hook qui parle : après 2 min sans autre hook, un rapport 7501
+    /// reprend la main.
+    #[test]
+    fn status_line_is_not_hook_activity() {
+        let mut t = Tracker::default();
+        t.step(hook("PermissionRequest"), 0);
+        t.step(hook("StatusLine"), HOOK_SILENCE_MS);
+        t.step(osc("working", None), HOOK_SILENCE_MS + 1);
+        assert_eq!(status(&t), Some((S::Working, K::None)));
+        assert_eq!(t.state().unwrap().source(), v1::StateSource::Osc);
     }
 
     /// `blocked` par hook, puis `working` répété par 7501 pendant plus de 2 min (Claude, question
