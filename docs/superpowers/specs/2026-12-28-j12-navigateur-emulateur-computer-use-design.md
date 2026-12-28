@@ -190,11 +190,12 @@ est public : aucun chemin, compte, site, appareil ni réglage du propriétaire n
   | `Event` (`oneof kind`) | 55–60 |
   | `AppCommand` (`cli.proto`, J8a) | 35–37 |
   | Migration | `0017_browser.sql`, une seule pour tout J12, posée par J12a |
-  | Champs ajoutés à un message partagé | premier numéro libre après J9 (+20), 10 au plus : `ProjectSettings` 42–51, `ProjectSettingsSet` 31–40, `Status` 32–41, `Error` 26–35 (seuls messages partagés que J12 touche) |
+  | Champs ajoutés à un message partagé | premier numéro libre après J9 (+20), 10 au plus : `ProjectSettings` 43–52, `ProjectSettingsSet` 32–41, `Status` 32–41, `Error` 26–35 (seuls messages partagés que J12 touche) |
   | Fichiers neufs | `browser.proto`, `preview.proto`, `worker.proto`, `net.proto`, `computer.proto`, `emulator.proto` |
 
-    Les numéros « libres après J9 » viennent des tables des plans J8a et J9a (`ProjectSettings` 22, `ProjectSettingsSet`
-  11, `Status` 12, `Error` 6) ; le bloc de J12 est ce numéro + 20 à + 29. La table du coordinateur n'est pas un
+    Les numéros « libres après J9 » viennent des tables des plans J8a et J9a (`ProjectSettings` 23, `ProjectSettingsSet`
+  12, `Status` 12, `Error` 6 ; `ProjectSettings` 20 et `ProjectSettingsSet` 9 sont déjà pris par `forge_remote` (J5d),
+  J9b se décale en 21–22 et 10–11 : réconciliation du 2026-12-28) ; le bloc de J12 est ce numéro + 20 à + 29. La table du coordinateur n'est pas un
   fichier du dépôt : elle vient de la commande de ce jalon et s'impose aux plans du 2026-12-24. **Les numéros des
   plans J11 du 2026-12-24 (`Request` jusqu'à 369, `Response` jusqu'à 175, `Event` jusqu'à 66) et de l'ancien J14a
   (`AppCommand` 30–41) sont caducs** ; leurs réécritures se rangent dans les blocs que le coordinateur leur donne. La
@@ -454,7 +455,7 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
 ### 5.3 Profils et isolement (l. 709)
 
 - Profils à Nyris seulement. Profil livré : **« Agents »**, défaut de tous les espaces, `allow`, vide. Profil par
-  défaut d'un projet : `ProjectSettings.browser_profile_id` (champ 42), surchargé par `--profile`.
+  défaut d'un projet : `ProjectSettings.browser_profile_id` (champ 43), surchargé par `--profile`.
 - Ruling R17: **un profil créé par l'humain naît `ask`, un profil créé par un agent naît `allow` ; seul l'humain change
   `agent_access` ; cloner un profil `ask` ou `deny` est un geste humain** — l'humain crée un profil pour s'y connecter,
   un agent n'a rien à y perdre ; sinon un agent se ferait un double `allow` — si faux : une carte de plus à la
@@ -603,7 +604,7 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
   changer une fois. Où s'ouvre le lien (Orca) : même URL déjà ouverte dans l'espace et le profil ; sinon un panneau
   navigateur visible (focus, puis plus récent) ; sinon un split à côté du panneau d'origine ; réglage « split |
   onglet ».
-- **Noms d'hôte par espace** (l. 157, opt-in comme Orca, `ProjectSettings.localhost_hostnames`, champ 43) :
+- **Noms d'hôte par espace** (l. 157, opt-in comme Orca, `ProjectSettings.localhost_hostnames`, champ 44) :
   `http://<nom-de-l-espace>.localhost:<port>` pour les ports de l'espace ; `*.localhost` mène à la boucle sans DNS.
   Chaque espace a alors son origine, donc ses cookies. Un serveur qui vérifie `Host` (Vite `allowedHosts`) peut
   refuser : d'où l'option.
@@ -1328,8 +1329,8 @@ Fichiers neufs, importés par `daemon.proto` (ordre alphabétique) ; chaque plan
   button, rotate, shake, paste, capture, install, launch, permissions, open_url, logcat, ax, shutdown, lease } }`
   (`shake` : geste « secouer » de l. 667, variante 34) → `EmulatorResult`,
   `EmulatorView { device_key, width, height } → stream`, `EmulatorChanged`.
-- Champs ajoutés aux messages partagés : `ProjectSettings` 42 `browser_profile_id`, 43 `localhost_hostnames` ;
-  `ProjectSettingsSet` 31, 32 (mêmes noms, `optional`) ; `Status` 32 `browser_engines` (moteurs vivants), 33
+- Champs ajoutés aux messages partagés : `ProjectSettings` 43 `browser_profile_id`, 44 `localhost_hostnames` ;
+  `ProjectSettingsSet` 32, 33 (mêmes noms, `optional`) ; `Status` 32 `browser_engines` (moteurs vivants), 33
   `computer_helper` (état de l'aide) ; `Error` 26 `consent_id`.
 - Flux : images de l'onglet, `pdf` et `logcat`, images d'émulateur passent par `StreamData` (même voie que le
   terminal, trames de 16 Mio au plus).
@@ -1505,13 +1506,13 @@ Total : 158 tâches (14 + 15 + 12 + 7 + 13 + 12 + 7 + 12 + 7 + 16 + 9 + 14 + 7 +
 | `Response` | 155–159, 161 | 160 | (variantes de 161) | 162 | 163 | 164 | 165 | 166 | 167 | 168 | — | 169 | — |
 | `Event` | 55–56 | 57 | — | — | — | — | — | 58 | — | 59 | — | 60 | — |
 | `AppCommand` | — | 35 | — | — | — | — | — | — | — | — | — | 36 | — |
-| `ProjectSettings` / `Set` | 42 / 31 | 43 / 32 | — | — | — | — | — | — | — | — | — | — | — |
+| `ProjectSettings` / `Set` | 43 / 32 | 44 / 33 | — | — | — | — | — | — | — | — | — | — | — |
 | `Status` | 32 | — | — | — | — | — | — | — | — | 33 | — | — | — |
 | `Error` | 26 | — | — | — | — | — | — | — | — | — | — | — | — |
 | Migration | `0017_browser.sql` (toutes les tables) | — | — | — | — | — | — | — | — | — | — | — | — |
 
 Réserve du jalon, prise seulement par un amendement de cette table : `Request` 339 et 355–359, `AppCommand` 37,
-`ProjectSettings` 44–51, `ProjectSettingsSet` 33–40, `Status` 34–41, `Error` 27–35. J12n et J12o ne touchent pas au
+`ProjectSettings` 45–52, `ProjectSettingsSet` 34–41, `Status` 34–41, `Error` 27–35. J12n et J12o ne touchent pas au
 protocole du démon.
 
 Noms : `Request` 320 `browser_profile_list`, 321 `browser_profile_upsert`, 322 `browser_profile_delete`, 323

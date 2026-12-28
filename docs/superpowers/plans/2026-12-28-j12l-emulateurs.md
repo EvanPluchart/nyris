@@ -142,13 +142,13 @@ Ligne de J12l dans la table des plans (spec §7, recopiée telle quelle) :
 | `Response` | 155–159, 161 | 160 | (variantes de 161) | 162 | 163 | 164 | 165 | 166 | 167 | 168 | — | 169 | — |
 | `Event` | 55–56 | 57 | — | — | — | — | — | 58 | — | 59 | — | 60 | — |
 | `AppCommand` | — | 35 | — | — | — | — | — | — | — | — | — | 36 | — |
-| `ProjectSettings` / `Set` | 42 / 31 | 43 / 32 | — | — | — | — | — | — | — | — | — | — | — |
+| `ProjectSettings` / `Set` | 43 / 32 | 44 / 33 | — | — | — | — | — | — | — | — | — | — | — |
 | `Status` | 32 | — | — | — | — | — | — | — | — | 33 | — | — | — |
 | `Error` | 26 | — | — | — | — | — | — | — | — | — | — | — | — |
 | Migration | `0017_browser.sql` (toutes les tables) | — | — | — | — | — | — | — | — | — | — | — | — |
 
 Réserve du jalon, prise seulement par un amendement de cette table : `Request` 339 et 355–359, `AppCommand` 37,
-`ProjectSettings` 44–51, `ProjectSettingsSet` 33–40, `Status` 34–41, `Error` 27–35. J12n et J12o ne touchent pas au
+`ProjectSettings` 45–52, `ProjectSettingsSet` 34–41, `Status` 34–41, `Error` 27–35. J12n et J12o ne touchent pas au
 protocole du démon.
 
 Noms (part de J12l) : `Request` 351 `emulator_list`, 352 `emulator_act`, 353 `emulator_view` ; `Response` 169

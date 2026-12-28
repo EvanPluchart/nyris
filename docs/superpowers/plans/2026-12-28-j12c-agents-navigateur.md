@@ -723,7 +723,7 @@ de `page.rs`, `tests/browser_agent.rs`, `crates/nyris-cli/tests/browser.rs` (J12
   premier fusionné de J12b et J12c ; `BrowserDialog { dialog_id, kind, message, default_prompt, origin }` de J12b
   T1), `Tabs::{open, active}` et `BrowserTabNavigate { activate, move_to }` (J12a T1, T8), `BrowserDownload` et ses
   lignes (`browser_downloads`, J12a T10), `files::guard::write_allowed` (J9a), `BrowserProfileUpsert { clone }` (321),
-  `ProjectSettingsSet.browser_profile_id` (31, J12a), `require_drive`, `confirm::human_gesture` (J10a).
+  `ProjectSettingsSet.browser_profile_id` (32, J12a), `require_drive`, `confirm::human_gesture` (J10a).
 - Produces (`page.rs`) :
   - `dialog accept [--text <t>] | dismiss` (`Page.handleJavaScriptDialog` du dialogue en attente ; aucun →
     `invalid_argument` « aucun dialogue ouvert ») ; le texte du dialogue rendu à l'agent est encadré ;

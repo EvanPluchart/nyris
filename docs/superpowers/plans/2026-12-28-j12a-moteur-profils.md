@@ -169,13 +169,13 @@ Total : 158 tâches (14 + 15 + 12 + 7 + 13 + 12 + 7 + 12 + 7 + 16 + 9 + 14 + 7 +
 | `Response` | 155–159, 161 | 160 | (variantes de 161) | 162 | 163 | 164 | 165 | 166 | 167 | 168 | — | 169 | — |
 | `Event` | 55–56 | 57 | — | — | — | — | — | 58 | — | 59 | — | 60 | — |
 | `AppCommand` | — | 35 | — | — | — | — | — | — | — | — | — | 36 | — |
-| `ProjectSettings` / `Set` | 42 / 31 | 43 / 32 | — | — | — | — | — | — | — | — | — | — | — |
+| `ProjectSettings` / `Set` | 43 / 32 | 44 / 33 | — | — | — | — | — | — | — | — | — | — | — |
 | `Status` | 32 | — | — | — | — | — | — | — | — | 33 | — | — | — |
 | `Error` | 26 | — | — | — | — | — | — | — | — | — | — | — | — |
 | Migration | `0017_browser.sql` (toutes les tables) | — | — | — | — | — | — | — | — | — | — | — | — |
 
 Réserve du jalon, prise seulement par un amendement de cette table : `Request` 339 et 355–359, `AppCommand` 37,
-`ProjectSettings` 44–51, `ProjectSettingsSet` 33–40, `Status` 34–41, `Error` 27–35. J12n et J12o ne touchent pas au
+`ProjectSettings` 45–52, `ProjectSettingsSet` 34–41, `Status` 34–41, `Error` 27–35. J12n et J12o ne touchent pas au
 protocole du démon.
 
 Noms : `Request` 320 `browser_profile_list`, 321 `browser_profile_upsert`, 322 `browser_profile_delete`, 323
@@ -218,14 +218,14 @@ jour cette table avant tout le reste, dans la spec et dans son plan.
 
 **Blocs du jalon** (spec §3) : `Request` 320–359, `Response` 155–169, `Event` 55–60, `AppCommand` 35–37 (`cli.proto`,
 J8a), migration `0017_browser.sql` (une seule pour tout J12, posée par J12a), champs ajoutés aux messages partagés :
-`ProjectSettings` 42–51, `ProjectSettingsSet` 31–40, `Status` 32–41, `Error` 26–35 (premier numéro libre après J9,
+`ProjectSettings` 43–52, `ProjectSettingsSet` 32–41, `Status` 32–41, `Error` 26–35 (premier numéro libre après J9,
 +20 ; seuls messages partagés que J12 touche). Fichiers neufs : `browser.proto` (J12a), `preview.proto` (J12f),
 `worker.proto` (J12h), `net.proto` (J12i), `computer.proto` (J12j), `emulator.proto` (J12l). **Les numéros des plans
 J11 du 2026-12-24 (`Request` jusqu'à 369, `Response` jusqu'à 175, `Event` jusqu'à 66) et de l'ancien J14a
 (`AppCommand` 30–41) sont caducs** (§3).
 
-**Champs ajoutés aux messages partagés** (§5.27) : `ProjectSettings` 42 `browser_profile_id`, 43
-`localhost_hostnames` ; `ProjectSettingsSet` 31, 32 (mêmes noms, `optional`) ; `Status` 32 `browser_engines` (moteurs
+**Champs ajoutés aux messages partagés** (§5.27) : `ProjectSettings` 43 `browser_profile_id`, 44
+`localhost_hostnames` ; `ProjectSettingsSet` 32, 33 (mêmes noms, `optional`) ; `Status` 32 `browser_engines` (moteurs
 vivants), 33 `computer_helper` (état de l'aide) ; `Error` 26 `consent_id`.
 
 **Règles ajoutées par ce plan** (de R1, §5.27, §7 et §3 ; elles valent pour les quatorze autres) :
@@ -251,8 +251,8 @@ vivants), 33 `computer_helper` (état de l'aide) ; `Error` 26 `consent_id`.
   constantes `SCOPE_*` ; la preuve est `scope_rule_exhaustive` (J11a2), complétée des lignes de J12.
 
 **Numéros de J12a, en clair** : `Request` 320–329 et 334 aux noms ci-dessus ; `Response` 155–159 et 161 ; `Event` 55
-`browser_changed`, 56 `consent_requested` ; `ProjectSettings.browser_profile_id = 42`,
-`ProjectSettingsSet.browser_profile_id = 31` ; `Status.browser_engines = 32` ; `Error.consent_id = 26` ;
+`browser_changed`, 56 `consent_requested` ; `ProjectSettings.browser_profile_id = 43`,
+`ProjectSettingsSet.browser_profile_id = 32` ; `Status.browser_engines = 32` ; `Error.consent_id = 26` ;
 `BrowserChanged.kind` 1–6 pris, 7–19 réserve de J12a ; `BrowserAct.verb` 1 `snapshot`, 2 `screenshot`, 3–9 réserve ;
 `BrowserActResult.result` 1 `snapshot`, 2 `capture`, 3–9 réserve ; `ConsentKind` 1–4 pris, 5–9 réserve de J12a ;
 `0017_browser.sql`. Réponses réutilisées sans numéro neuf : `ok` (`Empty`, 3) pour `browser_tab_close` et
@@ -312,7 +312,7 @@ second de J12n et J12o » est celui des deux qui fusionne en second. Une note en
 | Ligne | Ce qui la sert | Tâche qui la coche |
 |---|---|---|
 | 155 icônes de dépôt : favicon, avatar GitHub | J12i (`net::fetch`, R11) ; détection côté hôte distant : J11 | J12i T7 complète la note ; `[x]` si la part J11 est livrée, sinon reste `[~]` |
-| 157 noms d'hôte `localhost` par espace | J12b (`ProjectSettings.localhost_hostnames` 43) | J12b T15 `[x]` |
+| 157 noms d'hôte `localhost` par espace | J12b (`ProjectSettings.localhost_hostnames` 44) | J12b T15 `[x]` |
 | 173 barre d'onglets par espace (sorte navigateur) | J12b (feuille `browser`) ; onglets de plugin : J12h | J12b T15 complète la note ; J12h T12 `[x]` si plus aucune sorte ne manque |
 | 175 tout en split (navigateurs) | J12b | J12b T15 complète la note ; `[x]` si agents et diffs y sont déjà (J5, J6) |
 | 210 visionneuse de diff : aperçu HTML | J12f (côté « après » dans la vue d'aperçu) | J12f T12 : note ajoutée, ligne déjà `[x]` (J5b), sans recocher (§8) |
@@ -656,8 +656,8 @@ LGPL seulement en liaison dynamique et signalée). Valeurs d'Orca créditées da
   - `daemon.proto` : `import "nyris/v1/browser.proto";` (ordre alphabétique) ; `Request` 320–329 et 334, `Response`
     155–159 et 161, `Event` 55 `BrowserChanged browser_changed`, 56 `ConsentRequested consent_requested` (noms de la
     table) ; `Status.browser_engines = 32` (`repeated BrowserEngine`).
-  - `worktree.proto` : `ProjectSettings.browser_profile_id = 42` (`string`) ; `ProjectSettingsSet.browser_profile_id =
-    31` (`optional string`) ; `Error.consent_id = 26` (`string`).
+  - `worktree.proto` : `ProjectSettings.browser_profile_id = 43` (`string`) ; `ProjectSettingsSet.browser_profile_id =
+    32` (`optional string`) ; `Error.consent_id = 26` (`string`).
   - `nyris-protocol` : `pub const CAP_BROWSER: &str = "browser.v1";` (après `CAP_UPKEEP`) ; `build.rs` compile
     `nyris/v1/browser.proto` ; `skip_debug` étendu à `.nyris.v1.BrowserInput`, `.nyris.v1.BrowserAct`,
     `.nyris.v1.BrowserData`, `.nyris.v1.BrowserDataResult`, `.nyris.v1.ComputerAct`, `.nyris.v1.HelperRequest`,
@@ -692,8 +692,8 @@ LGPL seulement en liaison dynamique et signalée). Valeurs d'Orca créditées da
   `exit_for`, `need_cap`, `consent::{human,confirm,confirm_destructive,YesArg}`, `WorkspaceArg`, `ClientKind::Mobile`,
   `HumanAnswer`), `grep -rn` dans `crates/` et `proto/` → nom et chemin réels ; un nom changé est corrigé **dans ce
   plan** (et signalé) ; un manque arrête la tâche. Numéros (§3) : pour chaque numéro du bloc de J12 (`Request`
-  320–359, `Response` 155–169, `Event` 55–60, `AppCommand` 35–37, `ProjectSettings` 42–51, `ProjectSettingsSet`
-  31–40, `Status` 32–41, `Error` 26–35), `grep -nE "= <n>;" proto/nyris/v1/*.proto` dans le message concerné →
+  320–359, `Response` 155–169, `Event` 55–60, `AppCommand` 35–37, `ProjectSettings` 43–52, `ProjectSettingsSet`
+  32–41, `Status` 32–41, `Error` 26–35), `grep -nE "= <n>;" proto/nyris/v1/*.proto` dans le message concerné →
   **aucun pris** ; au premier recoupement, la tâche s'arrête et le signale (règle de la table). Migration : `ls
   crates/nyris-daemon/migrations/` → `0017` libre. Bras des requêtes de J12a posés dans `link/scope.rs`
   (J11a2), règle de la section « portées » ci-dessus.
@@ -705,7 +705,7 @@ LGPL seulement en liaison dynamique et signalée). Valeurs d'Orca créditées da
     et de `BrowserActResult { snapshot { text: "factice-texte" } }` ne contient ni `factice-secret` ni
     `factice-texte`) ; `j12a_numbers` (descripteurs : `Request` 320 = `browser_profile_list`, 329 = `consent_answer`,
     334 = `browser_act` ; `Response` 159 = `consent_cards`, 161 = `browser_act_result` ; `Event` 56 =
-    `consent_requested` ; `Status` 32, `ProjectSettings` 42, `ProjectSettingsSet` 31, `Error` 26 aux noms de la table ;
+    `consent_requested` ; `Status` 32, `ProjectSettings` 43, `ProjectSettingsSet` 32, `Error` 26 aux noms de la table ;
     `ConsentKind` 1–4 ; `BrowserChanged.kind` 1–6 ; `BrowserAct.verb` 1–2 et champs 150–154 ;
     `BrowserActResult.result` 1–2 et champs 40–42).
   - `client.rs` : `browser_methods_need_cap` (faux démon sans `browser.v1` → `unsupported`, aucune trame envoyée) ;
@@ -1224,7 +1224,7 @@ Cette tâche avance par paliers de tests : chaque groupe rouge puis vert avant l
     un agent et `allow` ; moteur arrêté, onglets fermés, dossier supprimé, téléchargements supprimés).
     `pub(crate) fn list(state, actor, workspace_id) -> v1::BrowserProfiles` (bras 320).
   - `projects/config.rs` : `LocalHooks.browser_profile_id` (clé `browser.profile_id` de `hook_settings_json`, comme
-    `forge.remote`) ; `ProjectSettings.browser_profile_id` (42) lu, `ProjectSettingsSet.browser_profile_id` (31) écrit
+    `forge.remote`) ; `ProjectSettings.browser_profile_id` (43) lu, `ProjectSettingsSet.browser_profile_id` (32) écrit
     (profil inconnu → `invalid_argument` ; vide efface) ; `pub(crate) fn default_profile(state, workspace_id: &str) ->
     String` (réglage du projet de l'espace, sinon `agents`).
 - [ ] **Step 1 : tests rouges** :

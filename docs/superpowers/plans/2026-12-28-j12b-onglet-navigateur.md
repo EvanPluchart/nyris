@@ -34,7 +34,7 @@ ligne du navigateur (spec §7, « Livré par plan »).
 **Architecture :**
 - **Protocole** : section `// J12b (browser.view.v1)` de `proto/nyris/v1/browser.proto` (créée vide par J12a) ;
   `Request` 330–333, `Response` 160, `Event` 57 dans `daemon.proto` ; `AppCommand` 35 dans `cli.proto` (J8a) ;
-  `ProjectSettings.localhost_hostnames` 43 et `ProjectSettingsSet.localhost_hostnames` 32 (`worktree.proto`) ;
+  `ProjectSettings.localhost_hostnames` 44 et `ProjectSettingsSet.localhost_hostnames` 33 (`worktree.proto`) ;
   `CAP_BROWSER_VIEW = "browser.view.v1"` dans `crates/nyris-protocol/src/lib.rs` ; `skip_debug` de
   `crates/nyris-protocol/build.rs` étendu à `BrowserInput`, `BrowserPage`, `BrowserPageEvent`.
 - **Démon** (`crates/nyris-daemon/src/browser/`, modules neufs) : `view.rs` (vues, abonnés, événements de page
@@ -129,7 +129,7 @@ imbriquées) :
 | `Response` | 160 |
 | `Event` | 57 |
 | `AppCommand` | 35 |
-| `ProjectSettings` / `Set` | 43 / 32 |
+| `ProjectSettings` / `Set` | 44 / 33 |
 | `Status` | — |
 | `Error` | — |
 | Migration | — |
@@ -141,8 +141,8 @@ imbriquées) :
 | `BrowserPage.op` | 1–39 |
 
 Noms : `Request` 330 `browser_view`, 331 `browser_view_close`, 332 `browser_input`, 333 `browser_page` ; `Response`
-160 `browser_view_opened` ; `Event` 57 `browser_page_event` ; `AppCommand` 35 `browser_open` ; `ProjectSettings` 43
-`localhost_hostnames`, `ProjectSettingsSet` 32 (même nom, `optional`).
+160 `browser_view_opened` ; `Event` 57 `browser_page_event` ; `AppCommand` 35 `browser_open` ; `ProjectSettings` 44
+`localhost_hostnames`, `ProjectSettingsSet` 33 (même nom, `optional`).
 
 **Règles de la table** (spec §7) : une case vide n'ajoute rien ; un plan qui manque de place s'arrête et le signale,
 sans déborder ; si un plan amont a pris un numéro à sa fusion, la tâche 1 du plan qui le découvre renumérote dans son
@@ -168,7 +168,7 @@ La tâche qui coche est la tâche 15 (dernière du plan). Une note entre guillem
 | 101 lien du terminal | T13 | T15 complète la note « ouvert dans le navigateur de Nyris (J12b) » |
 | 112 flottant | T13 | T15 complète la note « onglets navigateur en split dans le flottant (J12b) » |
 | 156 ports | T13 | T15 complète la note « Ouvrir dans le navigateur de Nyris (J12b) » |
-| 157 noms d'hôte `localhost` par espace | T13 (`ProjectSettings.localhost_hostnames` 43) | T15 `[x]` « opt-in, `http://<espace>.localhost:<port>` (J12b) » |
+| 157 noms d'hôte `localhost` par espace | T13 (`ProjectSettings.localhost_hostnames` 44) | T15 `[x]` « opt-in, `http://<espace>.localhost:<port>` (J12b) » |
 | 173 barre d'onglets (sorte navigateur) | T3 | T15 complète la note « feuille `browser` (J12b) ; onglets de plugin : J12h » |
 | 175 tout en split (navigateurs) | T3 | T15 complète la note « feuilles `browser` dans les splits (J12b) » ; `[x]` si agents et diffs y sont déjà |
 | 181 omnibox du nouvel onglet | T7 | T15 `[x]` « page Nouvel onglet : onglets, historique plein texte, URL, recherche ; aucune suggestion du réseau (J12b) » |
@@ -419,8 +419,8 @@ Aucun code GPL lu.
     `BrowserInput browser_input`, 333 `BrowserPage browser_page` ; `Response` 160 `BrowserViewOpened
     browser_view_opened` ; `Event` 57 `BrowserPageEvent browser_page_event`.
   - `cli.proto` : `AppCommand.kind` 35 `BrowserOpen browser_open`.
-  - `worktree.proto` : `ProjectSettings.localhost_hostnames = 43` (`bool`) ; `ProjectSettingsSet.localhost_hostnames =
-    32` (`optional bool`).
+  - `worktree.proto` : `ProjectSettings.localhost_hostnames = 44` (`bool`) ; `ProjectSettingsSet.localhost_hostnames =
+    33` (`optional bool`).
   - `nyris-protocol` : `pub const CAP_BROWSER_VIEW: &str = "browser.view.v1";` (après `CAP_BROWSER`, commentaire :
     J12b) ; `build.rs` : `skip_debug` de `.nyris.v1.BrowserInput`, `.nyris.v1.BrowserPage`, `.nyris.v1.BrowserPageEvent`
     avec un `Debug` écrit à la main dans `lib.rs` (variante et tailles seulement : `BrowserInput { tab_id, ev: Key {
@@ -451,7 +451,7 @@ Aucun code GPL lu.
     `BrowserPageEvent { editable_focus }` complet ; `BrowserInput { key: { code: "KeyQ", key: "a", text: "a" } }` ;
     `AppCommand { browser_open }` → identiques après encodage et décodage) ; `j12b_numbers` (descripteurs : `Request`
     330 = `browser_view`, 333 = `browser_page` ; `Response` 160 ; `Event` 57 ; `AppCommand` 35 = `browser_open` ;
-    `ProjectSettings` 43 et `ProjectSettingsSet` 32 = `localhost_hostnames` ; `BrowserPage.op` 1–19 ;
+    `ProjectSettings` 44 et `ProjectSettingsSet` 33 = `localhost_hostnames` ; `BrowserPage.op` 1–19 ;
     `BrowserPageEvent.kind` 1–17 ; `BrowserChanged.kind` 20–22 ; champs hors `oneof` 60–63 et 50–51) ;
     `debug_never_prints_values` (`BrowserInput { text: "factice-colle" }`, `BrowserInput { key: { text: "factice-k" }
     }`, `BrowserPage { auth_answer: { password: "factice-motdepasse" } }`, `BrowserPage { context_action: { paste_text:
@@ -1019,7 +1019,7 @@ chacun), `crates/nyris-daemon/src/browser/access.rs` (J12a) ; Test : `#[cfg(test
     **seule fonction** qui remplace les `cx.open_url` directs : `terminal/hyperlink.rs::open` (l. 101, 703),
     `ports_panel.rs` (« Ouvrir dans le navigateur »), Markdown, éditeur, chat ;
   - `pub(crate) fn workspace_host(name: &str) -> String` (pur : minuscules, `[a-z0-9-]`, autres caractères → `-`, tirets
-    répétés fusionnés, 63 caractères au plus, vide → `espace`) ; option `localhost_hostnames` du projet (champ 43) : le
+    répétés fusionnés, 63 caractères au plus, vide → `espace`) ; option `localhost_hostnames` du projet (champ 44) : le
     panneau Ports ouvre `http://<espace>.localhost:<port>` au lieu de `http://localhost:<port>` ; démon `access.rs`
     (J12a) : `<espace>.localhost` est la boucle locale (sans DNS) et, pour la colonne « Agent ou page », un port de
     l'espace **nommé** compte comme port vu ouvert par cet espace ;

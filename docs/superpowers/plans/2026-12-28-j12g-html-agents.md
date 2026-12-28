@@ -131,7 +131,7 @@ visual_check, mcp_app_call, mcp_app_message } }` → `ChatHtmlResult` ».
 J12g prend `ConsentKind` **20** `CONSENT_MCP_APP_TOOL` ; 21–29 restent sa réserve.
 
 Réserve du jalon, prise seulement par un amendement de la table : `Request` 339 et 355–359, `AppCommand` 37,
-`ProjectSettings` 44–51, `ProjectSettingsSet` 33–40, `Status` 34–41, `Error` 27–35.
+`ProjectSettings` 45–52, `ProjectSettingsSet` 34–41, `Status` 34–41, `Error` 27–35.
 
 **Règles de la table** (spec §7) : une case vide n'ajoute rien ; un plan qui manque de place s'arrête et le signale,
 sans déborder ; si un plan amont a pris un numéro à sa fusion, la tâche 1 du plan qui le découvre renumérote dans son

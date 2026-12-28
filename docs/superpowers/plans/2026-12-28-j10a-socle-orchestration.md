@@ -73,7 +73,7 @@ orchestration-ask-timeout,orchestration-message-wait-timeout}.ts` ; `src/main/ru
 | `Workspace` (`project.proto` ; J10 54–63) | — | 54 `created_by_dispatch` | — | — | — | 55 |
 | `TerminalInfo` (`terminal.proto` ; J10 28–37) | — | 28 `dispatch_id`, 29 `team_id` | — | — | — | 30 |
 | `OperationResult` (`worktree.proto` ; J10 11–20) | — | 11 `dispatch_id` | — | — | — | 12 |
-| `CleanupPolicy`, `WorkspaceUpdate`, `ProjectSettings` | — | — | — | — | — | inchangés (J10 : 9–18, 26–35, 22–31) |
+| `CleanupPolicy`, `WorkspaceUpdate`, `ProjectSettings` | — | — | — | — | — | inchangés (J10 : 9–18, 26–35, 23–32 ; `ProjectSettingsSet` 12–21) |
 | Migration | `0015_orchestration.sql` (toutes les tables du §5.21) | — | — | — | — | `0016` |
 | Capacité | `orchestration.v1` | `orchestration.workers.v1` | `activity.v1` | `tasks.v1` | `trackers.v1` | — |
 
