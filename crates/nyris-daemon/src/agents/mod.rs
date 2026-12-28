@@ -506,7 +506,8 @@ impl Agents {
                     // Session courante à l'arrivée du repère : seule elle peut être close par lui.
                     // Celle d'un lancement dont la commande n'a pas encore tourné, jamais : cette
                     // invite précède l'agent.
-                    let row = match self.launch_unarmed(&id) {
+                    let unarmed = self.launch_unarmed(&id);
+                    let row = match unarmed {
                         true => None,
                         false => self.current_row(&id),
                     };
@@ -519,6 +520,7 @@ impl Agents {
                             && matches!(agents.terminals.probe(&id).await, Ok(v1::ProbeState::Idle))
                         {
                             agents.step(&id, state::Input::Prompt, now);
+                            agents.prompt_back(&id, !unarmed);
                             agents.prompt_returned(&id, row).await;
                         }
                     });

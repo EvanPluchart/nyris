@@ -872,7 +872,8 @@ pub struct ResumeSpec<'a> {
 }
 
 /// Arguments de modèle, d'effort et de permission. Codex prend l'effort par `-c` ; une permission
-/// `default` ou `bypassPermissions` n'est jamais émise (spec §5.7), et seul Claude en prend une.
+/// `default` ou `bypassPermissions` n'est jamais émise (spec §5.7) ; Claude prend la sienne par
+/// `--permission-mode`, Codex seulement `acceptEdits` (`-s workspace-write`).
 fn options(
     def: &AgentDef,
     model: Option<&str>,
@@ -890,11 +891,15 @@ fn options(
             out.extend([flag.to_owned(), e.to_owned()]);
         }
     }
-    if def.id == "claude"
-        && let Some(p) =
-            permission.filter(|p| !p.is_empty() && *p != "default" && *p != "bypassPermissions")
-    {
-        out.extend(["--permission-mode".to_owned(), p.to_owned()]);
+    let permission =
+        permission.filter(|p| !p.is_empty() && *p != "default" && *p != "bypassPermissions");
+    match (def.id, permission) {
+        ("claude", Some(p)) => out.extend(["--permission-mode".to_owned(), p.to_owned()]),
+        // « Modifications acceptées » de Codex : son bac à sable `workspace-write`.
+        ("codex", Some("acceptEdits")) => {
+            out.extend(["-s".to_owned(), "workspace-write".to_owned()])
+        }
+        _ => {}
     }
     out
 }
@@ -1287,6 +1292,24 @@ mod tests {
             resume_argv(find("codex").unwrap(), &with(None)).unwrap(),
             s(&["codex", "resume", "--no-daemon", "id"])
         );
+        assert_eq!(
+            resume_argv(find("codex").unwrap(), &with(Some("acceptEdits"))).unwrap(),
+            s(&[
+                "codex",
+                "resume",
+                "--no-daemon",
+                "-s",
+                "workspace-write",
+                "id"
+            ])
+        );
+        for p in ["bypassPermissions", "plan"] {
+            assert_eq!(
+                resume_argv(find("codex").unwrap(), &with(Some(p))).unwrap(),
+                s(&["codex", "resume", "--no-daemon", "id"]),
+                "{p}"
+            );
+        }
         let command = s(&["/opt/claude"]);
         let over = ResumeSpec {
             command: Some(&command),

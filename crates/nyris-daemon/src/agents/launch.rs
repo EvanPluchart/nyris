@@ -30,6 +30,10 @@ use crate::projects::err;
 pub(crate) const PROMPT_MAX: usize = 4000;
 /// Bandeau d'un lancement retenu par un setup en échec (`wait-for-setup`).
 const SETUP_FAILED: &str = "Setup en échec : agent non lancé";
+/// Bandeau d'un lancement retenu par une saisie de l'utilisateur en cours à l'invite.
+const TYPING: &str = "Saisie en cours : agent non lancé";
+/// Bandeau d'un lancement retenu par un programme au premier plan (pas le shell).
+const PROGRAM: &str = "Programme au premier plan : agent non lancé";
 
 /// Issue du setup attendue avant d'écrire la commande (`wait-for-setup`) : vrai, réussi.
 pub(crate) type SetupHold = Pin<Box<dyn Future<Output = bool> + Send>>;
@@ -106,7 +110,7 @@ fn quote(shell: Shell, word: &str) -> Option<String> {
     }
     let windows = match shell {
         Shell::Posix => false,
-        Shell::Pwsh => true,
+        Shell::Pwsh | Shell::Powershell5 => true,
         Shell::Other => return None,
     };
     if word
@@ -157,6 +161,12 @@ pub(crate) fn command_line(
     if prompt.chars().count() > PROMPT_MAX {
         return Err(invalid("invite de plus de 4 000 caractères"));
     }
+    // Sans `--` devant elle, une invite qui commence par `-` serait lue comme une option.
+    if def.prompt == PromptMode::Argv && !def.separator && prompt.starts_with('-') {
+        return Err(invalid(
+            "invite qui commence par « - » : refusée pour cet agent",
+        ));
+    }
     if !prompt.is_empty() && matches!(def.prompt, PromptMode::StdinAfterStart | PromptMode::None) {
         tracing::info!(
             agent = def.id,
@@ -180,11 +190,7 @@ pub(crate) fn command_line(
         .map(|w| quote(shell, w))
         .collect::<Option<Vec<String>>>()
         .ok_or_else(|| invalid("caractère que le shell ne peut pas recevoir (contrôle, \\…)"))?;
-    let line = words.join(" ");
-    Ok(match shell {
-        Shell::Pwsh => format!("& {line}"),
-        _ => line,
-    })
+    Ok(format!("{}{}", shell.call_prefix(), words.join(" ")))
 }
 
 /// Shell supposé avant que le terminal n'existe (validation d'une requête) : celui de J2.
@@ -304,7 +310,7 @@ impl Agents {
         let Ok(_entered) = self.writes.enter().await else {
             return;
         };
-        match self.write_launch(id).await {
+        match self.write_launch(id, false).await {
             Ok(()) => {}
             Err(e) if e.code == "not_found" => {}
             Err(e) => tracing::info!(terminal = id, code = e.code, "lancement : {}", e.message),
@@ -323,13 +329,15 @@ impl Agents {
         let _writing = self
             .try_writing(id)
             .ok_or_else(|| err("busy", "écriture déjà en cours"))?;
-        self.write_launch(id).await
+        self.write_launch(id, true).await
     }
 
-    /// Écrit la commande en attente de `id` une seule fois, et range la session. Rien n'est écrit en cas
-    /// d'échec : le lancement est abandonné, bandeau « Agent non lancé : … ». L'appelant tient la
-    /// barrière d'écriture et la garde d'écriture du terminal.
-    async fn write_launch(self: &Arc<Self>, id: &str) -> Result<(), v1::Error> {
+    /// Écrit la commande en attente de `id` une seule fois, et range la session. Sans `forced` (« Lancer
+    /// quand même »), une saisie en cours à l'invite ou un programme au premier plan la retient : bandeau,
+    /// toujours en attente (`busy`). Tout autre échec abandonne le lancement sans rien écrire, bandeau
+    /// « Agent non lancé : … ». L'appelant tient la barrière d'écriture et la garde d'écriture du
+    /// terminal.
+    async fn write_launch(self: &Arc<Self>, id: &str, forced: bool) -> Result<(), v1::Error> {
         // Terminaux avant les lancements (ordre des verrous).
         let prompts = self.terminals.prompts(id).unwrap_or(0);
         let (launch, session_id, wake) = {
@@ -346,8 +354,24 @@ impl Agents {
                 pending.wake.clone(),
             )
         };
+        let typed = self
+            .type_launch(id, &launch, session_id.as_deref(), forced)
+            .await;
+        if let Ok(Some(held)) = typed {
+            if let Some(p) = self
+                .launches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(id)
+            {
+                p.written = false;
+            }
+            tracing::info!(terminal = id, "lancement retenu : {held}");
+            let b = banner(v1::BannerKind::SetupFailed, held.into());
+            self.set_banner(id, Some(b));
+            return Err(err("busy", held));
+        }
         wake.notify_one();
-        let typed = self.type_launch(id, &launch, session_id.as_deref()).await;
         if self
             .banner_of(id)
             .is_some_and(|b| b.kind == v1::BannerKind::SetupFailed as i32)
@@ -368,17 +392,24 @@ impl Agents {
         Ok(())
     }
 
-    /// Ligne citée pour le shell lu au premier plan, écrite avec Entrée ; session ouverte (identifiant
-    /// choisi) ou choix retenus pour la première session de l'agent (Codex).
+    /// Ligne citée pour le shell du terminal, écrite avec Entrée ; session ouverte (identifiant choisi)
+    /// ou choix retenus pour la première session de l'agent (Codex). `Some(raison)` : retenue (saisie en
+    /// cours, programme au premier plan), rien d'écrit ; jamais avec `forced`.
     async fn type_launch(
         self: &Arc<Self>,
         id: &str,
         launch: &v1::AgentLaunch,
         session_id: Option<&str>,
-    ) -> Result<(), v1::Error> {
+        forced: bool,
+    ) -> Result<Option<&'static str>, v1::Error> {
         let def = find(&launch.agent).ok_or_else(|| invalid("agent inconnu"))?;
-        let shell = self.terminals.foreground_name(id).await.map(|(_, n)| n);
-        let shell = Shell::from_name(shell.as_deref());
+        let (shell, program) = self.shell_now(id).await;
+        if !forced && program {
+            return Ok(Some(PROGRAM));
+        }
+        if !forced && self.terminals.typed_since_prompt(id) {
+            return Ok(Some(TYPING));
+        }
         let agents = self.clone();
         let settings = tokio::task::spawn_blocking(move || agents.settings())
             .await
@@ -430,7 +461,7 @@ impl Agents {
             }
             None => {}
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Une commande d'agent attend l'invite ou le setup dans `id` (`TerminalInfo.pending_launch`).
@@ -475,6 +506,18 @@ impl Agents {
         }
     }
 
+    /// L'invite de `id` est revenue au shell (premier plan et sonde vérifiés). Après la commande d'un
+    /// lancement (`armed` : l'invite ne la précède pas), ses choix retenus pour Codex partent : un `codex`
+    /// tapé ensuite à la main n'en hérite pas.
+    pub(crate) fn prompt_back(&self, id: &str, armed: bool) {
+        if armed {
+            self.chosen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+        }
+    }
+
     /// Terminal oublié ou shell neuf : son lancement en attente et ses choix oubliés.
     pub(crate) fn forget_launch(&self, id: &str) {
         let pending = self
@@ -495,6 +538,8 @@ impl Agents {
 
 #[cfg(test)]
 mod tests {
+    use nyris_runtime::agents::CATALOG;
+
     use super::*;
 
     const SID: &str = "3f2b8c1e-9d4a-4c7b-8e2f-1a2b3c4d5e6f";
@@ -652,6 +697,85 @@ mod tests {
                 Shell::Posix
             )
             .is_ok()
+        );
+    }
+
+    /// Windows : l'inspection ne dit rien du premier plan ; le shell lancé par le démon (pwsh, ou
+    /// Windows PowerShell 5) donne la citation, la commande seule part par `& "…"`.
+    #[test]
+    fn windows_shell_fallback() {
+        assert_eq!(Shell::pick(None, Some("pwsh.exe"), true), Shell::Pwsh);
+        assert_eq!(
+            Shell::pick(None, Some("powershell.exe"), true),
+            Shell::Powershell5
+        );
+        assert_eq!(Shell::pick(None, Some("cmd.exe"), true), Shell::Other);
+        assert_eq!(Shell::pick(None, None, false), Shell::Posix);
+        assert_eq!(
+            Shell::pick(Some("zsh"), Some("powershell.exe"), true),
+            Shell::Posix
+        );
+        let def = find("claude").unwrap();
+        let s = AgentSettings::default();
+        assert_eq!(
+            command_line(
+                &launch("claude", "fix it"),
+                def,
+                &s,
+                None,
+                Shell::Powershell5
+            )
+            .unwrap(),
+            "& claude -- \"fix it\""
+        );
+    }
+
+    /// Agent à invite positionnelle sans `--` (pi, droid) : une invite qui commence par `-` serait une
+    /// option, refusée ; avec `--` (Claude), elle passe.
+    #[test]
+    fn dash_prompt_without_separator_refused() {
+        let s = AgentSettings::default();
+        let bare = CATALOG
+            .iter()
+            .find(|d| d.prompt == PromptMode::Argv && !d.separator)
+            .expect("un agent sans séparateur");
+        let l = launch(bare.id, "-x fais-le");
+        assert_eq!(
+            command_line(&l, bare, &s, None, Shell::Posix)
+                .unwrap_err()
+                .code,
+            "invalid_argument"
+        );
+        assert!(command_line(&launch(bare.id, "fais -x"), bare, &s, None, Shell::Posix).is_ok());
+        assert_eq!(line(&launch("claude", "-x"), &s, None), "claude -- -x");
+    }
+
+    /// Choix d'un lancement Codex : gardés à l'invite qui précède la commande, rangés dans la première
+    /// session de Codex seulement ; partis à l'invite qui suit la commande (un `codex` tapé ensuite à la
+    /// main n'en hérite pas).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_choices_dropped_after_launch_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = crate::agents::tests::bare(dir.path());
+        let chosen = || Chosen {
+            agent: "codex".into(),
+            model: Some("o3".into()),
+            ..Default::default()
+        };
+        agents.chosen.lock().unwrap().insert("t".into(), chosen());
+        agents.prompt_back("t", false);
+        assert!(agents.take_chosen("t", "claude").is_none(), "autre agent");
+        let taken = agents
+            .take_chosen("t", "codex")
+            .expect("gardés avant la commande");
+        assert_eq!(taken.model.as_deref(), Some("o3"));
+        assert!(agents.take_chosen("t", "codex").is_none(), "une fois");
+        agents.chosen.lock().unwrap().insert("t".into(), chosen());
+        agents.prompt_back("t", true);
+        assert!(
+            agents.take_chosen("t", "codex").is_none(),
+            "partis après la commande"
         );
     }
 

@@ -770,6 +770,7 @@ fn with_forge_remote(json: &str, remote: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     /// Réglage local, puis le fichier, puis `settings.json` ; valeur inconnue : source suivante.
     #[test]
@@ -807,8 +808,6 @@ mod tests {
             Some("wait-for-setup")
         ));
     }
-
-    use super::*;
 
     const ORCA: &str = r##"
 scripts:

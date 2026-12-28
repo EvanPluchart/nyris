@@ -15,6 +15,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use super::Projects;
 use super::config::Tab;
 use super::operations::OpCtx;
+use crate::agents::launch::SetupHold;
 use crate::db::WorkspaceRow;
 
 /// Attente de l'invite avant d'écrire la commande quand même (shell sans intégration).
@@ -27,15 +28,15 @@ pub(crate) const MAX_DEFAULT_TABS: usize = 10;
 /// Ouvre un terminal d'arrière-plan de l'espace par onglet, l'un après l'autre (ordre de la barre),
 /// titre et couleur en indices. `approved` : chaque commande part dans le sien, telle qu'approuvée,
 /// une fois le shell prêt ; sinon aucune. Au plus `MAX_DEFAULT_TABS` ; plafond de terminaux atteint
-/// ou pty-host injoignable : les suivants ne sont pas tentés. `wait_setup` (`wait-for-setup`, J6b) :
-/// chaque commande attend aussi la réussite du setup de l'espace, et ne part pas s'il échoue. Rend les
+/// ou pty-host injoignable : les suivants ne sont pas tentés. `wait` (`wait-for-setup`, J6b) : chaque
+/// commande attend aussi la réussite du setup de l'espace, et ne part pas s'il échoue. Rend les
 /// avertissements (`default_tab_failed`, `default_tabs_not_run`, `default_tabs_capped`), chacun une fois.
 pub(crate) async fn open(
     ctx: &OpCtx,
     ws: &WorkspaceRow,
     tabs: &[Tab],
     approved: bool,
-    wait_setup: bool,
+    wait: SetupWait,
 ) -> Vec<String> {
     let mut warnings: Vec<String> = Vec::new();
     if tabs.len() > MAX_DEFAULT_TABS {
@@ -73,7 +74,7 @@ pub(crate) async fn open(
         }
         let bytes = typed(command);
         let terminals = ctx.terminals.clone();
-        let setup = wait_setup.then(|| setup_outcome(ctx.projects.clone(), ws.id.clone()));
+        let setup = wait.hold(&ctx.projects, &ws.id);
         tokio::spawn(async move {
             if let Some(setup) = setup
                 && !setup.await
@@ -99,6 +100,31 @@ pub(crate) async fn open(
 /// envoyée comme Entrée, puis Entrée.
 fn typed(command: &str) -> String {
     format!("{}\r", command.replace('\n', "\r"))
+}
+
+/// Attente du setup d'un nouvel espace avant ses commandes (`wait-for-setup`, J6b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetupWait {
+    /// Aucune (`start-immediately`).
+    No,
+    /// L'issue du setup de l'espace (`setup_outcome`) : sans setup, rien n'attend.
+    Outcome,
+    /// Setup voulu mais pas lancé (confiance refusée, lancement en échec) : vaut un échec.
+    NotStarted,
+}
+
+impl SetupWait {
+    /// Ce que la commande attend ; `None` : rien.
+    pub(crate) fn hold(self, projects: &Arc<Projects>, workspace_id: &str) -> Option<SetupHold> {
+        match self {
+            SetupWait::No => None,
+            SetupWait::Outcome => Some(Box::pin(setup_outcome(
+                projects.clone(),
+                workspace_id.to_owned(),
+            ))),
+            SetupWait::NotStarted => Some(Box::pin(std::future::ready(false))),
+        }
+    }
 }
 
 /// Issue du setup de l'espace `workspace_id` pour `wait-for-setup` : vrai à `succeeded`, ou sans setup
@@ -200,7 +226,14 @@ mod tests {
             ..Tab::default()
         };
         let start = Instant::now();
-        let warnings = open(&ctx, &ws, &[tab.clone(), tab.clone(), tab], false, false).await;
+        let warnings = open(
+            &ctx,
+            &ws,
+            &[tab.clone(), tab.clone(), tab],
+            false,
+            SetupWait::No,
+        )
+        .await;
         assert_eq!(warnings, ["default_tab_failed"]);
         // Une attente du pty-host (5 s), pas trois.
         assert!(

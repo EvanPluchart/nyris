@@ -1512,3 +1512,47 @@ async fn setup_failure_keeps_pending() {
     assert_eq!(code(again), "not_found");
     assert!(!tab.exists());
 }
+
+/// Saisie en cours à l'invite quand la commande partirait : jamais collée à elle ; bandeau « Saisie en
+/// cours : agent non lancé », toujours en attente ; « Lancer quand même » la lance.
+#[tokio::test]
+async fn typing_holds_launch() {
+    let mut home = Home::new().await;
+    let launched = home.fake_claude();
+    let root = home.root();
+    let (go, tab) = (root.join("go"), root.join("tab-ran"));
+    let script = format!("while [ ! -e '{}' ]; do sleep 0.05; done", go.display());
+    let f = home.with_worktree("wt", &waiting_yaml(&script, &tab)).await;
+    let result = created(&f.conn, with_agent(&f, f.hash().await, "go")).await;
+    let agent = pending_agent(&f.conn, &result.workspace_id).await;
+    typed_marker(&f.conn, &agent).await;
+    // Une ligne commencée, sans Entrée.
+    f.conn
+        .terminal_input(&agent, b"echo commenc")
+        .await
+        .unwrap();
+    showing(&f.conn, &agent, "echo commenc").await;
+    std::fs::write(&go, "").unwrap();
+    let held = async || {
+        let t = f.terminal(&agent).await?;
+        t.banner
+            .filter(|b| b.text == "Saisie en cours : agent non lancé")
+            .map(|b| (b.kind, t.pending_launch))
+    };
+    let (kind, pending) = until(&f.conn, "bandeau de saisie", held).await;
+    assert_eq!(kind, v1::BannerKind::SetupFailed as i32);
+    assert!(pending && !launched.exists());
+    // La ligne effacée (Ctrl-U), puis « Lancer quand même ».
+    f.conn.terminal_input(&agent, b"\x15").await.unwrap();
+    let now = Method::AgentLaunchNow(v1::AgentLaunchNow {
+        terminal_id: agent.clone(),
+    });
+    f.conn.request(now).await.unwrap();
+    let args = written(&launched).await;
+    assert!(
+        args.starts_with("--session-id ") && args.trim_end().ends_with("-- go"),
+        "{args}"
+    );
+    let t = f.terminal(&agent).await.unwrap();
+    assert!(!t.pending_launch && t.banner.is_none(), "{t:?}");
+}

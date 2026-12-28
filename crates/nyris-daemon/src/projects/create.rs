@@ -12,6 +12,7 @@ use nyris_protocol::v1;
 
 use super::bases::{self, Base, ExistingBranch, Refresh};
 use super::config::{LocalHooks, Tab, checkout_kind};
+use super::default_tabs::{self, SetupWait};
 use super::discovery::{db_err, refresh_lock};
 use super::git::{self, Mode, WorktreeEntry};
 use super::mutate::{forget_rows, forgotten, workspace_parent};
@@ -21,9 +22,9 @@ use super::naming::{
 };
 use super::operations::{self, OpCtx, OpHandle};
 use super::runner::{start_setup, target};
+use super::shared_files;
 use super::trust::{self, Setup};
 use super::{GitFacts, Projects, err, lock, path_key};
-use super::{default_tabs, shared_files};
 use crate::db::{CheckoutRow, Db, WorkspaceRow, now_ms};
 use crate::forge::items::{IssueStart, ReviewStart};
 use crate::scm;
@@ -806,7 +807,7 @@ async fn create_folder(
             id: id.clone(),
             ..row
         };
-        warnings = agent_tab(ctx, &ws, launch, None, None, false).await;
+        warnings = agent_tab(ctx, &ws, launch, None, None, SetupWait::No).await;
     }
     Ok(v1::OperationResult {
         project_id: req.project_id.clone(),
@@ -1040,10 +1041,19 @@ async fn create_worktree(
     };
 
     op.progress("Setup", None, "");
+    let before = warnings.len();
     let setup = run_setup(ctx, op, req, checkout, &ws, &mut warnings, strict).await?;
-    // `wait-for-setup` (J6b) : les commandes d'onglet et l'agent attendent la réussite du setup.
+    // `wait-for-setup` (J6b) : les commandes d'onglet et l'agent attendent la réussite du setup ; un
+    // setup voulu mais pas lancé (confiance refusée, lancement en échec) vaut un échec.
     let commands = setup.tabs.iter().any(|t| t.command.is_some());
-    let wait_setup = (commands || req.agent.is_some()) && waits_for_setup(ctx, checkout, &ws).await;
+    let not_started = setup.skipped == "setup_trust_mismatch"
+        || warnings[before..].iter().any(|w| w == "setup_start_failed");
+    let wait_setup =
+        match (commands || req.agent.is_some()) && waits_for_setup(ctx, checkout, &ws).await {
+            false => SetupWait::No,
+            true if not_started => SetupWait::NotStarted,
+            true => SetupWait::Outcome,
+        };
     // Sans attendre la fin du setup ; créés avant la fin de l'opération, l'espace activé les montre.
     if op.check().is_ok() {
         let tabs = default_tabs::open(ctx, &ws, &setup.tabs, setup.approved, wait_setup).await;
@@ -1104,7 +1114,7 @@ async fn waits_for_setup(ctx: &OpCtx, checkout: &CheckoutRow, ws: &WorkspaceRow)
 }
 
 /// Onglet d'agent d'un nouvel espace (`WorkspaceCreate.agent`, J6b) : titre `title` (élément lié), invite
-/// `issue_url` si celle demandée est vide ; avec `wait_setup`, la commande attend la réussite du setup.
+/// `issue_url` si celle demandée est vide ; `wait_setup` : ce que la commande attend du setup.
 /// Un échec n'est qu'un avertissement (`agent_launch_failed`) : l'espace existe.
 async fn agent_tab(
     ctx: &OpCtx,
@@ -1112,7 +1122,7 @@ async fn agent_tab(
     launch: &v1::AgentLaunch,
     title: Option<String>,
     issue_url: Option<&str>,
-    wait_setup: bool,
+    wait_setup: SetupWait,
 ) -> Vec<String> {
     let Some(agents) = &ctx.agents else {
         return vec!["agent_launch_failed".into()];
@@ -1131,10 +1141,7 @@ async fn agent_tab(
         agent: Some(launch),
         ..Default::default()
     };
-    let hold = wait_setup.then(|| {
-        let outcome = default_tabs::setup_outcome(ctx.projects.clone(), ws.id.clone());
-        Box::pin(outcome) as crate::agents::launch::SetupHold
-    });
+    let hold = wait_setup.hold(&ctx.projects, &ws.id);
     match agents.launch_terminal(create, hold).await {
         Ok(_) => Vec::new(),
         Err(e) => {
@@ -1211,7 +1218,7 @@ async fn issue_tab(
         command,
         color: None,
     };
-    warnings.extend(default_tabs::open(ctx, ws, &[tab], true, false).await);
+    warnings.extend(default_tabs::open(ctx, ws, &[tab], true, SetupWait::No).await);
     warnings
 }
 

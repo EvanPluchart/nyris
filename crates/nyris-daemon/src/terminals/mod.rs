@@ -381,6 +381,13 @@ async fn supervise(
     }
 }
 
+/// Nom court du programme de `argv` (`/bin/zsh` → `zsh`, `C:\…\pwsh.exe` → `pwsh.exe`).
+fn program_name(argv: &[String]) -> Option<String> {
+    let first = argv.first()?;
+    let name = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 impl Terminals {
     fn map(&self) -> MutexGuard<'_, HashMap<String, Arc<Terminal>>> {
         lock(&self.map)
@@ -490,6 +497,16 @@ impl Terminals {
         let term = self.get(id)?;
         let meta = term.meta();
         Some((meta.shell_ready, meta.cwd.clone()))
+    }
+
+    /// Une frappe d'un client est arrivée dans `id` depuis son dernier repère OSC 133 A ou B.
+    pub(crate) fn typed_since_prompt(&self, id: &str) -> bool {
+        self.get(id).is_some_and(|t| t.meta().typed)
+    }
+
+    /// Nom court du programme lancé par le démon dans le PTY de `id` (son shell) ; `None` : inconnu.
+    pub(crate) fn launched_shell(&self, id: &str) -> Option<String> {
+        self.get(id)?.meta().shell.clone()
     }
 
     /// Repères OSC 133 A lus dans le terminal `id` depuis le lancement du démon ; `None` : inconnu.
@@ -907,6 +924,11 @@ impl Terminals {
             }
             drop(term.acks_turn.lock().await);
             let (argv, env, notice) = command.await;
+            {
+                let mut meta = term.meta();
+                meta.shell = program_name(&argv);
+                meta.typed = false;
+            }
             // Après le séparateur, avant tout octet du nouveau PTY.
             if let Some(notice) = notice {
                 term.send(Cmd::Notice(notice));
@@ -1336,6 +1358,7 @@ impl Terminals {
             Ok(term) => {
                 let mut meta = term.meta();
                 meta.workspace_id = workspace_id.clone();
+                meta.shell = program_name(&argv);
                 meta.tab_title = tab_title;
                 meta.tab_color = tab_color;
                 drop(meta);
@@ -1555,6 +1578,11 @@ impl Terminals {
         permit: mpsc::OwnedPermit<Envelope>,
     ) {
         let result = self.queue(conn, &req.terminal_id, None, Some(Op::Write(req.data)));
+        if result.is_ok()
+            && let Some(term) = self.get(&req.terminal_id)
+        {
+            term.meta().typed = true;
+        }
         if result.is_ok()
             && let Some(ws) = self.workspace_of(&req.terminal_id)
         {

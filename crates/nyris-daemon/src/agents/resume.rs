@@ -50,26 +50,34 @@ pub(crate) enum Shell {
     Posix,
     /// PowerShell 7 (`pwsh`) : guillemets doubles sans `$` ni `` ` ``, commande lancée par `&`.
     Pwsh,
-    /// Tout autre shell (cmd, Windows PowerShell 5 sans `&&`, nu…) : aucune reprise.
+    /// Windows PowerShell 5 (`powershell`) : comme `Pwsh`, sans `&&` (une commande seule, sans `cd`).
+    Powershell5,
+    /// Tout autre shell (cmd, nu…) : aucune écriture.
     Other,
 }
 
 impl Shell {
-    /// Shell d'après le nom du processus au premier plan (le shell, à l'invite) ; `None` (inspection
-    /// indisponible) : le shell de J2, POSIX hors Windows.
-    pub(crate) fn from_name(name: Option<&str>) -> Shell {
-        let Some(name) = name else {
-            return if cfg!(windows) {
-                Shell::Other
-            } else {
-                Shell::Posix
-            };
+    /// Shell du terminal : le nom lu au premier plan (`foreground`) s'il est connu ; sinon (Windows :
+    /// aucune inspection) le programme lancé par le démon dans ce PTY (`launched`), à défaut le shell
+    /// par défaut des réglages ; hors Windows, POSIX.
+    pub(crate) fn pick(foreground: Option<&str>, launched: Option<&str>, windows: bool) -> Shell {
+        let name = match (foreground, windows) {
+            (Some(name), _) => name.to_owned(),
+            (None, false) => return Shell::Posix,
+            (None, true) => match launched {
+                Some(name) => name.to_owned(),
+                None => match crate::terminals::shell::default_shell().first() {
+                    Some(first) => first.rsplit(['/', '\\']).next().unwrap_or(first).to_owned(),
+                    None => return Shell::Other,
+                },
+            },
         };
         let name = name.trim_start_matches('-').to_ascii_lowercase();
         let name = name.strip_suffix(".exe").unwrap_or(&name);
         match name {
             "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "fish" => Shell::Posix,
             "pwsh" => Shell::Pwsh,
+            "powershell" => Shell::Powershell5,
             _ => Shell::Other,
         }
     }
@@ -77,8 +85,16 @@ impl Shell {
     pub(crate) fn quote(self, word: &str) -> Option<String> {
         match self {
             Shell::Posix => quote_word(word, false),
-            Shell::Pwsh => quote_word(word, true),
+            Shell::Pwsh | Shell::Powershell5 => quote_word(word, true),
             Shell::Other => None,
+        }
+    }
+
+    /// PowerShell : une commande se lance par `& `.
+    pub(crate) fn call_prefix(self) -> &'static str {
+        match self {
+            Shell::Pwsh | Shell::Powershell5 => "& ",
+            _ => "",
         }
     }
 }
@@ -224,14 +240,16 @@ pub(crate) fn plan(
     };
     let mut line = String::new();
     if resolved(current_cwd).as_deref() != Some(dir.as_path()) {
+        // Windows PowerShell 5 n'a pas `&&`.
+        if shell == Shell::Powershell5 {
+            return refused("shell non pris en charge");
+        }
         let Some(cd) = dir.to_str().and_then(|d| shell.quote(d)) else {
             return refused("dossier impossible à citer");
         };
         line.push_str(&format!("cd -- {cd} && "));
     }
-    if shell == Shell::Pwsh {
-        line.push_str("& ");
-    }
+    line.push_str(shell.call_prefix());
     line.push_str(&words.join(" "));
     (Plan::Run(line), note)
 }
@@ -313,7 +331,7 @@ impl Agents {
             return;
         };
         let after = self.terminals.events();
-        match self.resume_now(id).await {
+        match self.resume_now(id, false).await {
             Ok(()) if at_prompt => self.guard(id, after, writing),
             Ok(()) => {
                 tracing::info!(
@@ -351,7 +369,7 @@ impl Agents {
             ));
         }
         let guard = self.terminals.events();
-        self.resume_now(id).await?;
+        self.resume_now(id, true).await?;
         self.guard(id, guard, writing);
         Ok(())
     }
@@ -359,13 +377,23 @@ impl Agents {
     /// Plan de la session ouverte de `id` et, s'il y a une commande, son écriture au shell, la reprise
     /// rangée (`resumed_at`, `resume_count`) et marquée sur l'état. Refus : bandeau, `resume_invalid`.
     /// L'appelant tient la barrière d'écriture.
-    async fn resume_now(self: &Arc<Self>, id: &str) -> Result<(), v1::Error> {
+    async fn resume_now(self: &Arc<Self>, id: &str, forced: bool) -> Result<(), v1::Error> {
         let unknown = || err("not_found", format!("terminal {id} inconnu"));
         // Terminaux avant la base (ordre des verrous).
         let (_, cwd) = self.terminals.readiness(id).ok_or_else(unknown)?;
         let workspace = self.terminals.workspace_of(id);
-        let shell = self.terminals.foreground_name(id).await.map(|(_, n)| n);
-        let shell = Shell::from_name(shell.as_deref());
+        let (shell, program) = self.shell_now(id).await;
+        // Jamais collée à une saisie de l'utilisateur, ni tapée dans un programme : « Réessayer ».
+        let held = match (program, self.terminals.typed_since_prompt(id)) {
+            _ if forced => None,
+            (true, _) => Some("Programme au premier plan : session non reprise"),
+            (false, true) => Some("Saisie en cours : session non reprise"),
+            (false, false) => None,
+        };
+        if let Some(text) = held {
+            self.set_banner(id, Some(banner(v1::BannerKind::ResumeFailed, text.into())));
+            return Err(err("busy", text));
+        }
         let agents = self.clone();
         let settings = tokio::task::spawn_blocking(move || agents.settings())
             .await
@@ -423,6 +451,22 @@ impl Agents {
                 Err(err("resume_invalid", reason))
             }
             Plan::Nothing => Err(err("resume_invalid", "agent sans reprise")),
+        }
+    }
+
+    /// Shell du terminal `id` (`Shell::pick` : nom lu au premier plan, sinon le programme lancé par le
+    /// démon) et si un programme autre que le shell est au premier plan.
+    pub(crate) async fn shell_now(&self, id: &str) -> (Shell, bool) {
+        let shell_pid = self.terminals.shell_of(id).map(|(pid, _)| pid);
+        let launched = self.terminals.launched_shell(id);
+        let windows = cfg!(windows);
+        let by_launch = Shell::pick(launched.as_deref(), launched.as_deref(), windows);
+        match self.terminals.foreground_name(id).await {
+            Some((pid, name)) if Some(pid) == shell_pid => {
+                (Shell::pick(Some(&name), None, windows), false)
+            }
+            Some(_) => (by_launch, true),
+            None => (Shell::pick(None, launched.as_deref(), windows), false),
         }
     }
 
@@ -625,6 +669,39 @@ mod tests {
             None,
         ));
         assert_eq!(line, format!("codex resume --no-daemon {ID}"));
+        // « Modifications acceptées » rejoué (`-s workspace-write`), jamais l'accès complet.
+        let mut r = row("codex", &cwd);
+        r.permission_mode = Some("acceptEdits".into());
+        let (line, _) = run(plan(&r, here, None, None, Shell::Posix, None));
+        assert_eq!(
+            line,
+            format!("codex resume --no-daemon -s workspace-write {ID}")
+        );
+        r.permission_mode = Some("bypassPermissions".into());
+        let (line, banner) = run(plan(&r, here, None, None, Shell::Posix, None));
+        assert_eq!(line, format!("codex resume --no-daemon {ID}"));
+        assert!(banner.is_some());
+        // Windows PowerShell 5 : la commande seule, par `&` ; un `cd` (qui demande `&&`) refusé.
+        let (line, _) = run(plan(
+            &row("codex", &cwd),
+            here,
+            None,
+            None,
+            Shell::Powershell5,
+            None,
+        ));
+        assert_eq!(line, format!("& codex resume --no-daemon {ID}"));
+        let elsewhere = cwd.join("ailleurs");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let p = plan(
+            &row("codex", &elsewhere),
+            here,
+            None,
+            None,
+            Shell::Powershell5,
+            None,
+        );
+        assert_eq!(p.0, Plan::Refused("shell non pris en charge".into()));
         let p = plan(&row("aider", &cwd), here, None, None, Shell::Posix, None);
         assert_eq!(p, (Plan::Nothing, None));
     }
@@ -798,10 +875,11 @@ mod tests {
         );
         let other = plan(&r, root.to_str().unwrap(), None, None, Shell::Other, None).0;
         assert_eq!(other, Plan::Refused("shell non pris en charge".into()));
-        assert_eq!(Shell::from_name(Some("-zsh")), Shell::Posix);
-        assert_eq!(Shell::from_name(Some("fish")), Shell::Posix);
-        assert_eq!(Shell::from_name(Some("pwsh.exe")), Shell::Pwsh);
-        assert_eq!(Shell::from_name(Some("powershell.exe")), Shell::Other);
-        assert_eq!(Shell::from_name(Some("nu")), Shell::Other);
+        let named = |n| Shell::pick(Some(n), None, false);
+        assert_eq!(named("-zsh"), Shell::Posix);
+        assert_eq!(named("fish"), Shell::Posix);
+        assert_eq!(named("pwsh.exe"), Shell::Pwsh);
+        assert_eq!(named("powershell.exe"), Shell::Powershell5);
+        assert_eq!(named("nu"), Shell::Other);
     }
 }
