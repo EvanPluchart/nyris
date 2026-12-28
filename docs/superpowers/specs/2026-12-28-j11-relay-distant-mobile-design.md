@@ -383,7 +383,8 @@ d'où le repli ci-dessous.
   `relay/server` (clé du relais, dans `nyris-relay` seulement).
 - **Module** : `crates/nyris-link/src/secrets.rs` (partagé par le démon et `nyris-relay`), trait `SecretStore { get, set, delete }`, deux
   implémentations : `Keychain` (`keyring-core` et les magasins de J10e ; dans le démon, il délègue au `vault::Vault` de J10e, qui
-  écrit aussi la ligne de `vault_entries`) et `FileStore` (repli ; `nyris-relay` seulement côté serveur sans démon). Tout accès passe par lui ; les valeurs sont des
+  écrit aussi la ligne de `vault_entries`) et `FileStore` (repli fichier `<NYRIS_HOME>/link/secrets` : dans le démon quand le trousseau manque, ci-dessous
+  et P11a1 `open_store`, et dans `nyris-relay` côté serveur sans démon). Tout accès passe par lui ; les valeurs sont des
   `Zeroizing<Vec<u8>>`.
 - **Repli.** Ruling: **si le trousseau n'est pas joignable au démarrage (Linux sans Secret Service, serveur sans session
   graphique, Windows en service), le démon passe au fichier `<NYRIS_HOME>/link/secrets` (0600, dossier 0700) et le dit :
@@ -2099,7 +2100,8 @@ d'après la table de leur spec (J12 §11, J13 §12, J14 §15).
 - **Écrans mobiles de J13 (I3)** : les lignes 642, 644, 645, 672 et 673 sont construites par J13i (tâches 8 et 9) dans
   `nyris-android` et `nyris-ios`, sur l'atelier de J11m et J11n : leurs requêtes n'existent qu'à J13.
 - **Coffre et réseau (C2, C3)** : J11 ne prend pas `keyring` ; ses secrets passent par `keyring-core` et le `vault::Vault`
-  de J10e (service `dev.nyris.app`) ; le relais seul garde son `FileStore`. Les notifications passent par `net/curl.rs` de
+  de J10e (service `dev.nyris.app`) ; le repli fichier des clés du lien (`FileStore`, `<NYRIS_HOME>/link/secrets`)
+  reste dans le démon quand le trousseau manque (`open_store` de J11a1, R14) et dans `nyris-relay`. Les notifications passent par `net/curl.rs` de
   J10e (étendu, jamais recréé).
 - **Noms de J10** : les plans J11 suivent les noms de J10 du 2026-12-28 (`HumanAnswer`, `WorkerPermission`, `WorkerEnd`,
   `orch_dispatch`), non ceux du 2026-12-24.

@@ -1592,7 +1592,7 @@ et `tracker_source_remove` en `HumanGesture` ; `j10_settings_set` en `LocalOnly`
   service de trousseau `dev.nyris.app`, des comptes `<espace de noms>/<nom>` (espace de noms de 16 caractères dans `meta`,
   clé `vault.namespace`), la constante `CAP_VAULT = "vault.v1"` (annoncée par J13a) et `vault/curl_stdin.rs`. La table
   `vault_entries` est créée par J10a dans `0015` (§5.21) ; `0018` et `0019` ne la recréent pas. J11a1 (clés du lien),
-  J12e (clé maîtresse du coffre du navigateur, `browser/<id>`), J13a (`SecretOp`, `Fallback::Refuse`) et J14d (variantes
+  J12e (clé maîtresse du coffre du navigateur, `browser/<id>`), J13a (`SecretOp`, `Fallback::Refuse` posé par J12e) et J14d (variantes
   de `SecretOp`, migration des anciens emplacements) l'étendent.
 - **Champs partagés (I2)** : `ProjectSettings` 23–32 et `ProjectSettingsSet` 12–21 (premier numéro libre après J9 :
   `forge_remote` 20 et `ProjectSettingsSet` 9 sont pris par J5d, J9b se décale en 21–22 et 10–11). Les jalons suivants

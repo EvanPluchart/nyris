@@ -434,7 +434,7 @@ output.rs}` ; Test : `#[cfg(test)]` de `crates/nyris-protocol/src/lib.rs`, `clie
       1; string vault_id = 2; }` (vide = dissocier) ; `VaultRotate { string vault_id = 1; int64 reauth_at_ms = 2; }` ;
       `VaultManage { oneof op { string create = 1; VaultRename rename = 2; string delete = 3; VaultAssign assign = 4;
       VaultRotate rotate_key = 5; } }` ; `VaultStoreStatus { bool available = 1; string store = 2; string reason = 3;
-      repeated VaultInfo vaults = 4; }` (`store` : `keychain`, `dpapi`, `secret-service`) ;
+      repeated VaultInfo vaults = 4; }` (`store` : `keychain`, `credential-manager`, `secret-service` : magasins de `keyring-core`) ;
     - `BrowserDataResult { oneof result { ImportSources sources = 1; ImportPreviewResult preview = 2; ImportReport
       report = 3; VaultEntries entries = 4; VaultSecret secret = 5; VaultFillResult fill = 6; VaultCsvReport csv = 7;
       VaultStoreStatus store = 8; FileWritten exported = 9; VaultEntry saved = 10; } }` ;
@@ -902,15 +902,17 @@ Test : `#[cfg(test)]` des deux, `tests/browser_import.rs`.
 - [ ] **Step 4 :** → PASS ; portes ; porte Windows du démon.
 - [ ] **Step 5 : commit** « secrets : coffre chiffré, un scellé par entrée, données associées, plusieurs coffres ».
 
-### Task 9 : clé maîtresse dans le magasin du système — Trousseau, DPAPI, Secret Service ; rotation ; Mise en place (voie V)
+### Task 9 : clé maîtresse dans le magasin du système (`Vault` de J10e) ; rotation ; Mise en place (voie V)
 
 **Réconciliation (2026-12-28, spec §11).** La clé maîtresse ne va plus au magasin par `security-framework`, DPAPI ou
 `oo7` : `MasterKeyStore` a **une** implémentation système, `VaultKeyStore`, qui appelle `vault::Vault` de J10e
 (`keyring-core`, service `dev.nyris.app`, nom `browser/<vault_id>` puis `browser/<vault_id>.next`, clé encodée en
-base64, ligne `vault_entries` `{ kind: key, owner: browser }`) sans repli fichier (`Fallback::Refuse`, ajouté à
-`Vault` par cette tâche si J13a ne l'a pas encore). Les blocs « macOS `Keychain` », « Windows `Dpapi` » et « Linux
-`SecretService` » ci-dessous se lisent comme les trois magasins de `keyring-core` derrière `Vault` ; il n'y a pas de
-fichier `.key.dpapi`. `security-framework`, `oo7` et `windows` restent pour `keys.rs` (clés des navigateurs sources).
+base64, ligne `vault_entries` `{ kind: key, owner: browser }`) sans repli fichier. **Cette tâche pose `pub(crate) enum Fallback { File, Refuse }`
+sur `Vault` (J10e)** : `put`, `get`, `delete` gagnent un argument `Fallback` ; `File` est le comportement de J10e (sources
+de tickets), `Refuse` rend `vault_unavailable` au lieu d'écrire un fichier ; J12e est le premier de la chaîne à en avoir
+besoin (tour 2 de la réconciliation), J13a et J14d le réutilisent. `keyring-core` et ses magasins couvrent macOS,
+Windows (Gestionnaire d'identifiants) et Linux (Secret Service) : il n'y a ni DPAPI, ni `oo7`, ni fichier `.key.dpapi`
+pour la clé maîtresse. `security-framework`, `oo7` et `windows` restent pour `keys.rs` (clés des navigateurs sources).
 
 **Files :** Create `crates/nyris-daemon/src/secrets/keystore.rs` ; Modify `crates/nyris-daemon/{Cargo.toml,
 src/secrets/{mod.rs,vault.rs},src/vault/store.rs}`, `crates/nyris-app/src/setup_guide.rs` (une source enregistrée) ; Test : `#[cfg(test)]`
@@ -922,16 +924,12 @@ de `keystore.rs`, `tests/browser_vault.rs`, CI par OS (`live-engines`).
   - `pub(crate) trait MasterKeyStore: Send + Sync { fn name(&self) -> &'static str; fn available(&self) -> Result<(),
     String>; fn load(&self, vault_id: &str) -> Result<Option<MasterKey>, StoreError>; fn store(&self, vault_id: &str,
     key: &MasterKey) -> Result<(), StoreError>; fn delete(&self, vault_id: &str) -> Result<(), StoreError>; }` ;
-  - macOS `Keychain` (magasin de `keyring-core` par `Vault`) : service `dev.nyris.app`, nom `browser/<vault_id>`, 32 octets bruts, dans le
-    trousseau de connexion (une invite par version du démon, R6, §10 Q1) ;
-  - Windows `Dpapi` : `CryptProtectData` lié à l'utilisateur (sans `CRYPTPROTECT_LOCAL_MACHINE`), entropie
-    `b"nyris-vault-v1:" ‖ vault_id`, `CRYPTPROTECT_UI_FORBIDDEN`, blob écrit dans
-    `<NYRIS_HOME>/secrets/vaults/<vault_id>.key.dpapi` (0600, ACL de l'utilisateur seul, règle de J12a T13) ;
-  - Linux `SecretService` : élément `oo7` de la collection par défaut, libellé « Nyris — coffre <nom> », attributs `{
-    "application": "nyris", "nyris-vault": <vault_id> }` ; collection verrouillée → déverrouillage demandé une fois ;
-    aucun Secret Service sur le bus → `available()` rend `Err` : **coffre désactivé**, `vault_unavailable` (« Aucun
-    magasin de secrets : installez et démarrez GNOME Keyring ou KWallet ») ; **jamais de clé dans un fichier en clair**,
-    jamais le coffre en fichier d'`oo7` ;
+  - `VaultKeyStore` (seule implémentation système) : `vault.put(&format!("browser/{vault_id}"), base64(clé),
+    Fallback::Refuse)`, `get`, `delete` par `vault::Vault` de J10e (service `dev.nyris.app`, magasin du système choisi par
+    `keyring-core` : Trousseau de connexion sous macOS, Gestionnaire d'identifiants sous Windows, Secret Service sous
+    Linux) ; magasin absent (`NoDefaultStore`, Linux sans Secret Service) → `available()` rend `Err` : **coffre
+    désactivé**, `vault_unavailable` (« Aucun magasin de secrets : installez et démarrez GNOME Keyring ou KWallet ») ;
+    **jamais de clé dans un fichier** ;
   - `pub(crate) fn system_store() -> Box<dyn MasterKeyStore>` ; clé neuve : 256 bits de `getrandom` à la création du
     coffre ; clé chargée une fois puis gardée en mémoire (`Zeroizing`) jusqu'à l'arrêt du démon ;
   - rotation (op `vault_manage.rotate_key`, réauthentification exigée, tâche 12) : nouvelle clé rangée sous le compte
@@ -939,7 +937,7 @@ de `keystore.rs`, `tests/browser_vault.rs`, CI par OS (`live-engines`).
     remplacé et `.next` retiré ; à l'ouverture, `<vault_id>` qui échoue et `.next` qui réussit → rotation terminée
     (reprise après plantage) ;
   - op `vault_status` → `VaultStoreStatus` ; source « Mise en place » (J12b `register`) : ligne « Magasin de secrets du
-    coffre » (macOS « Trousseau », Windows « DPAPI de votre session », Linux « Secret Service » ou rouge avec la
+    coffre » (macOS « Trousseau », Windows « Gestionnaire d'identifiants », Linux « Secret Service » ou rouge avec la
     commande `sudo apt install gnome-keyring` et le texte « ou KWallet »).
 - [ ] **Step 1 : tests rouges** : `missing_store_disables_vault` (double `available() = Err` → `vault_list`
   `vault_unavailable`, aucun fichier `.vault` ni `.key*` créé) ; `no_store_no_key_file` (après création et rotation
@@ -948,13 +946,13 @@ de `keystore.rs`, `tests/browser_vault.rs`, CI par OS (`live-engines`).
   `rotation_reseals_all` ; `rotation_resumes_after_crash` (plantage simulé après l'écriture du fichier → ouverture par
   `.next`, puis compte normal) ; `key_loaded_once` (compteur du double : une lecture pour dix opérations) ;
   `setup_vault_line` (app : trois états, texte exact) ; CI par OS (`live-engines`) : `keychain_store_ci` (macOS,
-  trousseau de test dans `$TMPDIR`), `dpapi_store_ci` (Windows : Gestionnaire d'identifiants par `Vault`, élément lié au
+  trousseau de test dans `$TMPDIR`), `credential_manager_store_ci` (Windows : Gestionnaire d'identifiants par `Vault`, élément lié au
   `vault_id` : un autre `vault_id` → refus), `secret_service_store_ci` (Linux, service de test de la CI).
 - [ ] **Step 2 :** `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 -p nyris-daemon -p nyris-app --
   --test-threads=3 missing_store no_store_no_key wrong_key_vault rotation_ key_loaded_once setup_vault_line` → FAIL.
 - [ ] **Step 3 : implémenter.**
 - [ ] **Step 4 :** → PASS ; séries CI par OS ; portes ; porte Windows du démon.
-- [ ] **Step 5 : commit** « secrets : clé maîtresse dans le Trousseau, DPAPI ou Secret Service, rotation ».
+- [ ] **Step 5 : commit** « secrets : clé maîtresse par le coffre du système (keyring-core), rotation ».
 
 ### Task 10 : détection, proposition d'enregistrement, « Jamais », clés d'accès (voie V)
 

@@ -299,7 +299,7 @@ quarantaine, `google` une trentaine).
   les montrent par leur libellé (« jeton Telegram de Scout »), jamais par le nom brut.
 - **Index sans valeur** : table `vault_entries(name, kind, label, owner, created_at, used_at)` posée par J10a (`0015`) ;
   `owner_ref` se lit `owner` ; la valeur n'est qu'au trousseau. Pas de repli fichier pour les secrets de J13
-  (`Fallback::Refuse` de `Vault`) ; le repli `file` de J10e reste propre aux sources de tickets.
+  (`Fallback::Refuse` de `Vault`, posé par J12e) ; le repli `file` de J10e reste propre aux sources de tickets.
 - Ruling: une valeur n'entre au coffre que par deux voies : `SecretOp.set` d'une connexion dont le genre **effectif**
   est l'app (`effective_kind` de J8a, tiré du chemin de l'exécutable du pair, jamais du genre déclaré), après une
   saisie dans une modale (champ masqué) ; ou une carte `setup` de « Besoin de vous » confirmée dans l'app, quand la
@@ -324,8 +324,8 @@ quarantaine, `google` une trentaine).
 - **Environnement des enfants** : aucune valeur du coffre n'entre dans l'environnement d'un agent, d'un terminal,
   d'une prévérification ni d'une étape `command`. Les chats sans humain reçoivent en plus des règles `deny` de lecture
   sur `<NYRIS_HOME>/` hors de leur dossier de travail (§5.4).
-- **Coutures de test** : `vault::Store` est un trait (`KeyringStore` en production, `MemStore` en test). Le choix du
-  `MemStore`, comme les adresses des faux services (Telegram, Lark, Google, Composio en `http://127.0.0.1:<port>`),
+- **Coutures de test** : `Vault` de J10e porte une fabrique de magasin (`Vault::system` en production,
+  `Vault::with_factory` et le magasin `mock` de `keyring-core` en test). Le choix du magasin d'essai, comme les adresses des faux services (Telegram, Lark, Google, Composio en `http://127.0.0.1:<port>`),
   passe par les `Seams` de J8a : lues dans `<NYRIS_HOME>/test-seams` seulement si le démon est construit avec
   `debug_assertions` **et** que `NYRIS_HOME` est sous le dossier temporaire ; jamais en build de sortie (test
   `seams_ignored_in_release_like`) ; les tests d'intégration (`crates/nyris-daemon/tests/*.rs`, démon lancé comme
@@ -1328,7 +1328,7 @@ chaque plan ajoute les siens.
 scripts de test de J7 qui rejouent `stream-json` et `app-server` et enregistrent `argv` et environnement) ; faux `gh`
 de J5d (`nyris-fake-forge`) ; faux services HTTP en boucle locale (Telegram, Lark, Google, Composio), leurs adresses
 et le `curl` en `http://127.0.0.1` permis par les `Seams` de J8a (§5.2), jamais en build de sortie ; faux trousseau
-`MemStore` ; fixture `chat.db` ; faux `osascript`. Aucun test ne touche un vrai service ni un vrai trousseau.
+(magasin `mock` de `keyring-core`) ; fixture `chat.db` ; faux `osascript`. Aucun test ne touche un vrai service ni un vrai trousseau.
 
 ## 8. Backlog : ce que J13 laisse
 
@@ -1514,7 +1514,7 @@ preuve humaine.
 
 - **Coffre (C2)** : J13a n'ajoute aucun crate et ne crée ni `vault/`, ni service de trousseau, ni table : il étend le
   `vault/` de J10e (`vault/secret_op.rs`), annonce `CAP_VAULT`, lit et écrit `vault_entries` de `0015`, et n'a pas de
-  repli fichier (`Fallback::Refuse`). `SecretOp` (362) et `SecretReply` (171) sont à J13a ; J14d y ajoute des variantes.
+  repli fichier (`Fallback::Refuse`, posé par J12e). `SecretOp` (362) et `SecretReply` (171) sont à J13a ; J14d y ajoute des variantes.
 - **Réseau (C3)** : J13a modifie `net/curl.rs` de J10e (`Provider::Service`) ; la fonction reste `call`.
 - **Messages (I1)** : l'import de bots se nomme `BotImportSource` (`ImportSource` est à J12e).
 - **Écrans mobiles (I3)** : J13i, tâches 8 (Android) et 9 (iOS), construit les écrans des automatisations, des bots, des

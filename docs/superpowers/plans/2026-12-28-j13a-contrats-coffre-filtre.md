@@ -90,7 +90,7 @@ Réserve 384–389 : donnée par amendement de **cette** table, jamais prise seu
 Repris de la spec, mot pour mot pour ce qui touche J13a.
 
 **Coffre** (§5.2)
-- « Service `dev.nyris.app`, compte `<hôte>/<nom>`. Noms canoniques `<usage>.<uuid interne>` (motif
+- « Service `dev.nyris.app`, compte `<hôte>/<nom>` *(lire `<espace de noms>/<nom>`, J10e)*. Noms canoniques `<usage>.<uuid interne>` (motif
   `[a-z][a-z0-9-]{0,15}\.[0-9a-f-]{36}`, jamais un identifiant tiers). »
 - « une valeur n'entre au coffre que par deux voies : `SecretOp.set` d'une connexion dont le genre **effectif** est
   l'app (`effective_kind` de J8a […]) ; ou une carte `setup` de « Besoin de vous » confirmée dans l'app » (la seconde
@@ -197,33 +197,36 @@ et à la ligne de dépôt ; tailles par `zoom::scaled`.
 `crates/nyris-daemon/tests/vault.rs`.
 
 **Réconciliation (2026-12-28, spec §12).** Pas de `vault.rs` (il entrerait en conflit avec `vault/mod.rs`, E0761) ni de
-`keyring` : le trait `Store` ci-dessous est le `StoreFactory` de J10e, `KeyringStore` est `Vault::system`, `MemStore`
-est `Vault::with_factory` avec le magasin `mock` de `keyring-core` ; le compte est `<espace de noms>/<nom>` (J10e) et
-non `<host_id>/<name>`. `Vault` gagne `Fallback::{File, Refuse}` : J13a appelle toujours `Refuse` (pas de repli fichier
+`keyring` : les anciens noms `Store`, `KeyringStore` et `MemStore` de la spec désignent `StoreFactory`, `Vault::system` et
+`Vault::with_factory` avec le magasin `mock` de `keyring-core` ; le compte est `<espace de noms>/<nom>` (J10e) et
+non `<host_id>/<name>`. `Fallback::{File, Refuse}` est posé par J12e sur `Vault` : J13a appelle toujours `Refuse` (pas de repli fichier
 pour ses secrets), les sources de tickets de J10e gardent `File`.
 
 **Interfaces :**
 - Consumes : `effective_kind` (J8a `peer.rs`), `WriteGate`, `db::bots`.
 - Produces :
-  - `pub(crate) trait Store: Send + Sync { fn get(&self, name: &str) -> Result<Secret, VaultError>; fn set(&self, name:
-    &str, v: &Secret) -> Result<(), VaultError>; fn delete(&self, name: &str) -> Result<(), VaultError>; }` ;
-    `KeyringStore` (service `dev.nyris.app`, compte `<host_id>/<name>`, appels dans `spawn_blocking`) ; `MemStore`.
+  - *(tour 2 de la réconciliation : aucun second `Vault`, `Store` ni `KeyringStore` ; tout est ajouté au `Vault` de J10e,
+    `vault/store.rs`, qui garde ses champs `factory`, `store`, `in_flight`, `cache`, `secrets_dir` et ses règles : compte
+    `<espace de noms>/<nom>`, délai 10 s, cache 60 s.)*
   - `pub(crate) struct Secret(Zeroizing<String>)` ; `impl Debug` → `Secret(<masqué>)` ; aucune `Display`.
-  - `pub(crate) struct Vault { store: Arc<dyn Store>, staged: Mutex<HashMap<Uuid, Staged>> }` ; `fn name(usage: &str)
-    -> String` (nouvel uuid) ; `fn valid_name(&str) -> bool` (motif de la spec) ; `async fn set(&self, usage, label,
-    value, owner_ref) -> Result<VaultRow>` ; `fn stage(&self, usage, label, value) -> Uuid` (10 min, `Zeroizing`) ;
-    `fn commit_staged(&self, id) -> Result<VaultRow>` ; `fn read(&self, name) -> Result<Secret>` (met `used_at`).
+  - `vault/secret_op.rs` : `pub(crate) struct Staged` et `Vault` gagne le **seul** champ `staged: Mutex<HashMap<Uuid,
+    Staged>>` ; fonctions ajoutées : `fn name(usage: &str) -> String` (nouvel uuid) ; `fn valid_name(&str) -> bool` (motif
+    de la spec) ; `async fn set(&self, db, usage, label, value, owner_ref) -> Result<VaultRow>` (= `put(name, value,
+    Fallback::Refuse)` + `db::vault::vault_insert` de J10e) ; `fn stage(&self, usage, label, value) -> Uuid` (10 min,
+    `Zeroizing`) ; `fn commit_staged(&self, db, id) -> Result<VaultRow>` ; `async fn read(&self, db, name) ->
+    Result<Secret>` (= `get` de J10e + `vault_touch`, met `used_at`). Le magasin d'essai est `Vault::with_factory` avec le
+    magasin `mock` de `keyring-core`.
   - `dispatch` : `SecretOp.list` (toute connexion), `set` (genre effectif app seulement, sinon `human_required`),
     `remove` (app, ou CLI quand le test humain de J8 passe), `confirm_pending` (app seulement) ; `mutates_op` : `set`,
     `remove`, `confirm_pending`.
   - `CAPABILITIES` gagne `CAP_VAULT` (constante de J10e, annoncée ici pour la première fois) ; `ClientCaps` rien (aucun événement).
   - Erreurs : `vault_unavailable` (erreur du trousseau, message sans valeur), `secret_name_invalid`, `not_found`.
 - [ ] **Step 1 : tests rouges** : `secret_debug_hides_value` ; `valid_name_rules` (`telegram.<uuid>` oui ;
-  `google.client.123-abc.apps` non) ; au démon avec `MemStore` : `secret_set_from_app_lists_label_not_value` ;
+  `google.client.123-abc.apps` non) ; au démon avec `Vault::with_factory` (magasin `mock`) : `secret_set_from_app_lists_label_not_value` ;
   `secret_set_refused_from_cli_claiming_desktop` (client CLI qui envoie `Hello.client_kind = DESKTOP` → `human_required`) ;
   `no_request_returns_value` (toutes les réponses de `SecretOp` encodées ne contiennent pas les octets de la valeur) ;
-  `staged_expires_after_10_min` (horloge suspendue) ; `keyring_error_maps_to_vault_unavailable` (faux `Store` en
-  erreur).
+  `staged_expires_after_10_min` (horloge suspendue) ; `keyring_error_maps_to_vault_unavailable` (fabrique
+  `mock` en erreur).
 - [ ] **Step 2 :** → FAIL ; implémenter ; → PASS ; portes.
 - [ ] **Step 3 :** commit « J13a : coffre dans le trousseau du système ».
 
