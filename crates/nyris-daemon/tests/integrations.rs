@@ -725,3 +725,326 @@ async fn project_trust_is_object_value() {
         .unwrap();
     assert_ne!(workspace.path, root);
 }
+
+// Fonction `codex` des scripts d'intégration au shell (J6b tâche 5). Chaque shell présent est lancé
+// directement (`-i -c`), comme le démon l'enveloppe (`ZDOTDIR`, `--rcfile`, `XDG_DATA_DIRS`), environnement
+// vidé, `HOME` et `CODEX_HOME` temporaires : un démon de test n'a pas le binaire `nyris` à côté de lui, et
+// ses terminaux recevraient `NYRIS_HOOK` vide.
+
+/// Faux `codex` de la fonction du shell : `--help` (noté dans `$HOME/help.log`) avec `--no-daemon`, sauf
+/// `FAKE_CODEX_HELP=old` ; sinon note ses arguments dans `$HOME/args.log` et sort avec 3 sur `fail`.
+const SHELL_FAKE_CODEX: &str = r#"#!/bin/sh
+if [ "$1" = --help ]; then
+  echo help >> "$HOME/help.log"
+  printf 'Codex CLI\n\nUsage: codex [OPTIONS] [PROMPT]\n\nCommands:\n'
+  printf '  exec        Run Codex non-interactively [aliases: e]\n'
+  printf '  app-server  [experimental] Run the app server\n'
+  printf '  resume      Resume a previous interactive session (picker by default; use --last to\n'
+  printf '              continue the most recent)\n'
+  printf '  fork        Fork a previous interactive session\n'
+  printf '  agents      Manage agents\n'
+  printf '  queue       Manage the queue\n'
+  printf '  sandbox     Run commands within a sandbox [aliases: debug, sb]\n'
+  printf '  help        Print this message\n\nArguments:\n  [PROMPT]\n\nOptions:\n'
+  printf '  -m, --model <MODEL>  Model\n'
+  [ "${FAKE_CODEX_HELP-}" = old ] || printf '      --no-daemon      Do not use the shared app server\n'
+  exit 0
+fi
+echo "$*" >> "$HOME/args.log"
+for a in "$@"; do [ "$a" != fail ] || exit 3; done
+exit 0
+"#;
+
+/// Scripts d'intégration posés comme le démon les écrit (`terminals::shell::FILES`).
+const SHELL_FILES: &[(&str, &str)] = &[
+    (
+        "zsh/.zshenv",
+        include_str!("../shell-integration/zsh/.zshenv"),
+    ),
+    (
+        "zsh/.zprofile",
+        include_str!("../shell-integration/zsh/.zprofile"),
+    ),
+    (
+        "zsh/.zshrc",
+        include_str!("../shell-integration/zsh/.zshrc"),
+    ),
+    (
+        "bash/rcfile.bash",
+        include_str!("../shell-integration/bash/rcfile.bash"),
+    ),
+    (
+        "fish/fish/vendor_conf.d/nyris.fish",
+        include_str!("../shell-integration/fish/nyris.fish"),
+    ),
+];
+
+/// Shells présents dans le `PATH` du test ; chaque absent est dit puis ignoré.
+fn shells() -> Vec<(&'static str, PathBuf)> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    ["zsh", "bash", "fish"]
+        .into_iter()
+        .filter_map(|name| {
+            let found = std::env::split_paths(&path)
+                .map(|dir| dir.join(name))
+                .find(|p| p.is_file());
+            if found.is_none() {
+                eprintln!("{name} absent de la machine : ignoré");
+            }
+            found.map(|p| (name, p))
+        })
+        .collect()
+}
+
+/// Ce qu'un shell a lancé : arguments reçus par le faux `codex` (un appel par ligne), nombre de `--help`,
+/// sortie de la commande redirigée vers `$HOME/out`, code de sortie du shell.
+struct ShellRun {
+    calls: Vec<String>,
+    helps: usize,
+    out: String,
+    status: Option<i32>,
+}
+
+/// `script` lancé par `shell` (`name`) dans un terminal de Nyris simulé : `NYRIS_HOOK` vaut `hook`,
+/// `files` (relatifs au `HOME`) posés d'abord, `env` en plus.
+fn run_shell(
+    name: &str,
+    shell: &Path,
+    hook: &str,
+    files: &[(&str, &str)],
+    env: &[(&str, &str)],
+    script: &str,
+) -> ShellRun {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let bin = dir.path().join("bin");
+    let ours = dir.path().join("shell-integration");
+    for (rel, content) in SHELL_FILES {
+        let path = ours.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    for (rel, content) in files {
+        let path = home.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("codex"), SHELL_FAKE_CODEX).unwrap();
+    std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = Command::new(shell);
+    cmd.env_clear()
+        .env("HOME", &home)
+        .env("CODEX_HOME", home.join(".codex"))
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("TERM", "dumb")
+        .env("USER", "nyris-test")
+        .env("NYRIS_HOOK", hook)
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    match name {
+        "zsh" => {
+            cmd.env("ZDOTDIR", ours.join("zsh"))
+                .env("NYRIS_USER_ZDOTDIR", "");
+        }
+        "bash" => {
+            cmd.env("NYRIS_BASH_LOGIN", "")
+                .arg("--rcfile")
+                .arg(ours.join("bash/rcfile.bash"));
+        }
+        _ => {
+            let data = format!(
+                "{}:/usr/local/share:/usr/share",
+                ours.join("fish").display()
+            );
+            cmd.env("XDG_DATA_DIRS", &data)
+                .env("NYRIS_FISH_XDG_PREFIX", &data);
+        }
+    }
+    let output = cmd.arg("-i").arg("-c").arg(script).output().unwrap();
+    let read = |file: &str| std::fs::read_to_string(home.join(file)).unwrap_or_default();
+    ShellRun {
+        calls: read("args.log").lines().map(str::to_owned).collect(),
+        helps: read("help.log").lines().count(),
+        out: read("out"),
+        status: output.status.code(),
+    }
+    .checked(name, &String::from_utf8_lossy(&output.stderr))
+}
+
+impl ShellRun {
+    /// Rien d'écrit par la fonction : ni sortie, ni erreur du shell sur nos fichiers.
+    fn checked(self, name: &str, stderr: &str) -> ShellRun {
+        assert!(
+            self.out.is_empty(),
+            "{name} : sortie parasite {:?}",
+            self.out
+        );
+        assert!(
+            !stderr.contains("nyris") && !stderr.contains("codex"),
+            "{name} : {stderr}"
+        );
+        self
+    }
+}
+
+/// Appels de `commands` (un par commande, séparés par `;`).
+fn script_of(commands: &[&str]) -> String {
+    commands.join("; ")
+}
+
+/// `--no-daemon` en tête pour la TUI ; `--help` lu une fois ; code de sortie rendu ; aucune sortie ; options
+/// strictes de l'utilisateur (`set -eu`, `ksh_arrays`…) tenues.
+#[test]
+fn codex_function_adds_no_daemon() {
+    let strict: &[(&str, &[(&str, &str)])] = &[
+        (
+            "zsh",
+            &[(
+                ".zshrc",
+                "setopt no_unset err_exit ksh_arrays sh_word_split warn_create_global\n",
+            )],
+        ),
+        ("bash", &[(".bashrc", "set -eu\n")]),
+        ("fish", &[]),
+    ];
+    for (name, shell) in shells() {
+        let files = strict.iter().find(|(n, _)| *n == name).unwrap().1;
+        let run = run_shell(
+            name,
+            &shell,
+            "/opt/nyris/nyris",
+            files,
+            &[],
+            &script_of(&[
+                r#"codex fix >"$HOME/out" 2>&1"#,
+                "codex",
+                "codex fix",
+                "codex fail",
+            ]),
+        );
+        assert_eq!(
+            run.calls,
+            [
+                "--no-daemon fix",
+                "--no-daemon",
+                "--no-daemon fix",
+                "--no-daemon fail"
+            ],
+            "{name}"
+        );
+        assert_eq!(run.helps, 1, "{name} : --help lu une fois par shell");
+        assert_eq!(run.status, Some(3), "{name} : code de sortie de codex");
+    }
+}
+
+/// Jamais devant une autre sous-commande (alias compris) ni avec `--remote` ou `--no-daemon` ; `resume`
+/// et `fork` le reçoivent ; la sous-commande est le premier argument listé, même après des options.
+#[test]
+fn codex_function_exceptions() {
+    let cases = [
+        ("codex agents", "agents"),
+        ("codex queue x", "queue x"),
+        (
+            "codex app-server --listen stdio://",
+            "app-server --listen stdio://",
+        ),
+        ("codex exec x", "exec x"),
+        ("codex e x", "e x"),
+        ("codex sb ls", "sb ls"),
+        ("codex --remote h", "--remote h"),
+        ("codex --remote=h x", "--remote=h x"),
+        ("codex --no-daemon x", "--no-daemon x"),
+        ("codex resume --remote h", "resume --remote h"),
+        ("codex resume abc", "--no-daemon resume abc"),
+        ("codex fork abc", "--no-daemon fork abc"),
+        ("codex -m o3 resume abc", "--no-daemon -m o3 resume abc"),
+        ("codex -m o3 exec y", "-m o3 exec y"),
+        ("codex -- exec", "--no-daemon -- exec"),
+        ("codex 'agents queue'", "--no-daemon agents queue"),
+    ];
+    let commands: Vec<&str> = cases.iter().map(|c| c.0).collect();
+    let want: Vec<&str> = cases.iter().map(|c| c.1).collect();
+    for (name, shell) in shells() {
+        let run = run_shell(
+            name,
+            &shell,
+            "/opt/nyris/nyris",
+            &[],
+            &[],
+            &script_of(&commands),
+        );
+        assert_eq!(run.calls, want, "{name}");
+        assert_eq!(run.helps, 1, "{name}");
+    }
+}
+
+/// Codex 0.155 et plus ancien (pas de `--no-daemon` dans `--help`) : arguments inchangés.
+#[test]
+fn codex_function_old_cli() {
+    for (name, shell) in shells() {
+        let run = run_shell(
+            name,
+            &shell,
+            "/opt/nyris/nyris",
+            &[],
+            &[("FAKE_CODEX_HELP", "old")],
+            &script_of(&["codex fix", "codex", "codex resume abc"]),
+        );
+        assert_eq!(run.calls, ["fix", "", "resume abc"], "{name}");
+        assert_eq!(run.helps, 1, "{name}");
+    }
+}
+
+/// Une fonction `codex` de l'utilisateur gagne (fish : chargée depuis `functions/`) ; un alias `codex`
+/// reste le sien (zsh, bash : il appelle notre fonction ; fish : un alias est une fonction, qui gagne).
+#[test]
+fn user_function_wins() {
+    for (name, shell) in shells() {
+        let function: (&str, &str) = match name {
+            "fish" => (
+                ".config/fish/functions/codex.fish",
+                "function codex\n    command codex user $argv\nend\n",
+            ),
+            "zsh" => (".zshrc", "codex() { command codex user \"$@\"; }\n"),
+            _ => (".bashrc", "codex() { command codex user \"$@\"; }\n"),
+        };
+        let run = run_shell(
+            name,
+            &shell,
+            "/opt/nyris/nyris",
+            &[function],
+            &[],
+            "codex fix",
+        );
+        assert_eq!(run.calls, ["user fix"], "{name}");
+        assert_eq!(run.helps, 0, "{name} : notre fonction absente");
+
+        let rc = match name {
+            "fish" => ".config/fish/config.fish",
+            "zsh" => ".zshrc",
+            _ => ".bashrc",
+        };
+        let alias = (rc, "alias codex='codex -m o3'\n");
+        let run = run_shell(name, &shell, "/opt/nyris/nyris", &[alias], &[], "codex fix");
+        let want = if name == "fish" {
+            "-m o3 fix"
+        } else {
+            "--no-daemon -m o3 fix"
+        };
+        assert_eq!(run.calls, [want], "{name} : alias de l'utilisateur");
+    }
+}
+
+/// Hors d'un terminal de Nyris (`NYRIS_HOOK` vide) : aucune fonction, `--help` jamais lu.
+#[test]
+fn outside_nyris_absent() {
+    for (name, shell) in shells() {
+        let run = run_shell(name, &shell, "", &[], &[], "codex fix");
+        assert_eq!(run.calls, ["fix"], "{name}");
+        assert_eq!(run.helps, 0, "{name}");
+    }
+}

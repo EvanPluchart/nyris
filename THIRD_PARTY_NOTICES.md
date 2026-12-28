@@ -107,6 +107,11 @@ plus `streaming-iterator` 0.1.9 (MIT ou Apache-2.0).
   - `fish/nyris.fish` : snippet `vendor_conf.d` qui rend `XDG_DATA_DIRS`, repris de
     `fish-xdg-data-dirs-handoff.ts` et `fish-cwd-report.ts`, avec les repères OSC 133 ajoutés.
   - `pwsh/nyris.ps1` est écrit pour Nyris (sans code d'Orca).
+  - Fonction `codex` en fin de `zsh/.zshrc`, `bash/rcfile.bash` et `fish/nyris.fish` (J6b) : gabarit
+    (`function codex`, fonction de l'utilisateur gardée, `--no-daemon` ajouté si `codex --help` le montre,
+    jamais avec `agents`, `queue`, `--remote` ou un `--no-daemon` déjà là, puis `command codex`) d'après
+    `src/shared/shell/launch/agents/codex-shell-function.ts` (même commit). Écrits pour Nyris : `--help`
+    lu une fois par shell, sous-commandes lues dans sa section `Commands:`, `NYRIS_HOOK` exigé.
 - Palettes du terminal, dans `crates/nyris-app/src/terminal/theme.rs` : valeurs « One Dark » de
   `src/shared/terminal-themes/popular-dark-core.ts` et « Builtin Tango Light » de
   `src/shared/terminal-themes/defaults.ts` (même commit), recopiées à l'octet près ; seuils de

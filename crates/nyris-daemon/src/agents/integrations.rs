@@ -30,11 +30,15 @@ use super::detect::{self, Detection};
 use super::json_file;
 use super::{Agents, ORCA_SETTINGS_KEY};
 use crate::projects;
+use crate::terminals::shell;
 
 /// Clé de `daemon_settings` de l'interrupteur des intégrations.
 pub(crate) const INTEGRATIONS_KEY: &str = "agents.integrations";
 /// Détail sous Windows.
 const WINDOWS_DETAIL: &str = "Hooks sous Windows : J14";
+/// Détail de Codex quand l'intégration au shell (`terminal.shell_integration`) est coupée : sans la fonction
+/// `codex`, la TUI partage un serveur d'app et ses hooks partent avec l'environnement d'un seul terminal.
+const SHELL_OFF_DETAIL: &str = "Intégration au shell désactivée : Codex sans état par hook";
 /// Agents qui ont une intégration.
 const AGENTS: [&str; 2] = ["claude", "codex"];
 
@@ -427,8 +431,29 @@ impl Agents {
         })
     }
 
-    /// État de l'intégration de Codex (compte du système), lu sans rien écrire ni lancer.
+    /// État de l'intégration de Codex (compte du système), lu sans rien écrire ni lancer : hooks, et
+    /// fonction `codex` des scripts d'intégration au shell, posée quand `terminal.shell_integration` est
+    /// actif.
     fn codex_state(&self, installed: bool, record: Option<&Record>) -> v1::AgentIntegration {
+        use v1::IntegrationState as S;
+        let mut item = self.codex_hooks_state(installed, record);
+        if cfg!(windows) {
+            item.shell_function = S::Unsupported.into();
+        } else if shell::integration_enabled(self.terminals.settings_path()) {
+            item.shell_function = S::Posed.into();
+        } else {
+            item.shell_function = S::Absent.into();
+            item.detail = if item.detail.is_empty() {
+                SHELL_OFF_DETAIL.into()
+            } else {
+                format!("{} ; {SHELL_OFF_DETAIL}", item.detail)
+            };
+        }
+        item
+    }
+
+    /// Hooks de Codex dans `hooks.json` ; `shell_function` laissé à `codex_state`.
+    fn codex_hooks_state(&self, installed: bool, record: Option<&Record>) -> v1::AgentIntegration {
         use v1::IntegrationState as S;
         let mut item = v1::AgentIntegration {
             agent: "codex".into(),
@@ -436,7 +461,6 @@ impl Agents {
             enabled: self.enabled(record, installed),
             hooks: S::Absent.into(),
             statusline: S::Unspecified.into(),
-            // Fonction `codex` du shell : J6b tâche 5.
             shell_function: S::Unspecified.into(),
             path: String::new(),
             detail: String::new(),
@@ -947,6 +971,40 @@ mod tests {
             claude::parse_chained(command).map(|p| p.1).as_deref(),
             Some("mine")
         );
+    }
+
+    /// Fonction `codex` du shell : posée tant que `terminal.shell_integration` est actif (défaut), absente
+    /// sinon avec son détail, qui suit celui des hooks.
+    #[test]
+    fn codex_shell_function_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let on = agents(dir.path(), true);
+        let codex = |a: &Agents| a.integrations().remove(1);
+        let item = codex(&on);
+        assert_eq!(item.shell_function(), v1::IntegrationState::Posed);
+        assert_eq!(item.detail, "Codex n'est pas installé");
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"terminal": {"shell_integration": false}}"#,
+        )
+        .unwrap();
+        let item = codex(&on);
+        assert_eq!(item.shell_function(), v1::IntegrationState::Absent);
+        assert_eq!(
+            item.detail,
+            format!("Codex n'est pas installé ; {SHELL_OFF_DETAIL}")
+        );
+        // Sans dossier lisible (intégrations coupées), le détail du shell reste dit.
+        let off = tempfile::tempdir().unwrap();
+        let off_agents = agents(off.path(), false);
+        std::fs::write(
+            off.path().join("settings.json"),
+            r#"{"terminal": {"shell_integration": false}}"#,
+        )
+        .unwrap();
+        let item = codex(&off_agents);
+        assert_eq!(item.shell_function(), v1::IntegrationState::Absent);
+        assert!(item.detail.ends_with(SHELL_OFF_DETAIL), "{}", item.detail);
     }
 
     /// Un état qui change publie `AgentIntegrationsChanged`.
