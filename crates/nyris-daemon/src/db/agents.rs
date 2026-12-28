@@ -214,6 +214,19 @@ impl Db {
         )
     }
 
+    /// Dernière fin (`ended_at`) d'une ligne close de la session `session_id` dans `terminal_id`.
+    pub(crate) fn session_last_ended(
+        &self,
+        terminal_id: &str,
+        session_id: &str,
+    ) -> rusqlite::Result<Option<i64>> {
+        self.conn.query_row(
+            "SELECT max(ended_at) FROM agent_sessions WHERE terminal_id = ?1 AND session_id = ?2",
+            params![terminal_id, session_id],
+            |r| r.get(0),
+        )
+    }
+
     /// Sessions ouvertes de l'espace `ws`, des plus anciennes aux plus récentes.
     pub(crate) fn sessions_open_for_workspace(
         &self,

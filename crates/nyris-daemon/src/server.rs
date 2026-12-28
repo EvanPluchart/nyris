@@ -214,7 +214,12 @@ pub(crate) async fn run_with(
         terminals.clone(),
         db.clone(),
         &paths.data_dir,
-        crate::agents::AgentHomes::from_env(),
+        // Tests en processus : jamais les dossiers d'agents du vrai `HOME`, même hors de cargo.
+        if cfg!(test) {
+            crate::agents::AgentHomes::default()
+        } else {
+            crate::agents::AgentHomes::from_env()
+        },
         writes.clone(),
     );
     // Script du `statusLine` de Claude, réécrit à chaque démarrage (J6b).
@@ -1302,6 +1307,9 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
 
 /// Vérifie les intégrations des agents sous la barrière d'écriture ; arrêt commencé : rien.
 async fn verify_integrations(state: Arc<State>) {
+    // Environnement de connexion d'abord (au plus son délai) : une app lancée du Finder n'a qu'un `PATH`
+    // minimal, où ni `claude` ni `codex` ne seraient trouvés. Hors de la barrière : l'arrêt n'attend pas.
+    let _ = state.terminals.login_path().await;
     let Ok(entered) = state.writes.enter().await else {
         return;
     };
@@ -2429,8 +2437,8 @@ mod tests {
     }
 
     /// Requêtes 89 à 93 (J6b) routées : 90 à 93 passent par la barrière d'écriture, 89 non ; 89 et 90
-    /// servies (tâche 3), 92 et 93 (tâche 7 : `not_found` pour un terminal inconnu), 91 `unsupported`
-    /// tant que la tâche 8 ne le sert pas.
+    /// servies (tâche 3) ; 91 (tâche 8), 92 et 93 (tâche 7) : `not_found` pour un terminal inconnu ou
+    /// sans rien en attente.
     #[tokio::test]
     async fn j6b_requests_routed() {
         let dir = tempfile::tempdir().unwrap();

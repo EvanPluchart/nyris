@@ -403,7 +403,7 @@ impl Agents {
         forced: bool,
     ) -> Result<Option<&'static str>, v1::Error> {
         let def = find(&launch.agent).ok_or_else(|| invalid("agent inconnu"))?;
-        let (shell, program) = self.shell_now(id).await;
+        let (shell, program, inspected) = self.shell_now(id).await;
         if !forced && program {
             return Ok(Some(PROGRAM));
         }
@@ -426,6 +426,13 @@ impl Agents {
         tracing::info!(terminal = id, agent = def.id, "agent lancé");
         let (model, effort) = (some(&launch.model), some(&launch.effort));
         let permission = stored_permission(launch.permission());
+        // Premier plan impossible à inspecter (Windows, pty-host sans la capacité) : aucune session ni
+        // choix rangés. Ni l'invite ni la sonde ne pourraient la clore, elle serait reprise à chaque
+        // redémarrage.
+        if !inspected {
+            tracing::info!(terminal = id, "premier plan inconnu : session non rangée");
+            return Ok(None);
+        }
         match session_id {
             Some(session_id) => {
                 let now = crate::db::now_ms();

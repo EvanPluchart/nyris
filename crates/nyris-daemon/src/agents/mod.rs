@@ -77,7 +77,7 @@ pub(crate) struct Agents {
     homes: AgentHomes,
     /// `$NYRIS_HOME/agents/nyris-claude-statusline.sh`.
     statusline_script: PathBuf,
-    /// `version` du dernier `statusLine` de Claude reçu.
+    /// Plus petite `version` des `statusLine` de Claude reçus.
     claude_statusline_version: Mutex<Option<String>>,
     /// Dernier état des intégrations publié.
     integrations_last: Mutex<Option<Vec<v1::AgentIntegration>>>,
@@ -532,14 +532,47 @@ impl Agents {
         }
     }
 
-    /// Terminaux sortis ou oubliés dont un état reste (sortie manquée) : effacés, tout ce qui les
+    /// Terminaux sortis ou oubliés dont quelque chose reste (sortie manquée) : effacés, tout ce qui les
     /// concerne oublié. Un terminal restauré avec un shell neuf vit : son état et la session vue vivre
     /// en lui sont gardés (l'ancien processus a été oublié au lancement du shell neuf, signal `Reborn`).
     fn sweep(&self) {
-        let ids: Vec<String> = {
-            let trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
-            trackers.keys().cloned().collect()
-        };
+        // Tout ce qui est tenu par terminal : états, bandeaux, lancements, choix, sessions vues vivre.
+        let mut ids: HashSet<String> = HashSet::new();
+        ids.extend(
+            self.trackers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned(),
+        );
+        ids.extend(
+            self.banners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned(),
+        );
+        ids.extend(
+            self.launches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned(),
+        );
+        ids.extend(
+            self.chosen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned(),
+        );
+        ids.extend(
+            self.sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned(),
+        );
         for id in ids {
             if self.terminals.gone(&id) {
                 self.forget_terminal(&id);
@@ -684,6 +717,24 @@ pub(crate) mod tests {
         assert_eq!(c.terminal_ids, ["t"]);
         tokio::time::advance(Duration::from_millis(500)).await;
         assert!(events.try_recv().is_err(), "un seul AgentChanged");
+    }
+
+    /// Le balayage voit tout ce qui est tenu par terminal (bandeau, choix d'un lancement), pas seulement
+    /// les états : un terminal inconnu ou sorti n'en garde rien.
+    #[tokio::test]
+    async fn sweep_forgets_every_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        let b = resume::banner(v1::BannerKind::NotResumed, "x".into());
+        agents.set_banner("parti-1", Some(b));
+        agents
+            .chosen
+            .lock()
+            .unwrap()
+            .insert("parti-2".into(), launch::Chosen::default());
+        agents.sweep();
+        assert!(agents.banner_of("parti-1").is_none());
+        assert!(agents.chosen.lock().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

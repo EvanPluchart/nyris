@@ -696,11 +696,15 @@ async fn forget(
             (child.parent_id, child.parent_instance_id) = (None, None);
             db.workspace_upsert(&child)?;
         }
-        forget_rows(db, &ids)?;
-        // Sessions d'agents closes, gardées dans l'historique (J6b).
+        // Sessions d'agents closes, gardées dans l'historique (J6b) : avant `forget_rows`, qui les
+        // clôt en « oubliées ».
         let now = crate::db::now_ms();
         for id in &ids {
-            crate::agents::sessions::close_workspace(db, id, now)?;
+            let deleted = crate::agents::sessions::EndReason::WorkspaceDeleted;
+            crate::agents::sessions::close_workspace(db, id, now, deleted)?;
+        }
+        forget_rows(db, &ids)?;
+        for id in &ids {
             db.workspace_delete(id)?;
         }
         if let Some(name) = retire {

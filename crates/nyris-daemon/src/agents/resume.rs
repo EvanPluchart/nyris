@@ -382,7 +382,7 @@ impl Agents {
         // Terminaux avant la base (ordre des verrous).
         let (_, cwd) = self.terminals.readiness(id).ok_or_else(unknown)?;
         let workspace = self.terminals.workspace_of(id);
-        let (shell, program) = self.shell_now(id).await;
+        let (shell, program, _) = self.shell_now(id).await;
         // Jamais collée à une saisie de l'utilisateur, ni tapée dans un programme : « Réessayer ».
         let held = match (program, self.terminals.typed_since_prompt(id)) {
             _ if forced => None,
@@ -455,18 +455,23 @@ impl Agents {
     }
 
     /// Shell du terminal `id` (`Shell::pick` : nom lu au premier plan, sinon le programme lancé par le
-    /// démon) et si un programme autre que le shell est au premier plan.
-    pub(crate) async fn shell_now(&self, id: &str) -> (Shell, bool) {
+    /// démon), si un programme autre que le shell est au premier plan, et si le premier plan a pu être
+    /// inspecté (jamais sous Windows).
+    pub(crate) async fn shell_now(&self, id: &str) -> (Shell, bool, bool) {
         let shell_pid = self.terminals.shell_of(id).map(|(pid, _)| pid);
         let launched = self.terminals.launched_shell(id);
         let windows = cfg!(windows);
         let by_launch = Shell::pick(launched.as_deref(), launched.as_deref(), windows);
         match self.terminals.foreground_name(id).await {
             Some((pid, name)) if Some(pid) == shell_pid => {
-                (Shell::pick(Some(&name), None, windows), false)
+                (Shell::pick(Some(&name), None, windows), false, true)
             }
-            Some(_) => (by_launch, true),
-            None => (Shell::pick(None, launched.as_deref(), windows), false),
+            Some(_) => (by_launch, true, true),
+            None => (
+                Shell::pick(None, launched.as_deref(), windows),
+                false,
+                false,
+            ),
         }
     }
 
@@ -497,7 +502,8 @@ impl Agents {
 
     /// Garde-fou : si le shell de `id` revient à l'invite dans les 10 s, marque de reprise effacée et, si
     /// la session est encore ouverte (un `/exit` l'a close), bandeau « Reprise échouée » ; jamais de
-    /// nouvelle tentative automatique. `events` : abonnement pris avant l'écriture de la commande ;
+    /// nouvelle tentative automatique. Passé les 10 s, la session est tenue pour vivre dans ce shell
+    /// (`mark_live`). `events` : abonnement pris avant l'écriture de la commande ;
     /// `writing` : rendue à la fin du garde-fou.
     fn guard(
         self: &Arc<Self>,
@@ -509,13 +515,19 @@ impl Agents {
         tokio::spawn(async move {
             let _writing = writing;
             let returned = agents.back_at_prompt(&mut events, &id);
-            if tokio::time::timeout(GUARD, returned).await.unwrap_or(false) {
-                tracing::info!(terminal = id, "reprise échouée : invite revenue");
-                agents.mark_resumed(&id, 0);
-                if agents.current_row(&id).is_some() {
-                    let text = "Reprise échouée".to_owned();
-                    agents.set_banner(&id, Some(banner(v1::BannerKind::ResumeFailed, text)));
+            match tokio::time::timeout(GUARD, returned).await {
+                Ok(true) => {
+                    tracing::info!(terminal = id, "reprise échouée : invite revenue");
+                    agents.mark_resumed(&id, 0);
+                    if agents.current_row(&id).is_some() {
+                        let text = "Reprise échouée".to_owned();
+                        agents.set_banner(&id, Some(banner(v1::BannerKind::ResumeFailed, text)));
+                    }
                 }
+                // L'agent repris tourne encore : sa session vit dans ce shell, même sans hooks, et le
+                // retour à l'invite la clôturera.
+                Err(_) => agents.mark_live(&id),
+                Ok(false) => {}
             }
         });
     }
@@ -535,7 +547,11 @@ impl Agents {
                 match events.recv().await {
                     Ok(v1::Event {
                         kind: Some(v1::event::Kind::TerminalCommand(c)),
-                    }) if c.terminal_id == id && c.phase() == v1::CommandPhase::Running => break,
+                    }) if c.terminal_id == id && c.phase() == v1::CommandPhase::Running => {
+                        // Commande lancée par le shell : la session reprise y vit désormais.
+                        agents.mark_live(&id);
+                        break;
+                    }
                     Ok(v1::Event {
                         kind: Some(v1::event::Kind::TerminalExited(e)),
                     }) if e.terminal_id == id => return,

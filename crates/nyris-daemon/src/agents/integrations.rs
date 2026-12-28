@@ -248,16 +248,21 @@ impl Agents {
         }
     }
 
-    /// Dernière version de Claude lue dans un `statusLine` reçu.
+    /// Plus petite version de Claude lue dans les `statusLine` reçus : plusieurs Claude peuvent tourner
+    /// (comptes, binaires), les événements posés doivent valoir pour le plus ancien. Illisible : ignorée.
     pub(crate) fn note_claude_version(&self, version: &str) {
-        if version.is_empty() {
+        let Some(v) = claude::parse_version(version) else {
             return;
-        }
+        };
         let mut seen = self
             .claude_statusline_version
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if seen.as_deref() != Some(version) {
+        if seen
+            .as_deref()
+            .and_then(claude::parse_version)
+            .is_none_or(|old| v < old)
+        {
             *seen = Some(version.to_owned());
         }
     }
@@ -872,6 +877,22 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Versions des `statusLine` : la plus petite lisible est gardée (plusieurs Claude à la fois).
+    #[test]
+    fn smallest_statusline_version_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = super::super::tests::bare(dir.path());
+        let seen = || agents.claude_statusline_version.lock().unwrap().clone();
+        agents.note_claude_version("2.1.300");
+        agents.note_claude_version("2.0.9");
+        agents.note_claude_version("2.1.400");
+        agents.note_claude_version("pas une version");
+        agents.note_claude_version("");
+        assert_eq!(seen().as_deref(), Some("2.0.9"));
+        agents.note_claude_version("1.0.64");
+        assert_eq!(seen().as_deref(), Some("1.0.64"));
+    }
 
     /// Agents dont Claude est installé (lien vers `versions/2.1.300`), `CLAUDE_CONFIG_DIR` sous `dir`.
     fn agents(dir: &Path, write: bool) -> std::sync::Arc<Agents> {

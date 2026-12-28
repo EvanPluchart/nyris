@@ -30,6 +30,9 @@ pub(crate) enum EndReason {
     TerminalClosed,
     /// Espace supprimé.
     WorkspaceDeleted,
+    /// Espace oublié par Nyris (`WorkspaceForget`, projet ou groupe retiré) : ses fichiers restent, mais
+    /// ses terminaux sont fermés et rien ne le reprendrait.
+    WorkspaceForgotten,
 }
 
 impl EndReason {
@@ -38,6 +41,7 @@ impl EndReason {
             EndReason::Prompt => "prompt",
             EndReason::TerminalClosed => "terminal_closed",
             EndReason::WorkspaceDeleted => "workspace_deleted",
+            EndReason::WorkspaceForgotten => "workspace_forgotten",
         }
     }
 }
@@ -76,11 +80,16 @@ fn some(s: &str) -> Option<&str> {
     (!s.is_empty()).then_some(s)
 }
 
-/// Ferme les sessions ouvertes de l'espace `ws` (`workspace_deleted`), dans la transaction de sa
-/// suppression.
-pub(crate) fn close_workspace(db: &Db, ws: &str, at: i64) -> rusqlite::Result<()> {
+/// Ferme les sessions ouvertes de l'espace `ws` pour `reason`, dans la transaction de sa suppression
+/// ou de son oubli (une session close garde son premier motif).
+pub(crate) fn close_workspace(
+    db: &Db,
+    ws: &str,
+    at: i64,
+    reason: EndReason,
+) -> rusqlite::Result<()> {
     for s in db.sessions_open_for_workspace(ws)? {
-        db.session_close(&s.id, at, EndReason::WorkspaceDeleted.as_str())?;
+        db.session_close(&s.id, at, reason.as_str())?;
     }
     Ok(())
 }
@@ -157,6 +166,15 @@ impl Agents {
         if !same {
             let opens = ev.event == "SessionStart" || line;
             if !opens || (line && db.session_was_closed(terminal, &ev.session_id)?) {
+                return Ok(current);
+            }
+            // `SessionStart` en retard (dossier d'attente rejoué) d'une session déjà close après lui :
+            // il ne la rouvre pas.
+            if !line
+                && db
+                    .session_last_ended(terminal, &ev.session_id)?
+                    .is_some_and(|ended| ev.stamp_ms <= ended)
+            {
                 return Ok(current);
             }
             let reason = match some(&ev.source) {
@@ -284,6 +302,29 @@ impl Agents {
         if let Err(e) = closed {
             tracing::warn!(error = %e, terminal = id, "base : fin de session d'agent");
         }
+    }
+
+    /// La session courante de `id` est tenue pour vivre dans le shell actuel : reprise dont l'agent tourne
+    /// encore au bout du garde-fou, ou dont la commande a été lancée par le shell (OSC 133 C), même hooks
+    /// et `statusLine` coupés. Le retour vérifié à l'invite la clôturera.
+    pub(crate) fn mark_live(&self, id: &str) {
+        // Terminaux, puis base, puis sessions (ordre des verrous).
+        let Some((pid, _)) = self.terminals.shell_of(id) else {
+            return;
+        };
+        let Some(row) = self.current_row(id) else {
+            return;
+        };
+        let mut live = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let hook_title = live.get(id).is_some_and(|l| l.row == row && l.hook_title);
+        live.insert(
+            id.to_owned(),
+            Live {
+                row,
+                pid,
+                hook_title,
+            },
+        );
     }
 
     /// Un terminal oublié : sa session n'est plus vue vivre dans un shell.
@@ -594,6 +635,45 @@ mod tests {
         crate::terminals::tests::set_exit(&agents.terminals, T, 0);
         agents.sweep();
         assert!(agents.state_of(T).is_none(), "sorti : oublié");
+    }
+
+    /// Session reprise dans un shell neuf, hooks coupés : l'invite ne la clôt pas tant qu'elle n'a pas
+    /// été vue y vivre ; marquée vivante (garde-fou passé, ou commande lancée), l'invite la clôt.
+    #[tokio::test]
+    async fn resumed_session_marked_live_closes_at_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = agents(dir.path());
+        crate::terminals::tests::set_shell(&agents.terminals, T, 42, true);
+        send(&agents, ev("SessionStart", "r", NOW)).await;
+        // Restauré : shell neuf, la session n'y a jamais parlé.
+        crate::terminals::tests::set_shell(&agents.terminals, T, 43, true);
+        agents.prompt_returned(T, agents.current_row(T)).await;
+        assert_eq!(row(&agents, "r").end_reason, None, "pas vue dans ce shell");
+        agents.mark_live(T);
+        agents.prompt_returned(T, agents.current_row(T)).await;
+        assert_eq!(row(&agents, "r").end_reason.as_deref(), Some("prompt"));
+    }
+
+    /// `SessionStart` en retard d'une session close après lui (dossier d'attente rejoué) : ignoré ; un
+    /// `SessionStart` postérieur à la fin (`/resume` de la même session) la rouvre.
+    #[tokio::test]
+    async fn late_session_start_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = agents(dir.path());
+        send(&agents, ev("SessionStart", "a", NOW)).await;
+        // Close à l'invite, à l'heure du démon (bien après `NOW`).
+        agents.prompt_returned(T, agents.current_row(T)).await;
+        let ended = row(&agents, "a").ended_at.unwrap();
+        assert!(ended > NOW + 1);
+        // Reçu (appliqué à l'état) mais estampillé avant la fin : ne rouvre rien.
+        send(&agents, ev("SessionStart", "a", NOW + 1)).await;
+        assert_eq!(current(&agents), None);
+        assert_eq!(rows(&agents).len(), 1);
+        let later = ended + 10;
+        let how = agents.accept(ev("SessionStart", "a", later), later).await;
+        assert_eq!(how.unwrap(), crate::agents::hooks::Accepted::Applied);
+        assert_eq!(current(&agents).unwrap().session_id, "a");
+        assert_eq!(rows(&agents).len(), 2);
     }
 
     /// Barrière fermée (arrêt du démon) : une invite ne clôt rien.

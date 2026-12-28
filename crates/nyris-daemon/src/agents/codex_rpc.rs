@@ -17,10 +17,13 @@ use std::time::Duration;
 
 use nyris_protocol::v1;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
 use crate::projects;
+
+/// Ligne la plus longue gardée du serveur d'app (1 Mio) ; au-delà, elle est sautée sans être gardée.
+const MAX_LINE: usize = 1 << 20;
 
 /// Délai d'une réponse.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
@@ -53,7 +56,7 @@ impl RpcError {
 pub(crate) struct CodexRpc {
     _child: Child,
     stdin: ChildStdin,
-    lines: Lines<BufReader<ChildStdout>>,
+    lines: BufReader<ChildStdout>,
     next_id: u64,
 }
 
@@ -96,7 +99,7 @@ impl CodexRpc {
         let mut rpc = CodexRpc {
             _child: child,
             stdin,
-            lines: BufReader::new(stdout).lines(),
+            lines: BufReader::new(stdout),
             next_id: 1,
         };
         let info = json!({
@@ -135,8 +138,10 @@ impl CodexRpc {
         let lines = &mut self.lines;
         let answer = async {
             loop {
-                let line = match lines.next_line().await {
-                    Ok(Some(line)) => line,
+                let line = match next_line(lines, MAX_LINE).await {
+                    Ok(Some(Some(line))) => line,
+                    // Trop longue : sautée, comme une ligne illisible.
+                    Ok(Some(None)) => continue,
                     Ok(None) => return Err(RpcError::no_answer("sortie fermée")),
                     Err(e) => return Err(RpcError::no_answer(format!("lecture : {e}"))),
                 };
@@ -164,6 +169,66 @@ impl CodexRpc {
                 TIMEOUT.as_secs()
             ))),
         }
+    }
+}
+
+/// Ligne suivante de `r`, sans sa fin de ligne ; `None` à la fin du flux ; `Some(None)` pour une ligne de
+/// plus de `max` octets, lue jusqu'au bout sans être gardée (la mémoire reste bornée).
+async fn next_line<R: AsyncBufRead + Unpin>(
+    r: &mut R,
+    max: usize,
+) -> std::io::Result<Option<Option<String>>> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut too_long = false;
+    loop {
+        let chunk = r.fill_buf().await?;
+        if chunk.is_empty() {
+            if buf.is_empty() && !too_long {
+                return Ok(None);
+            }
+            break;
+        }
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let part = &chunk[..end.unwrap_or(chunk.len())];
+        if !too_long {
+            if buf.len() + part.len() > max {
+                too_long = true;
+                buf = Vec::new();
+            } else {
+                buf.extend_from_slice(part);
+            }
+        }
+        let used = end.map_or(chunk.len(), |i| i + 1);
+        r.consume(used);
+        if end.is_some() {
+            break;
+        }
+    }
+    if too_long {
+        return Ok(Some(None));
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(Some(String::from_utf8_lossy(&buf).into_owned())))
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    /// Lignes bornées : une ligne trop longue est sautée (`Some(None)`), les suivantes lues ; fin de flux
+    /// sans fin de ligne : la dernière ligne, puis `None`.
+    #[tokio::test]
+    async fn long_lines_skipped() {
+        let input = format!("court\r\n{}\nsuite\nfin", "x".repeat(40));
+        let mut r: &[u8] = input.as_bytes();
+        let mut got = Vec::new();
+        while let Some(line) = next_line(&mut r, 16).await.unwrap() {
+            got.push(line);
+        }
+        let want = [Some("court"), None, Some("suite"), Some("fin")].map(|l| l.map(str::to_owned));
+        assert_eq!(got, want);
     }
 }
 
