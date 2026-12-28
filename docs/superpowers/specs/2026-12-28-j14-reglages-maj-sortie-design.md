@@ -9,9 +9,10 @@ J14 », §17 essais en machines virtuelles, §18 tri du backlog). J14 est le der
 santé et retour arrière, coffre, nettoyage des rapports, désinstallation) sont reprises ici quand elles tiennent encore,
 et chaque reprise le dit. Ce qui change :
 - les **numéros** suivent la table du coordinateur (§3.1), plus « la suite de J13 » ;
-- J14 ne **dépend d'aucun artefact de J10 à J13** par son nom (ces jalons écrivent leurs specs en parallèle de celle-ci) :
-  ce dont J14 a besoin et qu'une spec du 2026-12-24 attribuait à J10, J11 ou J12 (sortie réseau gardée, manifeste
-  signé, coffre), J14 le pose lui-même dans son socle, avec une règle d'adoption si l'équivalent existe déjà (§4.7) ;
+- J14 **part après la fusion de J13** (réconciliation du 2026-12-28, §15) : la chaîne est J10 → J11 → J12 → J13 → J14.
+  Ce dont J14 a besoin et que J10 à J13 posent déjà (sortie réseau gardée `net/` de J10e et J12i, coffre `vault/` de
+  J10e et `SecretOp` de J13a, vérification du manifeste de J11f, WSL de J11g, lien `nyris://prompt` de J11e), J14
+  l'étend sous les noms de ces jalons au lieu de le recréer (§4.7) ;
 - le périmètre est **la section J14 de `docs/features.md`, tous les reports « → J14 » de ce fichier, et ceux des specs
   J1 à J9** ; les reports que J10 à J13 écriront vers J14 entrent par le sous-plan « dette et reports » (J14k, §5.17),
   avec une réserve de numéros.
@@ -328,12 +329,13 @@ semaines de RC.
 
 ### 4.7 Dépendance à J10–J13
 
-Ruling: **J14 ne cite aucun module de J10 à J13 dans ses interfaces ; chaque sous-plan qui toucherait un domaine de ces
-jalons (sortie réseau, coffre pour les connecteurs, hôtes distants, apps mobiles) commence par un Step 0 qui cherche
-l'équivalent sur `main` (`crates/nyris-daemon/src/net/`, `vault`, `hosts`) : présent, il l'adopte et n'ajoute que le
-manque ; absent, il pose sa version minimale sous le nom prévu ici** — pourquoi : les specs de J10 à J13 s'écrivent en
-même temps que celle-ci et leurs noms ne sont pas connus ; J14 s'exécute après elles — coût si faux : deux modules
-voisins à fusionner, repéré par le Step 0.
+Ruling (réconciliation du 2026-12-28, remplace le Ruling d'origine) : **J14 part après la fusion de J13 et nomme les
+modules de J10 à J13 qu'il étend : `net/` (J10e `net::curl::call`, J12i `net::fetch`), `vault/` et la table
+`vault_entries` (J10e), `SecretOp` (J13a), `release::verify_manifest` (J11f), WSL (J11g), `nyris://prompt` (J11e),
+`DoctorReport` (J11i), `link::scope::rule` (J11a2) ; un sous-plan de J14 ne crée jamais un module qu'un jalon précédent
+possède : il passe en « Modify »** — pourquoi : les specs de J10 à J13 existent désormais ; un J14 « avant ou après »
+recréait le coffre, `net/`, WSL et la vérification de publication en double (relecture croisée C2, C3, C4, I6) — coût si
+faux : J14 attend J13 ; aucun plan de J14 ne peut prendre de l'avance sur la chaîne.
 
 ### 4.8 WSL
 
@@ -1470,7 +1472,7 @@ Chaque plan nomme ses tests avec leurs assertions. Tests transverses que la spec
 
 | Plan | Sujet | Dépend de | Chaîne / parité |
 |---|---|---|---|
-| **J14a** | Socle : contrats, migration `0019`, réglages tenus par le démon, registre, politique, `net`, `scrub` | J0–J9 fusionnés | chaîne |
+| **J14a** | Socle : contrats, migration `0019`, réglages tenus par le démon, registre, politique, `net` (étendu), `scrub` | J0–J13 fusionnés | chaîne |
 | **J14b** | Empaquetage, signature, publication (flux, paquets, manifeste, dépôts, tap, `InstallInfo`) | J14a | chaîne |
 | **J14c** | Mises à jour, santé, retour arrière, redémarrages | J14a, J14b | chaîne |
 | **J14d** | Coffre et ce qu'il débloque | J14a | chaîne |
@@ -1672,7 +1674,7 @@ Chaque décision de la spec, dans l'ordre :
 8. Ruling: réglages gardés en fichiers, écrits par le démon seul (§4.4).
 9. Ruling: coffre par le trousseau, tenu par le démon, aucune valeur en réponse (§4.5, §5.8).
 10. Ruling: chaîne de sortie d'abord, Nightly et RC pendant la parité, `1.0.0` à la fin (§4.6).
-11. Ruling: aucune dépendance nominale à J10–J13, Step 0 d'adoption (§4.7).
+11. Ruling: J14 part après J13 et étend, sous leurs noms, les modules que J10 à J13 possèdent (§4.7, corrigé le 2026-12-28).
 12. Ruling: WSL par `wsl.exe` et l'interopérabilité, sans démon dans la distribution (§4.8).
 13. Ruling: une politique n'est lue que d'un fichier non inscriptible par l'utilisateur (§5.2).
 14. Ruling: un seul nettoyeur `scrub` dans `nyris-runtime` (§5.2).
@@ -1813,8 +1815,8 @@ et la page Terminal le dit (« au prochain redémarrage des terminaux »).
 les thèmes, les statuts et les commandes rapides. Les plans qui ont une page (J14c, J14d, J14g, J14h) ne dépendent alors
 que de J14a.
 
-**R15. Point de départ.** J14a démarre après la fusion de J9 ; J10 à J13 peuvent être en cours ; `0019` suppose `0015`
-à `0018` réservés à J10–J13. La phrase du §4.7 « J14 s'exécute après elles » se lit « peut s'exécuter avant ou après ».
+**R15. Point de départ.** *(Corrigé par la réconciliation du 2026-12-28, §15.)* J14a démarre après la fusion de J13 ;
+`0019` suit `0015` à `0018` posées par J10 à J13. La phrase du §4.7 « J14 s'exécute après elles » est la règle.
 
 **R16. `nyris open`, « Ouvrir dans ».** J14h **étend** `nyris open` de J8a (argument positionnel facultatif) ; les
 fichiers passent par l'AppCommand 23 `open_file` de J9 ; `OpenTarget` (40) ne sert qu'aux URL `nyris://` et aux
@@ -1930,7 +1932,7 @@ typographiques U+2018 à U+201B sont doublées comme `'`.
 `Windows` ; Developer permissions → `Permissions`.
 
 **R40. Réponses aux questions du constructeur.** Q1 service utilisateur : dans J14h (R1). Q2 démon injoignable : la
-valeur s'applique en mémoire pour la session, rien n'est écrit, toast (R8). Q3 J14a avant J10–J13 : oui (R15). Q4 sept
+valeur s'applique en mémoire pour la session, rien n'est écrit, toast (R8). Q3 J14a avant J10–J13 : non, après J13 (R15 corrigé le 2026-12-28). Q4 sept
 agents par lot ; **un agent sans fixture publique est livré avec une fixture écrite d'après sa documentation et marqué
 « non vérifié en réel »**, pas mis en « Reste après v1 » (règle « aucune fonction en moins »). Q5 : le retour **à la
 main** est permis tant que la copie de la base existe (7 jours) ; seul le retour **automatique** est borné à 15 min.
