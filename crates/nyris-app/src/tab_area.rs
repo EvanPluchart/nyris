@@ -721,6 +721,17 @@ impl TabArea {
     /// terminal part dans le dossier du panneau actif, le démon y écrit la commande de l'agent. Arbre
     /// nu (flottant) : un panneau à droite, comme ⌘T. Démon sans `agent.v1` : rien.
     pub(crate) fn new_agent_tab(&mut self, launch: v1::AgentLaunch, cx: &mut Context<Self>) {
+        self.new_agent_tab_from(launch, None, cx);
+    }
+
+    /// `new_agent_tab` depuis le panneau `from` (commande d'invite de son clic droit) : son dossier et
+    /// sa taille, et, sans onglets, à côté de lui ; `None` : le panneau actif.
+    fn new_agent_tab_from(
+        &mut self,
+        launch: v1::AgentLaunch,
+        from: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(conn) = self.connection(cx) else {
             offline_hint(cx);
             return;
@@ -728,7 +739,11 @@ impl TabArea {
         if !conn.supports(nyris_protocol::CAP_AGENT) {
             return;
         }
-        let (cwd, size) = match self.active_view(cx) {
+        let view = match from {
+            Some(id) => self.views.get(id).cloned(),
+            None => self.active_view(cx),
+        };
+        let (cwd, size) = match view {
             Some(view) => {
                 let view = view.read(cx);
                 (view.cwd.clone(), view.grid_size())
@@ -737,12 +752,20 @@ impl TabArea {
         };
         let tabbed = Self::tabbed(self.doc.read(cx));
         let scope = self.scope.clone();
+        let from = from.map(str::to_owned);
         self.doc.update(cx, |doc, cx| {
-            let placement = match tabbed {
-                true => Placement::Tab {
+            let beside = from.and_then(|target| Some((doc.tab_of(&target)?, target)));
+            let placement = match (tabbed, beside) {
+                (true, _) => Placement::Tab {
                     window: scope.window().map(str::to_owned),
                 },
-                false => doc.after_active(&scope, Axis::H),
+                (false, Some((tab, target))) => Placement::Split {
+                    tab,
+                    target,
+                    axis: Axis::H,
+                    window: scope.window().map(str::to_owned),
+                },
+                (false, None) => doc.after_active(&scope, Axis::H),
             };
             doc.create_agent(launch, placement, true, cwd, size, cx)
         });
@@ -1897,7 +1920,9 @@ impl TabArea {
                 self.doc.update(cx, |doc, cx| doc.remove_pane(id, cx));
             }
             TerminalEvent::Renamed(title) => self.set_title(id, title.clone(), cx),
-            TerminalEvent::LaunchAgent(launch) => self.new_agent_tab(launch.clone(), cx),
+            TerminalEvent::LaunchAgent(launch) => {
+                self.new_agent_tab_from(launch.clone(), Some(id), cx)
+            }
             TerminalEvent::Banner(action) => self.banner_action(id, *action, cx),
             TerminalEvent::Hovered => {
                 // Le focus est dans un autre terminal, pas dans un champ de texte (recherche,
@@ -1938,7 +1963,7 @@ impl TabArea {
         };
         cx.spawn(async move |_, cx| {
             if let Err(e) = sent.await {
-                let text = crate::agents::banner_error_text(&e);
+                let text = crate::agents::banner_error_text(&e, action);
                 cx.update(|cx| show_toast(Notification::error(text).title(title), cx));
             }
         })

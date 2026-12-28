@@ -5,6 +5,7 @@
 
 use gpui::{Action, NoAction};
 
+use crate::agents::launch_dialog::{NextField as AgentNextField, PrevField as AgentPrevField};
 use crate::commands::{
     AddProject, ClosePane, CloseTab, CloseWindow, DeleteWorkspace, FocusNextPane, FocusNextRegion,
     FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, GitUndo,
@@ -315,6 +316,13 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
     bindings.push(("ctrl-p", Box::new(JumpPrev), Some("JumpPalette")));
     bindings.push(("tab", Box::new(NextFilter), Some("JumpPalette")));
     bindings.push(("shift-tab", Box::new(PrevFilter), Some("JumpPalette")));
+    // Champs d'agent (J6b) : Tab quitte l'invite multiligne au lieu d'y écrire une tabulation.
+    bindings.push(("tab", Box::new(AgentNextField), Some("AgentFields > Input")));
+    bindings.push((
+        "shift-tab",
+        Box::new(AgentPrevField),
+        Some("AgentFields > Input"),
+    ));
     // Barre d'onglets focalisée (spec J4 §5.10).
     bindings.push(("f2", Box::new(RenameTab), Some("TabBar")));
     bindings.push(("alt-left", Box::new(MoveTabLeft), Some("TabBar")));
@@ -610,6 +618,20 @@ mod tests {
             Some("JumpPalette"),
         ),
         ("tab", "tab", "tab", "jump::NextFilter", Some("JumpPalette")),
+        (
+            "tab",
+            "tab",
+            "tab",
+            "agent_fields::NextField",
+            Some("AgentFields > Input"),
+        ),
+        (
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "agent_fields::PrevField",
+            Some("AgentFields > Input"),
+        ),
         (
             "shift-tab",
             "shift-tab",

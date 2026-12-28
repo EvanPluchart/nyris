@@ -17,6 +17,7 @@ use nyris_runtime::client::{ClientError, Connection};
 use crate::commands::CommandInfo;
 use crate::daemon_link::Link;
 use crate::gpui_tokio::Tokio;
+use crate::terminal::header::BannerAction;
 
 /// Catégorie de la palette des commandes d'agents.
 pub(crate) const CATEGORY: &str = "Agents";
@@ -40,9 +41,14 @@ pub(crate) fn launchable(catalog: &v1::AgentCatalog) -> impl Iterator<Item = &v1
 
 /// Refus d'un lancement d'agent en français, sous le titre « Agent non lancé » : le démon écrit déjà
 /// les siens (`invalid_argument` : « invite de plus de 4 000 caractères », « modèle invalide »…),
-/// montrés sur une ligne, majuscule en tête ; les autres codes passent par `error_text`.
-pub(crate) fn launch_error_text(e: &ClientError) -> String {
+/// montrés sur une ligne, majuscule en tête ; les autres codes passent par `error_text`. `agent` :
+/// l'agent demandé ; vide (l'agent par défaut) et refusé `agent_not_installed` : aucun agent n'est
+/// installé et activé.
+pub(crate) fn launch_error_text(e: &ClientError, agent: &str) -> String {
     match e {
+        ClientError::Daemon(d) if d.code == "agent_not_installed" && agent.trim().is_empty() => {
+            NO_AGENT_TEXT.into()
+        }
         ClientError::Daemon(d) if d.code == "invalid_argument" && !d.message.is_empty() => {
             let text = crate::terminal::hyperlink::display(&d.message);
             let mut chars = text.chars();
@@ -55,12 +61,23 @@ pub(crate) fn launch_error_text(e: &ClientError) -> String {
     }
 }
 
-/// Refus d'un bouton du bandeau d'agent (« Réessayer », « Lancer quand même », « Fermer ») : un
-/// terminal inconnu se dit comme tel (`not_found` vise sinon un dossier) ; `busy` et `resume_invalid`
-/// passent par `error_text`.
-pub(crate) fn banner_error_text(e: &ClientError) -> String {
+/// Aucun agent à lancer (champ « Agent » vide, refus `agent_not_installed` sans agent demandé).
+pub(crate) const NO_AGENT_TEXT: &str = "Aucun agent installé et activé : Réglages > Agents";
+
+/// Refus d'un bouton du bandeau d'agent : `not_found` selon l'action (`not_found` vise sinon un
+/// dossier) — « Lancer quand même » : rien n'attend (le démon répond ainsi aussi pour un terminal
+/// inconnu) ; « Réessayer » : aucune session ouverte (message du démon `aucune session ouverte…`) ou
+/// terminal inconnu ; « Fermer » : terminal inconnu. `busy` et `resume_invalid` passent par
+/// `error_text`.
+pub(crate) fn banner_error_text(e: &ClientError, action: BannerAction) -> String {
     match e {
-        ClientError::Daemon(d) if d.code == "not_found" => "Terminal introuvable".into(),
+        ClientError::Daemon(d) if d.code == "not_found" => match action {
+            BannerAction::LaunchNow => "Aucun agent en attente".into(),
+            BannerAction::Retry if d.message.starts_with("aucune session") => {
+                "Aucune session à reprendre".into()
+            }
+            BannerAction::Retry | BannerAction::Dismiss => "Terminal introuvable".into(),
+        },
         e => crate::sidebar::error_text(e),
     }
 }
@@ -204,23 +221,44 @@ pub(crate) mod tests {
             })
         };
         assert_eq!(
-            launch_error_text(&refused("invalid_argument", "modèle invalide")),
+            launch_error_text(&refused("invalid_argument", "modèle invalide"), "claude"),
             "Modèle invalide"
         );
         assert_eq!(
-            launch_error_text(&refused("agent_not_installed", "claude")),
+            launch_error_text(
+                &refused("agent_not_installed", "Claude n'est pas installé"),
+                "claude"
+            ),
             "Cet agent n'est pas installé"
         );
         assert_eq!(
-            banner_error_text(&refused("not_found", "terminal t inconnu")),
+            launch_error_text(&refused("agent_not_installed", "aucun agent installé"), ""),
+            "Aucun agent installé et activé : Réglages > Agents"
+        );
+        use BannerAction::{Dismiss, LaunchNow, Retry};
+        let not_found = |m: &str| refused("not_found", m);
+        assert_eq!(
+            banner_error_text(&not_found("terminal t inconnu"), Dismiss),
             "Terminal introuvable"
         );
         assert_eq!(
-            banner_error_text(&refused("busy", "reprise déjà en cours")),
+            banner_error_text(&not_found("terminal t inconnu"), Retry),
+            "Terminal introuvable"
+        );
+        assert_eq!(
+            banner_error_text(&not_found("aucune session ouverte dans t"), Retry),
+            "Aucune session à reprendre"
+        );
+        assert_eq!(
+            banner_error_text(&not_found("aucun agent en attente dans t"), LaunchNow),
+            "Aucun agent en attente"
+        );
+        assert_eq!(
+            banner_error_text(&refused("busy", "reprise déjà en cours"), Retry),
             "Terminal occupé : réessayez"
         );
         assert_eq!(
-            banner_error_text(&refused("resume_invalid", "x")),
+            banner_error_text(&refused("resume_invalid", "x"), Retry),
             "Session non reprise : identifiant ou dossier invalide"
         );
     }

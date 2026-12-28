@@ -125,9 +125,18 @@ pub fn menu_commands(workspace_id: &str, cx: &mut App) -> (Vec<QuickCommand>, Op
         &s.commands,
         s.commands_trusted,
     );
-    // Sans `agent.v1` : aucune commande d'invite (elle n'aurait aucun effet).
+    // Sans `agent.v1` : aucune commande d'invite (elle n'aurait aucun effet). Catalogue lu : seulement
+    // celles d'un agent installé et activé (le démon refuserait les autres).
     if !crate::agents::supported(cx) {
         list.retain(|c| c.agent.is_none());
+    } else if let Some(model) = crate::agents::Catalog::global(cx)
+        && let Some(catalog) = model.read(cx).get()
+    {
+        list.retain(|c| {
+            c.agent
+                .as_ref()
+                .is_none_or(|id| crate::agents::launchable(catalog).any(|a| &a.id == id))
+        });
     }
     let review = project_id
         .filter(|_| !s.commands.is_empty() && !s.commands_trusted)
@@ -238,7 +247,7 @@ fn agent_prompt(
     {
         return Err("agent invalide");
     }
-    let prompt = crate::agents::launch_dialog::clean_prompt(prompt)?;
+    let prompt = crate::agents::launch_dialog::clean_prompt(prompt, agent)?;
     if prompt.is_empty() {
         return Err("invite vide");
     }
@@ -586,6 +595,55 @@ pub(crate) mod tests {
         assert_eq!(launch.agent, "claude");
         assert_eq!(launch.prompt, "Relis la PR\npuis résume");
         assert!(f.inputs().is_empty(), "rien tapé dans le shell");
+    }
+
+    /// Catalogue lu : une commande d'invite d'un agent désactivé (Aider) n'est pas au menu. Lancée du
+    /// clic droit d'un panneau qui n'est pas l'actif : son dossier, pas celui du panneau actif.
+    #[gpui::test]
+    fn agent_prompt_follows_catalog_and_clicked_pane(cx: &mut gpui::TestAppContext) {
+        use crate::view_slot::daemon_tests::fake_with;
+        const TWO: &str = r#"{"v":2,"tabs":[{"id":"A","tree":{"split":"h","ratio":0.5,
+            "children":[{"terminal":"a","active":true},{"terminal":"b"}]}}],
+            "active":"A","mru":["A"]}"#;
+        let caps = [
+            "mux.v1",
+            nyris_protocol::CAP_LAYOUT_TABS,
+            nyris_protocol::CAP_AGENT,
+        ];
+        let mut f = fake_with(cx, TWO, &["a", "b"], &caps);
+        f.wait("panneaux", |f| {
+            f.area.read_with(f.cx, |a, _| {
+                a.views.contains_key("a") && a.views.contains_key("b")
+            })
+        });
+        let json = serde_json::json!({ "quick_commands": [
+            {"label": "Revue", "agent": "claude", "prompt": "Relis"},
+            {"label": "Aide", "agent": "aider", "prompt": "Aide-moi"},
+        ]});
+        let entries = settings(&json.to_string());
+        f.cx.update(|_, cx| cx.global_mut::<AppSettings>().settings = entries);
+        let catalog =
+            f.cx.update(|_, cx| crate::agents::Catalog::global(cx).unwrap());
+        let conn = f.conn.clone();
+        catalog.update(f.cx, |m, cx| m.connected(conn, cx));
+        f.wait("catalogue lu", |f| {
+            catalog.read_with(f.cx, |m, _| m.get().is_some())
+        });
+        let shown = f.cx.update(|_, cx| menu_commands("", cx)).0;
+        assert_eq!(labels(&shown), ["Revue"]);
+        let (a, b) = f
+            .area
+            .read_with(f.cx, |a, _| (a.views["a"].clone(), a.views["b"].clone()));
+        a.update(f.cx, |v, _| v.cwd = Some("/actif".into()));
+        b.update(f.cx, |v, _| v.cwd = Some("/clique".into()));
+        b.update_in(f.cx, |v, window, cx| {
+            v.run_quick_command(&shown[0], window, cx)
+        });
+        f.wait("onglet d'agent demandé", |f| {
+            f.created().iter().any(|c| c.agent.is_some())
+        });
+        let created = f.created().into_iter().find(|c| c.agent.is_some()).unwrap();
+        assert_eq!(created.cwd, "/clique");
     }
 
     /// `"command"` et `"prompt"` ensemble : entrée ignorée, avec l'avertissement du plan.

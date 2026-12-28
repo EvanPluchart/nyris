@@ -898,7 +898,7 @@ impl SpaceDoc {
     }
 
     /// Onglet du panneau `terminal`.
-    fn tab_of(&self, terminal: &str) -> Option<String> {
+    pub(crate) fn tab_of(&self, terminal: &str) -> Option<String> {
         Some(self.doc.as_ref()?.tab_of(terminal)?.to_owned())
     }
 
@@ -1251,6 +1251,7 @@ impl SpaceDoc {
         let asked = cwd.clone();
         let lister = conn.clone();
         let is_agent = agent.is_some();
+        let asked_agent = agent.as_ref().map(|a| a.agent.clone()).unwrap_or_default();
         let create = Tokio::spawn(cx, async move {
             conn.terminal_create(v1::TerminalCreate {
                 cwd,
@@ -1303,7 +1304,7 @@ impl SpaceDoc {
                     let gone =
                         matches!(&e, ClientError::Daemon(e) if e.code == "unknown_workspace");
                     let text = match is_agent {
-                        true => crate::agents::launch_error_text(&e),
+                        true => crate::agents::launch_error_text(&e, &asked_agent),
                         false => e.to_string(),
                     };
                     (text, gone)

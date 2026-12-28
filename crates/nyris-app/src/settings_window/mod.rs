@@ -59,12 +59,7 @@ fn open(section: Section, redetect: bool, cx: &mut App) {
             && let Some(view) = view.upgrade()
             && window
                 .update(cx, |_, window, cx| {
-                    view.update(cx, |view, cx| {
-                        view.select(section, window, cx);
-                        if redetect {
-                            view.agents.update(cx, |p, cx| p.redetect(cx));
-                        }
-                    });
+                    view.update(cx, |view, cx| view.show(section, redetect, window, cx));
                     window.activate_window();
                 })
                 .is_ok()
@@ -74,11 +69,7 @@ fn open(section: Section, redetect: bool, cx: &mut App) {
         cx.default_global::<SettingsWindow>().opening = true;
         let opened = gpui_kit::open_window(window_options(cx), cx, move |window, cx| {
             nyris_ui::follow_system_appearance(window, cx);
-            let view = cx.new(|cx| SettingsView::new(section, window, cx));
-            if redetect {
-                let agents = view.read(cx).agents.clone();
-                agents.update(cx, |p, cx| p.redetect(cx));
-            }
+            let view = cx.new(|cx| SettingsView::new(section, redetect, window, cx));
             cx.set_global(SettingsWindow {
                 opening: false,
                 open: Some((window.window_handle(), view.downgrade())),
@@ -153,7 +144,7 @@ pub struct SettingsView {
 }
 
 impl SettingsView {
-    fn new(section: Section, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(section: Section, redetect: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let mut view = Self {
@@ -164,11 +155,13 @@ impl SettingsView {
             // Thème changé ailleurs (menu, palette) : le bouton radio suit.
             _settings: cx.observe_global::<AppSettings>(|_, cx| cx.notify()),
             _link: crate::daemon_link::Link::global(cx).map(|link| {
+                // La page relit d'elle-même ; ici, seulement quitter « Agents » si le démon ne sait
+                // plus les agents, et redessiner la navigation.
                 cx.subscribe_in(&link, window, |view, _, e, window, cx| {
                     use crate::daemon_link::LinkEvent;
                     if matches!(e, LinkEvent::Connected { .. } | LinkEvent::Disconnected) {
-                        if view.section == Section::Agents {
-                            view.select(Section::Agents, window, cx);
+                        if view.section == Section::Agents && !crate::agents::supported(cx) {
+                            view.select(Section::Appearance, window, cx);
                         } else {
                             cx.notify();
                         }
@@ -176,21 +169,34 @@ impl SettingsView {
                 })
             }),
         };
-        view.select(section, window, cx);
+        view.show(section, redetect, window, cx);
         view
     }
 
     /// Affiche `section` ; « Raccourcis » met le focus dans la recherche, « Agents » se relit.
     /// « Agents » sans démon qui sait les agents (`agent.v1`) : « Apparence ».
     fn select(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(section, false, window, cx);
+    }
+
+    /// `select`, et pour « Agents » une détection forcée si `redetect` (« Agents : redétecter ») au
+    /// lieu de la relecture : une seule lecture de chaque.
+    fn show(
+        &mut self,
+        section: Section,
+        redetect: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let section = match section {
             Section::Agents if !crate::agents::supported(cx) => Section::Appearance,
             s => s,
         };
         self.section = section;
-        if section == Section::Agents {
-            self.agents.update(cx, |p, cx| p.reload(cx));
-        }
+        self.agents.update(cx, |p, cx| match section {
+            Section::Agents => p.show(redetect, cx),
+            _ => p.hide(),
+        });
         self.keybindings.update(cx, |editor, cx| {
             if section == Section::Keybindings {
                 editor.focus_search(window, cx);

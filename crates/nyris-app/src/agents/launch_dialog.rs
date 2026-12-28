@@ -23,7 +23,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
-use gpui_kit::component::{ActiveTheme as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _, v_flex};
 use nyris_protocol::v1;
 use nyris_runtime::client::Connection;
 use nyris_ui::zoom::scaled;
@@ -34,6 +34,17 @@ use crate::sidebar::form::{self, Form, FormView};
 use crate::sidebar::{call, error_text};
 use crate::tab_area::TabArea;
 use crate::terminal::view::offline_hint;
+
+gpui::actions!(
+    agent_fields,
+    [
+        /// Tab dans un champ d'agent (l'invite multiligne comprise) : champ suivant, jamais une
+        /// tabulation (le démon la refuserait).
+        NextField,
+        /// Maj-Tab : champ précédent.
+        PrevField
+    ]
+);
 
 /// Invite au plus, en caractères (borne du démon, celle des commandes rapides de J2c1).
 const PROMPT_MAX: usize = 4000;
@@ -134,6 +145,9 @@ pub(crate) fn open(
         .spawn(cx, async move |cx| {
             let got = asked.await;
             cx.update(|window, cx| match got {
+                // Un dialogue ouvert pendant la lecture (deux « Nouvel agent… » rapprochés, un autre
+                // dialogue) : on ne l'empile pas.
+                Ok(_) if window.has_active_dialog(cx) => {}
                 Ok(catalog) => {
                     let view = cx.new(|cx| LaunchDialog::new(area, &catalog, window, cx));
                     #[cfg(test)]
@@ -291,7 +305,7 @@ impl AgentFields {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
-        let text = match prompt_refusal(text) {
+        let text = match prompt_refusal(text, &self.agent) {
             None => text.to_owned(),
             Some(_) => String::new(),
         };
@@ -306,7 +320,7 @@ impl AgentFields {
         if self.agent.is_empty() {
             return Err("Aucun agent installé et activé");
         }
-        let prompt = clean_prompt(&self.prompt.read(cx).value())?;
+        let prompt = clean_prompt(&self.prompt.read(cx).value(), &self.agent)?;
         let field = |shown: bool, state: &Entity<InputState>| match shown {
             true => state.read(cx).value().trim().to_owned(),
             false => String::new(),
@@ -322,23 +336,30 @@ impl AgentFields {
     }
 }
 
-/// Invite `text` nettoyée (fins de ligne `\r\n` en `\n`, espaces des bouts retirées), ou ce que le
-/// démon en refuserait. Règle du dialogue, des champs de « Nouvel espace » et des commandes rapides
-/// d'invite.
-pub(crate) fn clean_prompt(text: &str) -> Result<String, &'static str> {
+/// Invite `text` pour l'agent `agent` nettoyée (fins de ligne `\r\n` en `\n`, espaces des bouts
+/// retirées), ou ce que le démon en refuserait. Règle du dialogue, des champs de « Nouvel espace » et
+/// des commandes rapides d'invite.
+pub(crate) fn clean_prompt(text: &str, agent: &str) -> Result<String, &'static str> {
     let prompt = text.replace("\r\n", "\n");
     let prompt = prompt.trim();
-    match prompt_refusal(prompt) {
+    match prompt_refusal(prompt, agent) {
         Some(why) => Err(why),
         None => Ok(prompt.to_owned()),
     }
 }
 
-/// Ce que le démon refuserait de l'invite `prompt` (déjà nettoyée) : trop longue, ou un caractère
-/// qu'il ne cite pas pour le shell.
-fn prompt_refusal(prompt: &str) -> Option<&'static str> {
+/// Ce que le démon refuserait de l'invite `prompt` (déjà nettoyée) pour l'agent `agent` : trop longue,
+/// un caractère qu'il ne cite pas pour le shell, ou un `-` en tête pour un agent qui prend l'invite en
+/// argument sans `--` devant (elle serait lue comme une option ; agent vide, celui par défaut : non
+/// vérifié ici, le démon tranche).
+fn prompt_refusal(prompt: &str, agent: &str) -> Option<&'static str> {
     if prompt.chars().count() > PROMPT_MAX {
         return Some("4 000 caractères au plus pour l'invite");
+    }
+    let bare_argv = nyris_runtime::agents::find(agent)
+        .is_some_and(|d| d.prompt == nyris_runtime::agents::PromptMode::Argv && !d.separator);
+    if bare_argv && prompt.starts_with('-') {
+        return Some("Pour cet agent, l'invite ne peut pas commencer par « - »");
     }
     // Le démon cite l'invite pour le shell : ni tabulation, ni `\`, ni autre caractère de contrôle.
     prompt
@@ -358,7 +379,7 @@ impl Render for AgentFields {
                 .debug_selector(move || format!("{id}-none"))
                 .text_sm()
                 .text_color(muted)
-                .child("Aucun agent installé et activé : Réglages > Agents")
+                .child(super::NO_AGENT_TEXT)
         });
         let model = takes_model(&agent).then(|| {
             v_flex()
@@ -374,6 +395,9 @@ impl Render for AgentFields {
                 .child(Input::new(&self.effort).aria_label("Effort"))
         });
         v_flex()
+            .key_context("AgentFields")
+            .on_action(|_: &NextField, window, cx| window.focus_next(cx))
+            .on_action(|_: &PrevField, window, cx| window.focus_prev(cx))
             .gap(scaled(6., cx))
             .child(label("Agent"))
             .child(
@@ -617,6 +641,48 @@ pub(crate) mod tests {
         });
     }
 
+    /// Au clavier seul : Tab quitte l'invite (aucune tabulation écrite) et, de champ en champ, atteint
+    /// « Lancer » ; Entrée dessus lance.
+    #[gpui::test]
+    fn tab_reaches_launch(cx: &mut TestAppContext) {
+        use crate::test_support::a11y_tree;
+        let mut f = setup(cx);
+        let view = opened(&mut f);
+        f.cx.simulate_accessibility_activation();
+        f.cx.simulate_input("Corrige");
+        let focused_label = |f: &mut Fake| {
+            f.frame();
+            let (nodes, focus) = a11y_tree(f.cx);
+            focus
+                .and_then(|k| nodes.get(&k)?["aria"]["label"].as_str().map(str::to_owned))
+                .unwrap_or_default()
+        };
+        let mut seen = Vec::new();
+        for _ in 0..12 {
+            f.cx.simulate_keystrokes("tab");
+            let label = focused_label(&mut f);
+            if label == "Lancer" {
+                break;
+            }
+            seen.push(label);
+        }
+        assert_eq!(
+            seen,
+            ["Modèle", "Effort", "Permission Défaut", "Annuler"],
+            "parcours"
+        );
+        assert_eq!(focused_label(&mut f), "Lancer");
+        let typed = view.read_with(f.cx, |v, cx| v.fields.read(cx).prompt_text(cx));
+        assert_eq!(typed, "Corrige", "aucune tabulation dans l'invite");
+        // gpui presse le bouton focalisé au relâchement de la touche.
+        f.cx.simulate_keystrokes("enter");
+        f.cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        f.wait("lancé", |f| !launches(f).is_empty());
+        assert_eq!(launches(&f)[0].prompt, "Corrige");
+    }
+
     /// Entrée seule dans l'invite : un saut de ligne, aucun lancement, le dialogue reste.
     #[gpui::test]
     fn enter_inserts_newline(cx: &mut TestAppContext) {
@@ -660,7 +726,8 @@ pub(crate) mod tests {
         assert!(f.cx.debug_bounds("agent-launch-full-access").is_none());
         let launch = view.read_with(f.cx, |v, cx| v.request(cx)).unwrap();
         assert_eq!(launch.permission(), v1::Permission::Default);
-        // Claude a un effort au catalogue ; un agent sans drapeau d'effort n'a pas le champ.
+        // omp (agent choisi) a un effort au catalogue (`--thinking`) ; un agent sans drapeau d'effort
+        // (Aider) n'a pas le champ.
         assert!(f.cx.debug_bounds("agent-launch-effort").is_some());
         assert!(!takes_effort("aider") && takes_effort("codex") && takes_effort("claude"));
     }
@@ -734,6 +801,25 @@ pub(crate) mod tests {
         };
         assert_eq!(permission("codex", &mut f), v1::Permission::AcceptEdits);
         assert_eq!(permission("claude", &mut f), v1::Permission::Default);
+    }
+
+    /// Invite qui commence par « - » : refusée pour pi (invite en argument, sans `--`), acceptée pour
+    /// Claude (`--` devant) et pour l'agent par défaut (le démon tranche).
+    #[test]
+    fn dash_prompt_refused_without_separator() {
+        assert_eq!(
+            clean_prompt("-v corrige", "pi"),
+            Err("Pour cet agent, l'invite ne peut pas commencer par « - »")
+        );
+        assert_eq!(
+            clean_prompt("-v corrige", "claude").as_deref(),
+            Ok("-v corrige")
+        );
+        assert_eq!(clean_prompt("-v corrige", "").as_deref(), Ok("-v corrige"));
+        assert_eq!(
+            clean_prompt("corrige -v", "pi").as_deref(),
+            Ok("corrige -v")
+        );
     }
 
     /// Ce que le démon refuserait de l'invite est dit dans le dialogue, sans rien envoyer.

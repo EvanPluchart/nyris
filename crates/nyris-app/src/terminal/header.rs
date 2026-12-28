@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement as _, SharedString,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
     prelude::FluentBuilder as _,
 };
@@ -382,6 +382,9 @@ impl TerminalView {
                     });
             return Some(
                 h_flex()
+                    .id(SharedString::from(format!("agent-banner-{id}")))
+                    .role(Role::Status)
+                    .aria_label(text.clone())
                     .debug_selector(move || format!("agent-banner-{id}"))
                     .flex_shrink_0()
                     .gap_2()
@@ -399,6 +402,9 @@ impl TerminalView {
         }
         self.agent_bar.pending.then(|| {
             div()
+                .id(SharedString::from(format!("agent-pending-{id}")))
+                .role(Role::Status)
+                .aria_label("Agent en attente…")
                 .debug_selector(move || format!("agent-pending-{id}"))
                 .flex_shrink_0()
                 .px_2()
@@ -491,6 +497,44 @@ mod tests {
             f.cx.debug_bounds("agent-banner-retry").is_some()
         });
         assert!(f.cx.debug_bounds("agent-pending-a").is_none());
+    }
+
+    /// Bandeau et attente lus : une région d'état chacun, nommée par son texte ; l'onglet lu porte la
+    /// raison du bandeau.
+    #[gpui::test]
+    fn banner_and_pending_are_read(cx: &mut TestAppContext) {
+        use crate::test_support::{a11y_role, a11y_tree};
+        let caps = [
+            "mux.v1",
+            nyris_protocol::CAP_LAYOUT_TABS,
+            nyris_protocol::CAP_AGENT,
+        ];
+        let mut f = fake_with(cx, ONE, &["a"], &caps);
+        f.wait("panneau", |f| f.cx.debug_bounds("terminal-a").is_some());
+        f.cx.simulate_accessibility_activation();
+        let statuses = |f: &mut Fake| -> Vec<String> {
+            f.frame();
+            let (nodes, _) = a11y_tree(f.cx);
+            a11y_role(&nodes, "Status")
+                .into_iter()
+                .filter_map(|a| a["label"].as_str().map(str::to_owned))
+                .collect()
+        };
+        set(&mut f, None, true);
+        assert!(statuses(&mut f).contains(&"Agent en attente…".to_owned()));
+        set(&mut f, Some(v1::BannerKind::ResumeFailed), false);
+        let read = statuses(&mut f);
+        assert!(read.contains(&"Reprise échouée".to_owned()), "{read:?}");
+        assert!(!read.contains(&"Agent en attente…".to_owned()), "{read:?}");
+        let (nodes, _) = a11y_tree(f.cx);
+        let tabs: Vec<String> = a11y_role(&nodes, "Tab")
+            .into_iter()
+            .filter_map(|a| a["label"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            tabs.iter().any(|t| t.contains(", Reprise échouée")),
+            "{tabs:?}"
+        );
     }
 
     /// Requêtes du bandeau reçues par le faux démon.

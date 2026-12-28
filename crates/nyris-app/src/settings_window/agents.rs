@@ -4,8 +4,9 @@
 //! `agents.setupStartup`. Les réglages passent par `save_settings` (fichier relu juste avant, clés
 //! inconnues gardées) ; le démon les relit à chaque catalogue et à chaque lancement.
 //!
-//! Relue à l'ouverture de la section, à chaque connexion et, pour les intégrations, à chaque
-//! `AgentIntegrationsChanged`. Démon sans `agent.v1` : « Démon trop ancien », rien d'autre.
+//! Lue seulement montrée (`show`) : à l'ouverture de la section, à chaque connexion et, pour les
+//! intégrations, à chaque `AgentIntegrationsChanged`. La section n'existe qu'avec un démon qui sait les
+//! agents (`agent.v1`, voir `SettingsView::select`) ; sans lui, la page n'envoie rien.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -117,8 +118,11 @@ pub(crate) struct AgentsPage {
     /// Lecture ou détection du catalogue en vol ; la remplacer l'annule.
     catalog_read: Task<()>,
     integrations_read: Task<()>,
-    /// `AgentIntegrationSet` en vol, par agent.
-    sets: HashMap<String, Task<()>>,
+    /// `AgentIntegrationSet` en vol, par agent, avec son numéro (retiré à sa réponse, sauf remplacé).
+    sets: HashMap<String, (u64, Task<()>)>,
+    set_seq: u64,
+    /// Section affichée : la page se relit à la connexion et aux événements seulement alors.
+    visible: bool,
     _link: Option<Subscription>,
 }
 
@@ -147,11 +151,13 @@ impl AgentsPage {
             catalog_read: Task::ready(()),
             integrations_read: Task::ready(()),
             sets: HashMap::new(),
+            set_seq: 0,
+            visible: false,
             _link: sub,
         }
     }
 
-    /// Nouvelle connexion (ou plus aucune) : tout est relu.
+    /// Nouvelle connexion (ou plus aucune) : tout s'efface, et se relit si la section est montrée.
     pub(crate) fn connect(&mut self, conn: Option<Arc<Connection>>, cx: &mut Context<Self>) {
         self.conn = conn;
         self.catalog = None;
@@ -160,12 +166,32 @@ impl AgentsPage {
         self.detecting = false;
         self.reread = false;
         self.error = None;
-        self.reload(cx);
+        if self.visible {
+            self.reload(cx);
+        }
+        cx.notify();
     }
 
-    /// Événement du démon : `AgentIntegrationsChanged` fait relire les intégrations.
+    /// La section s'affiche : relue, ou détection forcée (« Agents : redétecter »), qui relit aussi
+    /// les intégrations — une seule lecture de chaque.
+    pub(crate) fn show(&mut self, redetect: bool, cx: &mut Context<Self>) {
+        self.visible = true;
+        match redetect {
+            true => self.redetect(cx),
+            false => self.reload(cx),
+        }
+    }
+
+    /// Une autre section s'affiche : plus aucune lecture jusqu'au prochain `show`.
+    pub(crate) fn hide(&mut self) {
+        self.visible = false;
+    }
+
+    /// Événement du démon : `AgentIntegrationsChanged` fait relire les intégrations (section montrée).
     pub(crate) fn on_event(&mut self, event: &v1::Event, cx: &mut Context<Self>) {
-        if let Some(v1::event::Kind::AgentIntegrationsChanged(_)) = event.kind {
+        if let Some(v1::event::Kind::AgentIntegrationsChanged(_)) = event.kind
+            && self.visible
+        {
             self.read_integrations(cx);
         }
     }
@@ -178,7 +204,7 @@ impl AgentsPage {
     }
 
     /// Relit catalogue et intégrations (ouverture de la section, connexion).
-    pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
+    fn reload(&mut self, cx: &mut Context<Self>) {
         self.read_catalog(false, cx);
         self.read_integrations(cx);
         cx.notify();
@@ -268,9 +294,15 @@ impl AgentsPage {
         let set = call(cx, async move {
             conn.agent_integration_set(&asked, "", enabled).await
         });
+        self.set_seq += 1;
+        let seq = self.set_seq;
+        let done = agent.clone();
         let task = cx.spawn(async move |this, cx| {
             let got = set.await;
             this.update(cx, |page, cx| {
+                if page.sets.get(&done).is_some_and(|(n, _)| *n == seq) {
+                    page.sets.remove(&done);
+                }
                 match got {
                     Ok(items) => {
                         page.integrations = items;
@@ -285,7 +317,7 @@ impl AgentsPage {
             })
             .ok();
         });
-        self.sets.insert(agent, task);
+        self.sets.insert(agent, (seq, task));
         cx.notify();
     }
 
@@ -570,7 +602,7 @@ impl AgentsPage {
                                 .label("Par défaut")
                                 .accessibility_label(format!("{} par défaut", a.name))
                                 .checked(is_default)
-                                .disabled(!a.installed)
+                                .disabled(!a.installed || !a.enabled)
                                 .on_click(cx.listener(move |page, _: &bool, _, cx| {
                                     page.set_default(&default_id, cx)
                                 })),
@@ -683,7 +715,6 @@ fn refresh_app_catalog(cx: &mut App) {
 
 impl Render for AgentsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
         let page = v_flex()
             .id("agents-page")
             .size_full()
@@ -691,21 +722,10 @@ impl Render for AgentsPage {
             .p_6()
             .gap_4()
             .child(div().text_lg().child("Agents"));
-        let Some(conn) = &self.conn else {
-            return page.child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("Démon déconnecté : réglages des agents indisponibles."),
-            );
-        };
-        if !conn.supports(nyris_protocol::CAP_AGENT) {
-            return page.child(
-                div()
-                    .debug_selector(|| "agents-old-daemon".into())
-                    .text_sm()
-                    .child("Démon trop ancien"),
-            );
+        // Sans démon qui sait les agents, la fenêtre quitte la section (`SettingsView::select`) :
+        // rien d'autre que le titre le temps d'une image.
+        if self.usable().is_none() {
+            return page;
         }
         let error = self.error.clone().map(|e| {
             div()
@@ -874,7 +894,10 @@ mod tests {
             Root::new(view, window, cx)
         });
         let page = page.unwrap();
-        page.update(vcx, |p, cx| p.connect(Some(conn), cx));
+        page.update(vcx, |p, cx| {
+            p.connect(Some(conn), cx);
+            p.show(false, cx);
+        });
         Fixture {
             cx: vcx,
             page,
@@ -1153,14 +1176,43 @@ mod tests {
         assert!(!f.page.read_with(f.cx, |p, _| p.detecting));
     }
 
-    /// Démon sans `agent.v1` : « Démon trop ancien », rien d'autre ni aucune requête d'agents.
+    /// Démon sans `agent.v1` : aucune requête d'agents, même montrée, rien que le titre.
     #[gpui::test]
-    fn old_daemon_shows_text_only(cx: &mut TestAppContext) {
+    fn old_daemon_sends_nothing(cx: &mut TestAppContext) {
         let mut f = setup(cx, &["mux.v1"], both_posed(), None);
+        f.page.update(f.cx, |p, cx| p.show(true, cx));
         f.frame();
         assert!(f.requests.lock().unwrap().is_empty(), "requêtes d'agents");
-        assert!(f.cx.debug_bounds("agents-old-daemon").is_some());
         assert!(f.cx.debug_bounds("agents-catalog").is_none());
         assert!(f.cx.debug_bounds("agents-integration-claude").is_none());
+    }
+
+    /// Pas de lecture en double : cachée, une connexion ou `AgentIntegrationsChanged` ne lit rien ;
+    /// montrée avec « Agents : redétecter », une détection et une lecture des intégrations, sans
+    /// relecture du catalogue.
+    #[gpui::test]
+    fn no_duplicate_reads(cx: &mut TestAppContext) {
+        let mut f = setup(cx, &CAPS, both_posed(), None);
+        f.wait("lu", |f| f.requests.lock().unwrap().len() == 2);
+        let conn = f.page.read_with(f.cx, |p, _| p.conn.clone());
+        let changed = v1::Event {
+            kind: Some(v1::event::Kind::AgentIntegrationsChanged(
+                v1::AgentIntegrationsChanged {},
+            )),
+        };
+        f.requests.lock().unwrap().clear();
+        f.page.update(f.cx, |p, cx| {
+            p.hide();
+            p.connect(conn, cx);
+            p.on_event(&changed, cx);
+        });
+        f.frame();
+        assert!(f.requests.lock().unwrap().is_empty(), "cachée : rien");
+        f.page.update(f.cx, |p, cx| p.show(true, cx));
+        f.wait("détection et intégrations", |f| {
+            f.requests.lock().unwrap().len() >= 2
+        });
+        f.frame();
+        assert_eq!(*f.requests.lock().unwrap(), ["detect", "integrations"]);
     }
 }

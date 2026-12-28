@@ -302,6 +302,10 @@ fn bar_label(t: &Shown) -> String {
         label.push_str(", ");
         label.push_str(&resumed_tip(at).replacen('R', "r", 1));
     }
+    if let Some(banner) = &t.banner {
+        label.push_str(", ");
+        label.push_str(banner);
+    }
     if t.pinned {
         label.push_str(", épinglé");
     }
@@ -806,6 +810,8 @@ struct Shown {
     /// Un agent de ses panneaux a été relancé (`resumed_at`, ms) et l'onglet n'a pas été montré
     /// depuis : style « relancé » (J6b).
     resumed: Option<i64>,
+    /// Texte du bandeau d'agent d'un de ses panneaux (le panneau actif d'abord), lu avec l'onglet.
+    banner: Option<String>,
 }
 
 /// Largeur naturelle de chaque titre (texte mesuré, plus les marges et la pastille ✕). Mise en
@@ -928,6 +934,16 @@ pub(crate) fn render_bar(
                 .and_then(|a| a.most_urgent(t.tree.leaf_ids()))
                 .and_then(|s| badge(s, tokens)),
             resumed: resumed(t),
+            banner: agents.and_then(|a| {
+                let leaves = t.tree.leaf_ids();
+                t.tree
+                    .active()
+                    .into_iter()
+                    .chain(leaves.iter().copied())
+                    .find_map(|id| a.banner(id))
+                    .map(|b| crate::terminal::hyperlink::display(&b.text))
+                    .filter(|text| !text.is_empty())
+            }),
         })
         .collect();
     drop(seen);
@@ -1591,6 +1607,7 @@ mod tests {
             truncated: false,
             agent: None,
             resumed: None,
+            banner: None,
         };
         assert_eq!(
             bar_label(&shown(true, None, false)),
@@ -1610,6 +1627,11 @@ mod tests {
         assert_eq!(
             bar_label(&agent),
             "Serveur, Claude travaille, épinglé, non lu, 2 panneaux"
+        );
+        agent.banner = Some("Reprise échouée".into());
+        assert_eq!(
+            bar_label(&agent),
+            "Serveur, Claude travaille, Reprise échouée, épinglé, non lu, 2 panneaux"
         );
     }
 

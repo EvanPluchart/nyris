@@ -2675,6 +2675,42 @@ pub(crate) mod tests {
         );
     }
 
+    /// Menu ▾ du « + » : l'élément « Codex » du catalogue lu, choisi au clavier, demande un terminal
+    /// avec Codex, sans invite (branchement de `agents::menu::extend`).
+    #[gpui::test]
+    fn agent_menu_item_launches_agent(cx: &mut TestAppContext) {
+        let caps = [
+            "mux.v1",
+            nyris_protocol::CAP_LAYOUT_TABS,
+            nyris_protocol::CAP_AGENT,
+        ];
+        let mut f = agent_fake(cx, &caps);
+        let catalog =
+            f.cx.update(|_, cx| crate::agents::Catalog::global(cx).unwrap());
+        let conn = f.conn.clone();
+        catalog.update(f.cx, |m, cx| m.connected(conn, cx));
+        f.wait("catalogue lu", |f| {
+            catalog.read_with(f.cx, |m, _| m.get().is_some())
+        });
+        let at = f.cx.debug_bounds("tab-new-more").unwrap().center();
+        f.cx.simulate_click(at, gpui::Modifiers::default());
+        f.frame();
+        // Nouvel onglet, Commandes rapides…, Claude, Codex (séparateurs sautés).
+        for _ in 0..4 {
+            f.cx.simulate_keystrokes("down");
+        }
+        f.cx.simulate_keystrokes("enter");
+        f.wait("terminal demandé", |f| !f.created().is_empty());
+        let created = f.created();
+        assert_eq!(
+            created[0].agent,
+            Some(v1::AgentLaunch {
+                agent: "codex".into(),
+                ..Default::default()
+            })
+        );
+    }
+
     /// Démon avec `agent.v1` : les deux commandes dans la palette ; ⌘⌥T (`NewAgentTab`) demande un
     /// terminal avec l'agent par défaut (agent vide), sans invite, dans l'espace de la zone (`ws:w2` :
     /// son identifiant, son dossier).

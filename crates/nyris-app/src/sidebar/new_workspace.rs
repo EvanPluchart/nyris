@@ -1375,7 +1375,7 @@ impl NewWorkspace {
         let sent = (self.launch)(req.clone(), !self.create_more, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let sent = sent.await;
-            let refused = sent.as_ref().err().map(error_text);
+            let refused = sent.as_ref().err().map(|e| refusal_text(&req, e));
             let open = this.update_in(cx, |v, window, cx| {
                 if !v.closed {
                     v.answered(req, sent, window, cx);
@@ -1422,11 +1422,11 @@ impl NewWorkspace {
                 }
             }
             Err(e) => {
+                self.error = Some(refusal_text(&req, &e));
                 if matches!(&e, ClientError::Daemon(d) if d.code == "setup_decision_required") {
                     self.decision_required = true;
                     self.ask_again(req, window, cx);
                 }
-                self.error = Some(error_text(&e));
             }
         }
         cx.notify();
@@ -1866,6 +1866,15 @@ impl Render for NewWorkspace {
     }
 }
 
+/// Refus de « Créer » : avec un agent, les textes du dialogue « Nouvel agent… »
+/// (`agents::launch_error_text`), sinon ceux des espaces.
+fn refusal_text(req: &v1::WorkspaceCreate, e: &ClientError) -> String {
+    match &req.agent {
+        Some(launch) => crate::agents::launch_error_text(e, &launch.agent),
+        None => error_text(e),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::RefCell;
@@ -1877,6 +1886,46 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::sidebar::{pending, trust};
+
+    /// Refus de « Créer » avec un agent : textes du dialogue « Nouvel agent… » ; sans agent, ceux des
+    /// espaces.
+    #[test]
+    fn agent_refusals_read_like_the_dialog() {
+        let refused = |code: &str, message: &str| {
+            ClientError::Daemon(v1::Error {
+                code: code.into(),
+                message: message.into(),
+            })
+        };
+        let with = |agent: &str| v1::WorkspaceCreate {
+            agent: Some(v1::AgentLaunch {
+                agent: agent.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            refusal_text(
+                &with(""),
+                &refused("agent_not_installed", "aucun agent installé")
+            ),
+            "Aucun agent installé et activé : Réglages > Agents"
+        );
+        assert_eq!(
+            refusal_text(
+                &with("claude"),
+                &refused("invalid_argument", "modèle invalide")
+            ),
+            "Modèle invalide"
+        );
+        assert_eq!(
+            refusal_text(
+                &v1::WorkspaceCreate::default(),
+                &refused("invalid_name", "x")
+            ),
+            "Nom invalide"
+        );
+    }
 
     thread_local! {
         /// Dernier dialogue « Nouvel espace » ouvert.
