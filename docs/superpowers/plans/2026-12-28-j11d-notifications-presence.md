@@ -26,13 +26,13 @@ notification n'est dans la base, un journal, un argument ou une variable d'envir
   `Response` 138, 139, 149 dans `daemon.proto` ; `ActivityEvent` (J10c, `orchestration.proto`) gagne 1010–1011.
   Capacités `notify.v1` (`CAP_NOTIFY`) et `speech.host.v1` (`CAP_SPEECH_HOST`, Ruling 3).
 - **Démon** : module neuf `crates/nyris-daemon/src/notify/{mod.rs,register.rs,queue.rs,webpush.rs,vapid.rs,ntfy.rs,
-  tokens.rs,presence.rs,attention.rs,speech.rs}` ; `trackers/curl.rs` (J10e) gagne le mode « cible secrète » ;
+  tokens.rs,presence.rs,attention.rs,speech.rs}` ; `net/curl.rs` (J10e) gagne le mode « cible secrète » ;
   `orch/activity_feed.rs` (J10c, chemin à relire) appelle le notificateur ; `link/devices.rs` (J11b) efface
   l'enregistrement à la révocation ; `link/scope.rs` (J11a2) classe les huit requêtes.
 - **App** : `crates/nyris-app/src/presence.rs` (présence de la fenêtre, envoyée sur chaque `Link`), page Activité de
   J10c (« Classer », « Plus tard », « Rouvrir »), section « Notifications » de Réglages > Appareils (J11b T9).
 - **Faux `curl`** : `crates/nyris-fake-tracker` (J10e) lit aussi sa configuration sur stdin (`-K -`).
-- **Pas de nouveau client HTTP** : tout part par `trackers::curl::call` (§5.16 : « aucun client HTTP neuf dans le
+- **Pas de nouveau client HTTP** : tout part par `net::curl::call` (J10e) (§5.16 : « aucun client HTTP neuf dans le
   démon »).
 
 **Tech Stack :** Rust 1.100.1, tokio 1.54, prost 0.14.6, protox 0.10, rusqlite 0.44, gpui `=0.3.0`, gpui-kit `1.0.0` ;
@@ -52,7 +52,7 @@ journalisation) ; §9 (`webpush_rfc8291_vector`, `ntfy_text_generic`, `notify_un
 `notify_presence_skips`, `attention_set_idempotent`, `speech_transcribe_via_engine`) ; §10 ligne J11d ; §11 l. 647,
 648, 649, 675, 681, 694 et reports J6, J10 ; §15 R5, R16, R17, R18, R24, R37. J10 (version du 2026-12-24) :
 `docs/superpowers/specs/2026-12-24-j10-orchestration-design.md` §5.15 (« Appel gardé ») et
-`docs/superpowers/plans/2026-12-24-j10e-linear-jira.md` T2 (`trackers::curl::{locate, call, args, env}`, faux `curl`
+`docs/superpowers/plans/2026-12-24-j10e-linear-jira.md` T2 (`net::curl::{locate, call, args, env}` dans la version du 2026-12-28 ; `Auth` est `vault::curl_stdin::Auth`), faux `curl`
 `crates/nyris-fake-tracker`) ; `2026-12-24-j10c-activite-execution.md` T1 (`ActivityEvent`, `activity_feed::record`,
 `ActivityChanged`, `ActivityMark`) ; `2026-12-24-j6c-attention.md` T1, T2 (`AgentSeen`, `workspaces.muted`). Plans
 amont J11 : `2026-12-28-j11a1-*.md`, `2026-12-28-j11a2-*.md`, `2026-12-28-j11b-*.md` (noms relus en fin de rédaction,
@@ -186,7 +186,7 @@ son `target/`).
 | Phase | Tâches | Fichiers touchés |
 |---|---|---|
 | 1 contrat | 1 | `proto/nyris/v1/{link.proto,daemon.proto,orchestration.proto}`, `nyris-protocol/src/lib.rs`, `nyris-runtime/src/client.rs`, `nyris-daemon/src/{notify/{mod.rs,register.rs},server.rs,lib.rs,link/scope.rs}`, `nyris-daemon/tests/notify.rs` |
-| 2 envoi | 2, 3, 4 | `nyris-daemon/src/{notify/{queue.rs,webpush.rs,vapid.rs,ntfy.rs,tokens.rs},trackers/curl.rs,orch/activity_feed.rs,link/{devices.rs,rekey.rs},main.rs}`, `nyris-daemon/Cargo.toml`, `crates/nyris-fake-tracker/src/main.rs` |
+| 2 envoi | 2, 3, 4 | `nyris-daemon/src/{notify/{queue.rs,webpush.rs,vapid.rs,ntfy.rs,tokens.rs},net/curl.rs,activity_feed.rs,link/{devices.rs,rekey.rs},main.rs}`, `nyris-daemon/Cargo.toml`, `crates/nyris-fake-tracker/src/main.rs` |
 | 3 présence, attention, dictée | 5, 6, 7 | `nyris-daemon/src/notify/{presence.rs,attention.rs,speech.rs}`, `nyris-app/src/{presence.rs,main.rs,daemon_link.rs,settings_window/devices.rs}` et la page Activité de J10c |
 | 4 fin | 8 | `nyris-daemon/tests/notify_e2e.rs`, `docs/security-link.md`, `THIRD_PARTY_NOTICES.md`, `docs/features.md` |
 
@@ -399,18 +399,18 @@ Modify `proto/nyris/v1/{link.proto,daemon.proto,orchestration.proto}`, `crates/n
 
 ### Task 2 : envoi par l'appel `curl` gardé, file, regroupement, plafonds, révocation
 
-**Files :** Create `crates/nyris-daemon/src/notify/queue.rs` ; Modify `crates/nyris-daemon/src/{trackers/curl.rs,
+**Files :** Create `crates/nyris-daemon/src/notify/queue.rs` ; Modify `crates/nyris-daemon/src/{net/curl.rs,
 notify/mod.rs,orch/activity_feed.rs,link/devices.rs,main.rs}`, `crates/nyris-fake-tracker/src/main.rs` ; Test :
 `#[cfg(test)]` de `queue.rs`, `curl.rs`, `tests/notify.rs`.
 
 **Interfaces :**
-- Consumes : `trackers::curl::{locate, call, Call, Auth, Provider, args, env}` (J10e T2, version du 2026-12-24 ; noms
-  à relire sur J10 fusionné) ; `activity_feed::record` et le moment où `needs_human` est levé (J10c T1) ;
+- Consumes : `net::curl::{locate, call, Call, Provider, args, env}` et `vault::curl_stdin::Auth` (J10e T3, version du
+  2026-12-28 ; noms relus sur J10 fusionné) ; `activity_feed::record` et le moment où `needs_human` est levé (J10c T1) ;
   `AgentState.kind` (J6a) ; `workspaces.muted` (J6c T2) ; révocation et expiration des appareils
   (`link::devices::revoke(state, id, by: RevokedBy)`, J11b T4, et son accroche `// J11d : notifications` ;
   `RevokedBy::Expiry` par `expiry_loop`) ; `forget_device` (T1) ; `Paths` (`NYRIS_HOME`).
 - Produces :
-  - `trackers/curl.rs` (J10e) — même fonction `call`, rien de dupliqué :
+  - `net/curl.rs` (J10e) — même fonction `call`, rien de dupliqué :
     - `Auth::None` et `Provider::Notify` (aucune variable de jeton, sémaphore de 4 comme les autres fournisseurs) ;
     - `pub(crate) enum Target<'a> { Argv(&'a str), Secret { url: &'a str, headers: Vec<(String, String)>, body_file:
       Option<&'a Path> } }` (champ `Call.target`) : `Secret` → argv `-q -K - --proto =https --tlsv1.2 -sS --max-time

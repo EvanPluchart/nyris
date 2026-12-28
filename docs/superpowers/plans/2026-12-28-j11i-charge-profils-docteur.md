@@ -57,7 +57,7 @@ dépendance de test, même version). Commandes système : `systemd-run`, `system
 `hibernate_agent`, `doctor_report`, `profile_export_has_no_secret`) ; §10 ligne J11i ; §11 l. 564, 573, 599, 615 et
 reports J2 (plafonds), J4 (stationnement), J6 (hibernation) ; §15 R5 (portées), R17, R26, **R39**. Plans amont : J2a
 (`terminals/{session.rs,checkpoint.rs,restore.rs}`), J6a et J6b du 2026-12-24 (`AgentState`, `agent_sessions`,
-`AgentResume`, chemin d'arrêt), J8a (`consent::human`, sortie 3, `output`), J10e (`trackers::curl::{locate,
+`AgentResume`, chemin d'arrêt), J8a (`consent::human`, sortie 3, `output`), J10e (`net::curl::{locate,
 parse_version}`), `2026-12-28-j11a2-*.md`, et pour les lignes du docteur `2026-12-28-j11c-*.md` (Tailscale, relais,
 service), `2026-12-28-j11f-*.md` (`ssh`), `2026-12-28-j11g-wsl.md` (`wsl.exe`).
 
@@ -542,7 +542,7 @@ lib.rs}`, `crates/nyris-cli/{Cargo.toml,src/main.rs}`, `crates/nyris-app/src/{ma
 **Interfaces :**
 - Consumes : `Paths` (`data_dir`, `db_path`, `lock_path`, `token_path`, `settings_path`, `keybindings_path`,
   `endpoint`) ; `MIGRATIONS` et l'ouverture de la base (`db.rs`) ; `ensure_j11_columns` (§15 R26, J11a2) ; `HostHello`
-  du pty-host (`version`, J8a) ; `GitCmd` (J5a) ; `trackers::curl::{locate, parse_version}` (J10e) ; catalogue des
+  du pty-host (`version`, J8a) ; `GitCmd` (J5a) ; `net::curl::{locate, parse_version}` (J10e) ; catalogue des
   agents (`AgentCatalog`, J6a) ; état du partage, du magasin, du service, du relais et de Tailscale par le contenu de
   `ServeInfo` (J11c T3 : bras `serve_status` de `link/serve.rs` ; champs `sharing`, `bound`, `service: ServiceState {
   manager, installed, running, lingering }`, `relay: RelayState { configured, state, error }`, `tailscale`,

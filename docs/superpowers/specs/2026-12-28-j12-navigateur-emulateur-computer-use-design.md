@@ -924,7 +924,8 @@ file open` (J9) quand l'extension la désigne (`preview::route_by_mime`, un seul
 
 ### 5.16 Pile réseau (l. 155, 376, 431, 506)
 
-- **`net::fetch`** (`daemon::net`), seule fonction du démon qui sort sur le réseau hors de J10 et J11 : l'appel
+- **`net::fetch`** (`daemon::net`, module posé par J10e et étendu ici), seule fonction du démon qui sort sur le réseau
+  hors des appels à jeton de `net::curl::call` (J10e, J11d, J13a) ; J14a l'étend de ses usages : l'appel
   `curl` gardé de J10 (`-q` en premier, `--noproxy '*'` (sinon `--resolve` n'épingle plus rien), `--proto =https` — `=http` pour la seule exception locale, hôte
   `127.0.0.1` ou `localhost` —, `-N` pour une réponse SSE, aucune redirection par `curl`, environnement réduit),
   **sans jeton**, plus une **garde de destination** : le démon résout le nom et refuse boucle, privé, lien local,

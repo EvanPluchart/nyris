@@ -415,7 +415,7 @@ server.rs}`, `Cargo.toml` (membre du workspace) ; Test : `#[cfg(test)]` de `curl
 - [ ] **Step 2 :** `nice -n 10 cargo build -j 3 -p nyris-daemon -p nyris-pty-host -p nyris-fake-tracker` puis
   `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 -p nyris-daemon -- --test-threads=3 config_ body_at
   http_refused args_exact env_reduced parse_version status_mapping tracker_curl four_concurrent retry_after` → FAIL.
-- [ ] **Step 3 :** implémenter ; en-tête de `curl.rs` : « point unique du réseau de Nyris ; J12h l'étend » (§14).
+- [ ] **Step 3 :** implémenter ; en-tête de `curl.rs` : « point unique du réseau de Nyris ; J11d, J12i, J13a et J14a l'étendent » (§14, §16).
 - [ ] **Step 4 :** → PASS ; clippy Windows du démon.
 - [ ] **Step 5 :** commit « réseau : appel curl gardé, configuration sur stdin ».
 
@@ -811,7 +811,7 @@ puis « Tester » → message `vault_locked`, l'app reste fluide ; VoiceOver sur
 | `--item linear:` / `jira:` de `worker-start` si J10b n'est pas fusionné avant J10e | le second fusionné de J10b et J10e |
 | OAuth de Linear ; mot de passe de Jira Server ; envoi de pièces jointes | J14 (§13 Q2, §11) |
 | `vault/store.rs`, `vault/curl_stdin.rs` étendus (références `vault:<nom>`, page Secrets), `tracker_sources.secret` repris tel quel | J14i (§14) |
-| `net/curl.rs` étendu, jamais recréé | J12h (§14) |
+| `net/curl.rs` et `net/mod.rs` étendus, jamais recréés | J11d, J12i, J13a, J14a (§14, §16) |
 | Signature des builds : fin des invites du trousseau macOS | J14a (§13 Q1) |
 | Écran Tâches mobile | J11 |
 

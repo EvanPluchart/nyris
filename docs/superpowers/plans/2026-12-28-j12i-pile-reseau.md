@@ -6,7 +6,7 @@
 J12i) → (J12g ∥ J12h) → J12j → (J12k ∥ J12l) → J12m → (J12n ∥ J12o)**, 158 tâches (spec §7). **J12i** (ce plan,
 **7 tâches**, R58 : « J12i à 7 (skills servies par MCP sur SSE à part) », capacité `net.v1`) tourne **en parallèle de
 J12f** (`2026-12-28-j12f-apercu-visionneuses.md`), un agent lourd chacun. Il part de `main` **après la fusion de J12d et
-J12e** (donc de J12a, J12b, J12c) et de ses amonts : J10 (appel `curl` gardé de J10e, `trackers/curl.rs`), J8d
+J12e** (donc de J12a, J12b, J12c) et de ses amonts : J10 (appel `curl` gardé de J10e, `net/curl.rs`), J8d
 (serveurs MCP connus, `mcp::check`), J8c (skills, plan, `--approve`), J5d (`forge::detect`, `gh`, `glab`), J3d
 (sélecteur d'icône), J7a (fil du chat), J9b (éditeur, diagnostics). La colonne « Dépend de » du §7 dit **J12a, J10,
 J8d**. J12h, qui part après J12i, prend sa permission `net:<hôte>` sur `net::fetch`.
@@ -27,9 +27,9 @@ Réglages > Réseau montre chaque appel (spec §7, « Livré par plan », J12i).
 - **Protocole** : `proto/nyris/v1/net.proto` (neuf, section `// J12i (net.v1)`), importé par `daemon.proto` ; `Request`
   344 `net_request`, 345 `net_log_list` ; `Response` 167 `net_result`. Capacité `net.v1` (`CAP_NET`), annoncée
   seulement si `curl` ≥ 8.3 est trouvé (règle de J10e).
-- **Démon** (`crates/nyris-daemon/src/`) : module neuf `net/` : `mod.rs` (`fetch`, `FetchReq`, `Usage`), `guard.rs`
-  (garde de destination, pure), `curl.rs` (arguments et lancement de `curl` pour `net::fetch`, sur les briques de
-  J10e), `cache.rs`, `log.rs`, `icons.rs`, `preview.rs` (aperçus de liens), `sse.rs` ; `schemas.rs` ;
+- **Démon** (`crates/nyris-daemon/src/`) : module `net/` **posé par J10e** (`net/{mod.rs,curl.rs}`, `net::curl::call`),
+  étendu ici : `mod.rs` (Modify : `fetch`, `FetchReq`, `Usage`), `guard.rs` (neuf ; garde de destination, pure),
+  `curl.rs` (Modify : `CurlArgs`, `fetch_args`, `run` pour `net::fetch`, à côté de `call` de J10e, sans y toucher), `cache.rs`, `log.rs`, `icons.rs`, `preview.rs` (aperçus de liens), `sse.rs` ; `schemas.rs` ;
   `mcp/skills.rs` (J8d) ; touchés : `server.rs`, `lib.rs`, `Cargo.toml` (`jsonschema`), `skills/{source.rs,plan.rs}`
   (J8c : source `mcp`).
 - **Runtime** (pur) : `crates/nyris-runtime/src/{icon_href.rs,json_pointer.rs}` ; `icon_href.rs` reçoit `icon_hrefs`
@@ -85,8 +85,8 @@ code GPL lu.
    suivis de tickets de J10e (jeton, hôte fixe) gardent leurs variables de mandataire ; ils ne passent pas par
    `net::fetch`.
 2. **Briques de J10e partagées, pas de déménagement** : la spec dit « au-dessus de l'appel `curl` gardé de J10 ».
-   `net::fetch` reprend `locate`, `parse_version`, `MIN_VERSION`, `Auth` et la forme `--variable`/`--expand-header` de
-   `trackers/curl.rs` (J10e) ; ses propres arguments (épinglage, `-N`, bornes) sont dans `net/curl.rs` et le processus
+   `net::fetch` reprend `locate`, `parse_version`, `MIN_VERSION` de `net/curl.rs` et `Auth` de `vault/curl_stdin.rs` (J10e) ;
+   ses propres arguments (épinglage, `-N`, bornes) sont ajoutés au même `net/curl.rs` et le processus
    passe par `daemon::spawn::isolated` (J12a, §5.2 : « J10 peut y ranger son appel `curl` »).
 3. **Variantes propres à `net.proto`** : `NetRequest.op` gagne `settings` (interrupteur de SchemaStore, §5.16
    « réglage pour couper SchemaStore ») à côté des quatre de la spec ; `mcp_skill_list` porte `refresh` (interroger
@@ -270,13 +270,14 @@ fichiers nommés, message en français, lignes d'attribution du dispatch ; jamai
 
 ### Task 1 : contrat `net.v1`, garde de destination (pure), codes (seule)
 
-**Files :** Create `proto/nyris/v1/net.proto`, `crates/nyris-daemon/src/net/{mod.rs,guard.rs}` ; Modify
+**Files :** Create `proto/nyris/v1/net.proto`, `crates/nyris-daemon/src/net/guard.rs` ; Modify
+`crates/nyris-daemon/src/net/mod.rs` (J10e),
 `proto/nyris/v1/daemon.proto`, `crates/nyris-protocol/{build.rs,src/lib.rs}`, `crates/nyris-runtime/src/client.rs`,
 `crates/nyris-daemon/src/{server.rs,lib.rs}`, `crates/nyris-cli/src/output.rs` ; Test : `#[cfg(test)]` des mêmes.
 
 **Interfaces :**
 - Consumes : `browser::access::{range_of, Range}` et `access::Resolver` (J12a, table d'accès du §5.4) ;
-  `trackers::curl::{locate, parse_version, MIN_VERSION}` (J10e) ; `Caller` (J10a) ; `require` du client ; `exit_for`
+  `net::curl::{locate, parse_version, MIN_VERSION}` (J10e) ; `Caller` (J10a) ; `require` du client ; `exit_for`
   (J8a).
 - Produces :
   - `net.proto` (`package nyris.v1; import "nyris/v1/orchestration.proto";` ; section `// J12i (net.v1)`) :
@@ -354,21 +355,20 @@ fichiers nommés, message en français, lignes d'attribution du dispatch ; jamai
 
 ### Task 2 : `net::fetch` — `curl` épinglé, redirections, bornes, cache, journal, Réglages > Réseau (seule)
 
-**Files :** Create `crates/nyris-daemon/src/net/{curl.rs,cache.rs,log.rs}`, `crates/nyris-daemon/tests/net.rs`,
-`crates/nyris-app/src/settings_window/network.rs` ; Modify `crates/nyris-daemon/src/{net/mod.rs,server.rs}`,
+**Files :** Create `crates/nyris-daemon/src/net/{cache.rs,log.rs}`, `crates/nyris-daemon/tests/net.rs`,
+`crates/nyris-app/src/settings_window/network.rs` ; Modify `crates/nyris-daemon/src/{net/mod.rs,net/curl.rs,server.rs}` (J10e pour les deux premiers),
 `crates/nyris-app/src/settings_window/mod.rs` ; Test : `#[cfg(test)]` de `curl.rs`, `cache.rs`, `log.rs`, `net/mod.rs`,
 `tests/net.rs`, `network.rs`.
 
 **Interfaces :**
 - Consumes : `guard::{check_url, pick, Target}` (tâche 1) ; `access::Resolver` (J12a, injecté en test) ;
-  `spawn::{isolated, IsolatedSpec, StdioMode, base_env}` (J12a) ; `trackers::curl::{locate, Auth}` et la forme
-  `--variable %<VAR>` / `--expand-header` (J10e) ; `login_env` (variable d'en-tête d'autorisation) ; table `net_log`
+  `spawn::{isolated, IsolatedSpec, StdioMode, base_env}` (J12a) ; `net::curl::locate` et `vault::curl_stdin::Auth` (J10e) ; `login_env` (variable d'en-tête d'autorisation) ; table `net_log`
   (J12a) ; `Db::setting_get|setting_put` ; `confirm::human_gesture` (J10a).
 - Produces :
-  - `curl.rs` (en-tête : appel gardé de J10e) : `pub(crate) struct CurlArgs<'a> { pub url: &'a Url, pub method: Method,
+  - `curl.rs` (Modify ; `call`, `args`, `env` de J10e inchangés) : `pub(crate) struct CurlArgs<'a> { pub url: &'a Url, pub method: Method,
     pub body: bool, pub headers: &'a [(String, String)], pub auth: Option<(&'a str /* variable */, &'a Auth)>, pub
-    max_bytes: u64, pub resolve: (&'a str, u16, IpAddr), pub http: bool, pub sse: bool }` ; `pub(crate) fn args(a:
-    &CurlArgs) -> Vec<String>` (pur ; ordre : `-q`, `--proto` `=https` (`=http` si `http`), `--tlsv1.2`, `-sS`,
+    max_bytes: u64, pub resolve: (&'a str, u16, IpAddr), pub http: bool, pub sse: bool }` ; `pub(crate) fn fetch_args(a:
+    &CurlArgs) -> Vec<String>` (nommée ainsi : `args` est celle de J10e) (pur ; ordre : `-q`, `--proto` `=https` (`=http` si `http`), `--tlsv1.2`, `-sS`,
     `--max-time 10`, `--max-filesize <max_bytes>`, `--noproxy '*'`, `--resolve <hôte>:<port>:<adresse>` (IPv6 entre
     crochets), `--variable %<VAR>` et `--expand-header "Authorization: …{{<VAR>}}"` si `auth`, `-H` de `headers`, `-X
     POST` et `--data-binary @-` si `body`, `-N` si `sse`, `-o -`, `-w '%{stderr}%{json}\n'` (métadonnées sur stderr,

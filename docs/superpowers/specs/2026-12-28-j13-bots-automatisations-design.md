@@ -230,7 +230,7 @@ quarantaine, `google` une trentaine).
 | `reqwest` (déjà au lock par gpui) | simple, testable | contraire à la règle de J5d (« jamais un client HTTP ») ; le jeton vit dans le démon pendant tout l'appel |
 | **`curl` en sous-processus, jeton par sa configuration sur l'entrée standard (`curl -K -`)** | même modèle que `gh` en J5d ; le jeton n'est ni dans `argv` ni dans l'environnement ; `curl` est partout | un processus par appel ; le flux du WebSocket de Lark ne passe pas |
 
-- Ruling: `curl` lancé par le module `net::curl` du démon, configuration (URL, en-têtes, jeton) écrite sur son entrée
+- Ruling: `curl` lancé par `net::curl::call` (module posé par J10e, étendu par J11d puis J13a), configuration (URL, en-têtes, jeton) écrite sur son entrée
   standard, environnement réduit, HTTPS seul, aucune redirection suivie, `--max-filesize` et `--max-time` posés —
   cohérent avec J5d, et `ps` ne voit jamais le jeton — un appel coûte ~10 ms de lancement, négligeable aux cadences du
   §5.34.
@@ -310,7 +310,7 @@ quarantaine, `google` une trentaine).
   à la main sans la valeur, comme `ProjectClone` dans `nyris-protocol/src/lib.rs` (test `secret_set_debug_hides_value`).
 - **Valeur en mémoire** : `Zeroizing<String>`, tenue le temps d'écrire la configuration de `curl` puis effacée ; jamais
   `Debug` (type `Secret` dont `Debug` affiche `Secret(<nom>)`, test `secret_debug_hides_value`).
-- **Transport** (`net/curl.rs`) : `curl -q -K - --proto =https --proto-redir =https --max-redirs 0 -sS --max-time <n>
+- **Transport** (`net/curl.rs` de J10e, étendu par J13a ; la fonction reste `net::curl::call`) : `curl -q -K - --proto =https --proto-redir =https --max-redirs 0 -sS --max-time <n>
   --max-filesize <n> -w '\n%{http_code}'` ; l'URL, les en-têtes `Authorization` et le corps sensible sont dans la
   configuration sur l'entrée standard ; environnement de l'enfant : `PATH`, `HOME`, `LANG`, mandataire
   (`HTTPS_PROXY`, `NO_PROXY`), certificats (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`), rien d'autre. Une donnée non fiable

@@ -194,9 +194,10 @@ Départs retenus (vérifiés dans `proto/` de `main` et les tables des plans J6a
   suivies par Nyris, qui revérifie l'hôte à chaque saut (5 au plus), `--proto =https`, liste d'hôtes par usage** —
   pourquoi : aucun crate HTTP (anti-objectif), `curl` existe sur les trois OS pris en charge (Windows 10 1803+ livre
   `curl.exe`), et suivre soi-même les redirections est la seule façon de garder la liste d'hôtes vraie à chaque saut —
-  coût si faux : un module réseau à remplacer derrière la même signature. Si un module `net` d'un jalon précédent
-  existe au début de J14a (J12 l'avait prévu sous le nom `net::fetch`), J14a l'adopte et n'ajoute que ce qui manque
-  (§4.7).
+  coût si faux : un module réseau à remplacer derrière la même signature. *(Réconciliation du 2026-12-28.)* Le module
+  `net/` existe au début de J14a : posé par J10e (`net::curl::call`), étendu par J12i (`net::fetch`, `FetchReq`,
+  `Usage`, `guard.rs`). J14a l'étend (« Modify ») et n'ajoute que `hosts.rs`, `proxy.rs`, ses variantes de `Usage`, `Head`,
+  `Dest::File { resume }`, la source de secret et les codes `net_*` manquants (§4.7, §15).
 - Les secrets passés à `curl` (jeton d'une forge, identifiants du proxy) le sont **par son entrée standard** (`-K -`,
   fichier de configuration de `curl` lu sur stdin), jamais par `argv` ni par l'environnement (lisibles par `ps eww` et
   `/proc/<pid>/environ`).
@@ -418,8 +419,10 @@ suffit pas).
 - Les règles de J8 (catalogues d'entreprise, J8 §5.12 → J14) entrent par `"catalogs": { "skills": [...], "mcp": [...],
   "lock": true }` : J14a lit et expose ; le plan qui possède le domaine (J14k) les applique.
 
-**Sortie réseau gardée** (`crates/nyris-daemon/src/net/{mod.rs,fetch.rs,hosts.rs,proxy.rs}`).
-- `fetch(FetchSpec { usage, url, method: Get | Head | Post { body_file } , headers[], secret_headers: Option<VaultRef>,
+**Sortie réseau gardée** (`crates/nyris-daemon/src/net/` de J10e et J12i, étendu ; neufs : `hosts.rs`, `proxy.rs`). Ce qui suit
+décrit les **champs ajoutés** au `FetchReq` de J12i (il n'y a pas de type `FetchSpec`) ; `fetch(state, req)` rend
+`v1::Error` comme en J12i :
+- `fetch(FetchReq { usage, url, method: Get | Head | Post { body_file } , headers[], secret_headers: Option<VaultRef>,
   max_bytes, max_time, dest: Memory | File { path, resume } }) -> Result<FetchOut { status, headers, body | path,
   final_url }, NetError>`.
 - Usages fermés, chacun avec sa liste d'hôtes et ses plafonds : `update` (`github.com` chemin `/<propriétaire>/nyris/

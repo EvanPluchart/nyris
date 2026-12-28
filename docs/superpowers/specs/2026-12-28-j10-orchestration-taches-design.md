@@ -1442,8 +1442,9 @@ Aucune ne bloque la construction : chaque recommandation est appliquée par déf
 
 ## 14. Notes pour les autres jalons (à reporter par leurs specs, sans toucher leurs fichiers ici)
 
-- **J12h** (pile réseau) : `crates/nyris-daemon/src/net/curl.rs` est créé par J10e ; J12h l'étend au lieu de le
-  créer.
+- **J12i** (pile réseau) : `crates/nyris-daemon/src/net/{mod.rs,curl.rs}` sont créés par J10e ; J12i les étend
+  (`net::fetch` au-dessus des briques de `net::curl`) au lieu de les créer. J11d, J13a et J14a les étendent aussi
+  (réconciliation du 2026-12-28, §16).
 - **J14i** (coffre) : `vault/store.rs` (`keyring` 4.2 feature `v1`) et `vault/curl_stdin.rs` sont créés par J10e.
   J14i les étend (références `vault:<nom>`, page Secrets, clé matérielle) et reprend `tracker_sources.secret` tel quel :
   aucune colonne `vault_ref` n'est à ajouter.

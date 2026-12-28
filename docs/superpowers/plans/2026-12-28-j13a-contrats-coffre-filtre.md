@@ -8,7 +8,7 @@ les autres partagent et rien de visible pour l'humain hors d'une fiche de régla
 - les deux fichiers de contrat (`automations.proto`, `bots.proto`) avec leurs sections et leurs réserves commentées, la
   table des numéros de tout J13 (ci-dessous), la migration `0018_bots.sql` de tout J13 ;
 - le coffre dans le trousseau du système (`vault.rs`, `SecretOp`, capacité `vault.v1`) ;
-- le lanceur `curl` à configuration sur l'entrée standard (`net/curl.rs`) ;
+- l'extension du lanceur `curl` à configuration sur l'entrée standard (`net/curl.rs`, posé par J10e, étendu par J11d) ;
 - le filtre de sortie (`outbound/filter.rs`) ;
 - les coutures de test (`Seams` de J8a étendues) et les faux services HTTP en boucle locale.
 
@@ -20,7 +20,7 @@ le contient, sous n'importe laquelle de ses formes encodées, est retenu.
 - **Protocole** : `proto/nyris/v1/{automations,bots}.proto` neufs, importés par `daemon.proto` ; `SecretOp` (362),
   `SecretReply` (171) ; constantes `CAP_VAULT` … `CAP_CAPABILITIES` dans `nyris-protocol/src/lib.rs` (toutes, pour
   que les plans suivants n'aient qu'à les annoncer) ; module de plafonds `nyris_protocol::bots`.
-- **Démon** : `vault.rs` (trait `Store`, `KeyringStore`, `MemStore`), `net/{mod.rs,curl.rs}`, `outbound/{mod.rs,
+- **Démon** : `vault.rs` (trait `Store`, `KeyringStore`, `MemStore`), `net/curl.rs` (Modify, J10e), `outbound/{mod.rs,
   filter.rs,patterns.rs}`, `db/bots.rs` (lignes de `vault_entries`), bras de `dispatch` et `mutates_op` de `SecretOp`.
 - **Runtime** : rien.
 - **CLI** : `nyris secret list|rm` (`crates/nyris-cli/src/secret.rs`).
@@ -216,19 +216,27 @@ et à la ligne de dépôt ; tailles par `zoom::scaled`.
 - [ ] **Step 2 :** → FAIL ; implémenter ; → PASS ; portes.
 - [ ] **Step 3 :** commit « J13a : coffre dans le trousseau du système ».
 
-### Task 4 : `net/curl.rs`
+### Task 4 : `net/curl.rs` étendu (posé par J10e)
 
-**Files :** Create `crates/nyris-daemon/src/net/{mod.rs,curl.rs}` ; Test : `#[cfg(test)]` de `curl.rs`,
-`crates/nyris-daemon/tests/curl.rs`, `crates/nyris-daemon/tests/common/fake_http.rs`.
+**Files :** Modify `crates/nyris-daemon/src/net/curl.rs` (J10e T3, étendu par J11d T2) ; Create
+`crates/nyris-daemon/tests/common/fake_http.rs` ; Test : `#[cfg(test)]` de `curl.rs`, `crates/nyris-daemon/tests/curl.rs`.
+
+**Réconciliation (2026-12-28).** `net/curl.rs` existe : J13a ne le crée pas et ne crée pas de seconde fonction
+d'appel. Les types ci-dessous sont ajoutés à ceux de J10e et J11d (`Call`, `Provider`, `Auth`, `Target::Secret`,
+`secret_config`, `max_time_s`) ou les réutilisent quand ils existent déjà ; la fonction reste
+`pub(crate) async fn call(net: &Net, c: Call<'_>)` de J10e. `Provider` gagne `Service(&'static str)` (sémaphore de 4
+par service ; 3xx rendu tel quel, jamais suivi ; codes d'erreur de J13 au lieu des `tracker_*`). Le faux `curl` est
+celui de `nyris-fake-tracker` (J10e), et non un second binaire.
 
 **Interfaces :**
-- Produces :
+- Produces (ajouts à `net/curl.rs`) :
   - `pub(crate) struct Call { pub method: Method, pub url: Url /* déjà vérifiée */, pub headers: Vec<(String,
     HeaderValue)>, pub body: Option<Body>, pub max_time: Duration, pub max_bytes: u64 }` ; `HeaderValue::{Plain(String),
     Secret(Secret)}` ; `Body::{Json(Vec<u8>), Form(Vec<(String, String)>), File(PathBuf)}`.
   - `pub(crate) fn url(base: &'static str, path: &[&str], query: &[(&str, &str)]) -> Result<Url>` : segments et
     valeurs encodés ; refus si un segment encodé sort de `[A-Za-z0-9_.~%-]`.
-  - `pub(crate) async fn run(call: Call, seams: &Seams) -> Result<Response, NetError>` ; `Response { status: u16,
+  - `call(&state.net, Call { provider: Provider::Service(<service>), .. })` (fonction de J10e ; `Seams` lu par `Net`) ;
+    `NetError` est le type d'erreur interne de `Provider::Service`, converti en `v1::Error` par `call` ; `Response { status: u16,
     body: Vec<u8>, headers: Vec<(String, String)> }` ; configuration écrite sur l'entrée standard (`url = "…"`,
     `header = "…"`, `data-binary = @-` refusé : le corps passe par un fichier temporaire 0600 effacé, ou par la
     configuration pour un formulaire) ; environnement réduit ; arbre tué à `max_time` + 5 s.
@@ -357,7 +365,7 @@ Modify `crates/nyris-app/src/settings_window/mod.rs`, `crates/nyris-app/src/daem
 - **Couverture de la spec** : §5.2 → 3, 4, 5, 7, 9 ; §5.16 → 6 ; §5.27 table → 1 ; §5.28 → 2 ; §5.34 filtre → 6 ;
   §6 lignes coffre et filtre → 10 ; §11 points 1 (numéros, T1 step 2), 5 (aucun champ d'entrée : T1 n'en pose pas),
   6, 9, 10, 13, 19 → 1 à 7.
-- **Types** : `Secret` (T3) repris par `net::curl::HeaderValue` (T4) et `Filter::rebuild` (T6) ; `Seams` (T7) par T3
+- **Types** : `Secret` (T3) repris par `net::curl::HeaderValue` (T4, ajouté au `net/curl.rs` de J10e) et `Filter::rebuild` (T6) ; `Seams` (T7) par T3
   et T4 ; `VaultRow` (T2) par T3 et T8.
 - **Review Focus** : les cinq lignes ont leur test dans la tâche propriétaire.
 - **Proportion** : signatures, valeurs, assertions ; aucun corps de fonction.

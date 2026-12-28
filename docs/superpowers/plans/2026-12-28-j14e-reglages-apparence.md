@@ -193,7 +193,7 @@ settings_window/appearance.rs`, `crates/nyris-app/src/main.rs` (icône du Dock) 
 écrits à la main).
 
 **Interfaces :**
-- Produces : `openvsx::search(query, page) -> Result<Vec<CatalogItem>, NetError>` (API de recherche GET
+- Produces : `openvsx::search(query, page) -> Result<Vec<CatalogItem>, v1::Error>` (API de recherche GET
   `https://open-vsx.org/api/-/search?category=Themes&query=…&offset=…&size=20`) ; `openvsx::download(ns, name,
   version, dest)` (URL de fichier de l'API, ≤ 25 Mio) ; `vsix::read_themes(path) -> Result<Vec<VsThemeFile>, VsixError>`
   (règles de la spec) ; `jsonc::strip(&str) -> String` ; `convert::convert(&Value) -> Result<NyrisTheme, ConvertError>`
