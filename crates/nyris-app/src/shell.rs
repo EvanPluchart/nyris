@@ -1969,19 +1969,20 @@ impl Render for Shell {
                 }
             }))
             .child(title_bar(&hints, &title, cx))
-            // Annonce « a besoin de vous » (J6c, spec §5.23), dans la fenêtre active seulement :
-            // une région vivante hors de la vue (taille nulle).
+            // Annonce « a besoin de vous » (J6c, spec §5.23) : une région vivante hors de la vue
+            // (taille nulle), toujours montée (l'activation de la fenêtre ne la relit pas), neuve à
+            // chaque annonce.
             .children(
-                window
-                    .is_window_active()
-                    .then(|| cx.try_global::<crate::attention::Announcement>())
-                    .flatten()
+                cx.try_global::<crate::attention::Announcement>()
                     .and_then(|a| a.0.clone())
-                    .map(|text| {
-                        gpui_kit::component::live_region::LiveRegion::new("agent-announce", text)
-                            .absolute()
-                            .size_0()
-                            .overflow_hidden()
+                    .map(|(n, text)| {
+                        gpui_kit::component::live_region::LiveRegion::new(
+                            SharedString::from(format!("agent-announce-{n}")),
+                            text,
+                        )
+                        .absolute()
+                        .size_0()
+                        .overflow_hidden()
                     }),
             )
             .child(

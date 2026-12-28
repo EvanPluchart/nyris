@@ -417,7 +417,11 @@ impl Notifier {
             {
                 let text =
                     crate::attention::announce_text(&badge.label, &Self::space_label(&ws, cx));
-                cx.set_global(crate::attention::Announcement(Some(text.into())));
+                let n = cx
+                    .try_global::<crate::attention::Announcement>()
+                    .and_then(|a| a.0.as_ref().map(|(n, _)| n + 1))
+                    .unwrap_or(1);
+                cx.set_global(crate::attention::Announcement(Some((n, text.into()))));
                 cx.refresh_windows();
             }
             let muted = Self::muted(&ws, cx);
@@ -476,11 +480,34 @@ impl Notifier {
     }
 
     fn bell(&mut self, terminal: &str, cx: &mut Context<Self>) {
+        self.bell_in(terminal, true, cx);
+    }
+
+    /// Sonnerie de `terminal` ; espace inconnu (terminal sans agent) : `TerminalList` relu une fois
+    /// (`retry`), puis rien s'il reste inconnu (ni sourdine ni clic sûrs).
+    fn bell_in(&mut self, terminal: &str, retry: bool, cx: &mut Context<Self>) {
         let prefs = Prefs::current(cx);
-        // Espace inconnu (terminal jamais lu par `TerminalList`) : ni sourdine ni clic sûrs, rien.
-        let Some(ws) =
-            AgentStates::global(cx).and_then(|m| m.read(cx).space_of(terminal).map(str::to_owned))
-        else {
+        if !allowed(&prefs, Category::Bell, false, false) {
+            return;
+        }
+        let Some(model) = AgentStates::global(cx) else {
+            return;
+        };
+        let Some(ws) = model.read(cx).space_of(terminal).map(str::to_owned) else {
+            let Some(conn) = model.read(cx).conn().filter(|_| retry) else {
+                return;
+            };
+            let list =
+                crate::gpui_tokio::Tokio::spawn(cx, async move { conn.terminal_list().await });
+            let terminal = terminal.to_owned();
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(list)) = list.await {
+                    cx.update(|cx| model.update(cx, |m, _| m.set_spaces(list)));
+                    this.update(cx, |n, cx| n.bell_in(&terminal, false, cx))
+                        .ok();
+                }
+            })
+            .detach();
             return;
         };
         let muted = Self::muted(&ws, cx);
@@ -910,7 +937,7 @@ mod tests {
         let text = |h: &mut H<'_>| {
             h.cx.update(|cx| {
                 cx.try_global::<crate::attention::Announcement>()
-                    .and_then(|a| a.0.clone())
+                    .and_then(|a| a.0.clone().map(|(_, t)| t))
             })
         };
         let first = text(&mut h).expect("annonce");
@@ -932,6 +959,30 @@ mod tests {
         let n = h.cx.update(|cx| cx.global::<NotifierHandle>().0.clone());
         n.update(h.cx, |n, cx| n.bell("y", cx));
         assert!(h.shown().is_empty());
+    }
+
+    /// Sonnerie activée, terminal sans agent (espace relu par `TerminalList`) : une notification.
+    #[gpui::test]
+    fn bell_on_notifies_terminal_without_agent(cx: &mut TestAppContext) {
+        let mut h = harness(cx, Vec::new());
+        h.cx.update(|cx| {
+            let mut s = cx.global::<crate::menus::AppSettings>().settings.clone();
+            s.set_root_value("notifications", serde_json::json!({"terminal_bell": true}));
+            cx.global_mut::<crate::menus::AppSettings>().settings = s;
+        });
+        h.background();
+        let n = h.cx.update(|cx| cx.global::<NotifierHandle>().0.clone());
+        n.update(h.cx, |n, cx| n.bell("y", cx));
+        until(h.cx, "sonnerie notifiée", |cx| {
+            !cx.shown_system_notifications().is_empty()
+        });
+        let shown = h.shown();
+        assert_eq!(shown[0].tag.as_ref(), "y");
+        assert!(
+            shown[0].title.starts_with("Sonnerie — "),
+            "{}",
+            shown[0].title
+        );
     }
 
     /// Hors paquet : dix fins, aucune notification, un seul toast.

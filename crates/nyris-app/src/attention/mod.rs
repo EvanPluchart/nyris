@@ -234,9 +234,10 @@ impl Announcer {
     }
 }
 
-/// Dernière annonce « a besoin de vous » (`Shell` la pose dans sa région vivante).
+/// Dernière annonce « a besoin de vous » et son numéro (`Shell` la pose dans sa région vivante, dont
+/// l'identifiant change à chaque annonce : une région neuve est lue même si le texte se répète).
 #[derive(Default)]
-pub(crate) struct Announcement(pub(crate) Option<gpui::SharedString>);
+pub(crate) struct Announcement(pub(crate) Option<(u64, gpui::SharedString)>);
 
 impl gpui::Global for Announcement {}
 
@@ -302,8 +303,6 @@ mod tests {
             .collect()
     }
 
-    /// Onglet actif à deux panneaux, l'un `done` non vu : une requête 100 avec ce seul terminal ;
-    /// d'autres rendus n'en envoient aucune autre.
     /// Terminal dont l'espace est inconnu : faux, rien ne bouge.
     #[gpui::test]
     fn reveal_unknown_is_false(cx: &mut TestAppContext) {
@@ -342,6 +341,8 @@ mod tests {
         );
     }
 
+    /// Onglet actif à deux panneaux, l'un `done` non vu : une requête 100 avec ce seul terminal ;
+    /// d'autres rendus n'en envoient aucune autre.
     #[gpui::test]
     fn visible_done_sends_seen_once(cx: &mut TestAppContext) {
         let mut f = harness(

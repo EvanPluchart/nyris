@@ -599,7 +599,7 @@ installé, comme `agentStatusHooksEnabled` d'Orca. Le démon pose, vérifie et r
   - supprimées quand la fenêtre de Nyris a le focus et que le terminal est visible (`suppressWhenFocused`) ;
   - texte : « Claude a fini — <titre> » / « Claude attend votre permission — Bash » ; étiquette = identifiant du
     terminal (une nouvelle remplace l'ancienne) ; clic = fenêtre au premier plan, espace et onglet montrés ;
-  - **sourdine par espace** (`Workspace.muted`, champ 41, `WorkspaceUpdate.muted`, 14) : aucune notification, pastille
+  - **sourdine par espace** (`Workspace.muted`, champ 45, `WorkspaceUpdate.muted`, 17 : numéros du bloc de J6c) : aucune notification, pastille
     gardée ;
   - son : aucun. Décision : **notifications muettes en J6** — pourquoi : dans gpui 0.3.0, `SystemNotification` n'a
     pas de son, `show()` n'appelle jamais `setSound` et la présentation est `Banner | List` ; ajouter un son demande un

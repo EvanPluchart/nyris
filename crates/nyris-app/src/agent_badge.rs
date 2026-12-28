@@ -136,8 +136,7 @@ pub(crate) fn toggle_keep_awake(cx: &mut App) {
                 cx,
             ),
             Err(e) => tracing::warn!("machine éveillée : {e}"),
-        })
-        .ok();
+        });
     })
     .detach();
 }
@@ -228,6 +227,14 @@ impl AgentStates {
     /// Espace du terminal `id` (`""` : hors projet) ; `None` : inconnu.
     pub(crate) fn space_of(&self, terminal: &str) -> Option<&str> {
         self.spaces.get(terminal).map(String::as_str)
+    }
+
+    /// Table terminal → espace reprise d'un `TerminalList` (sonnerie d'un terminal sans agent).
+    pub(crate) fn set_spaces(&mut self, list: Vec<v1::TerminalInfo>) {
+        self.spaces = list
+            .into_iter()
+            .map(|t| (t.terminal_id, t.workspace_id))
+            .collect();
     }
 
     /// Première relecture faite depuis la connexion (J6c : seules les transitions vues ensuite

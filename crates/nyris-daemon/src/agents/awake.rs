@@ -165,7 +165,7 @@ async fn run(
             Wake::Held => {
                 held_at = None;
                 if running.is_some() {
-                    held.send_replace(true);
+                    held.send_if_modified(|h| !std::mem::replace(h, true));
                 }
             }
             Wake::Exited(status) => {
@@ -174,7 +174,7 @@ async fn run(
                 let lived = running.take().map(|r| r.started.elapsed());
                 held_at = None;
                 tracing::warn!(?status, "éveil : le programme est sorti");
-                held.send_replace(false);
+                held.send_if_modified(|h| std::mem::replace(h, false));
                 if lived.is_some_and(|l| l >= timing.retry_base) {
                     failures = 0;
                 }
@@ -206,7 +206,7 @@ async fn stop(running: &mut Option<Running>, held: &watch::Sender<bool>) {
     if let Some(mut r) = running.take() {
         let _ = r.child.kill().await;
     }
-    held.send_replace(false);
+    held.send_if_modified(|h| std::mem::replace(h, false));
 }
 
 #[cfg(test)]

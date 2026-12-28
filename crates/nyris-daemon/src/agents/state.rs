@@ -223,7 +223,8 @@ impl Tracker {
     /// réécrites : `seen_at` retient l'heure du `done` vu, et seul un `done` plus récent (un nouveau tour)
     /// redevient « non vu » ; un rapport 7501 `done` répété reste vu. Un `done` gardé après le départ de
     /// l'agent s'efface tout à fait : il n'attendait plus que d'être vu. Tout autre état : rien.
-    /// J6b : `resumed_at` (« relancé ») s'efface aussi ici, quand il est rempli.
+    /// Renvoi à J6b : quand `resumed_at` (« relancé ») sera rempli, `AgentSeen` devra l'effacer aussi,
+    /// quel que soit l'état (l'app l'envoie déjà pour un terminal relancé montré).
     fn see(&mut self, now_ms: i64) {
         let unseen_done = self
             .last
