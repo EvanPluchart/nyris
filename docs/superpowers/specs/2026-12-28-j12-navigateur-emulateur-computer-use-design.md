@@ -1301,7 +1301,9 @@ Fichiers neufs, importés par `daemon.proto` (ordre alphabétique) ; chaque plan
     `vault_reveal` et `vault_copy` (le démon, en tâche de fond, n'a pas le presse-papiers de la session), requêtes de
     `vault_save { manual }` et `vault_edit` ; toutes `Desktop` seulement, masquées en `Debug`, jamais journalisées ;
     `vault_save { offer_id }` et `vault_fill` n'en portent pas ;
-  - J12m : `BrowserRemoteRoute { host_id, mode }`.
+    - J12m : `BrowserRemoteRoute { profile_id, host_id, mode }` (répond `ok` ; la route se lit dans
+    `BrowserProfile.remote_route`, champ 10 posé par J12a) ; dans le mode SSH, la boucle locale est celle de l'hôte et
+    suit la ligne « réseau privé » de la table du §5.4, sans résolution DNS locale.
 - `preview.proto` : J12f `PreviewOpen`, `PreviewOp { oneof op { read_range, export_pdf, convert_to_browser } }` →
   `PreviewResult` ; J12g `ChatHtml { oneof op { visual_check, mcp_app_call, mcp_app_message } }` → `ChatHtmlResult`.
 - `worker.proto` (J12h) : `PluginWorker { plugin_key, oneof op { call, emit, hook, request, restart, logs } }` →
@@ -1315,7 +1317,8 @@ Fichiers neufs, importés par `daemon.proto` (ordre alphabétique) ; chaque plan
   démon ↔ aide (`HelperRequest`, `HelperResponse`, hors de `daemon.proto`) ; J12k ajoute ses plateformes à
   `ComputerCapabilities`.
 - `emulator.proto` (J12l) : `EmulatorList`, `EmulatorAct { device_key, oneof verb { attach, detach, tap, type, gesture,
-  button, rotate, install, launch, permissions, open_url, logcat, ax, shutdown, lease } }` → `EmulatorResult`,
+  button, rotate, shake, paste, capture, install, launch, permissions, open_url, logcat, ax, shutdown, lease } }`
+  (`shake` : geste « secouer » de l. 667, variante 34) → `EmulatorResult`,
   `EmulatorView { device_key, width, height } → stream`, `EmulatorChanged`.
 - Champs ajoutés aux messages partagés : `ProjectSettings` 42 `browser_profile_id`, 43 `localhost_hostnames` ;
   `ProjectSettingsSet` 31, 32 (mêmes noms, `optional`) ; `Status` 32 `browser_engines` (moteurs vivants), 33
