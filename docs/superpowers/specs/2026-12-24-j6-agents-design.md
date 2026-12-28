@@ -928,8 +928,8 @@ Les variables sont aussi posées dans le terminal hors de Nyris qui sert de tém
   `hooks.json` avec une entrée approuvée ; activer Claude et Codex ; relire les deux fichiers : entrées tierces
   intactes (égalité JSON), entrées Nyris marquées en fin, entrée tierce de Codex toujours approuvée ; ouvrir Codex : aucune demande d'approbation ; `claude` dans iTerm : rien
   de changé, `statusLine` d'origine affiché.
-- **États** : `claude` tapé à la main dans un terminal Nyris ; une invite → ambre ; une commande à permission →
-  danger + notification (fenêtre au second plan) ; fin → succès, non-lu sur la carte, `◌` puis `●` dans le titre.
+- **États** : `claude` tapé à la main dans un terminal Nyris ; une invite → premier plan neutre avec l'icône
+  d'activité (pas d'ambre) ; une commande à permission → danger + notification (fenêtre au second plan) ; fin → succès, non-lu sur la carte, `◌` puis `●` dans le titre.
 - **Reprise** : trois agents (deux Claude, un Codex) en cours, et un omp lancé par Nyris, redémarrer le Mac ; au retour, chacun repart sur sa
   session sans clic, badge « relancé » ; un agent fini avant l'arrêt ne repart pas.
 - **Lancement** : ⌘⌥T ; « Nouvel espace » avec agent et invite et `wait-for-setup` ; commande rapide d'invite.

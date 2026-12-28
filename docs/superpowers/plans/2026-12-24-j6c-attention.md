@@ -80,7 +80,7 @@ Repris de la spec (mot pour mot pour ce qui touche J6c) :
 - **Vu** : « un `done` devient `idle` quand un client montre le terminal à l'écran (onglet actif d'une fenêtre au
   premier plan) ; l'app l'annonce par `AgentSeen { terminal_ids }` pour que tous les clients s'accordent. »
 - **Non-lu** : « un `done` dans un espace qui n'est l'espace actif d'aucun client lève `unread`, comme une sonnerie. »
-- **Pastilles** (jetons de J1 : ambre = travaille, danger = besoin de vous, succès = fini, atténué = au repos) : carte
+- **Pastilles** (jetons de J1 : premier plan neutre `foreground` + icône d'activité = travaille, danger = besoin de vous, succès = fini, atténué = au repos) : carte
   = « un point par état présent, avec un compte (`◉2`) ; la carte n'est jamais en veille tant qu'un agent y vit ; «
   Mettre en veille » liste les agents vivants avant de confirmer » ; titre de fenêtre = « `◌ ` quand un agent de la
   fenêtre travaille, `● ` sur non-lu ou besoin de vous, la règle de J4c gardant `● ` prioritaire » ; section Agents =
@@ -564,7 +564,7 @@ Test : `#[cfg(test)]` de `attention/mod.rs`, `card.rs`, `agents.rs`, `crates/nyr
     du jeton `agent_*` du thème, et une icône ou un texte qui dit l'état sans la couleur).
   - `tests/attention.rs` (démon réel, app sans tête, `set_app_identity` posé, chemin de paquet simulé) :
     `attention_end_to_end` (espace `a` affiché, faux agent `claude` dans un terminal de `b` : hook `UserPromptSubmit` →
-    carte de `b` `◉` ambre, section Agents « Claude, espace b, travaille… » ; hook `Stop`, fenêtre inactive → carte
+    carte de `b` `◉` neutre (`foreground`, icône d'activité), section Agents « Claude, espace b, travaille… » ; hook `Stop`, fenêtre inactive → carte
     succès, `b` non lu, une notification « Claude a fini — b » ; `simulate_system_notification_response` → `b`
     affiché, `AgentSeen` envoyé, état `IDLE`, point atténué).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter.
