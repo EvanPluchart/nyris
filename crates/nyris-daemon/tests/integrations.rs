@@ -28,6 +28,29 @@ struct Setup {
     conn: Connection,
 }
 
+/// Outils dont le démon et les faux ont besoin, chacun lié depuis `/usr/bin` ou `/bin` (jamais le `PATH` du
+/// test, qui peut porter des enveloppes) dans `<dir>/tools` : le `PATH` du démon n'a que `bin` (faux agents)
+/// et ce dossier, il ne peut donc jamais détecter un vrai `claude` ni un vrai `codex` (ni un autre agent du
+/// catalogue). Un outil absent de la machine est omis.
+fn tools(dir: &Path) -> PathBuf {
+    const TOOLS: [&str; 18] = [
+        "sh", "awk", "sed", "cat", "git", "touch", "rm", "mkdir", "tr", "wc", "env", "dirname",
+        "ls", "ps", "lsof", "sleep", "head", "uname",
+    ];
+    let tools = dir.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    for name in TOOLS {
+        let found = ["/usr/bin", "/bin"]
+            .into_iter()
+            .map(|d| Path::new(d).join(name))
+            .find(|p| p.is_file());
+        if let Some(found) = found {
+            std::os::unix::fs::symlink(found, tools.join(name)).unwrap();
+        }
+    }
+    tools
+}
+
 /// Faux `codex` dans `bin`, son état dans `state`.
 fn install_fake_codex(bin: &Path, state: &Path) {
     std::fs::create_dir_all(state).unwrap();
@@ -65,7 +88,7 @@ impl Setup {
             install_fake_codex(&bin, &dir.join("fake-codex"));
         }
         prepare(&dir);
-        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let path = format!("{}:{}", bin.display(), tools(&dir).display());
         let claude_dir = dir.join(".claude");
         let codex_dir = dir.join(".codex");
         let conn = home
@@ -483,12 +506,20 @@ fn of_method<'a>(requests: &'a [Value], method: &str) -> Vec<&'a Value> {
     requests.iter().filter(|r| r["method"] == method).collect()
 }
 
+/// Commande étrangère qui porte la marque de Nyris sans être la sienne.
+const FOREIGN_MARK: &str = "echo étranger # nyris-agent-hook";
+
 /// Codex installé : ses hooks posés (en fin de tableau) puis approuvés par son serveur d'app, entrées de
-/// Nyris seulement, `expectedVersion` toujours passé.
+/// Nyris seulement (jamais une commande étrangère qui finit par la marque), `expectedVersion` toujours
+/// passé.
 #[tokio::test]
 async fn codex_trust_via_app_server() {
     let setup = Setup::with_codex(|dir| {
-        let v = json!({ "hooks": { "Stop": [user_group("echo user")] } });
+        let mixed = json!({ "hooks": [
+            { "type": "command", "command": "echo voisin" },
+            { "type": "command", "command": FOREIGN_MARK },
+        ]});
+        let v = json!({ "hooks": { "Stop": [user_group("echo user"), mixed] } });
         std::fs::write(dir.join(".codex/hooks.json"), v.to_string()).unwrap();
     })
     .await;
@@ -500,13 +531,14 @@ async fn codex_trust_via_app_server() {
     let hooks = setup.read_hooks();
     assert_eq!(hooks["hooks"]["Stop"][0], user_group("echo user"));
     assert_eq!(
-        hooks["hooks"]["Stop"][1]["hooks"][0]["command"],
+        hooks["hooks"]["Stop"][2]["hooks"][0]["command"],
         nyris_command()
     );
     let ours = status_of(setup.dir(), &nyris_command());
     assert_eq!(ours.len(), 11, "un hook par événement");
     assert!(ours.iter().all(|s| s == "trusted"), "{ours:?}");
     assert_eq!(status_of(setup.dir(), "echo user"), ["untrusted"]);
+    assert_eq!(status_of(setup.dir(), FOREIGN_MARK), ["untrusted"]);
 
     let requests = setup.requests();
     let init = of_method(&requests, "initialize");
@@ -779,10 +811,11 @@ const SHELL_FILES: &[(&str, &str)] = &[
     ),
 ];
 
-/// Shells présents dans le `PATH` du test ; chaque absent est dit puis ignoré.
+/// Shells présents dans le `PATH` du test ; chaque absent est dit puis ignoré. Sous macOS, `/bin/bash`
+/// (3.2) aussi, s'il n'est pas déjà le `bash` trouvé.
 fn shells() -> Vec<(&'static str, PathBuf)> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    ["zsh", "bash", "fish"]
+    let mut shells: Vec<(&'static str, PathBuf)> = ["zsh", "bash", "fish"]
         .into_iter()
         .filter_map(|name| {
             let found = std::env::split_paths(&path)
@@ -793,21 +826,44 @@ fn shells() -> Vec<(&'static str, PathBuf)> {
             }
             found.map(|p| (name, p))
         })
-        .collect()
+        .collect();
+    let system_bash = Path::new("/bin/bash");
+    if cfg!(target_os = "macos")
+        && system_bash.is_file()
+        && !shells
+            .iter()
+            .any(|(n, p)| *n == "bash" && p.as_path() == system_bash)
+    {
+        shells.push(("bash", system_bash.to_path_buf()));
+    }
+    shells
 }
 
 /// Ce qu'un shell a lancé : arguments reçus par le faux `codex` (un appel par ligne), nombre de `--help`,
-/// sortie de la commande redirigée vers `$HOME/out`, code de sortie du shell.
+/// sortie de la commande redirigée vers `$HOME/out`, code de sortie du shell, sortie d'erreur du shell.
 struct ShellRun {
     calls: Vec<String>,
     helps: usize,
     out: String,
     status: Option<i32>,
+    stderr: String,
 }
 
 /// `script` lancé par `shell` (`name`) dans un terminal de Nyris simulé : `NYRIS_HOOK` vaut `hook`,
 /// `files` (relatifs au `HOME`) posés d'abord, `env` en plus.
 fn run_shell(
+    name: &str,
+    shell: &Path,
+    hook: &str,
+    files: &[(&str, &str)],
+    env: &[(&str, &str)],
+    script: &str,
+) -> ShellRun {
+    run_shell_raw(name, shell, hook, files, env, script).checked(name)
+}
+
+/// `run_shell` sans contrôle de la sortie d'erreur (l'appelant en attend une).
+fn run_shell_raw(
     name: &str,
     shell: &Path,
     hook: &str,
@@ -871,13 +927,14 @@ fn run_shell(
         helps: read("help.log").lines().count(),
         out: read("out"),
         status: output.status.code(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
-    .checked(name, &String::from_utf8_lossy(&output.stderr))
 }
 
 impl ShellRun {
     /// Rien d'écrit par la fonction : ni sortie, ni erreur du shell sur nos fichiers.
-    fn checked(self, name: &str, stderr: &str) -> ShellRun {
+    fn checked(self, name: &str) -> ShellRun {
+        let stderr = &self.stderr;
         assert!(
             self.out.is_empty(),
             "{name} : sortie parasite {:?}",
@@ -983,6 +1040,36 @@ fn codex_function_exceptions() {
 }
 
 /// Codex 0.155 et plus ancien (pas de `--no-daemon` dans `--help`) : arguments inchangés.
+/// `codex` absent du `PATH` au premier appel (« command not found », rien de retenu), puis installé : le
+/// `--help` est lu à l'appel suivant et `--no-daemon` ajouté.
+#[test]
+fn codex_installed_later() {
+    for (name, shell) in shells() {
+        // Le dossier du faux `codex` (`$HOME/../bin`) est retiré du `PATH`, puis remis. Le premier appel
+        // échoue (« command not found » : fish l'écrit même redirigé), seule erreur permise.
+        let script = if name == "fish" {
+            "set -l __p $PATH; set -l __b (string replace -r '/home$' /bin $HOME); \
+             set PATH (string match -v -- $__b $PATH); codex avant; set PATH $__p; codex après"
+        } else {
+            r#"__p=$PATH; __b=${HOME%/home}/bin; PATH=${PATH//"$__b:"/}; codex avant; PATH=$__p; codex après"#
+        };
+        let run = run_shell_raw(name, &shell, "/opt/nyris/nyris", &[], &[], script);
+        // Seule erreur : `codex` introuvable au premier appel (chaque shell a son libellé).
+        let errors = run.stderr.to_lowercase();
+        assert!(
+            errors.contains("not found") || errors.contains("unknown command"),
+            "{name} : {}",
+            run.stderr
+        );
+        for word in ["syntax", "parse error", "unbound", "bad substitution"] {
+            assert!(!errors.contains(word), "{name} : {}", run.stderr);
+        }
+        assert!(run.out.is_empty(), "{name} : {}", run.out);
+        assert_eq!(run.calls, ["--no-daemon après"], "{name} : {}", run.stderr);
+        assert_eq!(run.helps, 1, "{name}");
+    }
+}
+
 #[test]
 fn codex_function_old_cli() {
     for (name, shell) in shells() {

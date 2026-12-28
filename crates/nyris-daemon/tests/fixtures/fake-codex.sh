@@ -12,6 +12,9 @@
 #   bump-once  présent : la prochaine écriture trouve `config.toml` changé par un autre (conflit), puis effacé ;
 #   old        présent : Codex trop ancien, `hooks/list` et `config/batchWrite` inconnus (-32601).
 #
+# Chemins, clés et commandes sont réémis tels quels, sans échappement JSON : ils viennent de dossiers
+# temporaires des tests (aucun `"` ni `\`) ou sont des chaînes JSON brutes du fichier lu.
+#
 # L'empreinte d'un hook est calculée ici sur son événement, sa commande et `async` : indépendante de sa
 # position, comme celle de Codex.
 STATE=@STATE@
@@ -90,7 +93,7 @@ hooks_list() {
       printf "{\"data\":[{\"cwd\":\"%s\",\"hooks\":[", ENVIRON["CODEX_HOME"]
       for (i = 1; i <= cnt; i++) {
         id = order[i]
-        key = "file:" file ":" snake(ev[id]) ":" g[id] ":" h[id]
+        key = file ":" snake(ev[id]) ":" g[id] ":" h[id]
         async = (as[id] == "true") ? "true" : "false"
         hash = hashof(ev[id] "|" cmd[id] "|" async)
         status = (key in tr) ? (tr[key] == hash ? "trusted" : "modified") : "untrusted"

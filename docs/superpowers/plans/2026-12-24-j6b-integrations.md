@@ -296,7 +296,7 @@ mod.rs,projects/create.rs}` ; Test : `#[cfg(test)]` de `codex.rs`, `codex_rpc.rs
     - `pub(crate) fn apply_hooks(hooks: &mut Value, enable: bool) -> bool` : groupes de Nyris **ajoutés en fin** du
       tableau de chaque événement de la liste, retirés en place ; `async` sur les trois événements.
     - `pub(crate) fn key(file: &Path, event: &str, group: usize, handler: usize) -> String` (format
-      `file:<chemin>:<événement>:<groupe>:<handler>`, `hook_key` de Codex).
+      `<chemin>:<événement>:<groupe>:<handler>`, `hook_key` de Codex).
     - `pub(crate) fn shifted(before: &Value, after: &Value, file: &Path) -> Vec<(String /* ancienne */, String /*
       nouvelle */)>` : entrées tierces dont la position a changé (même événement, même handler en JSON).
     - `pub(crate) async fn approve(rpc: &mut CodexRpc, file: &Path, moves: &[(String, String)]) -> Result<(),

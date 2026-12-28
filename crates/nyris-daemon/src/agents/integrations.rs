@@ -49,6 +49,9 @@ pub(crate) struct AgentHomes {
     pub claude: Option<PathBuf>,
     /// `$CODEX_HOME`, sinon `$HOME/.codex` ; `None` sans l'un ni l'autre.
     pub codex: Option<PathBuf>,
+    /// `codex` vient de `CODEX_HOME` : seul ce cas le pose au serveur d'app de Codex (Codex canonise un
+    /// `CODEX_HOME` posé, et ses clés d'approbation ne seraient plus celles d'un `~/.codex` en lien).
+    pub codex_from_env: bool,
     /// `NYRIS_AGENT_INTEGRATIONS` ne vaut pas `0` : le démon peut écrire chez les agents.
     pub write: bool,
 }
@@ -72,6 +75,7 @@ impl AgentHomes {
             return AgentHomes {
                 claude: None,
                 codex: None,
+                codex_from_env: false,
                 write: false,
             };
         }
@@ -79,12 +83,13 @@ impl AgentHomes {
         let claude = var("CLAUDE_CONFIG_DIR")
             .map(PathBuf::from)
             .or_else(|| home.as_ref().map(|h| h.join(".claude")));
-        let codex = var("CODEX_HOME")
-            .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|h| h.join(".codex")));
+        let codex_env = var("CODEX_HOME").map(PathBuf::from);
+        let codex_from_env = codex_env.is_some();
+        let codex = codex_env.or_else(|| home.as_ref().map(|h| h.join(".codex")));
         AgentHomes {
             claude,
             codex,
+            codex_from_env,
             write: true,
         }
     }
@@ -99,6 +104,10 @@ struct Record {
     statusline: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     trusted: Vec<String>,
+    /// Approbations tierces décalées pas encore déplacées (serveur d'app en échec) : refaites à la
+    /// vérification suivante.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    moves: Vec<(String, String)>,
 }
 
 /// Agent → compte → interrupteur.
@@ -114,11 +123,41 @@ struct ClaudeSeen {
 struct CodexJob {
     binary: PathBuf,
     home: PathBuf,
-    file: PathBuf,
+    /// `CODEX_HOME` posé au serveur d'app (`AgentHomes::codex_from_env`).
+    set_home: bool,
+    /// Chemins de `hooks.json`, écrit et résolu.
+    sources: Vec<PathBuf>,
     /// Approbations tierces décalées : (ancienne clé, nouvelle clé).
     moves: Vec<(String, String)>,
     /// Clés des hooks de Nyris après l'écriture (`Record::trusted` une fois approuvés).
     keys: Vec<String>,
+    /// `keys` sous chacun des chemins `sources` : seuls hooks que Nyris approuve.
+    ours: Vec<String>,
+}
+
+/// `pending` suivi de `new` : un décalage en chaîne (a → b puis b → c) devient a → c.
+fn chain_moves(pending: &[(String, String)], new: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut used = vec![false; new.len()];
+    let mut out: Vec<(String, String)> = pending
+        .iter()
+        .map(
+            |(old, mid)| match new.iter().position(|(from, _)| from == mid) {
+                Some(i) => {
+                    used[i] = true;
+                    (old.clone(), new[i].1.clone())
+                }
+                None => (old.clone(), mid.clone()),
+            },
+        )
+        .collect();
+    out.extend(
+        new.into_iter()
+            .zip(used)
+            .filter(|(_, u)| !u)
+            .map(|(m, _)| m),
+    );
+    out.retain(|(old, new)| old != new);
+    out
 }
 
 /// Ce qu'une écriture laisse à faire hors du runtime bloquant : l'approbation de Codex, puis la
@@ -380,6 +419,10 @@ impl Agents {
         enable: bool,
         record: &mut Record,
     ) -> Result<Option<CodexJob>, v1::Error> {
+        // Dossier absent (Codex jamais lancé) : rien à poser ni à retirer, et Codex n'est pas lancé.
+        if !home.is_dir() {
+            return Ok(None);
+        }
         let path = codex::hooks_path(home);
         let mut not_object = false;
         let mut seen = None;
@@ -405,16 +448,24 @@ impl Agents {
         let Some((before, after)) = seen else {
             return Ok(None);
         };
-        // Codex nomme le fichier par son chemin écrit ou résolu : les deux sont déplacés.
-        let moves: Vec<(String, String)> = if written {
-            codex::source_paths(&path)
+        // Codex nomme le fichier par son chemin écrit ou résolu : les deux sont déplacés. Les déplacements
+        // d'une approbation précédente en échec passent avant.
+        let sources = codex::source_paths(&path);
+        let new: Vec<(String, String)> = if written {
+            sources
                 .iter()
                 .flat_map(|p| codex::shifted(&before, &after, p))
                 .collect()
         } else {
             Vec::new()
         };
+        let moves = chain_moves(&record.moves, new);
+        record.moves.clone_from(&moves);
         let keys = codex::our_keys(&after, &path);
+        let ours = sources
+            .iter()
+            .flat_map(|p| codex::our_keys(&after, p))
+            .collect();
         if !enable {
             record.trusted.clear();
         }
@@ -423,9 +474,11 @@ impl Agents {
             Some(binary) if wanted => Some(CodexJob {
                 binary: binary.to_path_buf(),
                 home: home.to_path_buf(),
-                file: path,
+                set_home: self.homes.codex_from_env,
+                sources,
                 moves,
                 keys,
+                ours,
             }),
             _ => None,
         })
@@ -485,6 +538,14 @@ impl Agents {
         let mut details = Vec::new();
         if !installed {
             details.push("Codex n'est pas installé".to_owned());
+        }
+        if !dir.is_dir() {
+            details.push(format!(
+                "Dossier de Codex absent : {} (Codex jamais lancé ; rien de posé)",
+                dir.display()
+            ));
+            item.detail = details.join(" ; ");
+            return item;
         }
         let unreadable = |why: &str| {
             format!(
@@ -576,13 +637,15 @@ impl Agents {
         let mut approved_now = false;
         if let Some(job) = codex {
             let approved = async {
-                let mut rpc = CodexRpc::spawn(&job.binary, &job.home).await?;
-                codex::approve(&mut rpc, &job.file, &job.moves).await
+                let mut rpc = CodexRpc::spawn(&job.binary, &job.home, job.set_home).await?;
+                codex::approve(&mut rpc, &job.sources, &job.ours, &job.moves).await
             }
             .await;
             match approved {
                 Ok(()) => {
-                    record_mut(&mut records, "codex").trusted = job.keys;
+                    let record = record_mut(&mut records, "codex");
+                    record.trusted = job.keys;
+                    record.moves.clear();
                     approved_now = true;
                 }
                 Err(e) => {
@@ -758,8 +821,8 @@ impl Agents {
     }
 
     /// Codex fait confiance à `root` (racine du checkout principal d'un projet `pre-trust`), si son
-    /// intégration est active, Codex installé et les intégrations permises dans cet environnement ; rend
-    /// `false` sans rien lancer sinon. Jamais bloquant pour l'appelant qui le lance dans sa propre tâche.
+    /// intégration est active, Codex installé, son dossier présent et les intégrations permises dans cet
+    /// environnement ; rend `true` une fois la confiance posée (ou déjà là), `false` sans rien lancer sinon. Jamais bloquant pour l'appelant qui le lance dans sa propre tâche.
     pub(crate) async fn trust_codex_project(
         self: &Arc<Self>,
         root: PathBuf,
@@ -770,7 +833,7 @@ impl Agents {
         let _serial = self.integrations_write.lock().await;
         let this = self.clone();
         let target = blocking(move || {
-            let dir = this.homes.codex.clone()?;
+            let dir = this.homes.codex.clone().filter(|d| d.is_dir())?;
             let binary = this.codex_binary(&this.detection(false))?;
             let records = this.records();
             let record = records.get("codex").and_then(|a| a.get(""));
@@ -780,17 +843,25 @@ impl Agents {
         let Some((binary, dir)) = target else {
             return Ok(false);
         };
-        let mut rpc = CodexRpc::spawn(&binary, &dir).await?;
+        let mut rpc = CodexRpc::spawn(&binary, &dir, self.homes.codex_from_env).await?;
         codex::trust_project(&mut rpc, &root).await?;
         Ok(true)
     }
 
-    /// Premier appel pour `project_id` depuis le démarrage du démon (première ouverture du projet).
-    pub(crate) fn first_open(&self, project_id: &str) -> bool {
+    /// La confiance de Codex de `project_id` a été posée depuis le démarrage du démon.
+    pub(crate) fn opened(&self, project_id: &str) -> bool {
         self.opened
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(project_id.to_owned())
+            .contains(project_id)
+    }
+
+    /// Retient la confiance de Codex posée pour `project_id` (première ouverture faite).
+    pub(crate) fn mark_opened(&self, project_id: &str) {
+        self.opened
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(project_id.to_owned());
     }
 }
 
@@ -807,9 +878,11 @@ mod tests {
         let homes = AgentHomes {
             claude: Some(dir.join("claude-config")),
             codex: Some(dir.join("codex-home")),
+            codex_from_env: true,
             write,
         };
         let agents = super::super::tests::bare_with(dir, homes);
+        std::fs::create_dir_all(dir.join("codex-home")).unwrap();
         let versions = dir.join("share/claude/versions");
         std::fs::create_dir_all(&versions).unwrap();
         let bin = versions.join("2.1.300");
@@ -840,7 +913,7 @@ mod tests {
         assert!(!items[1].enabled);
         assert_eq!(items[1].hooks(), v1::IntegrationState::Absent);
         assert_eq!(items[1].detail, "Codex n'est pas installé");
-        assert!(!dir.path().join("codex-home").exists());
+        assert!(!dir.path().join("codex-home/hooks.json").exists());
         assert_eq!(items[0].hooks(), v1::IntegrationState::Posed);
         assert_eq!(items[0].statusline(), v1::IntegrationState::Posed);
         assert_eq!(items[0].shell_function(), v1::IntegrationState::Unspecified);

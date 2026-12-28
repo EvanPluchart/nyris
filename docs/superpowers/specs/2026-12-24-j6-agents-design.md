@@ -451,7 +451,7 @@ installé, comme `agentStatusHooksEnabled` d'Orca. Le démon pose, vérifie et r
     seul.
   - **Approbation des hooks.** Codex n'exécute un hook de `hooks.json` qu'approuvé (`hooks.state.<clé>.trusted_hash`
     dans `config.toml`) ; le seul contournement est `--dangerously-bypass-hook-trust`. La clé est
-    `file:<chemin de hooks.json>:<événement>:<index de groupe>:<index de handler>` : insérer ou retirer un groupe
+    `<chemin de hooks.json>:<événement>:<index de groupe>:<index de handler>` : insérer ou retirer un groupe
     décale les clés suivantes, et une entrée décalée n'est plus exécutée. Orca calcule l'empreinte et édite
     `config.toml` à la main. Décision : **Nyris passe par le serveur d'app de Codex, en ajout seul, et déplace les
     approbations décalées** :

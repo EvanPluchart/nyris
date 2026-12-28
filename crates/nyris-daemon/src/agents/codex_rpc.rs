@@ -1,7 +1,9 @@
 //! Client du serveur d'app de Codex (J6b, spec §5.5) : `codex app-server --listen stdio://`, JSON-RPC ligne par
 //! ligne sur l'entrée et la sortie standard, sans le champ `jsonrpc` (comme la TUI de Codex).
 //!
-//! Lancé avec `CODEX_HOME` posé, sans variable `NYRIS_*`, erreurs jetées ; jamais `--no-daemon` (drapeau de
+//! Lancé dans le dossier de Codex, `CODEX_HOME` posé seulement s'il venait de l'environnement du démon (Codex
+//! canonise un `CODEX_HOME` posé : ses clés d'approbation ne seraient plus celles du Codex de l'utilisateur
+//! derrière un `~/.codex` en lien), sans variable `NYRIS_*`, erreurs jetées ; jamais `--no-daemon` (drapeau de
 //! la TUI seulement : ce serveur est déjà propre à Nyris). Poignée de main : `initialize` puis la
 //! notification `initialized`. Arrêté (`kill`) à la destruction : aucun appel réseau n'est en jeu.
 //!
@@ -64,18 +66,25 @@ pub(crate) fn failed(what: impl std::fmt::Display) -> v1::Error {
 }
 
 impl CodexRpc {
-    /// Lance `codex app-server --listen stdio://` (dossier courant : `codex_home` s'il existe) et fait la
-    /// poignée de main. Échec du lancement ou de `initialize` : `codex_app_server_failed`.
-    pub(crate) async fn spawn(codex: &Path, codex_home: &Path) -> Result<CodexRpc, v1::Error> {
+    /// Lance `codex app-server --listen stdio://` dans `codex_home` (qui doit exister), `CODEX_HOME` posé
+    /// seulement si `set_home`, et fait la poignée de main. Échec du lancement ou de `initialize` :
+    /// `codex_app_server_failed`.
+    pub(crate) async fn spawn(
+        codex: &Path,
+        codex_home: &Path,
+        set_home: bool,
+    ) -> Result<CodexRpc, v1::Error> {
         let mut cmd = tokio::process::Command::new(codex);
         cmd.args(["app-server", "--listen", "stdio://"])
-            .env("CODEX_HOME", codex_home)
+            .current_dir(codex_home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        if codex_home.is_dir() {
-            cmd.current_dir(codex_home);
+        if set_home {
+            cmd.env("CODEX_HOME", codex_home);
+        } else {
+            cmd.env_remove("CODEX_HOME");
         }
         super::token::scrub_nyris_env_tokio(&mut cmd);
         let mut child = cmd
@@ -165,7 +174,7 @@ mod tests {
     use super::*;
 
     /// Faux serveur : lit une ligne, répond selon `method` (`id` recopié). `initialize` note
-    /// `CODEX_HOME`, ses arguments et `NYRIS_AGENT_INTEGRATIONS` dans `<dossier>/seen`.
+    /// `CODEX_HOME`, son dossier courant, ses arguments et `NYRIS_AGENT_INTEGRATIONS` dans `<dossier>/seen`.
     const FAKE: &str = r#"#!/bin/sh
 dir=$(dirname "$0")
 while IFS= read -r line; do
@@ -174,7 +183,7 @@ while IFS= read -r line; do
   printf '%s\n' "$line" >> "$dir/requests"
   case "$method" in
     initialize)
-      printf '%s|%s|%s\n' "$CODEX_HOME" "$*" "${NYRIS_AGENT_INTEGRATIONS-absente}" > "$dir/seen"
+      printf '%s|%s|%s|%s\n' "${CODEX_HOME-sans}" "$(pwd)" "$*" "${NYRIS_AGENT_INTEGRATIONS-absente}" > "$dir/seen"
       echo 'texte qui n est pas du JSON'
       printf '{"method":"note","params":{}}\n'
       printf '{"id":%s,"result":{"userAgent":"faux"}}\n' "$id" ;;
@@ -200,13 +209,19 @@ done
         let home = dir.path().join("codex-home");
         std::fs::create_dir(&home).unwrap();
         // `NYRIS_AGENT_INTEGRATIONS` est posée par cargo (`.cargo/config.toml`) : jamais transmise.
-        let mut rpc = CodexRpc::spawn(&fake(dir.path()), &home).await.unwrap();
+        let mut rpc = CodexRpc::spawn(&fake(dir.path()), &home, true)
+            .await
+            .unwrap();
         let r = rpc.call("echo", json!({ "x": 1 })).await.unwrap();
         assert_eq!(r, json!({ "ok": true }));
         let seen = std::fs::read_to_string(dir.path().join("seen")).unwrap();
         assert_eq!(
             seen.trim_end(),
-            format!("{}|app-server --listen stdio://|absente", home.display())
+            format!(
+                "{}|{}|app-server --listen stdio://|absente",
+                home.display(),
+                dunce::canonicalize(&home).unwrap().display()
+            )
         );
         let requests: Vec<Value> = std::fs::read_to_string(dir.path().join("requests"))
             .unwrap()
@@ -224,9 +239,12 @@ done
     #[tokio::test]
     async fn error_code_surfaces() {
         let dir = tempfile::tempdir().unwrap();
-        let mut rpc = CodexRpc::spawn(&fake(dir.path()), dir.path())
+        let mut rpc = CodexRpc::spawn(&fake(dir.path()), dir.path(), false)
             .await
             .unwrap();
+        // `CODEX_HOME` venu de `HOME` : jamais posé (Codex le canoniserait).
+        let seen = std::fs::read_to_string(dir.path().join("seen")).unwrap();
+        assert!(seen.starts_with("sans|"), "{seen}");
         let e = rpc.call("missing", json!({})).await.unwrap_err();
         assert_eq!((e.code, e.message.as_str()), (METHOD_NOT_FOUND, "inconnue"));
         let e = rpc.call("conflict", json!({})).await.unwrap_err();
@@ -239,7 +257,7 @@ done
         let e = rpc.call("quit", json!({})).await.unwrap_err();
         assert_eq!(e.code, NO_ANSWER);
         // Binaire absent : `codex_app_server_failed`.
-        let Err(e) = CodexRpc::spawn(&dir.path().join("absent"), dir.path()).await else {
+        let Err(e) = CodexRpc::spawn(&dir.path().join("absent"), dir.path(), true).await else {
             panic!("lancé")
         };
         assert_eq!(e.code, "codex_app_server_failed");
@@ -253,7 +271,7 @@ done
         let path = dir.path().join("codex");
         std::fs::write(&path, "#!/bin/sh\nexec cat\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let Err(e) = CodexRpc::spawn(&path, dir.path()).await else {
+        let Err(e) = CodexRpc::spawn(&path, dir.path(), true).await else {
             panic!("poignée de main sans réponse")
         };
         assert_eq!(e.code, "codex_app_server_failed");

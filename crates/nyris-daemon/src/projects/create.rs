@@ -330,33 +330,46 @@ pub(crate) async fn start(
 
 /// Projet `pre-trust` (importé d'Orca) : Codex fait confiance à la racine de son checkout principal, jamais à
 /// un worktree (Codex résout la confiance d'un worktree sur elle ; J6b, spec §5.5). Dans sa propre tâche,
-/// sous la barrière d'écriture ; jamais bloquant, un échec est journalisé. Sans effet si l'intégration de
-/// Codex est coupée, Codex absent ou `NYRIS_AGENT_INTEGRATIONS=0`.
+/// sous la barrière d'écriture, lectures de la base hors du runtime ; jamais bloquant, un échec est
+/// journalisé. Sans effet si l'intégration de Codex est coupée, Codex absent ou `NYRIS_AGENT_INTEGRATIONS=0`.
 pub(crate) fn trust_for_codex(ctx: &OpCtx, project_id: &str) {
+    spawn_codex_trust(ctx, Project::Id(project_id.to_owned()));
+}
+
+/// `WorkspaceActivate` : à la première ouverture d'un projet depuis le démarrage du démon (tant que la
+/// confiance n'a pas été posée), `trust_for_codex`.
+pub(crate) fn trust_on_open(ctx: &OpCtx, workspace_id: &str) {
+    spawn_codex_trust(ctx, Project::OfWorkspace(workspace_id.to_owned()));
+}
+
+/// Projet dont Codex doit approuver la racine.
+enum Project {
+    Id(String),
+    /// Projet de l'espace ; ignoré si sa confiance est déjà posée depuis le démarrage.
+    OfWorkspace(String),
+}
+
+fn spawn_codex_trust(ctx: &OpCtx, project: Project) {
     let Some(agents) = ctx.agents.clone() else {
         return;
     };
-    let root = {
-        let db = ctx.projects.db();
-        let pre_trust = db.projects().is_ok_and(|ps| {
-            ps.iter()
-                .any(|p| p.id == project_id && p.agent_trust.as_deref() == Some("pre-trust"))
-        });
-        if !pre_trust {
-            return;
-        }
-        match checkout_kind(&db, project_id) {
-            Ok((checkout, _)) => PathBuf::from(checkout.path),
-            Err(_) => return,
-        }
-    };
-    let writes = ctx.writes.clone();
+    let (projects, writes) = (ctx.projects.clone(), ctx.writes.clone());
     tokio::spawn(async move {
+        let lookup = {
+            let agents = agents.clone();
+            tokio::task::spawn_blocking(move || codex_trust_target(&projects, &agents, &project))
+        };
+        let Ok(Some((project_id, root))) = lookup.await else {
+            return;
+        };
         let Ok(_entered) = writes.enter().await else {
             return;
         };
         match agents.trust_codex_project(root.clone()).await {
-            Ok(true) => tracing::info!(root = %root.display(), "dossier approuvé dans Codex"),
+            Ok(true) => {
+                agents.mark_opened(&project_id);
+                tracing::info!(root = %root.display(), "dossier approuvé dans Codex");
+            }
             Ok(false) => {}
             Err(e) => tracing::warn!(
                 root = %root.display(),
@@ -368,31 +381,39 @@ pub(crate) fn trust_for_codex(ctx: &OpCtx, project_id: &str) {
     });
 }
 
-/// `WorkspaceActivate` : à la première ouverture d'un projet depuis le démarrage du démon,
-/// `trust_for_codex`.
-pub(crate) fn trust_on_open(ctx: &OpCtx, workspace_id: &str) {
-    let Some(agents) = &ctx.agents else {
-        return;
-    };
-    let project_id = {
-        let db = ctx.projects.db();
-        let Ok(Some(ws)) = db.workspace(workspace_id) else {
-            return;
-        };
-        let Some(checkout_id) = ws.checkout_id else {
-            return;
-        };
-        let Ok(checkouts) = db.checkouts() else {
-            return;
-        };
-        match checkouts.into_iter().find(|c| c.id == checkout_id) {
-            Some(c) => c.project_id,
-            None => return,
+/// Projet `pre-trust` visé et racine de son checkout principal ; `None` : rien à faire. Lit la base.
+fn codex_trust_target(
+    projects: &Projects,
+    agents: &crate::agents::Agents,
+    project: &Project,
+) -> Option<(String, PathBuf)> {
+    let db = projects.db();
+    let project_id = match project {
+        Project::Id(id) => id.clone(),
+        Project::OfWorkspace(workspace_id) => {
+            let checkout_id = db.workspace(workspace_id).ok()??.checkout_id?;
+            let id = db
+                .checkouts()
+                .ok()?
+                .into_iter()
+                .find(|c| c.id == checkout_id)?
+                .project_id;
+            if agents.opened(&id) {
+                return None;
+            }
+            id
         }
     };
-    if agents.first_open(&project_id) {
-        trust_for_codex(ctx, &project_id);
+    let pre_trust = db
+        .projects()
+        .ok()?
+        .iter()
+        .any(|p| p.id == project_id && p.agent_trust.as_deref() == Some("pre-trust"));
+    if !pre_trust {
+        return None;
     }
+    let (checkout, _) = checkout_kind(&db, &project_id).ok()?;
+    Some((project_id, PathBuf::from(checkout.path)))
 }
 
 /// Script du dépôt pas encore approuvé, ou politique `ask`, sans que la demande ait tranché.
