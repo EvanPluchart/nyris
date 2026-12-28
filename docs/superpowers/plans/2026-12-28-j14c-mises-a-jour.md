@@ -295,7 +295,9 @@ stable.rs` (J14b : seuil de trois échecs, ici branché sur `pending.json`) ; Te
     `update/previous/Nyris.app`, AppImage `.previous`, Windows `current` du lanceur), restaure la base si la migration
     (`update.db_copy_at`) date de moins de 15 min, ligne `update_skipped`, relance de l'app précédente par son chemin
     absolu ; deux échecs de l'app dans la fenêtre → même chose ;
-  - entrées de service : le plist launchd, l'unité systemd et la tâche planifiée (J0) gagnent le repli sur
+  - entrées de service : le plist launchd, l'unité systemd et la tâche planifiée (J0 ; **réécrites par J11c** avec le
+    chemin absolu du démon : J14c les réécrit par `launchd_plist`, `systemd_unit` et la tâche de J11c, en passant
+    `bin/boot/nyris-daemon --boot` comme binaire ; réconciliation du 2026-12-28, M3) gagnent le repli sur
     `bin/previous` au troisième échec de `bin/current` (`ThrottleInterval`/compteur dans un petit script de démarrage
     **écrit en Rust** : sous-commande cachée `nyris-daemon --boot` qui choisit le binaire, jamais un script shell) ;
   - `UpdateRollback { restore_db }` (humain) : pose la version gardée ; base migrée et copie présente → `restore_db`

@@ -1018,7 +1018,7 @@ sert suit le nouveau nom sans changer de comportement.
 
 | Couture | Côté J13 | Si le jalon n'a pas livré à la fusion de J13 |
 |---|---|---|
-| `chat::PermissionPolicy` (J7b : demandes de permission des chats) | `automations::broker` s'inscrit au démarrage ; J7 l'appelle avant d'ouvrir une carte, pour tout chat dont le `role` n'est pas interactif | **exigée** : J13b ajoute le crochet dans `chat/` (une fonction, testée par le faux Claude de J7) |
+| `chat::PermissionPolicy` (n'existe dans aucun plan J7 : J13b le crée, colonne de droite ; réconciliation du 2026-12-28) | `automations::broker` s'inscrit au démarrage ; J7 l'appelle avant d'ouvrir une carte, pour tout chat dont le `role` n'est pas interactif | **exigée** : J13b ajoute le crochet dans `chat/` (une fonction, testée par le faux Claude de J7) |
 | Jeton de chat (J10a) | rôle, bot, exécution portés par le jeton | J13b le pose, même forme que `NYRIS_AGENT_TOKEN` de J6 |
 | `WorkerStart` (J10b) | `BotItemOp.delegate` l'appelle en Rust | J13d crée lui-même l'espace et le chat `worker` (§5.11) |
 | `activity_feed::record(state, kind, ids, title)` et sa file `needs_human` (J10c) | genres neufs `automation_run`, `bot_item`, `grant` ; « Besoin de vous » montre **une seule file** : les cartes de J13 et celles de `needs_human` de J10, chacune répondue par sa requête | « Besoin de vous » et notifications de J6c seulement |

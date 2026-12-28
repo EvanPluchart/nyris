@@ -1082,6 +1082,10 @@ la réserve de numéros 411–419 et les sous-opérations des domaines existants
 les reports à venir, aucune réponse ni événement réservés (les réponses de domaine ont des `oneof` extensibles)** —
 pourquoi : on ne sait pas combien de reports viendront ; les `oneof` internes suffisent pour les résultats — coût si
 faux : une réserve trop courte, signalée par l'amendement qui la dépasse (il s'arrête, règle des tables).
+*(Réconciliation du 2026-12-28.)* Les reports connus sont une vingtaine (J10 §11 : l. 133, 220, 228, 240, 478, 554,
+555 ; J12 §8 : Jupyter, navigateur par défaut sous Windows, verrou de journal, cookies Firefox et Safari ; J13 §8 : aide
+iMessage signée, repli scellé du coffre Linux, événements GitHub, QR de Lark) : 9 requêtes ne suffisent que parce que la
+plupart deviennent des variantes des `oneof` de leur domaine ; J14k3 T8 range chacun et ouvre `j14k4` s'il faut plus.
 
 **B. Les petits reports de J1 à J9 qu'aucun autre plan ne porte** :
 - **Organisation de la barre** (J3 §8, l. 148) : sources de worktrees personnalisées (`projects.worktree_sources`,

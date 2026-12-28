@@ -27,7 +27,7 @@ notification n'est dans la base, un journal, un argument ou une variable d'envir
   Capacités `notify.v1` (`CAP_NOTIFY`) et `speech.host.v1` (`CAP_SPEECH_HOST`, Ruling 3).
 - **Démon** : module neuf `crates/nyris-daemon/src/notify/{mod.rs,register.rs,queue.rs,webpush.rs,vapid.rs,ntfy.rs,
   tokens.rs,presence.rs,attention.rs,speech.rs}` ; `net/curl.rs` (J10e) gagne le mode « cible secrète » ;
-  `orch/activity_feed.rs` (J10c, chemin à relire) appelle le notificateur ; `link/devices.rs` (J11b) efface
+  `activity_feed.rs` (J10c, chemin à relire) appelle le notificateur ; `link/devices.rs` (J11b) efface
   l'enregistrement à la révocation ; `link/scope.rs` (J11a2) classe les huit requêtes.
 - **App** : `crates/nyris-app/src/presence.rs` (présence de la fenêtre, envoyée sur chaque `Link`), page Activité de
   J10c (« Classer », « Plus tard », « Rouvrir »), section « Notifications » de Réglages > Appareils (J11b T9).
@@ -400,7 +400,7 @@ Modify `proto/nyris/v1/{link.proto,daemon.proto,orchestration.proto}`, `crates/n
 ### Task 2 : envoi par l'appel `curl` gardé, file, regroupement, plafonds, révocation
 
 **Files :** Create `crates/nyris-daemon/src/notify/queue.rs` ; Modify `crates/nyris-daemon/src/{net/curl.rs,
-notify/mod.rs,orch/activity_feed.rs,link/devices.rs,main.rs}`, `crates/nyris-fake-tracker/src/main.rs` ; Test :
+notify/mod.rs,activity_feed.rs,link/devices.rs,main.rs}`, `crates/nyris-fake-tracker/src/main.rs` ; Test :
 `#[cfg(test)]` de `queue.rs`, `curl.rs`, `tests/notify.rs`.
 
 **Interfaces :**
@@ -664,7 +664,7 @@ déjà fusionné : accroche `// J11d : secrets à migrer` de `migrate_secrets` �
 ### Task 6 : retrait synchronisé, « Classer », « Plus tard », `AttentionSet` idempotent
 
 **Files :** Create `crates/nyris-daemon/src/notify/attention.rs` ; Modify `crates/nyris-daemon/src/{notify/{mod.rs,
-queue.rs,webpush.rs,ntfy.rs},orch/activity_feed.rs}` (`list` remplit 1010–1011 ; filtres), la page Activité de l'app
+queue.rs,webpush.rs,ntfy.rs},activity_feed.rs}` (`list` remplit 1010–1011 ; filtres), la page Activité de l'app
 (J10c, `crates/nyris-app/src/activity/…`, chemin à relire) ; Test : `#[cfg(test)]` de `attention.rs`, de la page
 Activité, `tests/notify.rs`.
 

@@ -777,7 +777,8 @@ dépôt principal, branche `j11m-features` : `docs/features.md`.
 - [ ] **Step 6 : `docs/features.md`** (branche `j11m-features` du dépôt principal, `docs/features.md` seulement) : lignes
   de la table du haut ; si J11n n'est pas fusionné : `[~]` « Android (J11m) ; iOS : J11n » ; s'il l'est : `[x]` ; l. 633
   `[~]` si l'écriture binaire n'est pas servie (écart 1) ; l. 648 `[~]` « capture pour la dictée par l'hôte ; audio
-  bidirectionnel : non construit » ; l. 650 `[~]` « démons gérés ; CLI d'agents selon J6 ; app de bureau → J14 ».
+  bidirectionnel : non construit » ; l. 650 `[~]` « démons gérés ; CLI d'agents selon J6 ; app de bureau → J14 » ; l. 655 et 656 (client web, coque web)
+  laissées non cochées avec « non construit (spec J11 §14) » (réconciliation du 2026-12-28, M4).
 - [ ] **Step 7 :** commits « android : atelier accessible, bout en bout, notices » (`nyris-android`) et « features :
   atelier Android (J11m) » (dépôt principal).
 

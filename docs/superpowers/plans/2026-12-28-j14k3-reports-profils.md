@@ -25,7 +25,10 @@ restaure ; les catalogues d'entreprise s'appliquent ; Codex garde son historique
   `crates/nyris-daemon/src/agents/codex_accounts.rs` (J6d, étendu).
 - **App** : page `Projects`/`General` (export, import, instantanés) ; vues Skills et MCP de J8 (« Imposé par votre
   organisation ») ; menu de session de J6d (« Continuer avec <compte> »).
-- **CLI** : `crates/nyris-cli/src/profile.rs` : `nyris profile state export|import|snapshots|rollback`.
+- **CLI** : `nyris profile state export|import|snapshots|rollback` est un **sous-verbe** de la commande `nyris profile`
+  de J11i (`crates/nyris-cli/src/profile.rs`, Modify ; réconciliation du 2026-12-28) : `nyris profile rollback` (J11i)
+  revient à la version d'un profil, `nyris profile state rollback` à un instantané d'état ; la copie avant migration
+  reste celle de J14c (`VACUUM INTO`), que J11i et J14k3 appellent sans en faire une troisième.
 
 **Tech Stack :** Rust 1.100.1 ; `zip` (ajouté par J14e ou J14g : le premier fusionné l'ajoute, R du §3.4) ; rusqlite
 (`VACUUM INTO`) ; aucun crate neuf de plus.
@@ -184,7 +187,7 @@ j14-reports.md`.
 
 ### Task 7 : app et CLI (`nyris profile state`)
 
-**Files :** Create `crates/nyris-cli/src/profile.rs`, guide `profile.md` ; Modify page `General` (bloc « Profil » par
+**Files :** Modify `crates/nyris-cli/src/profile.rs` et son guide `profile.md` (J11i : sous-commande `state`) ; Modify page `General` (bloc « Profil » par
 `register_block`) ; Test : `crates/nyris-cli/tests/profile.rs`, `#[cfg(test)]` de l'app.
 
 **Interfaces :** `nyris profile state export <fichier>`, `import <fichier> [--dry-run]`, `snapshots`, `rollback <id>`
@@ -195,6 +198,11 @@ dit ce qui sera perdu et qu'un instantané de l'état actuel est fait d'abord).
   page et CLI ».
 
 ### Task 8 : absorption des reports de J10 à J13 et pages d'Orca (R39)
+
+*(Réconciliation du 2026-12-28, M12.)* Le registre recense aussi les clés de réglages du démon écrites par
+`j10_settings_set` (J10 : `orchestration.*`, `activity.*`, `tasks.*`), par J13 (`automations.*`) et par J11g/J14j
+(`terminal.linux.*`) : chacune est rangée dans le schéma de `SettingsPatch` (J14a), `j10_settings_set` restant un écrivain
+de ces clés seulement ; une clé écrite par les deux voies est signalée et tranchée ici.
 
 **Files :** Modify `docs/superpowers/j14-reports.md`, les plans de J14 concernés (section « Amendements »), au besoin
 `proto/nyris/v1/{settings,extras}.proto` (réserve 411–419) et un plan neuf `2026-12-28-j14k4-reports-j10-j13.md` si
