@@ -14,8 +14,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, IntoElement, Render, SharedString, Subscription,
-    WeakEntity, Window, div, prelude::*,
+    App, AppContext as _, Context, Entity, EventEmitter, IntoElement, Render, SharedString,
+    Subscription, WeakEntity, Window, div, prelude::*,
 };
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -88,20 +88,29 @@ fn remember(agent: &str, permission: v1::Permission, cx: &mut App) {
         return;
     }
     let state = cx.global_mut::<AppSettings>();
-    if state.settings.last_permission(agent) == Some(*key) {
-        return;
+    // Déjà retenue, ou « Défaut » sans rien de retenu : rien à écrire.
+    match state.settings.last_permission(agent) {
+        Some(saved) if saved == *key => return,
+        None if permission == v1::Permission::Default => return,
+        _ => {}
     }
-    state.settings.set_last_permission(agent, key);
-    let failed = state
-        .path
-        .clone()
-        .and_then(|path| save_settings(&path, |s| s.set_last_permission(agent, key)).err());
-    if let Some(message) = failed {
-        tracing::error!("{message}");
-        show_toast(
-            Notification::error(message).title("Permission non retenue"),
-            cx,
-        );
+    let saved = match state.path.clone() {
+        Some(path) => save_settings(&path, |s| s.set_last_permission(agent, key)),
+        None => Ok(()),
+    };
+    match saved {
+        // En mémoire seulement une fois écrite : la mémoire ne dit jamais plus que le fichier.
+        Ok(()) => cx
+            .global_mut::<AppSettings>()
+            .settings
+            .set_last_permission(agent, key),
+        Err(message) => {
+            tracing::error!("{message}");
+            show_toast(
+                Notification::error(message).title("Permission non retenue"),
+                cx,
+            );
+        }
     }
 }
 
@@ -135,7 +144,7 @@ pub(crate) fn open(
                         submit: "Lancer",
                     };
                     form::show(spec, view.clone(), window, cx);
-                    let prompt = view.read(cx).prompt.clone();
+                    let prompt = view.read(cx).fields.read(cx).prompt.clone();
                     prompt.update(cx, |p, cx| p.focus(window, cx));
                 }
                 Err(e) => show_toast(
@@ -167,22 +176,36 @@ impl SearchableListItem for AgentChoice {
     }
 }
 
-pub(crate) struct LaunchDialog {
-    area: WeakEntity<TabArea>,
+/// Ce que les champs d'agent disent à la vue qui les porte.
+pub(crate) enum AgentFieldsEvent {
+    /// Agent choisi dans la liste.
+    Agent(String),
+    /// Frappe dans un champ.
+    Edited,
+    /// ⌘↩ (Ctrl-Entrée hors macOS) dans un champ.
+    Submit,
+}
+
+/// Champs partagés par « Nouvel agent… » et la section « Agent » de « Nouvel espace » : agent (installés
+/// et activés, défaut du catalogue), invite multiligne (Entrée : saut de ligne), modèle, effort ; la
+/// règle de l'invite vit ici seulement (`launch`). La permission reste au dialogue « Nouvel agent… ».
+pub(crate) struct AgentFields {
+    /// Préfixe des sélecteurs de test (`<id>-none`, `<id>-effort`).
+    id: &'static str,
     agents: Entity<SelectState<SearchableVec<AgentChoice>>>,
     /// Agent choisi ; vide : aucun agent installé et activé.
     agent: String,
-    prompt: Entity<TextareaState>,
+    pub(crate) prompt: Entity<TextareaState>,
     model: Entity<InputState>,
     effort: Entity<InputState>,
-    permission: v1::Permission,
-    form: Form,
     _subs: Vec<Subscription>,
 }
 
-impl LaunchDialog {
-    fn new(
-        area: WeakEntity<TabArea>,
+impl EventEmitter<AgentFieldsEvent> for AgentFields {}
+
+impl AgentFields {
+    pub(crate) fn new(
+        id: &'static str,
         catalog: &v1::AgentCatalog,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -215,71 +238,78 @@ impl LaunchDialog {
             cx.new(|cx| InputState::new(window, cx).placeholder("Celui de l'agent"))
         };
         let (model, effort) = (line(window, cx), line(window, cx));
-        // ⌘↩ (Ctrl-Entrée hors macOS) lance depuis chaque champ ; Entrée seule fait une ligne dans
-        // l'invite (le champ la garde, `form::show` ne la propage pas).
-        let on = |v: &mut Self, e: &InputEvent, window: &mut Window, cx: &mut Context<Self>| match e
-        {
+        // Entrée seule fait une ligne dans l'invite (le champ la garde) ; ⌘↩ est dit à la vue.
+        let on = |_: &mut Self, e: &InputEvent, _: &mut Window, cx: &mut Context<Self>| match e {
             InputEvent::PressEnter {
                 secondary: true, ..
-            } => v.submit(window, cx),
-            InputEvent::Change if v.form.error.take().is_some() => cx.notify(),
+            } => cx.emit(AgentFieldsEvent::Submit),
+            InputEvent::Change => cx.emit(AgentFieldsEvent::Edited),
             _ => {}
         };
         let subs = vec![
             cx.subscribe_in(&agents, window, |v, _, e: &SelectEvent<_>, _, cx| {
                 if let SelectEvent::Confirm(Some(id)) = e {
-                    v.choose_agent(id.clone(), cx);
+                    v.set_agent(id.clone(), cx);
+                    cx.emit(AgentFieldsEvent::Agent(id.clone()));
                 }
             }),
             cx.subscribe_in(&prompt, window, move |v, _, e, w, cx| on(v, e, w, cx)),
             cx.subscribe_in(&model, window, move |v, _, e, w, cx| on(v, e, w, cx)),
             cx.subscribe_in(&effort, window, move |v, _, e, w, cx| on(v, e, w, cx)),
         ];
-        let permission = remembered(&agent, cx);
         Self {
-            area,
+            id,
             agents,
             agent,
             prompt,
             model,
             effort,
-            permission,
-            form: Form::default(),
             _subs: subs,
         }
     }
 
-    /// Agent choisi : sa dernière permission retenue revient.
-    fn choose_agent(&mut self, id: String, cx: &mut Context<Self>) {
-        self.permission = remembered(&id, cx);
+    /// Agent choisi ; vide : aucun agent installé et activé.
+    pub(crate) fn agent(&self) -> &str {
+        &self.agent
+    }
+
+    pub(crate) fn set_agent(&mut self, id: String, cx: &mut Context<Self>) {
         self.agent = id;
-        self.form.error = None;
         cx.notify();
     }
 
-    fn choose_permission(&mut self, permission: v1::Permission, cx: &mut Context<Self>) {
-        self.permission = permission;
-        cx.notify();
+    /// Invite tapée, telle quelle.
+    pub(crate) fn prompt_text(&self, cx: &App) -> String {
+        self.prompt.read(cx).value().to_string()
     }
 
-    /// Le lancement demandé ; ce que le démon refuserait de l'invite, dit ici.
-    fn request(&self, cx: &App) -> Result<v1::AgentLaunch, &'static str> {
+    /// Met `text` dans l'invite s'il passe la règle de l'invite, sinon la vide (au démon d'y mettre
+    /// sa valeur de repli) ; rend ce qui y est mis.
+    pub(crate) fn prefill(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let text = match prompt_refusal(text) {
+            None => text.to_owned(),
+            Some(_) => String::new(),
+        };
+        let shown = text.clone();
+        self.prompt
+            .update(cx, |p, cx| p.set_value(shown, window, cx));
+        text
+    }
+
+    /// Le lancement demandé, permission « Défaut » ; ce que le démon refuserait de l'invite, dit ici.
+    pub(crate) fn launch(&self, cx: &App) -> Result<v1::AgentLaunch, &'static str> {
         if self.agent.is_empty() {
             return Err("Aucun agent installé et activé");
         }
         let prompt = self.prompt.read(cx).value().replace("\r\n", "\n");
         let prompt = prompt.trim();
-        if prompt.chars().count() > PROMPT_MAX {
-            return Err("4 000 caractères au plus pour l'invite");
-        }
-        // Le démon cite l'invite pour le shell : ni tabulation, ni `\`, ni autre caractère de contrôle.
-        if prompt
-            .chars()
-            .any(|c| c == '\\' || (c.is_control() && c != '\n'))
-        {
-            return Err(
-                "L'invite ne peut contenir ni tabulation, ni « \\ », ni caractère de contrôle",
-            );
+        if let Some(why) = prompt_refusal(prompt) {
+            return Err(why);
         }
         let field = |shown: bool, state: &Entity<InputState>| match shown {
             true => state.read(cx).value().trim().to_owned(),
@@ -290,11 +320,125 @@ impl LaunchDialog {
             prompt: prompt.to_owned(),
             model: field(takes_model(&self.agent), &self.model),
             effort: field(takes_effort(&self.agent), &self.effort),
-            permission: match takes_permission(&self.agent) {
-                true => self.permission as i32,
-                false => v1::Permission::Default as i32,
-            },
+            permission: v1::Permission::Default as i32,
             account_id: String::new(),
+        })
+    }
+}
+
+/// Ce que le démon refuserait de l'invite `prompt` (déjà nettoyée) : trop longue, ou un caractère
+/// qu'il ne cite pas pour le shell.
+fn prompt_refusal(prompt: &str) -> Option<&'static str> {
+    if prompt.chars().count() > PROMPT_MAX {
+        return Some("4 000 caractères au plus pour l'invite");
+    }
+    // Le démon cite l'invite pour le shell : ni tabulation, ni `\`, ni autre caractère de contrôle.
+    prompt
+        .chars()
+        .any(|c| c == '\\' || (c.is_control() && c != '\n'))
+        .then_some("L'invite ne peut contenir ni tabulation, ni « \\ », ni caractère de contrôle")
+}
+
+impl Render for AgentFields {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let label = |text: &'static str| div().text_sm().text_color(muted).child(text);
+        let id = self.id;
+        let agent = self.agent.clone();
+        let none = agent.is_empty().then(|| {
+            div()
+                .debug_selector(move || format!("{id}-none"))
+                .text_sm()
+                .text_color(muted)
+                .child("Aucun agent installé et activé : Réglages > Agents")
+        });
+        let model = takes_model(&agent).then(|| {
+            v_flex()
+                .gap_1()
+                .child(label("Modèle"))
+                .child(Input::new(&self.model).aria_label("Modèle"))
+        });
+        let effort = takes_effort(&agent).then(|| {
+            v_flex()
+                .debug_selector(move || format!("{id}-effort"))
+                .gap_1()
+                .child(label("Effort"))
+                .child(Input::new(&self.effort).aria_label("Effort"))
+        });
+        v_flex()
+            .gap(scaled(6., cx))
+            .child(label("Agent"))
+            .child(
+                div()
+                    .debug_selector(move || format!("{id}-agent"))
+                    .child(Select::new(&self.agents).accessibility_label("Agent")),
+            )
+            .children(none)
+            .child(label("Invite"))
+            .child(Textarea::new(&self.prompt).aria_label("Invite"))
+            .children(model)
+            .children(effort)
+    }
+}
+
+pub(crate) struct LaunchDialog {
+    area: WeakEntity<TabArea>,
+    pub(crate) fields: Entity<AgentFields>,
+    permission: v1::Permission,
+    form: Form,
+    _subs: Vec<Subscription>,
+}
+
+impl LaunchDialog {
+    fn new(
+        area: WeakEntity<TabArea>,
+        catalog: &v1::AgentCatalog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let fields = cx.new(|cx| AgentFields::new("agent-launch", catalog, window, cx));
+        let subs = vec![cx.subscribe_in(
+            &fields,
+            window,
+            |v, _, e: &AgentFieldsEvent, window, cx| match e {
+                AgentFieldsEvent::Agent(id) => v.agent_chosen(id, cx),
+                AgentFieldsEvent::Submit => v.submit(window, cx),
+                AgentFieldsEvent::Edited if v.form.error.take().is_some() => cx.notify(),
+                AgentFieldsEvent::Edited => {}
+            },
+        )];
+        let permission = remembered(fields.read(cx).agent(), cx);
+        Self {
+            area,
+            fields,
+            permission,
+            form: Form::default(),
+            _subs: subs,
+        }
+    }
+
+    /// Agent choisi : sa dernière permission retenue revient.
+    fn agent_chosen(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.permission = remembered(id, cx);
+        self.form.error = None;
+        cx.notify();
+    }
+
+    fn choose_permission(&mut self, permission: v1::Permission, cx: &mut Context<Self>) {
+        self.permission = permission;
+        cx.notify();
+    }
+
+    /// Le lancement demandé (champs partagés et permission).
+    fn request(&self, cx: &App) -> Result<v1::AgentLaunch, &'static str> {
+        let launch = self.fields.read(cx).launch(cx)?;
+        let permission = match takes_permission(&launch.agent) {
+            true => self.permission,
+            false => v1::Permission::Default,
+        };
+        Ok(v1::AgentLaunch {
+            permission: permission as i32,
+            ..launch
         })
     }
 }
@@ -331,28 +475,7 @@ impl FormView for LaunchDialog {
 impl Render for LaunchDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let label = |text: &'static str| div().text_sm().text_color(muted).child(text);
-        let agent = self.agent.clone();
-        let none = agent.is_empty().then(|| {
-            div()
-                .debug_selector(|| "agent-launch-none".into())
-                .text_sm()
-                .text_color(muted)
-                .child("Aucun agent installé et activé : Réglages > Agents")
-        });
-        let model = takes_model(&agent).then(|| {
-            v_flex()
-                .gap_1()
-                .child(label("Modèle"))
-                .child(Input::new(&self.model).aria_label("Modèle"))
-        });
-        let effort = takes_effort(&agent).then(|| {
-            v_flex()
-                .debug_selector(|| "agent-launch-effort".into())
-                .gap_1()
-                .child(label("Effort"))
-                .child(Input::new(&self.effort).aria_label("Effort"))
-        });
+        let agent = self.fields.read(cx).agent().to_owned();
         let selected = PERMISSIONS.iter().position(|(p, ..)| *p == self.permission);
         let this = cx.weak_entity();
         let warning = (self.permission == v1::Permission::FullAccess).then(|| {
@@ -366,13 +489,21 @@ impl Render for LaunchDialog {
             v_flex()
                 .debug_selector(|| "agent-launch-permission".into())
                 .gap_1()
-                .child(label("Permission"))
+                .child(div().text_sm().text_color(muted).child("Permission"))
                 .child(
                     RadioGroup::horizontal("agent-launch-permission")
-                        .children(PERMISSIONS.map(|(_, text, _)| {
-                            Radio::new(text)
-                                .label(text)
-                                .accessibility_label(format!("Permission {text}"))
+                        .children(PERMISSIONS.iter().enumerate().map(|(ix, (p, text, _))| {
+                            // L'avertissement de l'accès complet est lu avec son choix.
+                            let read = match p {
+                                v1::Permission::FullAccess => {
+                                    format!("Permission {text} : {FULL_ACCESS_WARNING}")
+                                }
+                                _ => format!("Permission {text}"),
+                            };
+                            Radio::new(*text)
+                                .label(*text)
+                                .accessibility_label(read)
+                                .debug_selector(move || format!("agent-launch-permission-{ix}"))
                         }))
                         .selected_index(selected)
                         .on_click(move |ix, _, cx| {
@@ -388,13 +519,7 @@ impl Render for LaunchDialog {
             .key_context("AgentLaunch")
             .debug_selector(|| "agent-launch".into())
             .gap(scaled(6., cx))
-            .child(label("Agent"))
-            .child(Select::new(&self.agents).accessibility_label("Agent"))
-            .children(none)
-            .child(label("Invite"))
-            .child(Textarea::new(&self.prompt).aria_label("Invite"))
-            .children(model)
-            .children(effort)
+            .child(self.fields.clone())
             .children(permission)
             .children(self.form.error_el("agent-launch", cx))
     }
@@ -411,6 +536,14 @@ pub(crate) mod tests {
 
     thread_local! {
         pub(crate) static OPEN: RefCell<Option<Entity<LaunchDialog>>> = const { RefCell::new(None) };
+    }
+
+    impl LaunchDialog {
+        /// Agent choisi comme dans la liste.
+        fn choose_agent(&mut self, id: String, cx: &mut Context<Self>) {
+            self.fields.update(cx, |f, cx| f.set_agent(id.clone(), cx));
+            self.agent_chosen(&id, cx);
+        }
     }
 
     /// Un onglet A{a}.
@@ -485,7 +618,7 @@ pub(crate) mod tests {
         f.cx.simulate_keystrokes("enter");
         f.cx.simulate_input("deux");
         f.frame();
-        let typed = view.read_with(f.cx, |v, cx| v.prompt.read(cx).value().to_string());
+        let typed = view.read_with(f.cx, |v, cx| v.fields.read(cx).prompt_text(cx));
         assert_eq!(typed, "une\ndeux");
         assert!(f.created().is_empty(), "rien de lancé");
         assert!(f.cx.debug_bounds("agent-launch-submit").is_some());
@@ -522,6 +655,40 @@ pub(crate) mod tests {
         // Claude a un effort au catalogue ; un agent sans drapeau d'effort n'a pas le champ.
         assert!(f.cx.debug_bounds("agent-launch-effort").is_some());
         assert!(!takes_effort("aider") && takes_effort("codex") && takes_effort("claude"));
+    }
+
+    /// Clic sur « Accès complet » : l'avertissement paraît, le lancement part en accès complet ;
+    /// Codex choisi par la liste « Agent » au clavier.
+    #[gpui::test]
+    fn full_access_by_click(cx: &mut TestAppContext) {
+        let mut f = setup(cx);
+        let view = opened(&mut f);
+        f.frame();
+        let full =
+            f.cx.debug_bounds("agent-launch-permission-2")
+                .expect("radio");
+        f.cx.simulate_click(full.center(), gpui::Modifiers::none());
+        f.frame();
+        assert!(f.cx.debug_bounds("agent-launch-full-access").is_some());
+        let select = f.cx.debug_bounds("agent-launch-agent").expect("liste");
+        f.cx.simulate_click(select.center(), gpui::Modifiers::none());
+        f.frame();
+        f.cx.simulate_keystrokes("down enter");
+        f.frame();
+        let agent = view.read_with(f.cx, |v, cx| v.fields.read(cx).agent().to_owned());
+        assert_eq!(agent, "codex");
+        // Autre agent : sa permission retenue (aucune : « Défaut »).
+        assert!(f.cx.debug_bounds("agent-launch-full-access").is_none());
+        let full =
+            f.cx.debug_bounds("agent-launch-permission-2")
+                .expect("radio");
+        f.cx.simulate_click(full.center(), gpui::Modifiers::none());
+        f.frame();
+        let submit = f.cx.debug_bounds("agent-launch-submit").expect("Lancer");
+        f.cx.simulate_click(submit.center(), gpui::Modifiers::none());
+        f.wait("lancé", |f| !launches(f).is_empty());
+        assert_eq!(launches(&f)[0].agent, "codex");
+        assert_eq!(launches(&f)[0].permission(), v1::Permission::FullAccess);
     }
 
     /// Codex lancé en « Modifications acceptées » : retenu dans `settings.json`

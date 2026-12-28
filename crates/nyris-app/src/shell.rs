@@ -2660,16 +2660,20 @@ pub(crate) mod tests {
             f.cx.debug_bounds("agent-launch").is_none(),
             "pas de dialogue"
         );
+        let reads = f.catalog_reads.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(reads, 0, "catalogue demandé");
     }
 
     /// Démon avec `agent.v1` : les deux commandes dans la palette ; ⌘⌥T (`NewAgentTab`) demande un
-    /// terminal avec l'agent par défaut (agent vide), sans invite, dans l'espace de la zone.
+    /// terminal avec l'agent par défaut (agent vide), sans invite, dans l'espace de la zone (`ws:w2` :
+    /// son identifiant, son dossier).
     #[gpui::test]
     fn new_agent_tab_launches_default_agent(cx: &mut TestAppContext) {
         use crate::commands::NewAgentTab;
         let caps = [
             "mux.v1",
             nyris_protocol::CAP_LAYOUT_TABS,
+            nyris_protocol::CAP_LAYOUT_WORKSPACE,
             nyris_protocol::CAP_AGENT,
         ];
         let mut f = agent_fake(cx, &caps);
@@ -2681,6 +2685,26 @@ pub(crate) mod tests {
         assert_eq!(created.len(), 1);
         assert_eq!(created[0].agent, Some(v1::AgentLaunch::default()));
         assert!(created[0].argv.is_empty());
+        assert_eq!(created[0].workspace_id, "", "zone principale");
+        // Zone de l'espace `w2` (`ws:w2`) : son identifiant et son dossier.
+        let (shell, conn) = (f.shell.clone(), f.conn.clone());
+        let projects = shell.read_with(f.cx, |s, _| s.projects.clone());
+        projects.update(f.cx, |m, cx| {
+            m.set_snapshot(crate::sidebar::plan::fixture(), cx)
+        });
+        shell.update_in(f.cx, |s, window, cx| {
+            s.activate_workspace("w2", false, window, cx)
+        });
+        let area = shell.read_with(f.cx, |s, _| s.workspace.clone().unwrap());
+        area.update(f.cx, |a, cx| a.set_connection(conn, cx));
+        let doc = area.read_with(f.cx, |a, cx| a.doc.read(cx).name.to_string());
+        assert_eq!(doc, "ws:w2");
+        area.update(f.cx, |a, cx| a.new_agent_tab(Default::default(), cx));
+        f.wait("second terminal demandé", |f| f.created().len() == 2);
+        let created = &f.created()[1];
+        assert_eq!(created.agent, Some(v1::AgentLaunch::default()));
+        assert_eq!(created.workspace_id, "w2");
+        assert_eq!(created.cwd, "/r/w2");
     }
 
     /// Espaces supprimés (absents de l'instantané) : leurs zones d'onglets lâchées, l'affiché

@@ -698,11 +698,13 @@ mod tests {
         ),
         // J4b : onglet de même sorte (⌘⌥] / ⌘⌥[), panneau suivant / précédent dans un terminal
         // (⌘] / ⌘[, qui doublent ⌘⌥↓ / ⌘⌥↑ de J2) ; macOS seulement.
-        ("cmd-alt-t", "", "", "nyris::NewAgentTab", None),
         ("cmd-alt-]", "", "", "nyris::NextTabSameKind", None),
         ("cmd-alt-[", "", "", "nyris::PrevTabSameKind", None),
         ("cmd-]", "", "", "nyris::FocusNextPane", Some("Terminal")),
         ("cmd-[", "", "", "nyris::FocusPrevPane", Some("Terminal")),
+        // J6b : nouvel onglet d'agent (⌘⌥T) ; macOS seulement (Ctrl-Alt est AltGr sous Windows,
+        // Ctrl-Alt-T ouvre un terminal sous Linux).
+        ("cmd-alt-t", "", "", "nyris::NewAgentTab", None),
         // J4b T8 : la place d'une vue non terminal focalisée a les touches de panneau d'un terminal.
         (
             "cmd-w",

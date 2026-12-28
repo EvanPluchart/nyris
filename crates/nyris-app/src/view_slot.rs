@@ -366,6 +366,8 @@ pub(crate) mod daemon_tests {
         /// États rendus par `AgentStatesGet`, et le nombre de ces requêtes reçues.
         pub(crate) agents: Arc<Mutex<Vec<v1::TerminalAgent>>>,
         pub(crate) agent_reads: Arc<std::sync::atomic::AtomicUsize>,
+        /// Nombre d'`AgentCatalogGet` reçus.
+        pub(crate) catalog_reads: Arc<std::sync::atomic::AtomicUsize>,
         /// Chaque `TerminalCreate` reçu, entier (`agent` compris).
         created: Arc<Mutex<Vec<v1::TerminalCreate>>>,
         _dir: tempfile::TempDir,
@@ -411,6 +413,8 @@ pub(crate) mod daemon_tests {
         let agents: Arc<Mutex<Vec<v1::TerminalAgent>>> = Arc::default();
         let agent_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (states, reads) = (agents.clone(), agent_reads.clone());
+        let catalog_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let catalogs = catalog_reads.clone();
         let created: Arc<Mutex<Vec<v1::TerminalCreate>>> = Arc::default();
         let creates = created.clone();
         let conn =
@@ -465,6 +469,7 @@ pub(crate) mod daemon_tests {
                                 response::Result::Ok(v1::Empty {})
                             }
                             Some(Method::AgentCatalogGet(_)) => {
+                                catalogs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                 response::Result::AgentReply(v1::AgentReply {
                                     kind: Some(v1::agent_reply::Kind::Catalog(
                                         crate::agents::tests::catalog(),
@@ -502,6 +507,7 @@ pub(crate) mod daemon_tests {
             conn,
             agents,
             agent_reads,
+            catalog_reads,
             created,
             _dir: dir,
         }
