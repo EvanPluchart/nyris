@@ -1125,11 +1125,13 @@ fn tab(
             .h(px(2.))
             .bg(color)
     });
+    // Points de 6 px au zoom de l'interface, comme la place réservée à la pastille.
+    let dot = nyris_ui::zoom::scaled(6., cx);
     let unread = t.unread.then(|| {
         div()
             .debug_selector(move || format!("tab-unread-{ix}"))
             .flex_shrink_0()
-            .size(px(6.))
+            .size(dot)
             .rounded_full()
             .bg(cx.theme().ring)
     });
@@ -1143,7 +1145,7 @@ fn tab(
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .flex_shrink_0()
             .gap_0p5()
-            .child(div().size(px(6.)).rounded_full().bg(b.color))
+            .child(div().size(dot).rounded_full().bg(b.color))
             .children(
                 b.icon
                     .map(|icon| Icon::new(icon).xsmall().text_color(b.color)),
