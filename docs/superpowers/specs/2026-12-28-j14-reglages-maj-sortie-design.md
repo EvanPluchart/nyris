@@ -1386,13 +1386,13 @@ exige une migration `0020` hors bloc (interdit) : le plan s'arrête et le signal
 | Response 185 | `reserved` (réconciliation du 2026-12-28) | état du coffre : variante de `SecretReply` 171 (J13a) | — |
 | Response 186 | `theme_catalog` | `ThemeCatalog` | J14e |
 | Response 187 | `diag_result` | `DiagResult { oneof … }` | J14g |
-| Response 188 | `machine_state` | `MachineState { oneof { cli_path, uninstall_plan, open_in, power, wsl, profile } }` | J14h, J14j, J14k |
+| Response 188 | `machine_state` | `MachineState { oneof { cli_path, uninstall_plan, open_in, power, profile } }` (10–19 libres : WSL est à J11g) | J14h, J14k |
 | Response 189 | `extras_result` | `ExtrasResult { oneof { lsp, replace, rebase, agents, speech, forge_accounts } }` | J14l, J14m, J14n |
 | Event 65 | `settings_changed` | `SettingsChanged { doc, revision, source }` | J14a |
 | Event 66 | `update_changed` | `UpdateChanged { UpdateState state = 1; }` | J14c |
 | Event 67 | `diag_changed` | `DiagChanged { string crash_id = 1; string kind = 2; }` | J14g |
 | Event 68 | `lsp_diagnostics` | `LspDiagnostics { FileRef ref = 1; repeated Diagnostic items = 2; uint64 version = 3; }` | J14l |
-| Event 69 | `extras_changed` | `ExtrasChanged { oneof { agent_cli_update, wsl, forge_account } }` | J14j, J14m, J14n |
+| Event 69 | `extras_changed` | `ExtrasChanged { oneof { agent_cli_update, forge_account } }` (31–39 libres : WSL est à J11g) | J14m, J14n |
 | AppCommand 40 | `open_target` | `OpenTarget { repeated string paths = 1; string url = 2; }` (`cli.proto`) | J14h |
 | AppCommand 41 | `settings_open` | `SettingsOpen { string page = 1; string query = 2; string action = 3; }` | J14e |
 
@@ -1967,7 +1967,7 @@ J14l2 et J14l3 de J14a ; J14m2, J14m3 de J14m1 ; J14m4 de J14a et J14d.
 | `Request` 408, `ExtrasResult` 10–14, `ExtrasChanged` 10–14 | J14m1 (J14m2, J14m3 ajoutent des variantes à `AgentsExtraOp`, numérotées dans le message : m2 20–39, m3 40–59) |
 | `Request` 409, `ExtrasResult` 15–19 | J14m4 |
 | `Spawn` 48 (`pty_host.proto`) | J14j (R13) |
-| `ExtrasChanged` 31–39 | J14j (variante `wsl` ; 30 = `reserved_none`) |
+| `ExtrasChanged` 31–39 | libres (ancienne bande de J14j, WSL rendu à J11g le 2026-12-28) ; 30 = `reserved_none` |
 | `0019` | gagne `schema_migrations.applied_at` (R5) |
 | `ProjectSettingsSet` 52, 53 | `optional EnvVars`, `optional SparsePresets` (R12) |
 

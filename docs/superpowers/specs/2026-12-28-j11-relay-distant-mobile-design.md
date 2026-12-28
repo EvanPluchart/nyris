@@ -2083,8 +2083,8 @@ d'après la table de leur spec (J12 §11, J13 §12, J14 §15).
 
 - **WSL (C4)** : J11g possède WSL (`hosts/wsl/`, démon invité par distribution, `wsl_distro_list` 300,
   `wsl_host_action` 301, `wsl_project_move` 302, `WslDistro`, `CAP_WSL`, `nyris wsl`). J14j n'y ajoute que la variante
-  `register_cli = 7` de `WslHostAction` (inscription de la commande `nyris` dans la distribution) et
-  `nyris wsl register` ; la `Request` 402 de J14 reste `reserved`.
+  `register_cli = 7` de `WslHostAction` (inscription de la commande `nyris` dans la distribution), le champ
+  `WslDistro.cli_registered`, `nyris wsl register` et le bouton de la page WSL ; la `Request` 402 de J14 reste `reserved`.
 - **Manifeste des publications (I6)** : J11f crée `nyris_runtime::release` au format de J14 §5.5 (`nyris-release.json`,
   clés par rôle dans `packaging/keys/`, `signed_bytes`, `verify_manifest`) pour le démon géré ; J14b l'étend
   (fraîcheur, rotation, révocation, rangs de signature) et fond `server-release.yml` dans `release.yml`. Plus de

@@ -28,7 +28,7 @@ d'une requête existante) ajoute au même commit son bras dans `crates/nyris-dae
 
 **Goal :** « les chemins collés sont cités selon le vrai shell du terminal ; Windows a un terminal administrateur séparé,
 le ConPTY livré, les hooks d'agents, les notifications et le badge ; WSL est servi par `wsl.exe` et l'interopérabilité,
-CLI, agents, Codex et git compris » — *réconciliation du 2026-12-28 : WSL est servi par le démon invité de J11g ; ce plan
+CLI, agents, Codex et git compris » (citation de l'ancienne spec) — *réconciliation du 2026-12-28 : WSL est servi par le démon invité de J11g ; ce plan
 y ajoute l'inscription de la commande `nyris`* (spec §4.8, §5.16, R13, R38).
 
 **Architecture :**
@@ -55,7 +55,7 @@ Aucun crate tiers neuf.
 l. 779–781, 805 (WSL) ; §11.2 (J2 §8, J6 §8 l. 256, 270, J6b, J6c) ; §12 Rulings 12, 37, 38 ; §14 R13, R38.
 
 **Sources (MIT) :** Orca `aa011193` : `src/main/windows/` (élévation, ConPTY de repli, job objects : déjà repris en J2c2),
-`src/wsl-guest/` (forme des relais de WSL, non reprise : remplacée par l'interopérabilité), `src/renderer/src/components/
+`src/wsl-guest/` (forme des relais de WSL : reprise par J11g, pas ici), `src/renderer/src/components/
 settings/wsl/` (page WSL), `shell-path-quoting.ts` (règles de J2c1). Windows Terminal (MIT, Microsoft) : `conpty.dll`,
 `OpenConsole.exe` (livrés par J14b). En-tête de chaque fichier repris.
 
@@ -93,10 +93,8 @@ au chemin B, « le lanceur n'est pas signé » (dit) ; jamais depuis la CLI d'un
 « un pty-host qui ne le connaît pas l'ignore : le choix ne prend effet qu'avec un pty-host de J14j ou plus récent, et la
 page Terminal le dit » ; DLL absente → système et avis dans le terminal.
 
-**WSL (Ruling 12, 38)** : « le démon Windows exécute dans la distribution par `wsl.exe -d <distro> --` ; les hooks de la
-distribution appellent `nyris.exe` par l'interopérabilité » ; interopérabilité coupée → refus avec la raison ; « git d'un
-dépôt WSL exécuté dans la distribution » ; WSL 1 listé « non pris en charge » ; ce qui relève des hôtes distants (démon
-dans la distribution, relais vers le téléphone) reste à J11.
+**WSL (Ruling 12 corrigé, spec §4.8)** : WSL est servi par le démon invité de J11g (exécution, hooks, agents, Codex, git,
+liste, démarrage) ; J14j n'ajoute que l'inscription de la commande `nyris` dans une distribution (`register_cli`).
 
 **Interface** : bandeau « Administrateur » en couleur d'erreur, jamais ambre ; textes au catalogue (J14i, `fr` et `en`) ;
 tailles par `zoom::scaled`.
@@ -114,8 +112,8 @@ de `nyris-fake-forge`, sortie UTF-16 enregistrée) ; aucun test ne demande l'él
    agent. → tâche 5 (`elevate_has_no_daemon_pipe`, `elevate_refused_from_agent`).
 3. **`conpty.dll` n'est chargée que depuis le dossier de l'installation**, jamais par le chemin de recherche. → tâche 4
    (`bundled_conpty_loads_from_install_dir_only`).
-4. **Un hook posé dans une distribution atteint le démon Windows par `nyris.exe`**, et l'interopérabilité coupée est dite.
-   → tâche 7 (`wsl_hook_reaches_windows_daemon`, `wsl_interop_off_refused`).
+4. **`register_cli` ne touche qu'une distribution où le démon invité de J11g est posé**, et seulement par un geste
+   humain. → tâche 7 (`register_cli_without_guest_refused`, `register_cli_needs_human`).
 5. **Le genre de shell suit le programme réel** (`wsl.exe` → `posix`, `pwsh` sous Unix → `pwsh`). → tâche 3
    (`shell_kind_from_program`).
 
@@ -250,29 +248,25 @@ Windows : installez Nyris ».
 (J11g, bras `register_cli`), `link/scope.rs` ; Test : `crates/nyris-daemon/tests/wsl.rs` (J11g, complété) avec le faux
 `wsl.exe` de `nyris-fake-wsl` (J11g).
 
-Seuls `cli::register` / `unregister` ci-dessous restent, appliqués à la commande du démon invité de J11g (lien vers
-`~/.nyris/bin/nyris`, pas de script d'interopérabilité) ; `list::distros`, `exec::run`, `interop` et `WslStart` sont ceux
-de J11g ; les tests gardés sont `wsl_register_cli_writes_script_and_profile_once` (lien et ligne écrits une fois),
-`wsl_unregister_removes_line` et `register_cli_without_guest_refused`.
-
 **Interfaces :**
-- Produces : `list::distros() -> Result<Vec<WslDistro>, WslError>` (`wsl.exe -l -v`, sortie UTF-16LE décodée, BOM
-  retiré, colonnes NOM, ÉTAT, VERSION, `*` du défaut ; WSL absent → `available: false`) ; `exec::run(distro, argv:
-  &[&str], cwd_linux: Option<&str>) -> Command` (`wsl.exe -d <distro> [--cd <cwd>] --exec <argv>`, jamais `sh -c` avec
-  une chaîne de l'utilisateur ; quand un shell est nécessaire, argv fixe `sh -lc '<script constant>'` + arguments
-  positionnels) ; `interop(distro) -> bool` (`--exec sh -c 'test -e /proc/sys/fs/binfmt_misc/WSLInterop'` puis
-  `/etc/wsl.conf` `[interop] enabled`) ; `cli::register(distro)` : écrit `~/.local/bin/nyris` (script `sh` de trois
-  lignes : `exec "$(wslpath -u '<bin_dir>\current\nyris.exe')" "$@"`, chemin Windows cité), ajoute au `~/.profile` une
-  ligne marquée `# Nyris` qui met `~/.local/bin` dans le `PATH` si absent ; retrait de cette ligne exposé à la
-  désinstallation de J14h (`register_step`) ; `WslStart` → `wsl.exe -d <distro> --exec true` ; `WslChanged` émis quand
-  l'état change (relecture toutes les 30 s quand la page est ouverte, sinon à la demande).
-- [ ] **Step 1 : tests rouges** (faux `wsl.exe`) : `wsl_list_parses_utf16` ; `wsl1_marked_unsupported` ;
-  `wsl_absent_unavailable` ; `wsl_exec_never_shell_string` ; `wsl_interop_off_refused` ;
-  `wsl_register_cli_writes_script_and_profile_once` ; `wsl_hook_reaches_windows_daemon` (le script écrit, exécuté par
-  le faux `wsl.exe`, appelle le chemin de `nyris.exe` attendu avec les mêmes arguments) ; `wsl_unregister_removes_line`.
-- [ ] **Step 2 :** `nice -n 10 cargo build -j 3 -p nyris-fake-forge && NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test
+- Consumes : `hosts/wsl/` de J11g (`exe.rs` : lancement dans la distribution ; `list.rs` ; démon invité installé sous
+  `~/.nyris/server/current/` avec sa commande `~/.nyris/bin/nyris`) ; `WslHostAction { distro, oneof action }` (J11g,
+  `hosts.proto`) ; `confirm::human_gesture` (J10a) ; `register_step` (J14h).
+- Produces :
+  - variante `WslRegisterCli register_cli = 7` de `WslHostAction.action` (geste humain) ; `WslDistro` (J11g) gagne
+    `bool cli_registered` au premier numéro libre ;
+  - `register_cli::register(distro)` : refuse « Ajoutez d'abord cette distribution (Machines > WSL) » si le démon invité
+    de J11g n'y est pas ; sinon, par le lanceur de J11g (argv fixe, jamais une chaîne de l'utilisateur), crée le lien
+    `~/.local/bin/nyris` → `~/.nyris/bin/nyris` et ajoute au `~/.profile` une ligne marquée `# Nyris` qui met
+    `~/.local/bin` dans le `PATH` si absent (une seule fois) ; `unregister(distro)` retire le lien et la ligne ; le
+    retrait est exposé à la désinstallation de J14h (`register_step`) ;
+  - bras `register_cli` dans `link/scope.rs` (J11a2) : `LocalOnly`.
+- [ ] **Step 1 : tests rouges** (faux `wsl.exe` de J11g) : `wsl_register_cli_writes_link_and_profile_once` ;
+  `wsl_unregister_removes_line` ; `register_cli_without_guest_refused` ; `register_cli_needs_human` ;
+  `register_cli_scope_local_only`.
+- [ ] **Step 2 :** `nice -n 10 cargo build -j 3 -p nyris-fake-wsl && NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test
   -j 3 -p nyris-daemon --test wsl -- --test-threads=3` → FAIL. **Step 3–4 :** implémenter ; → PASS ; porte Windows.
-  **Step 5 :** commit « WSL : distributions, interopérabilité, CLI ».
+  **Step 5 :** commit « WSL : inscription de la commande nyris ».
 
 ### Task 8 : *(retirée par la réconciliation du 2026-12-28 : agents, Codex et git dans une distribution sont servis par le démon invité de J11g)*
 
@@ -300,24 +294,25 @@ linux> --exec git …` (chemin traduit par une fonction pure `unc_to_linux`) ave
 `crates/nyris-cli/src/wsl.rs` (J11g : sous-commande `register`) et son guide ; Test : `#[cfg(test)]`,
 `crates/nyris-cli/tests/wsl.rs`.
 
-**Interfaces :** page Windows (Windows seulement) : distributions (nom, état, version, interopérabilité, CLI inscrite),
-« Démarrer », « Inscrire la commande `nyris` » (geste humain), raison quand l'interopérabilité est coupée ; « Nouveau
-terminal administrateur » et son explication ; page Terminal : « Citer les chemins selon : shell du terminal | OS »,
+**Interfaces :** page WSL de J11g (`crates/nyris-app/src/wsl/`, Modify) : par distribution, colonne « Commande `nyris` »
+(`WslDistro.cli_registered`) et bouton « Inscrire la commande `nyris` » (geste humain, `wsl_host_action { register_cli
+}`) ; page Windows (Windows seulement) : « Nouveau terminal administrateur » et son explication, lien « Distributions
+WSL » vers la page de J11g ; page Terminal : « Citer les chemins selon : shell du terminal | OS »,
 « ConPTY : système | livré » (Windows ; « prend effet au prochain redémarrage des terminaux » si le pty-host est plus
-ancien) ; CLI : `nyris wsl list [--json]`, `nyris wsl start <distro>`, `nyris wsl register <distro>` (humain ; 3 depuis
-un agent) ; hors Windows : code 1 « WSL n'existe que sous Windows ».
-- [ ] **Step 1 : tests rouges** : `windows_page_lists_distros` ; `windows_page_interop_off_reason` ;
-  `terminal_page_quoting_and_conpty` ; `cli_wsl_list_json` ; `cli_wsl_register_from_agent_exit_3` ;
+ancien) ; CLI : `nyris wsl register <distro>` (humain ; 3 depuis un agent), ajouté à `nyris wsl` de J11g (`list`, `start` sont
+à J11g) ; hors Windows : code 1 « WSL n'existe que sous Windows ».
+- [ ] **Step 1 : tests rouges** : `wsl_page_register_button` ; `windows_page_admin_terminal` ;
+  `terminal_page_quoting_and_conpty` ; `cli_wsl_register_from_agent_exit_3` ;
   `cli_wsl_off_windows_exit_1`.
 - [ ] **Step 2–4 :** → FAIL ; implémenter ; → PASS ; portes ; porte Windows. **Step 5 :** commit « Réglages Windows et
-  CLI wsl ».
+  nyris wsl register ».
 
 ### Task 10 : bout en bout, notices, `features.md` (seule)
 
 - [ ] **Step 1 :** bout en bout sur `windows-latest` : terminal PowerShell → `shell_kind = pwsh` → chemin collé cité ;
   ConPTY livré choisi → nouveau terminal créé par la DLL du dossier d'installation (fichiers de J14b présents dans
   l'artefact de `package-check`) ; hooks de J6b sous Windows ; toast créé (sans affichage vérifié : noté « non vérifié »
-  pour le propriétaire) ; WSL : scénario complet sur faux `wsl.exe` ; `doctor` (J14g, si fusionné) gagne `wsl` et
+  pour le propriétaire) ; WSL : `register_cli` sur le faux `wsl.exe` de J11g (le reste du scénario WSL est le bout en bout de J11g) ; `doctor` (J14g, si fusionné) gagne `wsl` et
   `conpty`.
 - [ ] **Step 2 :** notices (Windows Terminal déjà citée par J14b ; fichiers d'Orca repris). `docs/features.md` : l. 779
   `[x]` « fenêtre élevée séparée (J14 §5.16) » ; l. 780 `[x]` ; l. 781 `[x]` ; l. 805 (partie WSL) `[x]` ; l. 97, 98, 103
@@ -328,19 +323,17 @@ un agent) ; hors Windows : code 1 « WSL n'existe que sous Windows ».
 
 | Sujet | Plan |
 |---|---|
-| Démon dans la distribution, relais WSL vers le téléphone, projets `\\wsl.localhost` comme hôtes | J11 ; J14k3 si reporté |
+| Démon dans la distribution, agents, Codex, git, hooks dans WSL | J11g (fait avant J14) |
 | Retrait de la ligne `# Nyris` de `~/.profile` à la désinstallation | J14h (`register_step`, branché ici) |
 | Textes des pages dans les neuf autres langues | J14o (passe finale de J14i) |
 
 ## Self-review
 
 - **Couverture** : §5.16 chemins collés → 1, 2, 3 ; administrateur → 5, 9 ; ConPTY → 1, 4, 9 ; hooks Windows → 6 ;
-  notifications Windows → 6 ; WSL (CLI, agents, Codex, git) → 7, 8, 9 ; R13 → 1, 4 ; R38 → 2 ; §11.1 l. 779–781, 805 →
+  notifications Windows → 6 ; WSL : inscription de la CLI → 7, 9 (agents, Codex, git et hooks : J11g) ; R13 → 1, 4 ; R38 → 2 ; §11.1 l. 779–781, 805 →
   10.
-- **Types** : `ShellKind` (T1 protobuf, T2 runtime, `From` dans les deux sens) ; `WslDistro` / `WslState` (T1) seuls
-  états montrés par T9 ; `exec::run` (T7) seul lanceur dans une distribution, repris par T8.
-- **Écarts tranchés** : `ExtrasChanged` : la bande de J14j est 31–39 (la spec §10.2 donne `Event` 69 à J14j sans bande ;
-  les bandes de J14l, J14m, J14n occupent 1–29 et `30` est `reserved_none`) ; `WslState` est défini dans `extras.proto`
-  et `settings.proto` l'importe (règle R11 : pas d'import circulaire, `extras.proto` n'importe pas `settings.proto`) ;
-  le rendu de terminal de `nyris-elevate` peut demander une extraction préalable dans `nyris-ui` (dit en tâche 5).
+- **Types** : `ShellKind` (T1 protobuf, T2 runtime, `From` dans les deux sens) ; `WslDistro` de J11g (avec `cli_registered`) seul
+  état montré par T9 ; le lanceur de J11g est le seul à exécuter dans une distribution.
+- **Écarts tranchés** : J14j n'a ni variante de `ExtrasChanged` ni de `MachineState` (bandes 31–39 et 10–19 libres
+  depuis la réconciliation du 2026-12-28) ; le rendu de terminal de `nyris-elevate` peut demander une extraction préalable dans `nyris-ui` (dit en tâche 5).
 - **Proportion** : signatures, valeurs, assertions ; aucun corps.
