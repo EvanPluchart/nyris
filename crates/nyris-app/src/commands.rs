@@ -164,7 +164,8 @@ actions!(
         OpenDiskSpace,
         OpenCleanupPreview,
         GoToNextAgentNeedingYou,
-        ToggleAgentsSection
+        ToggleAgentsSection,
+        ToggleWorkspaceMute
     ]
 );
 
@@ -865,6 +866,12 @@ fn agent_commands() -> Vec<CommandInfo> {
             keywords: &["agent", "attention", "permission", "fini", "suivant"],
         },
         CommandInfo {
+            action: Box::new(ToggleWorkspaceMute),
+            label: "Couper ou réactiver les notifications de cet espace",
+            category: "Agents",
+            keywords: &["sourdine", "notifications", "silence", "muet"],
+        },
+        CommandInfo {
             action: Box::new(ToggleAgentsSection),
             label: "Section Agents",
             category: "Affichage",
@@ -1562,10 +1569,10 @@ mod tests {
         // nettoyage ».
         let espaces = list.iter().filter(|c| c.category == "Espaces").count();
         assert_eq!(espaces, 3);
-        // J6c : « Aller au prochain agent qui a besoin de vous », « Garder la machine éveillée… »
+        // J6c : « Aller au prochain agent qui a besoin de vous », la sourdine de l'espace, « Garder la machine éveillée… »
         // (macOS seulement) ; « Section Agents » dans « Affichage ».
         let agents = list.iter().filter(|c| c.category == "Agents").count();
-        assert_eq!(agents, 1 + usize::from(cfg!(target_os = "macos")));
+        assert_eq!(agents, 2 + usize::from(cfg!(target_os = "macos")));
         let affichage = list.iter().filter(|c| c.category == "Affichage").count();
         assert_eq!(affichage, 1);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.

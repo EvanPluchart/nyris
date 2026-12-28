@@ -15,6 +15,7 @@ mod history;
 mod jump;
 mod keymap;
 mod menus;
+mod notify;
 mod palette;
 mod parking;
 mod ports_panel;
@@ -129,7 +130,10 @@ fn main() -> ExitCode {
             windows::install(cx);
             // Liaison au démon, sans fenêtre : ses documents vivent avec l'app, et sa sortie vide
             // leurs écritures retenues.
-            daemon_link::Link::install(paths.clone(), cx);
+            let link = daemon_link::Link::install(paths.clone(), cx);
+            // Notifications système des agents (J6c) : identité de l'app avant toute fenêtre.
+            cx.set_app_identity("dev.nyris.app", "Nyris");
+            notify::Notifier::install(&link, cx);
 
             // Une connexion, `ui.windows` lu (300 ms au plus), puis la fenêtre ; ce qui suit sa
             // première ouverture.

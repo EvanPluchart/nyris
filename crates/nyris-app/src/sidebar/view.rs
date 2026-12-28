@@ -189,7 +189,7 @@ impl SidebarView {
             last: Plan::default(),
             scroll: ScrollHandle::new(),
             drop_hint: None,
-            agents_focus: cx.focus_handle(),
+            agents_focus: cx.focus_handle().tab_stop(true),
             agents_selected: 0,
             menu: None,
             editing: None,
@@ -1572,6 +1572,9 @@ impl SidebarView {
                 0.
             };
         let mut read = with_agents(card_label(ws, p.snap), &agent_counts);
+        if ws.muted {
+            read.push_str(", notifications coupées");
+        }
         if elsewhere {
             read.push_str(", dans une autre fenêtre");
         }
@@ -1716,7 +1719,8 @@ impl SidebarView {
                                 .text_color(theme.muted_foreground)
                                 .child(r.space_label.clone()),
                         )
-                        .on_click(cx.listener(move |v, _, _, cx| {
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            window.focus(&v.agents_focus, cx);
                             v.agents_selected = ix;
                             crate::attention::reveal_terminal(&terminal, cx);
                         }))
@@ -1772,6 +1776,7 @@ impl SidebarView {
             return;
         }
         let last = rows.len() - 1;
+        self.agents_selected = self.agents_selected.min(last);
         match key {
             "down" => self.agents_selected = (self.agents_selected + 1).min(last),
             "up" => self.agents_selected = self.agents_selected.saturating_sub(1),

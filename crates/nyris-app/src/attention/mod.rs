@@ -124,14 +124,21 @@ pub(crate) fn needing_you(m: &AgentStates) -> Vec<String> {
     out.into_iter().map(|(id, _)| id.clone()).collect()
 }
 
-/// Le suivant de `shown` (terminaux montrés) dans `list`, en boucle ; aucun montré : le premier.
+/// Le suivant du dernier terminal montré dans `list`, en boucle, en sautant ceux déjà montrés ; aucun
+/// montré : le premier. Tous montrés : le premier après le dernier montré.
 pub(crate) fn next_after(list: &[String], shown: &[String]) -> Option<String> {
-    let at = list.iter().position(|id| shown.contains(id));
-    let next = match at {
-        Some(i) => (i + 1) % list.len(),
-        None => 0,
-    };
-    list.get(next).cloned()
+    if list.is_empty() {
+        return None;
+    }
+    let start = list
+        .iter()
+        .rposition(|id| shown.contains(id))
+        .map_or(0, |i| i + 1);
+    (0..list.len())
+        .map(|k| &list[(start + k) % list.len()])
+        .find(|id| !shown.contains(id))
+        .or_else(|| list.get(start % list.len()))
+        .cloned()
 }
 
 /// « Aller au prochain agent qui a besoin de vous » ; aucun : un toast.
@@ -140,14 +147,34 @@ pub(crate) fn go_to_next_needing_you(shown: &[String], cx: &mut App) {
         .map(|m| needing_you(m.read(cx)))
         .unwrap_or_default();
     match next_after(&list, shown) {
-        Some(terminal) => {
-            reveal_terminal(&terminal, cx);
-        }
-        None => crate::menus::show_toast(
+        Some(terminal) if reveal_terminal(&terminal, cx) => {}
+        _ => crate::menus::show_toast(
             gpui_kit::component::notification::Notification::info("Aucun agent n'a besoin de vous"),
             cx,
         ),
     }
+}
+
+/// Montre l'espace `ws` (`""` : « Hors projet ») au premier plan (clic d'une notification de
+/// vérifications).
+pub(crate) fn reveal_space(ws: &str, cx: &mut App) -> bool {
+    reveal_in_window(ws.to_owned(), None, cx)
+}
+
+/// Terminaux que montre la fenêtre active (l'app a le focus) ; vide sinon. Hors d'un rendu de `Shell`.
+pub(crate) fn visible_now(cx: &App) -> std::collections::HashSet<String> {
+    let Some(active) = cx.active_window() else {
+        return Default::default();
+    };
+    let Some(link) = crate::daemon_link::Link::global(cx) else {
+        return Default::default();
+    };
+    let shells = link.read(cx).shells();
+    shells
+        .into_iter()
+        .find(|(_, h, _)| *h == active)
+        .map(|(_, _, shell)| shell.read(cx).shown_terminals(cx).into_iter().collect())
+        .unwrap_or_default()
 }
 
 fn reveal_in_window(space: String, tab: Option<String>, cx: &mut App) -> bool {
@@ -259,6 +286,11 @@ mod tests {
         assert_eq!(next_after(&list, &["b".into()]).as_deref(), Some("c"));
         assert_eq!(next_after(&list, &["c".into()]).as_deref(), Some("a"));
         assert_eq!(next_after(&[], &["c".into()]), None);
+        // Deux montrés dans le même onglet : le suivant hors de l'onglet.
+        assert_eq!(
+            next_after(&list, &["a".into(), "b".into()]).as_deref(),
+            Some("c")
+        );
     }
 
     #[gpui::test]

@@ -53,7 +53,8 @@ pub(crate) fn rows(states: &AgentStates, snap: Option<&v1::ProjectSnapshot>) -> 
     let mut out: Vec<AgentRow> = states
         .states()
         .iter()
-        .filter(|(_, s)| model::is_agent(s))
+        // Espace inconnu : on ne saurait pas y aller (TerminalList relu au prochain changement).
+        .filter(|(id, s)| model::is_agent(s) && states.space_of(id).is_some())
         .map(|(terminal, s)| AgentRow {
             terminal: terminal.clone(),
             space_label: space_label(terminal),
@@ -148,8 +149,11 @@ mod tests {
             ] {
                 let mut s = st(status, seen);
                 s.since_ms = since;
+                m.set_space(id, "w");
                 m.set(id, s, cx);
             }
+            m.set_space("sans-espace-connu", "w");
+            m.set("inconnu", st(S::Working, false), cx);
             m.set(
                 "notice",
                 v1::AgentState {

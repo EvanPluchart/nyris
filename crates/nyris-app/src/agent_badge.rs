@@ -229,6 +229,12 @@ impl AgentStates {
         self.spaces.get(terminal).map(String::as_str)
     }
 
+    /// Première relecture faite depuis la connexion (J6c : seules les transitions vues ensuite
+    /// notifient).
+    pub(crate) fn synced(&self) -> bool {
+        self.synced
+    }
+
     /// Tous les états, par terminal.
     pub(crate) fn states(&self) -> &HashMap<String, v1::AgentState> {
         &self.states

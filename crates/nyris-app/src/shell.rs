@@ -2078,23 +2078,30 @@ fn space_alive(projects: &ProjectsModel, id: &str) -> bool {
 }
 
 /// Commandes des agents (J6c).
-fn agent_actions(el: Div, _cx: &mut Context<Shell>) -> Div {
+fn agent_actions(el: Div, cx: &mut Context<Shell>) -> Div {
     let el = el
         .on_action(
-            _cx.listener(|s, _: &crate::commands::GoToNextAgentNeedingYou, _, cx| {
+            cx.listener(|s, _: &crate::commands::GoToNextAgentNeedingYou, _, cx| {
                 let shown = s.shown_terminals(cx);
                 crate::attention::go_to_next_needing_you(&shown, cx);
             }),
         )
         .on_action(
-            _cx.listener(|s, _: &crate::commands::ToggleAgentsSection, _, cx| {
+            cx.listener(|s, _: &crate::commands::ToggleAgentsSection, _, cx| {
                 s.sidebar.update(cx, |v, cx| v.toggle_agents(cx));
                 crate::menus::set_menus(cx);
+            }),
+        )
+        .on_action(
+            cx.listener(|s, a: &crate::commands::ToggleWorkspaceMute, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    crate::sidebar::menu::toggle_mute(s, w, cx);
+                }
             }),
         );
     #[cfg(target_os = "macos")]
     let el = el.on_action(
-        _cx.listener(|_, _: &crate::commands::ToggleKeepAwake, _, cx| {
+        cx.listener(|_, _: &crate::commands::ToggleKeepAwake, _, cx| {
             crate::agent_badge::toggle_keep_awake(cx)
         }),
     );

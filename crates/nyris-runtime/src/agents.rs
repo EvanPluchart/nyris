@@ -1110,8 +1110,31 @@ pub fn parse_spool_line(line: &str) -> Option<nyris_protocol::v1::AgentHookEvent
     })
 }
 
+/// Texte d'une notification (OSC 9, 777, `msg` de 7501, message de hook) : sans contrôles C0 ni C1 ni
+/// caractères de direction (`U+061C`, `U+200E`–`U+200F`, `U+202A`–`U+202E`, `U+2066`–`U+2069`), `max`
+/// caractères au plus. Le démon (J6a) et les notifications système de l'app (J6c) l'appellent.
+pub fn clean_notice(s: &str, max: usize) -> String {
+    s.chars()
+        .filter(|&c| {
+            !matches!(c as u32, 0..=0x1f | 0x7f..=0x9f)
+                && !matches!(c as u32, 0x061c | 0x200e..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069)
+        })
+        .take(max)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clean_notice_strips_c1_and_bidi() {
+        let s = "a\u{1b}b\u{9b}c\u{202e}d\u{2066}e\u{200f}f\u{61c}g\u{7f}h";
+        assert_eq!(super::clean_notice(s, 256), "abcdefgh");
+        assert_eq!(
+            super::clean_notice(&"é".repeat(300), 256).chars().count(),
+            256
+        );
+    }
+
     use super::*;
 
     fn s(words: &[&str]) -> Vec<String> {

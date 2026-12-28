@@ -165,6 +165,8 @@ pub(crate) enum Item {
     MarkSeen,
     /// « Copier l'identifiant de session » : celui de l'agent de l'onglet.
     CopySessionId(String),
+    /// Sourdine de l'espace de l'onglet (J6c) ; vrai : déjà en sourdine (« Réactiver… »).
+    Mute(bool),
 }
 
 impl Item {
@@ -196,6 +198,8 @@ impl Item {
             Item::CopyId => "Copier l'identifiant",
             Item::MarkSeen => "Marquer comme vu",
             Item::CopySessionId(_) => "Copier l'identifiant de session",
+            Item::Mute(false) => crate::sidebar::menu::MUTE,
+            Item::Mute(true) => crate::sidebar::menu::UNMUTE,
         }
     }
 
@@ -377,7 +381,15 @@ impl TabArea {
                     items.push(Item::ReturnToMain);
                 }
                 items.push(Item::CopyId);
-                items.extend(agent_items(&this.tree.leaf_ids(), cx));
+                let agents = agent_items(&this.tree.leaf_ids(), cx);
+                if !agents.is_empty() {
+                    let space = self.space(cx);
+                    let muted = self.projects_muted(&space, cx);
+                    items.extend(agents);
+                    if !space.is_empty() {
+                        items.push(Item::Mute(muted));
+                    }
+                }
                 items
             }
             MenuLevel::Tabs => {
@@ -650,7 +662,20 @@ impl TabArea {
                 crate::attention::mark_seen(terminals, cx);
             }
             Item::CopySessionId(id) => cx.write_to_clipboard(ClipboardItem::new_string(id)),
+            Item::Mute(_) => {
+                window.dispatch_action(Box::new(crate::commands::ToggleWorkspaceMute), cx)
+            }
         }
+    }
+
+    /// L'espace `space` est en sourdine (J6c).
+    fn projects_muted(&self, space: &str, cx: &App) -> bool {
+        crate::daemon_link::Link::global(cx)
+            .and_then(|l| {
+                let snap = l.read(cx).projects.read(cx).snapshot()?;
+                Some(snap.workspaces.iter().any(|w| w.id == space && w.muted))
+            })
+            .unwrap_or(false)
     }
 
     /// Espace de la zone (`""` : « Hors projet »).

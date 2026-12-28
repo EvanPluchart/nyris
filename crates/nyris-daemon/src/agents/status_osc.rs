@@ -203,18 +203,9 @@ pub(crate) fn report_to_state(r: &StatusReport) -> Option<(v1::AgentStatus, v1::
     Some((status, kind))
 }
 
-/// Texte d'une notification (OSC 9, 777, `msg` de 7501, message de hook) : sans contrôles C0 ni C1 ni
-/// caractères de direction (`U+061C`, `U+200E`–`U+200F`, `U+202A`–`U+202E`, `U+2066`–`U+2069`), `max`
-/// caractères au plus.
-pub(crate) fn clean_notice(s: &str, max: usize) -> String {
-    s.chars()
-        .filter(|&c| {
-            !is_control(c)
-                && !matches!(c as u32, 0x061c | 0x200e..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069)
-        })
-        .take(max)
-        .collect()
-}
+/// Texte d'une notification : `nyris_runtime::agents::clean_notice` (déplacée en J6c, l'app l'appelle
+/// aussi).
+pub(crate) use nyris_runtime::agents::clean_notice;
 
 #[cfg(test)]
 mod tests {
@@ -321,13 +312,6 @@ mod tests {
             Some((S::Working, K::None))
         );
         assert_eq!(report_to_state(&report("state=clear").unwrap()), None);
-    }
-
-    #[test]
-    fn clean_notice_strips_c1_and_bidi() {
-        let s = "a\u{1b}b\u{9b}c\u{202e}d\u{2066}e\u{200f}f\u{61c}g\u{7f}h";
-        assert_eq!(clean_notice(s, 256), "abcdefgh");
-        assert_eq!(clean_notice(&"é".repeat(300), 256).chars().count(), 256);
     }
 
     #[test]
