@@ -11,6 +11,7 @@
 //! `.cargo/config.toml`), rien n'est jamais écrit chez un agent : l'état se lit seulement.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use nyris_protocol::v1;
@@ -40,16 +41,33 @@ pub(crate) struct AgentHomes {
 
 impl AgentHomes {
     pub(crate) fn from_env() -> AgentHomes {
-        let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
-        let home = crate::terminals::home_dir();
+        let homes = AgentHomes::from_vars(|k| std::env::var_os(k));
+        if !homes.write {
+            tracing::info!(
+                "intégrations des agents coupées, réglages des agents jamais lus (NYRIS_AGENT_INTEGRATIONS=0)"
+            );
+        }
+        homes
+    }
+
+    /// `from_env` sur les variables que rend `get`. `NYRIS_AGENT_INTEGRATIONS=0` : aucun dossier résolu,
+    /// rien n'est même lu chez les agents (tests lancés par cargo avec le vrai `HOME`).
+    fn from_vars(get: impl Fn(&str) -> Option<OsString>) -> AgentHomes {
+        let var = |k: &str| get(k).filter(|v| !v.is_empty());
+        if var("NYRIS_AGENT_INTEGRATIONS").is_some_and(|v| v == "0") {
+            return AgentHomes {
+                claude: None,
+                write: false,
+            };
+        }
+        let home = var(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
         let claude = var("CLAUDE_CONFIG_DIR")
             .map(PathBuf::from)
-            .or_else(|| (!home.is_empty()).then(|| PathBuf::from(&home).join(".claude")));
-        let write = std::env::var("NYRIS_AGENT_INTEGRATIONS").map_or(true, |v| v != "0");
-        if !write {
-            tracing::info!("intégrations des agents en lecture seule (NYRIS_AGENT_INTEGRATIONS=0)");
+            .or_else(|| home.map(|h| PathBuf::from(h).join(".claude")));
+        AgentHomes {
+            claude,
+            write: true,
         }
-        AgentHomes { claude, write }
     }
 }
 
@@ -116,9 +134,7 @@ impl Agents {
             .clone();
         let version = match binary {
             Some(b) => claude::claude_version(b, statusline.as_deref()),
-            None => statusline
-                .as_deref()
-                .and_then(|s| claude::claude_version(Path::new(""), Some(s))),
+            None => statusline.as_deref().and_then(claude::parse_version),
         };
         ClaudeSeen {
             installed: binary.is_some(),
@@ -206,6 +222,13 @@ impl Agents {
             item.detail = WINDOWS_DETAIL.into();
             return item;
         }
+        if !self.homes.write {
+            item.detail =
+                "Intégrations coupées dans cet environnement, réglages de Claude non lus \
+                           (NYRIS_AGENT_INTEGRATIONS=0)"
+                    .into();
+            return item;
+        }
         let Some(dir) = &self.homes.claude else {
             item.detail = "Dossier de Claude inconnu : ni CLAUDE_CONFIG_DIR ni HOME".into();
             return item;
@@ -215,12 +238,6 @@ impl Agents {
         let mut details = Vec::new();
         if !seen.installed {
             details.push("Claude n'est pas installé".to_owned());
-        }
-        if item.enabled && !self.homes.write {
-            details.push(
-                "Intégrations en lecture seule dans cet environnement (NYRIS_AGENT_INTEGRATIONS=0)"
-                    .to_owned(),
-            );
         }
         let unreadable = |why: &str| {
             format!(
@@ -259,6 +276,8 @@ impl Agents {
                                 .into(),
                         );
                     }
+                    Slot::Plain(c) if !claude::chainable(&c) => details
+                        .push("statusLine non enchaîné : sa commande finit par « \\ »".into()),
                     Slot::Plain(_) | Slot::Empty => {}
                 }
             }
@@ -426,7 +445,7 @@ mod tests {
             write,
         };
         let agents = super::super::tests::bare_with(dir, homes);
-        let versions = dir.join("share/versions");
+        let versions = dir.join("share/claude/versions");
         std::fs::create_dir_all(&versions).unwrap();
         let bin = versions.join("2.1.300");
         std::fs::write(&bin, "").unwrap();
@@ -488,6 +507,39 @@ mod tests {
         assert!(!dir.path().join("claude-config").exists());
         assert_eq!(items[0].hooks(), v1::IntegrationState::Absent);
         assert!(items[0].detail.contains("NYRIS_AGENT_INTEGRATIONS"));
+    }
+
+    /// Variable à `0` : aucun dossier d'agent résolu, même avec `HOME` et `CLAUDE_CONFIG_DIR` ; sinon
+    /// `CLAUDE_CONFIG_DIR`, puis `HOME/.claude`.
+    #[test]
+    fn from_vars_off_resolves_nothing() {
+        let vars = |off: Option<&'static str>, config: Option<&'static str>| {
+            move |k: &str| -> Option<OsString> {
+                match k {
+                    "NYRIS_AGENT_INTEGRATIONS" => off.map(OsString::from),
+                    "CLAUDE_CONFIG_DIR" => config.map(OsString::from),
+                    "HOME" => Some("/home/u".into()),
+                    _ => None,
+                }
+            }
+        };
+        let off = AgentHomes::from_vars(vars(Some("0"), Some("/c")));
+        assert!(off.claude.is_none() && !off.write);
+        let on = AgentHomes::from_vars(vars(Some("1"), Some("/c")));
+        assert_eq!(on.claude.as_deref(), Some(Path::new("/c")));
+        assert!(on.write);
+        let home = AgentHomes::from_vars(vars(None, Some("")));
+        assert_eq!(home.claude.as_deref(), Some(Path::new("/home/u/.claude")));
+        // Coupé : rien n'est lu, l'état le dit.
+        let dir = tempfile::tempdir().unwrap();
+        let agents = super::super::tests::bare_with(dir.path(), off);
+        let item = &agents.integrations()[0];
+        assert!(item.path.is_empty());
+        assert!(
+            item.detail.contains("NYRIS_AGENT_INTEGRATIONS=0"),
+            "{}",
+            item.detail
+        );
     }
 
     #[tokio::test]

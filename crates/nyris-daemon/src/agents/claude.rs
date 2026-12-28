@@ -68,7 +68,7 @@ printf '%s' "$in" | sh -c "$1"
 "#;
 
 /// `x.y.z` au début de `s` (suffixe ignoré : `2.1.300-beta`, `2.1.300 (Claude Code)`).
-fn parse_version(s: &str) -> Option<Version> {
+pub(crate) fn parse_version(s: &str) -> Option<Version> {
     let mut parts = s.splitn(3, '.');
     let mut num = |last: bool| -> Option<u32> {
         let p = parts.next()?;
@@ -86,17 +86,29 @@ fn parse_version(s: &str) -> Option<Version> {
     Some((num(false)?, num(false)?, num(true)?))
 }
 
-/// Version de Claude, sans jamais lancer le binaire : cible du lien `binary` (un composant après
-/// `versions` qui commence par `x.y.z`, ou `…@x.y.z`), sinon `version` du dernier `statusLine` reçu.
+/// Version de Claude, sans jamais lancer le binaire : cible du lien `binary`, composant qui suit
+/// immédiatement `…claude…/versions/` (installation native : `~/.local/share/claude/versions/x.y.z`) ou
+/// composant `…claude…@x.y.z` ; jamais celle d'un autre outil (`~/.nodenv/versions/<node>`). Sinon `version`
+/// du dernier `statusLine` reçu.
 pub(crate) fn claude_version(binary: &Path, statusline: Option<&str>) -> Option<Version> {
     let from_link = dunce::canonicalize(binary).ok().and_then(|target| {
-        let mut after = target
+        let parts: Vec<String> = target
             .components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .skip_while(|c| c != "versions")
-            .skip(1);
-        after.find_map(|c| {
-            parse_version(&c).or_else(|| c.rsplit_once('@').and_then(|(_, v)| parse_version(v)))
+            .collect();
+        let native = parts.windows(3).find_map(|w| {
+            (w[0].to_ascii_lowercase().contains("claude") && w[1] == "versions")
+                .then(|| parse_version(&w[2]))
+                .flatten()
+        });
+        native.or_else(|| {
+            parts.iter().find_map(|c| {
+                let (name, v) = c.rsplit_once('@')?;
+                name.to_ascii_lowercase()
+                    .contains("claude")
+                    .then(|| parse_version(v))
+                    .flatten()
+            })
         })
     });
     from_link.or_else(|| statusline.and_then(parse_version))
@@ -323,12 +335,13 @@ pub(crate) fn chain_statusline(settings: &mut Value, script: &Path, enable: bool
     let Some(root) = settings.as_object_mut() else {
         return false;
     };
+    // Seule `command` change dans un objet existant (jamais de `type` ajouté) ; un objet créé par Nyris
+    // porte `type`.
     let set_command = |root: &mut serde_json::Map<String, Value>, command: String| match root
         .get_mut("statusLine")
         .and_then(Value::as_object_mut)
     {
         Some(line) => {
-            line.insert("type".into(), "command".into());
             line.insert("command".into(), command.into());
         }
         None => {
@@ -340,6 +353,7 @@ pub(crate) fn chain_statusline(settings: &mut Value, script: &Path, enable: bool
     };
     match (enable, slot) {
         (_, Slot::Foreign) | (false, Slot::Empty | Slot::Plain(_)) => false,
+        (true, Slot::Plain(original)) if !chainable(&original) => false,
         (true, Slot::Empty) => {
             set_command(root, chained(&script, ""));
             true
@@ -357,7 +371,15 @@ pub(crate) fn chain_statusline(settings: &mut Value, script: &Path, enable: bool
             true
         }
         (false, Slot::Chained(_, original)) if original.trim().is_empty() => {
-            root.shift_remove("statusLine");
+            // Objet créé par Nyris (exactement `type` et `command`) : retiré ; sinon `command` seule.
+            let created = root["statusLine"]
+                .as_object()
+                .is_some_and(|line| line.len() == 2 && line.contains_key("type"));
+            if created {
+                root.shift_remove("statusLine");
+            } else if let Some(line) = root["statusLine"].as_object_mut() {
+                line.shift_remove("command");
+            }
             true
         }
         (false, Slot::Chained(_, original)) => {
@@ -365,6 +387,11 @@ pub(crate) fn chain_statusline(settings: &mut Value, script: &Path, enable: bool
             true
         }
     }
+}
+
+/// Un original qui finit par `\` joindrait la ligne de `fi` (continuation) : jamais enchaîné.
+pub(crate) fn chainable(original: &str) -> bool {
+    !original.ends_with('\\')
 }
 
 /// `settings.json` de Claude sous son dossier.
@@ -417,6 +444,20 @@ mod tests {
         let bin2 = dir.path().join("claude2");
         std::os::unix::fs::symlink(pkg.join("claude"), &bin2).unwrap();
         assert_eq!(claude_version(&bin2, None), Some((2, 0, 50)));
+        // Jamais la version d'un Node (nodenv, nvm) : celle du `statusLine`, sinon aucune.
+        for node in [
+            ".nodenv/versions/20.11.0/bin",
+            ".nvm/versions/node/v20.11.0/bin",
+        ] {
+            let d = dir.path().join(node);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("claude"), "").unwrap();
+            assert_eq!(claude_version(&d.join("claude"), None), None, "{node}");
+            assert_eq!(
+                claude_version(&d.join("claude"), Some("2.1.7")),
+                Some((2, 1, 7))
+            );
+        }
         // Sans version dans le chemin : celle du `statusLine`.
         let plain = dir.path().join("plain");
         std::fs::write(&plain, "").unwrap();
@@ -565,6 +606,39 @@ mod tests {
         let mut other = json!({ "statusLine": { "type": "static", "text": "x" } });
         assert!(!chain_statusline(&mut other, &script(), true));
         assert_eq!(statusline_slot(&other), Slot::Foreign);
+    }
+
+    /// Au retrait, seul ce que Nyris a posé part : objet sans `type`, avec `padding`, sans `command`.
+    #[test]
+    fn statusline_removal_exact() {
+        for original in [
+            json!({ "statusLine": { "command": "ccstatus", "padding": 0 } }),
+            json!({ "statusLine": { "padding": 2 } }),
+            json!({ "statusLine": { "type": "command", "padding": 1 } }),
+            json!({ "x": 1 }),
+        ] {
+            let mut s = original.clone();
+            assert!(chain_statusline(&mut s, &script(), true), "{original}");
+            assert!(matches!(statusline_slot(&s), Slot::Chained(..)));
+            if original["statusLine"].is_object() {
+                assert_eq!(
+                    s["statusLine"].get("type"),
+                    original["statusLine"].get("type"),
+                    "jamais de `type` ajouté"
+                );
+            }
+            assert!(chain_statusline(&mut s, &script(), false));
+            assert_eq!(s, original);
+        }
+    }
+
+    /// Un original qui finit par `\` n'est pas enchaîné.
+    #[test]
+    fn trailing_backslash_not_chained() {
+        let mut s = json!({ "statusLine": { "type": "command", "command": "echo a \\" } });
+        let before = s.clone();
+        assert!(!chain_statusline(&mut s, &script(), true));
+        assert_eq!(s, before);
     }
 
     /// Script déplacé (autre `NYRIS_HOME`) : même original, nouveau chemin.

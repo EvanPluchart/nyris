@@ -1271,11 +1271,16 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
 
 /// Vérifie les intégrations des agents sous la barrière d'écriture, hors du runtime ; arrêt commencé : rien.
 async fn verify_integrations(state: Arc<State>) {
-    let Ok(_entered) = state.writes.enter().await else {
+    let Ok(entered) = state.writes.enter().await else {
         return;
     };
     let agents = state.agents.clone();
-    let _ = tokio::task::spawn_blocking(move || agents.verify_integrations()).await;
+    // La garde vit avec l'écriture : une requête abandonnée (client parti) ne la rend pas avant la fin.
+    let _ = tokio::task::spawn_blocking(move || {
+        let _entered = entered;
+        agents.verify_integrations();
+    })
+    .await;
 }
 
 /// Catalogue des agents (`AgentReply::Catalog`), détection refaite si `force` ou trop vieille.
