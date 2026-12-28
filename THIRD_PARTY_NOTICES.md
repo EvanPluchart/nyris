@@ -107,11 +107,8 @@ plus `streaming-iterator` 0.1.9 (MIT ou Apache-2.0).
   - `fish/nyris.fish` : snippet `vendor_conf.d` qui rend `XDG_DATA_DIRS`, repris de
     `fish-xdg-data-dirs-handoff.ts` et `fish-cwd-report.ts`, avec les repères OSC 133 ajoutés.
   - `pwsh/nyris.ps1` est écrit pour Nyris (sans code d'Orca).
-  - Fonction `codex` en fin de `zsh/.zshrc`, `bash/rcfile.bash` et `fish/nyris.fish` (J6b) : gabarit
-    (`function codex`, fonction de l'utilisateur gardée, `--no-daemon` ajouté si `codex --help` le montre,
-    jamais avec `agents`, `queue`, `--remote` ou un `--no-daemon` déjà là, puis `command codex`) d'après
-    `src/shared/shell/launch/agents/codex-shell-function.ts` (même commit). Écrits pour Nyris : `--help`
-    lu une fois par shell, sous-commandes lues dans sa section `Commands:`, `NYRIS_HOOK` exigé.
+  - Fonction `codex` en fin de `zsh/.zshrc`, `bash/rcfile.bash` et `fish/nyris.fish` : voir « Agents (J6b) »
+    plus bas.
 - Palettes du terminal, dans `crates/nyris-app/src/terminal/theme.rs` : valeurs « One Dark » de
   `src/shared/terminal-themes/popular-dark-core.ts` et « Builtin Tango Light » de
   `src/shared/terminal-themes/defaults.ts` (même commit), recopiées à l'octet près ; seuils de
@@ -621,7 +618,54 @@ plus `streaming-iterator` 0.1.9 (MIT ou Apache-2.0).
     (`defaultTuiAgent`, `disabledTuiAgents`, `agentCmdOverrides`, `agentDefaultArgs`, `agentStatusHooksEnabled`,
     notifications, éveil, renommage ; de `agentDefaultEnv`, les noms seulement), dans
     `crates/nyris-daemon/src/projects/orca_import.rs`.
+- Agents (J6b), même commit ; valeurs, listes et règles reprises, code écrit pour Nyris :
+  - `src/main/claude/hooks/claude-managed-hook-events.ts` et la table qu'il importe,
+    `src/main/claude/cli-capabilities/claude-hook-event-versions.ts` : événements de Claude et première version
+    qui connaît chacun (version inconnue : plancher du `statusLine`, aucun retrait) ;
+    `src/main/claude/hooks/hook-settings.ts` : groupe ajouté en fin de tableau, tableau vide retiré ;
+    `src/main/claude/hooks/statusline-install.ts` : une seule place pour le `statusLine`, enchaîné ; dans
+    `crates/nyris-daemon/src/agents/claude.rs` et `crates/nyris-daemon/src/agents/json_file.rs` ;
+  - `src/main/agent-hooks/installation/commands/managed-hook-command-ownership.ts` (propriété des commandes de
+    hooks) : consulté seulement ; depuis la tâche 4, les entrées d'Orca sont des entrées tierces comme les
+    autres et seules les commandes qui portent la marque de Nyris sont touchées, rien n'en est repris ;
+  - `src/shared/shell/launch/agents/codex-shell-function.ts` : gabarit de la fonction `codex` (fonction de
+    l'utilisateur gardée, `--no-daemon` ajouté si `codex --help` le montre, jamais avec `agents`, `queue`,
+    `--remote` ou un `--no-daemon` déjà là, puis `command codex`), en fin de
+    `crates/nyris-daemon/shell-integration/zsh/.zshrc`, `bash/rcfile.bash` et `fish/nyris.fish`. Écrits pour
+    Nyris : `--help` lu une fois par shell, sous-commandes lues dans sa section `Commands:`, `NYRIS_HOOK` exigé ;
+  - `src/main/codex/trust/hooks/codex-user-hook-trust-moves.ts` (approbations tierces décalées déplacées,
+    ancienne clé → nouvelle, chemin écrit et chemin résolu) et
+    `src/main/codex/hooks/reconciliation/codex-real-home-hook-install.ts` (déplacements écrits avant les
+    approbations de Nyris), dans `crates/nyris-daemon/src/agents/codex.rs` ;
+  - `src/shared/agent-launch/startup/agent-resume-argv.ts` (déjà cité pour le catalogue de J6a) : modèle et
+    effort rejoués à la reprise, jamais le mode de permission rapporté par les hooks, dans
+    `crates/nyris-daemon/src/agents/resume.rs` ;
+  - `src/main/agent-hooks/server/server-pane-exit.ts` : fin choisie, la reprise n'est retirée que pour une sortie
+    choisie par l'utilisateur, jamais pendant l'arrêt du système, dans `crates/nyris-daemon/src/agents/sessions.rs` ;
+  - `setupAgentStartupPolicy` (`wait-for-setup`, défaut `start-immediately`), tel que la spec J6 §5.6 le
+    rapporte, dans `crates/nyris-daemon/src/agents/launch.rs` ;
+  - `src/shared/keybindings/definitions-core-2.ts` (`tab.newAgent`) : ⌘⌥T, macOS seulement, dans
+    `crates/nyris-app/src/keymap/defaults.rs` ; `agentPermissionDefault` : valeur `full-access` de « Accès
+    complet », dans `crates/nyris-app/src/agents/launch_dialog.rs` ;
+  - `src/shared/terminal/quick-commands/terminal-quick-command-types.ts` (`action: 'agent-prompt'`) : forme des
+    commandes rapides d'invite, dans `crates/nyris-app/src/terminal/quick_commands.rs`.
 - Mention en tête de chaque fichier repris.
+
+## Codex (OpenAI)
+
+- Noms de méthodes, de champs et formats lus dans le code publié de Codex
+  (<https://github.com/openai/codex>, commit `966b4b19`), sans code copié ; client écrit pour Nyris dans
+  `crates/nyris-daemon/src/agents/codex.rs` et `crates/nyris-daemon/src/agents/codex_rpc.rs` (J6b) :
+  - format de la clé d'approbation d'un hook, `<chemin de hooks.json>:<événement>:<groupe>:<handler>`
+    (`hook_key`, `hook_event_key_label` de `codex-rs/hooks/src/lib.rs`) ;
+  - protocole du serveur d'app : `codex-rs/app-server-protocol/src/protocol/v2/config.rs` (`config/read` et ses
+    couches, `config/batchWrite`, `expectedVersion`, `MergeStrategy`), `v2/hook.rs` (événements, état
+    d'approbation), `v2/plugin.rs` (`hooks/list`), `codex-rs/app-server/src/error_code.rs` et
+    `request_processors/config_processor.rs` (conflit de version) ; `codex-rs/tui/src/hooks_rpc.rs`
+    (`hooks.state` en `upsert`) ; `codex-rs/git-utils/src/trust.rs` (un worktree prend la confiance du checkout
+    principal).
+- Copyright 2025 OpenAI
+- Licence : Apache-2.0, texte complet dans `LICENSES/Apache-2.0.txt`
 
 ## Icônes Lucide (`gpui-kit-assets`)
 

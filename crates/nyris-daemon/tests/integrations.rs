@@ -659,6 +659,66 @@ async fn old_codex_needs_approval() {
     );
 }
 
+/// Bout en bout (J6b tâche 12) : Claude et Codex posés puis retirés dans le même `HOME` temporaire.
+/// `settings.json` revient égal en JSON (ordre des clés compris) à sa sauvegarde `.nyris-bak`, qui est
+/// l'original ; `hooks.json` revient égal à l'original et à sa sauvegarde ; l'approbation tierce de Codex
+/// reste `trusted`, aucun hook de Nyris ne reste listé.
+#[tokio::test]
+async fn enable_then_disable_restores_files() {
+    let claude = user_settings();
+    let codex = json!({ "hooks": {
+        "Stop": [user_group("echo stop")],
+        "SessionStart": [user_group("echo départ")]
+    }});
+    let setup = Setup::with_codex(|dir| {
+        std::fs::write(
+            dir.join(".claude/settings.json"),
+            serde_json::to_string_pretty(&claude).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".codex/hooks.json"),
+            serde_json::to_string_pretty(&codex).unwrap(),
+        )
+        .unwrap();
+        user_approves(dir, "echo stop");
+    })
+    .await;
+    let item = setup.enable(true).await;
+    assert_eq!(item.hooks(), IntegrationState::Posed, "{}", item.detail);
+    assert_eq!(
+        item.statusline(),
+        IntegrationState::Posed,
+        "{}",
+        item.detail
+    );
+    let item = setup.enable_codex(true).await;
+    assert_eq!(item.hooks(), IntegrationState::Posed, "{}", item.detail);
+    assert_ne!(setup.read(), claude, "Claude posé");
+    assert_ne!(setup.read_hooks(), codex, "Codex posé");
+    assert_eq!(status_of(setup.dir(), "echo stop"), ["trusted"]);
+
+    assert_eq!(setup.enable(false).await.hooks(), IntegrationState::Absent);
+    assert_eq!(
+        setup.enable_codex(false).await.hooks(),
+        IntegrationState::Absent
+    );
+    let read =
+        |p: PathBuf| -> Value { serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap() };
+    let keys = |v: &Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
+    let backup = read(setup.dir().join(".claude/settings.json.nyris-bak"));
+    assert_eq!(backup, claude);
+    assert_eq!(setup.read(), backup);
+    assert_eq!(keys(&setup.read()), keys(&claude));
+    let backup = read(setup.dir().join(".codex/hooks.json.nyris-bak"));
+    assert_eq!(backup, codex);
+    assert_eq!(setup.read_hooks(), codex);
+    assert_eq!(keys(&setup.read_hooks()["hooks"]), keys(&codex["hooks"]));
+    assert_eq!(status_of(setup.dir(), "echo stop"), ["trusted"]);
+    assert_eq!(status_of(setup.dir(), "echo départ"), ["untrusted"]);
+    assert!(status_of(setup.dir(), &nyris_command()).is_empty());
+}
+
 #[path = "fixtures/orca_profile.rs"]
 mod orca_profile;
 

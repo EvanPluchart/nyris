@@ -845,3 +845,69 @@ async fn not_installed_refused() {
     );
     assert!(conn.terminal_list().await.unwrap().is_empty());
 }
+
+/// Bout en bout (J6b tâche 12) : faux Claude lancé par `TerminalCreate.agent` avec un identifiant choisi
+/// par Nyris ; pty-host tué (et le démon avec lui), démon relancé : le shell neuf relance le faux Claude
+/// avec `--resume` et cet identifiant, le modèle et la permission du lancement, et la reprise est comptée.
+#[tokio::test]
+async fn launch_then_restart_resumes() {
+    let mut home = Home::start().await;
+    home.prompt_marks();
+    home.resume_script("gate end");
+    // Installe le faux `claude` (copie de `bash`) de la surcharge `agents.claude.command`.
+    fake_agent(&home.home, "");
+    let conn = home.conn().await;
+    let create = v1::TerminalCreate {
+        cwd: home.home.to_string_lossy().into_owned(),
+        cols: 100,
+        rows: 30,
+        agent: Some(v1::AgentLaunch {
+            agent: "claude".into(),
+            model: "opus".into(),
+            permission: v1::Permission::AcceptEdits as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let id = conn.terminal_create(create).await.unwrap();
+    let rows = home
+        .sessions_until(&id, "session lancée", |rows| rows.len() == 1)
+        .await;
+    let sid = rows[0].0.clone();
+    assert!(uuid::Uuid::try_parse(&sid).is_ok(), "{sid}");
+    assert_eq!(
+        home.resumed_until(1).await,
+        [format!(
+            "--session-id {sid} --model opus --permission-mode acceptEdits"
+        )]
+    );
+    drop(conn);
+    home.reboot().await;
+    let runs = home.resumed_until(2).await;
+    assert_eq!(
+        runs[1],
+        format!("--model opus --permission-mode acceptEdits --resume {sid}")
+    );
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    let count = || -> (i64, Option<String>) {
+        let db = rusqlite::Connection::open(&home.paths.db_path).unwrap();
+        db.query_row(
+            "SELECT resume_count, end_reason FROM agent_sessions WHERE terminal_id = ?1",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    let deadline = Instant::now() + WAIT;
+    while count().0 != 1 {
+        assert!(Instant::now() < deadline, "reprise jamais comptée");
+        sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(count(), (1, None), "toujours ouverte");
+    assert_eq!(
+        home.sessions(&id).len(),
+        1,
+        "même session, aucune ligne neuve"
+    );
+    std::fs::write(home.home.join("gate-end"), "").unwrap();
+}
