@@ -1,5 +1,8 @@
 # J13b — Page Automatisations : plan d'implémentation
 
+> **Remplacé** le 2026-12-28 par les plans `2026-12-28-j13*.md` et la spec
+> `2026-12-28-j13-bots-automatisations-design.md` (lettres des plans redistribuées : voir la spec). Ne se construit plus.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Découpage :** deuxième plan de J13 (J13a → (**J13b** ∥ J13c) → J13d → …), 8 tâches. Part de `j3-projets` **après la

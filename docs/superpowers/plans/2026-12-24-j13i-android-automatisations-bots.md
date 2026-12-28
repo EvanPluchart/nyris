@@ -1,5 +1,8 @@
 # J13i — Android : automatisations, bots, salles, workflows, triage : plan d'implémentation
 
+> **Remplacé** le 2026-12-28 par les plans `2026-12-28-j13*.md` et la spec
+> `2026-12-28-j13-bots-automatisations-design.md` (lettres des plans redistribuées : voir la spec). Ne se construit plus.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Découpage :** neuvième plan de J13 (spec §7), **en parallèle de J13j** (iOS), mêmes tâches. Il vit dans le dépôt
