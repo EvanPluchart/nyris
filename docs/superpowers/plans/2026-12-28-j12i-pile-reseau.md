@@ -61,8 +61,8 @@ lien, un favicon ou un schéma ») ; §3 (`jsonschema` sans fonctionnalités par
 entier** (R41) ; §5.25 (codes `net_*`) ; §5.26 (`net_log`) ; §5.27 (`net.proto`) ; §5.28 (Atelier) ; §5.29
 (« `net::fetch` d'un aperçu de lien (réseau sain) ≤ 1,5 s, abandon à 10 s ») ; §5.31 (« Réseau ») ; §6 (« garde de
 destination de `net::fetch` », `net_address_refused_after_redirect`) ; §7 (R58) ; §8. Rulings : R11, R40, R41, R55,
-R58 (cités, jamais rouverts). Plans amont cités : `2026-12-24-j10e-linear-jira.md` (`trackers::curl::{locate,
-parse_version, MIN_VERSION, Auth, env}`, `--variable`/`--expand-header`, `RLIMIT_CORE`, faux `curl`
+R58 (cités, jamais rouverts). Plans amont cités : `2026-12-28-j10e-linear-jira.md` (`net::curl::{locate,
+parse_version, MIN_VERSION, env}`, `vault::curl_stdin::Auth`, `--variable`/`--expand-header`, `RLIMIT_CORE`, faux `curl`
 `nyris-fake-tracker`), `2026-12-24-j8d-mcp.md` (`mcp::check::{route, Route, RepoGate, repo_admitted, expand}`,
 `Mcp::list`), `2026-12-24-j8c-skills-rail.md` (`SkillSource`, plan, empreinte, `--approve`, page Skills,
 `frontmatter.rs`), `2026-12-24-j5d-hebergeurs.md` (`forge::detect`, `forge::run`), `2026-12-24-j7a-socle-chat.md`
@@ -330,8 +330,8 @@ fichiers nommés, message en français, lignes d'attribution du dispatch ; jamai
     &[IpAddr], target: Target) -> Result<IpAddr, v1::Error>` (**toutes** les adresses rendues doivent être routables,
     sinon refus ; `LoopbackDeclared` : boucle locale seulement, jamais une adresse privée).
 - [ ] **Step 0 : relevé des noms réels** (aucun code) : `grep -rn` de `range_of`, `Range`, `access::Resolver`,
-  `spawn::isolated` (J12a) ; `trackers::curl::{locate, parse_version, MIN_VERSION, Auth, env}`, `nyris-fake-tracker`
-  (J10e, ou leur équivalent dans la réécriture de J10) ; `mcp::check::{route, Route, RepoGate, repo_admitted, expand}`,
+  `spawn::isolated` (J12a) ; `net::curl::{locate, parse_version, MIN_VERSION, env}`, `vault::curl_stdin::Auth`,
+  `nyris-fake-tracker` (J10e) ; `mcp::check::{route, Route, RepoGate, repo_admitted, expand}`,
   `Mcp::list` (J8d) ; `SkillSource`, plan, `approve_plan`, `frontmatter.rs` (J8c) ; `forge::detect::{parse_remote,
   pick_remote, provider}`, `forge::run` (J5d) ; `sidebar/icon.rs::{icon_hrefs, href_candidates, normalize,
   image_icon}` (J3d, sur `main`) ; `diagnostics_mut` (J9b) ; `confirm::human_gesture` (J10a) ; colonnes de `net_log`

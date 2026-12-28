@@ -276,7 +276,7 @@ de J11g ; les tests gardés sont `wsl_register_cli_writes_script_and_profile_onc
 
 ### Task 8 : *(retirée par la réconciliation du 2026-12-28 : agents, Codex et git dans une distribution sont servis par le démon invité de J11g)*
 
-**Files :** Create `crates/nyris-daemon/src/wsl/agents.rs` ; Modify la détection d'agents de J6a, la pose des hooks de
+**Files (retirés, ne pas construire : la suite de cette tâche reste comme trace) :** `crates/nyris-daemon/src/wsl/agents.rs` ; Modify la détection d'agents de J6a, la pose des hooks de
 J6b (configuration de la distribution), le verrou de `CODEX_HOME` de J6d, `crates/nyris-daemon/src/scm/exec.rs` ; Test :
 `tests/wsl.rs`.
 

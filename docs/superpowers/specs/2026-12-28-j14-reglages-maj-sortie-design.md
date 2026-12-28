@@ -1513,8 +1513,8 @@ Départs (§3.1) : `TerminalInfo` 28, `WorkspaceCreate` 23, `ProjectSettings` 23
 | Ressource | a | b | c | d | e | f | g | h | i | j | k | l | m | n | o |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `Request` | 390–393 | 394 | 395–396 | — (397 `reserved`) | 398 | 399 | 400 | 401 | — | — (402 `reserved`) | 403–404, 411–419 | 405–407 | 408–409 | 410 | — |
-| `Response` | 180–182 | 183 | 184 | 185 | 186 | — (15) | 187 | 188 | — | 188 (variante `wsl`) | 188 (variante `profile`) | 189 (`lsp`, `replace`, `rebase`) | 189 (`agents`, `speech`) | 189 (`forge_accounts`) | — |
-| `Event` | 65 | — | 66 | — (65) | — (65) | — | 67 | — | — | 69 (`wsl`) | — | 68 | 69 (`agent_cli_update`) | 69 (`forge_account`) | — |
+| `Response` | 180–182 | 183 | 184 | — (185 `reserved`) | 186 | — (15) | 187 | 188 | — | — | 188 (variante `profile`) | 189 (`lsp`, `replace`, `rebase`) | 189 (`agents`, `speech`) | 189 (`forge_accounts`) | — |
+| `Event` | 65 | — | 66 | — (65) | — (65) | — | 67 | — | — | — | — | 68 | 69 (`agent_cli_update`) | 69 (`forge_account`) | — |
 | `AppCommand` | — | — | — | — (41) | 41 | — | — | 40 | — | — | — | — | — | — | — |
 | `TerminalInfo` | — | — | — | — | — | — | — | — | — | 68 `shell_kind` | — | — | — | — | — |
 | `WorkspaceCreate` | — | — | — | — | — | — | — | — | — | — | 63 `sparse_preset` | — | — | — | — |
@@ -1524,7 +1524,7 @@ Départs (§3.1) : `TerminalInfo` 28, `WorkspaceCreate` 23, `ProjectSettings` 23
 | `Check` / `ForgeHost` | — | — | — | — | — | — | — | — | — | — | — | — | — | 48–49 / 53 | — |
 | Fichier proto (section) | `settings.proto` (`// J14a`), `update.proto`, `vault.proto`, `extras.proto` créés vides de messages hors J14a | `update.proto` | `update.proto` | `vault.proto` | `settings.proto` | `settings.proto` | `settings.proto` | `settings.proto` | — | `extras.proto`, `pty_host.proto` (message neuf) | `settings.proto` | `extras.proto` | `extras.proto` | `extras.proto` | — |
 | Migration | `0019_j14.sql` (toutes les tables) | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune |
-| Capacité | `settings.v1` | `install.v1` | `update.v1` | `vault.v1` | `themes.catalog.v1` | `import.orca.v2` | `diag.v1` | `lifecycle.v1` | — | `terminal.shell_kind.v1` | `profile.state.v1` | `lsp.v1`, `git.rebase.v1` | `agents.extra.v1`, `speech.v1` | `forges.extra.v1` | — |
+| Capacité | `settings.v1` | `install.v1` | `update.v1` | — (`vault.v1` de J10e) | `themes.catalog.v1` | `import.orca.v2` | `diag.v1` | `lifecycle.v1` | — | `terminal.shell_kind.v1` | `profile.state.v1` | `lsp.v1`, `git.rebase.v1` | `agents.extra.v1`, `speech.v1` | `forges.extra.v1` | — |
 
 Règles (celles des tables de J7a à J9a) : une case vide n'ajoute rien ; un plan qui manque de place dans son bloc
 s'arrête et le signale, il ne déborde jamais ; dans un fichier partagé, chaque plan écrit dans sa section commentée ; les
