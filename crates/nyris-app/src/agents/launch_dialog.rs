@@ -196,8 +196,8 @@ pub(crate) struct AgentFields {
     /// Agent choisi ; vide : aucun agent installé et activé.
     agent: String,
     pub(crate) prompt: Entity<TextareaState>,
-    model: Entity<InputState>,
-    effort: Entity<InputState>,
+    pub(crate) model: Entity<InputState>,
+    pub(crate) effort: Entity<InputState>,
     _subs: Vec<Subscription>,
 }
 
@@ -306,23 +306,31 @@ impl AgentFields {
         if self.agent.is_empty() {
             return Err("Aucun agent installé et activé");
         }
-        let prompt = self.prompt.read(cx).value().replace("\r\n", "\n");
-        let prompt = prompt.trim();
-        if let Some(why) = prompt_refusal(prompt) {
-            return Err(why);
-        }
+        let prompt = clean_prompt(&self.prompt.read(cx).value())?;
         let field = |shown: bool, state: &Entity<InputState>| match shown {
             true => state.read(cx).value().trim().to_owned(),
             false => String::new(),
         };
         Ok(v1::AgentLaunch {
             agent: self.agent.clone(),
-            prompt: prompt.to_owned(),
+            prompt,
             model: field(takes_model(&self.agent), &self.model),
             effort: field(takes_effort(&self.agent), &self.effort),
             permission: v1::Permission::Default as i32,
             account_id: String::new(),
         })
+    }
+}
+
+/// Invite `text` nettoyée (fins de ligne `\r\n` en `\n`, espaces des bouts retirées), ou ce que le
+/// démon en refuserait. Règle du dialogue, des champs de « Nouvel espace » et des commandes rapides
+/// d'invite.
+pub(crate) fn clean_prompt(text: &str) -> Result<String, &'static str> {
+    let prompt = text.replace("\r\n", "\n");
+    let prompt = prompt.trim();
+    match prompt_refusal(prompt) {
+        Some(why) => Err(why),
+        None => Ok(prompt.to_owned()),
     }
 }
 

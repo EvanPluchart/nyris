@@ -949,13 +949,18 @@ impl NewWorkspace {
     }
 
     /// L'URL de l'élément choisi dans l'invite, si l'invite est vide ou porte encore l'URL d'avant.
+    /// Aucun élément choisi : l'URL encore intacte est retirée de l'invite.
     fn prefill_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(fields), Some(item)) = (self.agent.clone(), self.chosen.as_ref()) else {
+        let Some(fields) = self.agent.clone() else {
             return;
         };
-        let url = item.url.clone();
+        let url = self
+            .chosen
+            .as_ref()
+            .map_or(String::new(), |i| i.url.clone());
         let typed = fields.read(cx).prompt_text(cx);
-        if typed.trim().is_empty() || typed == self.prefilled {
+        let untouched = typed.trim().is_empty() || typed == self.prefilled;
+        if untouched && typed != url {
             self.prefilled = fields.update(cx, |f, cx| f.prefill(&url, window, cx));
         }
     }
@@ -1086,6 +1091,7 @@ impl NewWorkspace {
         }
         if field == Field::Item {
             self.chosen = None;
+            self.prefill_prompt(window, cx);
             self.find_items(value, window, cx);
             cx.notify();
             return;
@@ -1138,6 +1144,7 @@ impl NewWorkspace {
         self.item_search = Task::ready(());
         self.items.clear();
         self.chosen = None;
+        self.prefill_prompt(window, cx);
         self.issue_approved = None;
         if self.tab == Tab::Forge && self.provider().is_empty() {
             self.tab = Tab::Smart;
@@ -1279,6 +1286,7 @@ impl NewWorkspace {
             self.focus_field = true;
             self.items.clear();
             self.chosen = None;
+            self.prefill_prompt(window, cx);
             if matches!(tab, Tab::Smart | Tab::Forge) && !self.form.item.trim().is_empty() {
                 self.find_items(self.form.item.clone(), window, cx);
             }
@@ -1692,6 +1700,7 @@ impl Render for NewWorkspace {
                         Button::new("new-workspace-agent")
                             .label(if open { "▾ Agent" } else { "▸ Agent" })
                             .accessibility_label("Agent")
+                            .aria_expanded(open)
                             .ghost()
                             .small()
                             .debug_selector(|| "new-workspace-agent".into())
@@ -1810,6 +1819,7 @@ impl Render for NewWorkspace {
                     } else {
                         "▸ Avancé"
                     })
+                    .aria_expanded(self.advanced)
                     .ghost()
                     .small()
                     .debug_selector(|| "new-workspace-advanced".into())
@@ -3719,6 +3729,9 @@ pub(crate) mod tests {
         let prompt = fields.read_with(cx, |f, _| f.prompt.clone());
         cx.update(|window, cx| prompt.update(cx, |p, cx| p.set_value("", window, cx)));
         type_prompt(cx, &view, "Corrige le test");
+        let (model, effort) = fields.read_with(cx, |f, _| (f.model.clone(), f.effort.clone()));
+        type_in(cx, &model, "o p u s");
+        type_in(cx, &effort, "h i g h");
         click(cx, "new-workspace-create");
         let sent = sent.borrow();
         let req = &sent.first().expect("envoyée").0;
@@ -3727,6 +3740,8 @@ pub(crate) mod tests {
             Some(v1::AgentLaunch {
                 agent: "claude".into(),
                 prompt: "Corrige le test".into(),
+                model: "opus".into(),
+                effort: "high".into(),
                 ..Default::default()
             })
         );
@@ -3823,5 +3838,51 @@ pub(crate) mod tests {
         catalog.default_agent = "gemini".into();
         let (view, _) = opened_agents(cx, p, catalog);
         assert!(!view.read_with(cx, |v, _| v.issue_agent));
+    }
+
+    /// L'URL préremplie suit l'élément tant qu'on n'y touche pas : retirée quand l'élément disparaît
+    /// (onglet Nom), remise au choix suivant ; un texte tapé n'est jamais écrasé par une autre issue.
+    #[gpui::test]
+    fn prefilled_url_follows_item(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let mut p = preview();
+        p.issue_command = Some(v1::SetupInfo {
+            source: "file".into(),
+            file: ".orca/issue-command".into(),
+            script: "claude {{artifact_url}}".into(),
+            hash: "h1".into(),
+            ..Default::default()
+        });
+        let (view, _) = opened_agents(cx, p, crate::agents::tests::catalog());
+        view.update_in(cx, |v, window, cx| {
+            v.set_tab(Tab::Smart, window, cx);
+            v.choose_item(issue_item(), cx);
+        });
+        frame(cx);
+        assert_eq!(prompt_of(cx, &view), "https://github.com/o/r/issues/5");
+        view.update_in(cx, |v, window, cx| v.set_tab(Tab::Name, window, cx));
+        frame(cx);
+        assert_eq!(prompt_of(cx, &view), "", "élément parti : URL retirée");
+        view.update_in(cx, |v, window, cx| {
+            v.set_tab(Tab::Smart, window, cx);
+            v.choose_item(issue_item(), cx);
+        });
+        frame(cx);
+        assert_eq!(prompt_of(cx, &view), "https://github.com/o/r/issues/5");
+        let fields = view.read_with(cx, |v, _| v.agent.clone().unwrap());
+        let prompt = fields.read_with(cx, |f, _| f.prompt.clone());
+        cx.update(|window, cx| prompt.update(cx, |p, cx| p.set_value("", window, cx)));
+        type_prompt(cx, &view, "Mon texte");
+        let other = v1::WorkItem {
+            number: 6,
+            url: "https://github.com/o/r/issues/6".into(),
+            ..issue_item()
+        };
+        view.update(cx, |v, cx| v.choose_item(other, cx));
+        frame(cx);
+        assert_eq!(prompt_of(cx, &view), "Mon texte");
+        view.update_in(cx, |v, window, cx| v.set_tab(Tab::Name, window, cx));
+        frame(cx);
+        assert_eq!(prompt_of(cx, &view), "Mon texte", "texte tapé gardé");
     }
 }
