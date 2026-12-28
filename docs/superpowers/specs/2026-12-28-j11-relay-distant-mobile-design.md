@@ -1803,8 +1803,8 @@ Chaque Ruling est écrit en entier à sa section ; ici, la liste pour relecture.
 71. Une seule migration `0016_link_hosts.sql` posée par J11a2 (§5.30).
 72. Aucun raccourci global par défaut (§5.32).
 73. Ordre des sous-plans (§10).
-75. Amendements venus des plans (§16).
 74. Réponses R1 à R40 du contrôle de constructibilité, dont les Rulings de R1, R2, R3, R6, R7, R8, R10, R11, R14, R15, R26 (§15).
+75. Amendements venus des plans (§16).
 
 ## 14. Questions au propriétaire
 
