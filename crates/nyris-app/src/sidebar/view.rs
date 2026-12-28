@@ -104,7 +104,8 @@ pub struct SidebarView {
     drop_hint: Option<(String, Zone)>,
     /// Section « Agents » (J6c) : sa liste focalisable et le rang choisi au clavier.
     agents_focus: FocusHandle,
-    agents_selected: usize,
+    /// Terminal du rang choisi : la sélection suit l'agent quand la liste se retrie.
+    agents_selected: Option<String>,
     menu: Option<Menu>,
     editing: Option<Editing>,
     options: Option<OptionsMenu>,
@@ -190,7 +191,7 @@ impl SidebarView {
             scroll: ScrollHandle::new(),
             drop_hint: None,
             agents_focus: cx.focus_handle().tab_stop(true),
-            agents_selected: 0,
+            agents_selected: None,
             menu: None,
             editing: None,
             options: None,
@@ -1643,7 +1644,7 @@ impl SidebarView {
         let snap = self.model.read(cx).snapshot();
         let rows = agents::rows(model, snap);
         let now = crate::review::now_ms();
-        let selected = self.agents_selected.min(rows.len().saturating_sub(1));
+        let selected = agents_index(&rows, self.agents_selected.as_deref());
         let focused = self.agents_focus.is_focused(window);
         let list = (open && !rows.is_empty()).then(|| {
             v_flex()
@@ -1721,7 +1722,7 @@ impl SidebarView {
                         )
                         .on_click(cx.listener(move |v, _, window, cx| {
                             window.focus(&v.agents_focus, cx);
-                            v.agents_selected = ix;
+                            v.agents_selected = Some(terminal.clone());
                             crate::attention::reveal_terminal(&terminal, cx);
                         }))
                 }))
@@ -1776,12 +1777,12 @@ impl SidebarView {
             return;
         }
         let last = rows.len() - 1;
-        self.agents_selected = self.agents_selected.min(last);
+        let at = agents_index(&rows, self.agents_selected.as_deref());
         match key {
-            "down" => self.agents_selected = (self.agents_selected + 1).min(last),
-            "up" => self.agents_selected = self.agents_selected.saturating_sub(1),
+            "down" => self.agents_selected = Some(rows[(at + 1).min(last)].terminal.clone()),
+            "up" => self.agents_selected = Some(rows[at.saturating_sub(1)].terminal.clone()),
             "enter" | "space" => {
-                let terminal = rows[self.agents_selected.min(last)].terminal.clone();
+                let terminal = rows[at].terminal.clone();
                 crate::attention::reveal_terminal(&terminal, cx);
             }
             _ => return,
@@ -2272,6 +2273,13 @@ fn card_label(ws: &v1::Workspace, snap: &v1::ProjectSnapshot) -> String {
     .filter(|s| !s.is_empty())
     .collect::<Vec<_>>()
     .join(", ")
+}
+
+/// Rang du terminal choisi dans la section Agents ; parti ou aucun : le premier.
+fn agents_index(rows: &[agents::AgentRow], selected: Option<&str>) -> usize {
+    selected
+        .and_then(|t| rows.iter().position(|r| r.terminal == t))
+        .unwrap_or(0)
 }
 
 /// Libellé lu d'une carte complété par ses agents (J6c) : « api, …, 1 agent travaille ».
@@ -3652,6 +3660,26 @@ mod tests {
         });
         s.frame();
         assert!(s.cx.debug_bounds("sidebar-agents").is_none());
+    }
+
+    /// La sélection de la section Agents suit le terminal choisi ; parti : le premier rang.
+    #[test]
+    fn agents_selection_follows_terminal() {
+        let row = |t: &str| agents::AgentRow {
+            terminal: t.into(),
+            space_label: String::new(),
+            name: String::new(),
+            title: String::new(),
+            status: String::new(),
+            line: String::new(),
+            rank: 0,
+            since_ms: 0,
+            state: v1::AgentState::default(),
+        };
+        let rows = [row("a"), row("b"), row("c")];
+        assert_eq!(agents_index(&rows, Some("c")), 2);
+        assert_eq!(agents_index(&rows, Some("parti")), 0);
+        assert_eq!(agents_index(&rows, None), 0);
     }
 
     /// Libellé lu : « api, …, 1 agent travaille ».
