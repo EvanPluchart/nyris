@@ -1,5 +1,8 @@
 # J11a1 — Lien chiffré et portées : plan d'implémentation
 
+> **Remplacé** le 2026-12-28 par les plans `2026-12-28-j11*.md` et la spec
+> `2026-12-28-j11-relay-distant-mobile-design.md` (lettres des plans redistribuées : voir la spec). Ne se construit plus.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Découpage :** J11 compte treize plans, **J11a1 → J11a2 → (J11b ∥ J11c) → (J11d ∥ J11e) → (J11f ∥ J11i) → (J11g ∥

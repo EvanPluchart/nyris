@@ -1,5 +1,8 @@
 # J14w — Site, documentation, v1.0 : plan d'implémentation
 
+> **Remplacé** le 2026-12-28 par les plans `2026-12-28-j14*.md` et la spec
+> `2026-12-28-j14-reglages-maj-sortie-design.md` (lettres des plans redistribuées : voir la spec). Ne se construit plus.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Découpage :** plan de **fermeture**, seul, **après tous les autres plans de J14** (spec §7, point 4). Les tâches 1 à

@@ -1,5 +1,8 @@
 # J14r — Bots et connecteurs : plan d'implémentation
 
+> **Remplacé** le 2026-12-28 par les plans `2026-12-28-j14*.md` et la spec
+> `2026-12-28-j14-reglages-maj-sortie-design.md` (lettres des plans redistribuées : voir la spec). Ne se construit plus.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Découpage :** voie de parité, paire **(J14r ∥ J14u)**, après **(J14q ∥ J14s)**. J14r (9 tâches) part de `j3-projets`

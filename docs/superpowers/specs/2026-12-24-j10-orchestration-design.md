@@ -1,5 +1,9 @@
 # J10 — Orchestration et tâches : conception
 
+> **Remplacée** le 2026-12-28 par `2026-12-28-j10-orchestration-taches-design.md` et ses plans
+> `2026-12-28-j10*.md` (numéros fixés par le coordinateur, réconciliation inter-jalons du 2026-12-28). Cette
+> spec et ses plans du 2026-12-24 ne se construisent plus ; ils restent comme trace.
+
 Date : 2026-12-24. Spec parente : `2026-12-17-nyris-architecture-design.md` (§4 démon propriétaire de l'état, app
 client mince ; §5 `nyris` « pour l'humain et pour les agents » ; §7 aucun secret en clair ; §18 tri du backlog). Specs
 voisines, pour ce que J10 reprend et pour leurs reports vers J10 :

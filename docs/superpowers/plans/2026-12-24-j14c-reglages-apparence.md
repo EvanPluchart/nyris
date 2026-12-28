@@ -1,5 +1,8 @@
 # J14c — Fenêtre Réglages, recherche, apparence : plan d'implémentation
 
+> **Remplacé** le 2026-12-28 par les plans `2026-12-28-j14*.md` et la spec
+> `2026-12-28-j14-reglages-maj-sortie-design.md` (lettres des plans redistribuées : voir la spec). Ne se construit plus.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Découpage :** chaîne de sortie **J14a → J14b → (J14c ∥ J14e) → (J14d ∥ J14f) → J14g → J14h**. J14c (11 tâches) part de

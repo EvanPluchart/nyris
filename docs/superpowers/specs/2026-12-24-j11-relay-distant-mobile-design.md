@@ -1,5 +1,9 @@
 # J11 — Relay, machines distantes et apps mobiles : conception
 
+> **Remplacée** le 2026-12-28 par `2026-12-28-j11-relay-distant-mobile-design.md` et ses plans
+> `2026-12-28-j11*.md` (numéros fixés par le coordinateur, réconciliation inter-jalons du 2026-12-28). Cette
+> spec et ses plans du 2026-12-24 ne se construisent plus ; ils restent comme trace.
+
 Date : 2026-12-24. Spec parente : `2026-12-17-nyris-architecture-design.md` (§2 « télécommande mobile », non-objectif
 « backend hébergé », §5 « plusieurs démons, plusieurs machines », cycle de vie du démon en service, cohabitation avec
 Orca, §6 protocole, poignée de main et modèle « appareil », §7 aucun secret en clair, §8 `rustls`, §12 distribution sans

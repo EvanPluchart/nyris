@@ -1,5 +1,8 @@
 # J12h — Pile réseau : plan d'implémentation
 
+> **Remplacé** le 2026-12-28 par les plans `2026-12-28-j12*.md` et la spec
+> `2026-12-28-j12-navigateur-emulateur-computer-use-design.md` (lettres décalées à partir de J12e). Ne se construit plus.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Découpage :** J12h (6 tâches) part de **J12d et J12e fusionnés**, **en parallèle de J12f** (un agent lourd chacun) ;
