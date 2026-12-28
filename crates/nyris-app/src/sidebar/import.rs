@@ -21,10 +21,12 @@ use super::{call, error_text, project_conn};
 use crate::menus::show_toast;
 use crate::shell::Shell;
 
-/// Une case : un projet, ou un espace dossier de groupe (`orca_id` sans `::`) ; les worktrees
-/// (`<repoId>::<chemin>`) suivent leur projet, les groupes leurs membres.
+/// Une case : un projet, un espace dossier de groupe (`orca_id` sans `::`), ou les réglages des
+/// agents (J6a, importés seulement cochés) ; les worktrees (`<repoId>::<chemin>`) suivent leur
+/// projet, les groupes leurs membres.
 fn has_box(item: &v1::OrcaImportItem) -> bool {
-    item.kind == "project" || (item.kind == "workspace" && !item.orca_id.contains("::"))
+    matches!(item.kind.as_str(), "project" | "agent_settings")
+        || (item.kind == "workspace" && !item.orca_id.contains("::"))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -542,6 +544,45 @@ mod tests {
             ..report()
         };
         assert_eq!(ImportSelection::from_report(&known).orca_ids(), None);
+    }
+
+    /// Réglages des agents (J6a) : une case cochée par défaut ; seuls nouveaux, ils ouvrent l'import ;
+    /// décochés avec un projet coché, la liste explicite ne les nomme pas.
+    #[test]
+    fn agent_settings_have_a_box() {
+        let only = v1::OrcaImportReport {
+            items: vec![
+                item("project", "r4", Known),
+                item("agent_settings", "agents", New),
+            ],
+            ..report()
+        };
+        let mut s = ImportSelection::from_report(&only);
+        assert_eq!(s.checked("agents"), Some(true));
+        assert_eq!(s.count(), 1);
+        assert_eq!(s.orca_ids(), Some(vec![]));
+        s.toggle("agents");
+        assert_eq!(s.orca_ids(), None, "décochés : rien à importer");
+        let mut items = report().items;
+        items.push(item("agent_settings", "agents", New));
+        let mut s = ImportSelection::from_report(&v1::OrcaImportReport { items, ..report() });
+        s.toggle("agents");
+        assert_eq!(
+            s.orca_ids(),
+            Some(["r1", "r2", "f1"].map(String::from).to_vec())
+        );
+        s.toggle("agents");
+        s.toggle("r1");
+        assert_eq!(
+            s.orca_ids(),
+            Some(["r2", "f1", "agents"].map(String::from).to_vec())
+        );
+        // Déjà importés : sans case.
+        let known = v1::OrcaImportReport {
+            items: vec![item("agent_settings", "agents", Known)],
+            ..report()
+        };
+        assert_eq!(ImportSelection::from_report(&known).checked("agents"), None);
     }
 
     /// Confiances d'Orca (C6) : celles d'un dépôt connu comptent et ouvrent l'import, celles d'un

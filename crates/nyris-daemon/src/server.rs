@@ -53,6 +53,7 @@ const CAPABILITIES: &[&str] = &[
     nyris_protocol::CAP_GIT,
     nyris_protocol::CAP_FORGE,
     nyris_protocol::CAP_UPKEEP,
+    nyris_protocol::CAP_AGENT,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -94,6 +95,8 @@ struct State {
     pty_host_alive: watch::Receiver<bool>,
     terminals: Arc<Terminals>,
     projects: Arc<Projects>,
+    /// Agents (J6a) : catalogue, détection.
+    agents: Arc<crate::agents::Agents>,
     /// Base : disposition ici, terminaux connus par `Terminals`, projets par `Projects`.
     db: Arc<Mutex<db::Db>>,
     shutdown: mpsc::Sender<ShutdownRequest>,
@@ -205,6 +208,11 @@ pub(crate) async fn run_with(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
     let (shutdown, mut shutdown_requests) = mpsc::channel(1);
+    let agents = crate::agents::Agents::new(terminals.clone(), db.clone(), &paths.data_dir);
+    // Dossier d'attente des hooks : vidé maintenant, puis toutes les 5 s tant qu'il n'est pas vide.
+    let spool = tokio::spawn(agents.clone().spool_loop());
+    // États des agents : repères des terminaux, titres, phases du shell ; `AgentChanged` regroupé.
+    let agent_states = tokio::spawn(agents.clone().run());
     let state = Arc::new(State {
         token,
         host_id,
@@ -212,6 +220,7 @@ pub(crate) async fn run_with(
         pty_host_alive,
         terminals,
         projects,
+        agents,
         db: db.clone(),
         shutdown,
         writes: WriteGate::default(),
@@ -270,6 +279,11 @@ pub(crate) async fn run_with(
     // continuent.
     // Veille, activité et suivi des setups aussi, avant de lâcher la base.
     operations::shutdown(&ctx).await;
+    // Rejeu du dossier d'attente des hooks arrêté avant la barrière : il écrit en base (jetons, lignes).
+    for task in [spool, agent_states] {
+        task.abort();
+        let _ = task.await;
+    }
     state.writes.close().await;
     operations::abandon_launches(&ctx).await;
     state.terminals.wait_restored().await;
@@ -345,6 +359,7 @@ pub(crate) struct ClientCaps {
     pub(crate) git: bool,
     pub(crate) forge: bool,
     pub(crate) upkeep: bool,
+    pub(crate) agent: bool,
 }
 
 impl ClientCaps {
@@ -359,6 +374,7 @@ impl ClientCaps {
             git: has(nyris_protocol::CAP_GIT),
             forge: has(nyris_protocol::CAP_FORGE),
             upkeep: has(nyris_protocol::CAP_UPKEEP),
+            agent: has(nyris_protocol::CAP_AGENT),
         }
     }
 
@@ -384,6 +400,7 @@ impl ClientCaps {
             }
             Some(v1::event::Kind::GitChanged(_)) => self.git,
             Some(v1::event::Kind::UpkeepChanged(_)) => self.upkeep,
+            Some(v1::event::Kind::AgentChanged(_)) => self.agent,
             Some(v1::event::Kind::LayoutChanged(l)) => {
                 // ponytail: une lecture JSON par événement et par connexion, à mettre en cache par
                 // version si les dispositions grossissent.
@@ -481,6 +498,10 @@ async fn serve(
         conn.clone(),
         state.pty_host_alive.clone(),
     ));
+    // Une app (pas un hook, qui se connecte en CLI) : agents redétectés si la détection a plus de 5 min.
+    if kind == ClientKind::Desktop {
+        state.agents.on_app_connected();
+    }
     tokio::spawn(push_events(
         conn.clone(),
         state.terminals.events(),
@@ -791,6 +812,7 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::PortKill(_)
                 | Method::SpaceScan(_)
                 | Method::CleanupPolicySet(_)
+                | Method::AgentHookEvent(_)
         )
     )
 }
@@ -809,7 +831,10 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         | Method::ProjectList(_)
         | Method::ProjectRemove(_)
         | Method::GroupRemove(_)
-        | Method::WorkspaceForget(_),
+        | Method::WorkspaceForget(_)
+        // Un hook d'un terminal pas encore restauré serait refusé : il attend (la CLI met l'événement au
+        // dossier d'attente passé 300 ms).
+        | Method::AgentHookEvent(_),
     ) = method
     {
         terminals.wait_restored().await;
@@ -822,9 +847,13 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             .map_or_else(Error, |terminal_id| {
                 response::Result::TerminalCreated(v1::TerminalCreated { terminal_id })
             }),
-        Some(Method::TerminalList(_)) => response::Result::Terminals(v1::Terminals {
-            items: terminals.list().await,
-        }),
+        Some(Method::TerminalList(_)) => {
+            let mut items = terminals.list().await;
+            for t in &mut items {
+                t.agent = state.agents.state_of(&t.terminal_id);
+            }
+            response::Result::Terminals(v1::Terminals { items })
+        }
         Some(Method::TerminalAttach(attach)) => terminals
             .attach(&conn, attach)
             .await
@@ -840,11 +869,12 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             .await
             .map_or_else(Error, response::Result::SearchResult),
         Some(Method::TerminalProbe(probe)) => terminals
-            .probe(&probe.terminal_id)
+            .probe_full(&probe.terminal_id)
             .await
-            .map_or_else(Error, |state| {
+            .map_or_else(Error, |(state, command)| {
                 response::Result::Probe(v1::Probe {
                     state: state.into(),
+                    command,
                 })
             }),
         Some(Method::TerminalKill(kill)) => ok(terminals.kill(kill).await),
@@ -1159,6 +1189,27 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             .map_or_else(Error, |batch_id| {
                 response::Result::CleanupStarted(v1::CleanupStarted { batch_id })
             }),
+        // Agents (J6a). Le catalogue lit le disque (détection, réglages) : hors du runtime.
+        Some(Method::AgentCatalogGet(_)) => agent_catalog(&state, false).await,
+        Some(Method::AgentDetect(r)) => agent_catalog(&state, r.force).await,
+        Some(Method::AgentStatesGet(_)) => response::Result::AgentReply(v1::AgentReply {
+            kind: Some(v1::agent_reply::Kind::States(v1::AgentStates {
+                items: state.agents.states(),
+            })),
+        }),
+        // Sous la barrière d'écriture (`mutates`) ; jeté (`Stale`, `NotForeground`, `Ignored`) est un
+        // succès. Son dossier d'attente est vidé derrière lui.
+        Some(Method::AgentHookEvent(ev)) => {
+            let id = ev.terminal_id.clone();
+            match state.agents.accept(*ev, crate::db::now_ms()).await {
+                Ok(how) => {
+                    tracing::debug!(terminal = id, ?how, "hook reçu");
+                    state.agents.after_hook(&id);
+                    Done(v1::Empty {})
+                }
+                Err(e) => Error(e),
+            }
+        }
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1166,6 +1217,17 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
                 message: "méthode inconnue".into(),
             })
         }
+    }
+}
+
+/// Catalogue des agents (`AgentReply::Catalog`), détection refaite si `force` ou trop vieille.
+async fn agent_catalog(state: &Arc<State>, force: bool) -> response::Result {
+    let agents = state.agents.clone();
+    match tokio::task::spawn_blocking(move || agents.catalog(force)).await {
+        Ok(catalog) => response::Result::AgentReply(v1::AgentReply {
+            kind: Some(v1::agent_reply::Kind::Catalog(catalog)),
+        }),
+        Err(e) => response::Result::Error(projects::err("io", e.to_string())),
     }
 }
 
@@ -1567,6 +1629,7 @@ mod tests {
             git: true,
             forge: true,
             upkeep: true,
+            agent: true,
         };
         let none = ClientCaps::default();
         for event in [
@@ -1690,6 +1753,7 @@ mod tests {
         let db = Arc::new(Mutex::new(db::open(&dir.join("nyris.db")).unwrap()));
         let terminals = Arc::new(crate::terminals::tests::bare().0);
         let projects = Projects::new(db.clone(), terminals.event_sender());
+        let agents = crate::agents::Agents::new(terminals.clone(), db.clone(), dir);
         Arc::new(State {
             token: [0; 32],
             host_id: "h".into(),
@@ -1697,6 +1761,7 @@ mod tests {
             pty_host_alive: watch::channel(false).1,
             terminals,
             projects,
+            agents,
             db,
             shutdown: mpsc::channel(1).0,
             writes: WriteGate::default(),
@@ -2104,6 +2169,7 @@ mod tests {
             git: false,
             forge: true,
             upkeep: true,
+            agent: true,
         };
         assert!(!others.forwards(&changed));
         assert!(ClientCaps::from_hello(&[nyris_protocol::CAP_GIT.into()]).git);
@@ -2191,8 +2257,86 @@ mod tests {
             git: true,
             forge: true,
             upkeep: false,
+            agent: true,
         };
         assert!(!others.forwards(&changed));
+    }
+
+    /// `AgentChanged` ne part qu'aux clients `agent.v1`.
+    #[test]
+    fn agent_changed_only_to_agent_clients() {
+        let changed = v1::Event {
+            kind: Some(v1::event::Kind::AgentChanged(v1::AgentChanged {
+                terminal_ids: vec!["t".into()],
+            })),
+        };
+        let agent = ClientCaps::from_hello(&[nyris_protocol::CAP_AGENT.into()]);
+        assert!(agent.agent && agent.forwards(&changed));
+        let others = ClientCaps {
+            layout_named: true,
+            layout_workspace: true,
+            project: true,
+            worktree: true,
+            layout_tabs: true,
+            git: true,
+            forge: true,
+            upkeep: true,
+            agent: false,
+        };
+        assert!(!others.forwards(&changed));
+    }
+
+    /// Requêtes 85 et 86 (catalogue), 87 (états, vides) servies ; 88 refusé pour un terminal inconnu ;
+    /// `AgentHookEvent` seul passe par la barrière.
+    #[tokio::test]
+    async fn agent_requests_routed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        for method in [
+            Method::AgentCatalogGet(Default::default()),
+            Method::AgentDetect(v1::AgentDetect { force: true }),
+        ] {
+            assert!(!mutates(Some(&method)));
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            match reply(rx.recv().await.unwrap()) {
+                response::Result::AgentReply(v1::AgentReply {
+                    kind: Some(v1::agent_reply::Kind::Catalog(c)),
+                }) => assert_eq!(c.agents.len(), 47),
+                other => panic!("catalogue attendu : {other:?}"),
+            }
+        }
+        let states = Method::AgentStatesGet(Default::default());
+        assert!(!mutates(Some(&states)));
+        let (request, mut rx) = request_of(&state, states).await;
+        request.await;
+        assert!(matches!(
+            reply(rx.recv().await.unwrap()),
+            response::Result::AgentReply(v1::AgentReply {
+                kind: Some(v1::agent_reply::Kind::States(s)),
+            }) if s.items.is_empty()
+        ));
+        let hook = Method::AgentHookEvent(Default::default());
+        assert!(mutates(Some(&hook)));
+        let (request, mut rx) = request_of(&state, hook).await;
+        request.await;
+        assert_eq!(
+            error_code(reply(rx.recv().await.unwrap())),
+            "not_an_agent_terminal"
+        );
+    }
+
+    /// `agent.v1` est annoncé, les états se lisant (J6a).
+    #[tokio::test]
+    async fn capabilities_announce_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (_client, ack, _phase) = accepted(&state, &[]).await;
+        assert!(
+            ack.capabilities
+                .iter()
+                .any(|c| c == nyris_protocol::CAP_AGENT)
+        );
     }
 
     /// `PortKill` et `SpaceScan` passent par la barrière d'écriture ; `PortsList` et `SpaceReportGet` non.

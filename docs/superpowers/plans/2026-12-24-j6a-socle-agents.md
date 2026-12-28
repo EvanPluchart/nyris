@@ -62,7 +62,7 @@ Ordre : **(1 → 2) → (voie D : 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10 �
 | Message | J6a | Libre après J6a (J6b et J6c partent de là) |
 |---|---|---|
 | `Request` (oneof) | 85 `agent_catalog_get`, 86 `agent_detect`, 87 `agent_states_get`, 88 `agent_hook_event` | 89 |
-| `Response` (oneof) | 44 `agent_catalog`, 45 `agent_states` | 46 |
+| `Response` (oneof) | 45 `agent_reply` (`AgentReply { oneof catalog, states }` ; 44 est pris par J5e, `cleanup_started`) | 46 |
 | `Event` (oneof) | 14 `agent_changed` | 15 |
 | `Workspace` / `WorkspaceUpdate` / `WorkspaceCreate` | aucun | 41 / 14 / 13 |
 | `TerminalCreate` | aucun | 10 |
@@ -89,6 +89,8 @@ Repris de la spec (mot pour mot pour ce qui touche J6a) :
 - **Numéros** : la table ci-dessus ; « Protocole additif, nouveau fichier `proto/nyris/v1/agent.proto` (feuille sans
   import) importé par `daemon.proto`, `terminal.proto` et `worktree.proto` ». J6a n'importe que dans `daemon.proto` et
   `terminal.proto` (`worktree.proto` en J6e).
+- Face à un démon sans `agent.v1`, `Connection` refuse localement les quatre requêtes d'agent par `unknown_method`,
+  sans rien envoyer ; une seule réponse, 45 `AgentReply`, sert le catalogue et les états.
 - « Un client sans ces capacités ne voit rien de nouveau. Une app J6 face à un démon plus ancien masque pastilles,
   section Agents et éléments d'usage, avec le toast « Démon trop ancien » de J4 §5.3. »
 - « **Taille de trame : 16 Mio.** Un hook de Claude peut porter un fichier entier (`Write`) : `nyris hook` réduit
@@ -128,7 +130,7 @@ Repris de la spec (mot pour mot pour ce qui touche J6a) :
   connexion d'une app, au plus toutes les 5 min, et sur `AgentDetect { force: true }`.
 - **Réglages** : `agents.default`, `agents.disabled`, `agents.<id>.command`, `agents.<id>.args` dans `settings.json` ;
   **pas de variables d'environnement par agent** ; `agentDefaultEnv` d'Orca jamais importé (noms seuls, au rapport).
-- **Budgets** : `nyris hook` hors Nyris = aucun lancement ; dans Nyris ≤ 20 ms p50, ≤ 300 ms au pire ; événement →
+- **Budgets** : `nyris hook` hors Nyris = aucun lancement ; dans Nyris ≤ 20 ms p50, ≤ 500 ms au pire (200 ms d'attente de stdin, puis 300 ms d'envoi) ; événement →
   pastille ≤ 150 ms (regroupement de 100 ms compris) ; détection des 47 agents ≤ 50 ms.
 - **Codes d'erreur stables** de J6a : `bad_agent_token`, `not_an_agent_terminal`, `invalid_argument`, `unsupported`.
   Messages anglais (convention du démon), passés par `redact` (J5a).
@@ -153,7 +155,7 @@ Règles du dépôt et de la machine :
 - **Anti-code-mort (C6)** : tout item `pub(crate)` ajouté a un appelant hors test à la porte de sa tâche ; les items
   `pub` de `nyris-runtime` en sont exemptés.
 - **Interface en français**, libellés exacts donnés par la tâche 12 ; couleurs par `NyrisTokens` (J1) : `agent_working`
-  ambre, `agent_waiting` danger, `agent_done` succès, `agent_idle` atténué. L'état ne passe jamais par la seule couleur
+  premier plan (`foreground`, jamais l'ambre du focus et du non-lu) + icône d'activité, `agent_waiting` danger, `agent_done` succès, `agent_idle` atténué. L'état ne passe jamais par la seule couleur
   (icône du motif, libellé accessible).
 - **Machine** : `uptime` avant un build complet ; `nice -n 10 cargo … -j 3`, tests `-- --test-threads=3` ; les
   implémenteurs ne lancent jamais `nyris-app` (tests sans tête) ; aucun processus laissé derrière soi.
@@ -321,7 +323,7 @@ Règles du dépôt et de la machine :
     `extra_args` → la surcharge remplace `launch`, arguments à la suite).
   - `resume_argv_rules` (`claude` modèle et effort → `["claude", "--model", "m", "--effort", "high", "--resume",
     "<id>"]` ; permission `default` et `bypassPermissions` jamais émises, `plan` émise ; `codex` → `["codex",
-    "--no-daemon", "resume", "<id>"]` ; agent sans reprise → `None`).
+    "resume", "--no-daemon", "<id>"]` (ordre de la spec §5.7) ; agent sans reprise → `None`).
   - `session_ids_are_lowercase_v4` (version 4, aucune majuscule).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « runtime : catalogue des agents (d'après Orca) et arguments de lancement ».
@@ -350,7 +352,7 @@ Règles du dépôt et de la machine :
     `agents.default` s'il est installé et activé, sinon `claude` s'il l'est, sinon le premier installé et activé ;
     désactivés : `agents.disabled` sinon ceux d'Orca `default_disabled`) ; `Agents::on_app_connected(&self)` (appelée
     par `server.rs` à un `Hello` de `ClientKind::App`, redétection si la dernière a plus de 5 min).
-  - `server.rs` : bras 85 (`AgentCatalogGet` → `catalog(false)`) et 86 (`AgentDetect` → `catalog(force)`) ; réponse 44.
+  - `server.rs` : bras 85 (`AgentCatalogGet` → `catalog(false)`) et 86 (`AgentDetect` → `catalog(force)`) ; réponse 45 (`AgentReply::Catalog`).
 - [ ] **Step 1 : tests rouges** :
   - `settings.rs` : `settings_win_over_orca_import` (`settings.json` `{"agents":{"default":"codex"}}` + import
     `{"default":"claude","disabled":["gemini"]}` → défaut `codex`, désactivés `["gemini"]`) ; `bad_types_ignored`
@@ -379,8 +381,8 @@ terminals/mod.rs}` ; Create `crates/nyris-daemon/src/agents/foreground.rs` ; Tes
     `None`, cas d'un pty-host d'avant J6).
   - `terminals/mod.rs` : `Terminals::foreground_name(&self, id: &str) -> Option<(u32, String)>` (groupe au premier
     plan et son nom ; `None` sans shell, sans capacité, sans nom) ; `probe` rend aussi le nom : `Probe { state,
-    command }` (nom vide si inconnu). La confirmation de fermeture de J4a lit `Probe.command` sans changement côté app
-    (elle l'affiche déjà quand il est rempli).
+    command }` (nom vide si inconnu). La confirmation de fermeture de J4a lit `Probe.command`
+    (`close_guard::probe` → `terminal_probe_full`) : « Claude travaille » pour un agent du catalogue, sinon la commande.
   - `foreground.rs` : `pub(crate) struct ForegroundCache` (par terminal : `(pid, nom, lu_à)`) ;
     `ForegroundCache::agent(&self, terms: &Terminals, id: &str, max_age: Duration) -> Option<(u32, &'static
     AgentDef)>` (relit si plus vieux que `max_age`) ; `ForegroundCache::schedule_after_command(&self, id)` (relecture
@@ -593,7 +595,7 @@ terminals/mod.rs (list remplit TerminalInfo.agent),server.rs}` ; Test : `#[cfg(t
       `Prompt` (vérifié `IDLE` par le côté asynchrone) → plus d'état, sauf un `done` non vu gardé jusqu'à `Seen`.
   - `mod.rs` : `Agents::states(&self) -> Vec<v1::TerminalAgent>` ; publication de `AgentChanged` regroupée sur 100 ms ;
     `TerminalInfo.agent` rempli par `Terminals::list`.
-  - `server.rs` : bras 87 → `states()`, réponse 45 ; `CAPABILITIES` gagne `CAP_AGENT`.
+  - `server.rs` : bras 87 → `states()`, réponse 45 (`AgentReply::States`) ; `CAPABILITIES` gagne `CAP_AGENT`.
 - [ ] **Step 1 : tests rouges** :
   - `state.rs` : `hook_table` (une ligne par ligne de la table §5.4, dont `PostToolBatch` qui libère un `blocked` et
     `Interrupt` → `idle`) ; `hooks_beat_osc` (`blocked` par hook puis rapport 7501 `working` → reste `blocked` ; après
@@ -646,7 +648,7 @@ main.rs}`, `crates/nyris-runtime/src/client.rs` (le `Hello` de l'app annonce `ag
     la connexion et à chaque `AgentChanged` (une relecture en vol à la fois, la suivante regroupée) ; vide si le démon
     n'annonce pas `agent.v1`.
   - `agent_badge.rs` : `pub fn badge(state: &v1::AgentState, tokens: &NyrisTokens) -> Option<Badge>` (`Badge { color,
-    icon: Option<IconName>, label: SharedString }`) : `working` → `agent_working` ; `blocked` → `agent_waiting` + icône
+    icon: Option<IconName>, label: SharedString }`) : `working` → `agent_working` + icône d'activité ; `blocked` → `agent_waiting` + icône
     cadenas (`permission`), point d'interrogation (`question`), clé (`auth`) ; `done` non vu → `agent_done` ; `idle` et
     `error` → `agent_idle` (`error` avec l'icône d'avertissement). Libellés exacts : « <Nom> travaille », « <Nom> attend
     votre permission », « <Nom> attend votre réponse », « <Nom> attend une connexion », « <Nom> a fini », « <Nom> au
@@ -655,12 +657,12 @@ main.rs}`, `crates/nyris-runtime/src/client.rs` (le `Hello` de l'app annonce `ag
     de l'onglet devient « <titre>, <libellé> ».
 - [ ] **Step 1 (12a) : tests rouges** : `agent_badge.rs` `badge_mapping` (chaque statut et motif → couleur, icône,
   libellé exact) ; `tab_bar.rs` `tab_shows_agent_badge` (faux démon avec `agent.v1` : `AgentChanged` puis
-  `AgentStates` `working` → point ambre, libellé « api, Claude travaille ») ; `no_badge_without_capability` (faux démon
+  `AgentStates` `working` → point `agent_working`, libellé « api, Claude travaille ») ; `no_badge_without_capability` (faux démon
   sans `agent.v1` → aucune requête 87, aucun point).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes ; **Step 5 :** commit « app : pastille
   d'état des agents sur les onglets ».
 - [ ] **Step 6 (12b, après fusion de D et A) :** test `tab_badge_end_to_end` (démon réel, app sans tête : faux agent
-  `claude` qui envoie un rapport 7501 `working` → pastille ambre ; puis hook `Stop` → `done`) ; `THIRD_PARTY_NOTICES.md`
+  `claude` qui envoie un rapport 7501 `working` → pastille « travaille » ; puis hook `Stop` → `done`) ; `THIRD_PARTY_NOTICES.md`
   (section Orca : catalogue, grammaire et sonde 7501, règles d'états et de titre, clés d'agent importées) ;
   `docs/features.md` : lignes 255, 259 (réception), 260 (règles intégrées), 264, 303 cochées « J6a » ; 256 et 257
   annotées « J6a, sans WSL ni variables d'environnement » ; 271–302 annotées « état J6a ». Portes complètes.

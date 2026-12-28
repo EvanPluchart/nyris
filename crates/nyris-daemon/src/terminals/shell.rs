@@ -327,7 +327,7 @@ pub(crate) fn find_executable(
 /// (`sanitize_pathext_entries`).
 // ponytail: copie de la résolution du pty-host (binaire à part) ; la déplacer dans `nyris-runtime`
 // si une troisième copie apparaît.
-fn pathext_list(pathext: Option<&str>) -> Vec<&str> {
+pub(crate) fn pathext_list(pathext: Option<&str>) -> Vec<&str> {
     let exts: Vec<&str> = pathext
         .unwrap_or_default()
         .split(';')
@@ -421,10 +421,9 @@ fn system_pty_limit() -> Option<usize> {
     static LIMIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         let text = if cfg!(target_os = "macos") {
-            let out = std::process::Command::new("/usr/sbin/sysctl")
-                .args(["-n", "kern.tty.ptmx_max"])
-                .output()
-                .ok()?;
+            let mut sysctl = std::process::Command::new("/usr/sbin/sysctl");
+            crate::agents::token::scrub_nyris_env(&mut sysctl);
+            let out = sysctl.args(["-n", "kern.tty.ptmx_max"]).output().ok()?;
             String::from_utf8(out.stdout).ok()?
         } else if cfg!(target_os = "linux") {
             std::fs::read_to_string("/proc/sys/kernel/pty/max").ok()?
@@ -479,8 +478,11 @@ pub(crate) fn command(
             .filter_map(|(k, v)| Some(format!("{}={}", k.to_str()?, v.to_str()?)))
             .collect(),
     };
+    // Identité d'un terminal Nyris héritée (démon lancé depuis l'un d'eux) : jamais transmise, le
+    // terminal reçoit la sienne en dernier (`agents::token::terminal_env`).
     let mut env: Vec<String> = base
         .into_iter()
+        .filter(|kv| !crate::agents::token::is_identity(kv))
         .chain(env)
         .chain(
             [

@@ -187,6 +187,9 @@ pub(crate) fn command(
     mode: Mode,
 ) -> Command {
     let mut cmd = Command::new("git");
+    // Ni l'identité d'un terminal Nyris ni aucune `NYRIS_*` du démon : un crochet git qui lancerait un
+    // agent parlerait au nom de ce terminal (J6a).
+    crate::agents::token::scrub_nyris_env_tokio(&mut cmd);
     // Messages anglais pour `failure_code`, sans toucher la locale des crochets : `LANGUAGE` passe
     // avant `LC_ALL` dès que la locale n'est pas `C` (et en `C`, git parle déjà anglais).
     cmd.current_dir(cwd)

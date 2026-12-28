@@ -195,7 +195,9 @@ fn junction(source: &Path, target: &Path) -> std::io::Result<()> {
     // Celui du système, pas un `cmd.exe` posé à côté du démon ; `/d` : sans la commande `AutoRun`.
     let system = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let cmd = Path::new(&system).join("System32").join("cmd.exe");
-    let status = std::process::Command::new(cmd)
+    let mut mklink = std::process::Command::new(cmd);
+    crate::agents::token::scrub_nyris_env(&mut mklink);
+    let status = mklink
         .args(["/d", "/c", "mklink", "/J"])
         .args([target, source])
         .stdin(std::process::Stdio::null())

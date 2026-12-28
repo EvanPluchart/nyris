@@ -302,11 +302,11 @@ mod unix {
             Ok(())
         }
 
-        /// Processus au premier plan (à défaut l'enfant) et son dossier courant ;
-        /// `cwd` vide s'il est inconnu. Rien une fois l'enfant récolté : les
+        /// Processus au premier plan (à défaut l'enfant), son dossier courant et son nom court ;
+        /// `cwd` ou `name` vides s'ils sont inconnus. Rien une fois l'enfant récolté : les
         /// numéros ont pu être réattribués.
         pub fn inspect(&self) -> v1::InspectOk {
-            use crate::process_inspect::{foreground_pgrp, process_cwd};
+            use crate::process_inspect::{foreground_pgrp, process_cwd, process_name};
             let state = self.state();
             if state.reaped {
                 return v1::InspectOk::default();
@@ -321,6 +321,7 @@ mod unix {
             v1::InspectOk {
                 pid: pid as u32,
                 cwd,
+                name: process_name(pid).unwrap_or_default(),
             }
         }
 

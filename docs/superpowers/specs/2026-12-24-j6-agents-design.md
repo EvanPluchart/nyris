@@ -144,7 +144,8 @@ propriétaire n'apparaît ici.
   - `agent.usage.v1` : limites, comptes, statistiques (J6d) ;
   - `agent.assist.v1` : génération, envoi à un agent, sessions, attribution (J6e).
 
-  Un client sans ces capacités ne voit rien de nouveau. Une app J6 face à un démon plus ancien masque pastilles,
+  Un client sans ces capacités ne voit rien de nouveau. Face à un démon qui n'annonce pas `agent.v1`, le client
+  refuse localement ses requêtes d'agent par `unknown_method`, sans rien envoyer. Une app J6 face à un démon plus ancien masque pastilles,
   section Agents et éléments d'usage, avec le toast « Démon trop ancien » de J4 §5.3.
 - **Taille de trame : 16 Mio.** Un hook de Claude peut porter un fichier entier (`Write`) : `nyris hook` réduit
   l'événement avant l'envoi (§5.3), plafonné à 64 Kio.
@@ -579,7 +580,8 @@ installé, comme `agentStatusHooksEnabled` d'Orca. Le démon pose, vérifie et r
 
 ### 5.8 Attention et notifications
 
-- **Pastilles** (jetons de J1 : ambre = travaille, danger = besoin de vous, succès = fini, atténué = au repos) :
+- **Pastilles** (jetons de J1 : premier plan neutre + icône d'activité = travaille, danger = besoin de vous, succès =
+  fini, atténué = au repos) :
   - onglet : point à gauche du titre ; un `blocked` ajoute l'icône du motif (cadenas, point d'interrogation, clé) ;
   - carte d'espace (reporté de J3 §8) : un point par état présent, avec un compte (`◉2`) ; la carte n'est jamais en
     veille tant qu'un agent y vit (report J3 §8) ; « Mettre en veille » liste les agents vivants avant de confirmer ;
@@ -795,7 +797,7 @@ Noms indicatifs ; numéros arrêtés par plan.
 
 | Plan | `Request` | `Response` | `Event` | Champs |
 |---|---|---|---|---|
-| J6a (`agent.v1`) | 85 `AgentCatalogGet`, 86 `AgentDetect { force }`, 87 `AgentStatesGet`, 88 `AgentHookEvent { terminal_id, token, agent, event, fields, stamp_ms }` | 44 `AgentCatalog`, 45 `AgentStates` | 14 `AgentChanged` | `TerminalInfo.agent` 12 (`AgentState`), `Probe.command` 2, `InspectOk.name` 3 |
+| J6a (`agent.v1`) | 85 `AgentCatalogGet`, 86 `AgentDetect { force }`, 87 `AgentStatesGet`, 88 `AgentHookEvent { terminal_id, token, agent, event, fields, stamp_ms }` | 45 `AgentReply { oneof catalog, states }`, réponse unique (44 est pris par J5e, `cleanup_started`) | 14 `AgentChanged` | `TerminalInfo.agent` 12 (`AgentState`), `Probe.command` 2, `InspectOk.name` 3 |
 | J6b (`agent.v1`) | 89 `AgentIntegrationGet`, 90 `AgentIntegrationSet { agent, account_id, enabled }` | 46 `AgentIntegrations` | — | `TerminalCreate.agent` 10, `WorkspaceCreate.agent` 13 (`AgentLaunch`) |
 | J6c (`agent.v1`) | 91 `AgentSeen { terminal_ids }` | — | — | `Workspace.muted` 41, `WorkspaceUpdate.muted` 14 |
 | J6d (`agent.usage.v1`) | 92 `UsageGet`, 93 `UsageRefresh`, 94 `AccountList`, 95 `AccountAction { kind, … }` (ajouter, retirer, défaut, pause, renommer, ordre, utiliser une remise à zéro), 96 `StatsGet { from, to }` | 47 `Usage`, 48 `Accounts`, 49 `Stats` | 15 `UsageChanged` | — |
@@ -835,8 +837,9 @@ les notifications de cet espace ».
 
 ### 5.21 Apparence
 
-Atelier : graphite `#0e0f11`, un seul accent ambre `#e0a458`, dense. L'ambre ne sert qu'à « travaille », au focus et
-au style « relancé » (J1) ; besoin de vous = danger, fini = succès, au repos = atténué ; la couleur ne porte jamais
+Atelier : graphite `#0e0f11`, un seul accent ambre `#e0a458`, dense. L'ambre reste réservé au focus, au non-lu, au
+setup en cours, à la ligne de dépôt et au style « relancé » (J1) ; « travaille » = premier plan neutre (`foreground`)
+avec l'icône d'activité, jamais confondu avec le point non-lu ambre ; besoin de vous = danger, fini = succès, au repos = atténué ; la couleur ne porte jamais
 seule l'information (icône du motif, texte de l'infobulle). Le marqueur d'attribution est un trait atténué, pas une
 couleur nouvelle. Thèmes clair et sombre recalculés par `NyrisTokens` (J1).
 
@@ -845,7 +848,7 @@ couleur nouvelle. Thèmes clair et sombre recalculés par `NyrisTokens` (J1).
 | Mesure | Budget |
 |---|---|
 | `nyris hook` hors de Nyris (variable vide) | aucun lancement du binaire ; seul le test du shell |
-| `nyris hook` dans Nyris, de bout en bout | ≤ 20 ms p50, ≤ 300 ms au pire (puis dossier d'attente) |
+| `nyris hook` dans Nyris, de bout en bout | ≤ 20 ms p50, ≤ 500 ms au pire : 200 ms de stdin, 300 ms d'envoi (puis dossier d'attente) |
 | Événement de hook → pastille à l'écran | ≤ 150 ms (regroupement de 100 ms compris) |
 | Script `statusLine` enchaîné | ≤ 5 ms de plus que la commande d'origine |
 | Détection des 47 agents | ≤ 50 ms (recherche dans le `PATH`, sans lancement) |
@@ -925,8 +928,8 @@ Les variables sont aussi posées dans le terminal hors de Nyris qui sert de tém
   `hooks.json` avec une entrée approuvée ; activer Claude et Codex ; relire les deux fichiers : entrées tierces
   intactes (égalité JSON), entrées Nyris marquées en fin, entrée tierce de Codex toujours approuvée ; ouvrir Codex : aucune demande d'approbation ; `claude` dans iTerm : rien
   de changé, `statusLine` d'origine affiché.
-- **États** : `claude` tapé à la main dans un terminal Nyris ; une invite → ambre ; une commande à permission →
-  danger + notification (fenêtre au second plan) ; fin → succès, non-lu sur la carte, `◌` puis `●` dans le titre.
+- **États** : `claude` tapé à la main dans un terminal Nyris ; une invite → premier plan neutre avec l'icône
+  d'activité (pas d'ambre) ; une commande à permission → danger + notification (fenêtre au second plan) ; fin → succès, non-lu sur la carte, `◌` puis `●` dans le titre.
 - **Reprise** : trois agents (deux Claude, un Codex) en cours, et un omp lancé par Nyris, redémarrer le Mac ; au retour, chacun repart sur sa
   session sans clic, badge « relancé » ; un agent fini avant l'arrêt ne repart pas.
 - **Lancement** : ⌘⌥T ; « Nouvel espace » avec agent et invite et `wait-for-setup` ; commande rapide d'invite.

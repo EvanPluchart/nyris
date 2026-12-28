@@ -46,6 +46,7 @@ use crate::db::Db;
 use crate::pty_host::{PtyEvent, PtyHostClient};
 use crate::server::{ConnHandle, response};
 use journal::Mark;
+pub(crate) use session::AgentSignal;
 use session::{Cmd, Op, Outputs, Store, Terminal};
 
 /// Pause de `supervise` entre deux connexions, doublée à chaque échec.
@@ -140,6 +141,8 @@ pub(crate) struct Terminals {
     login_env: watch::Receiver<LoginEnv>,
     /// `LOGIN_ENV_TIMEOUT` après le démarrage du démon.
     login_deadline: tokio::time::Instant,
+    /// Repères d'agent des terminaux (OSC 7501, 9, 777), pris une fois par `Agents` (J6a).
+    agent_signals: Mutex<Option<mpsc::UnboundedReceiver<session::AgentSignal>>>,
     /// Vrai une fois les terminaux connus restaurés (`restore`) : les requêtes qui lisent ou changent
     /// les terminaux ou la disposition l'attendent (`wait_restored`), sans quoi un client verrait une
     /// liste partielle et retirerait de sa disposition les terminaux pas encore restaurés.
@@ -246,6 +249,7 @@ pub(crate) fn start(
     let (events, _) = broadcast::channel(EVENTS);
     let (reap, mut reaped) = mpsc::unbounded_channel();
     let (login_tx, login) = watch::channel(LoginEnv::Pending);
+    let (agent_tx, agent_rx) = mpsc::unbounded_channel();
     // `NYRIS_LOGIN_ENV=0` (tests, `.cargo/config.toml`) : pas de shell de connexion lancé.
     if std::env::var_os("NYRIS_LOGIN_ENV").is_some_and(|v| v == "0") {
         login_tx.send_replace(LoginEnv::Failed);
@@ -289,6 +293,7 @@ pub(crate) fn start(
             db: Some(db.clone()),
             reap,
             local_url: Arc::default(),
+            agent: agent_tx,
         },
         clients: Mutex::new(HashMap::new()),
         streams: Arc::default(),
@@ -300,6 +305,7 @@ pub(crate) fn start(
         settings: paths.settings_path(),
         login_env: login,
         login_deadline: tokio::time::Instant::now() + LOGIN_ENV_TIMEOUT,
+        agent_signals: Mutex::new(Some(agent_rx)),
         restored: watch::Sender::new(false),
         activity: broadcast::channel(EVENTS).0,
         reborns: Notify::new(),
@@ -380,6 +386,11 @@ impl Terminals {
         lock(&self.map)
     }
 
+    /// Le terminal `id` est connu (vivant ou sorti, pas encore oublié).
+    pub(crate) fn knows(&self, id: &str) -> bool {
+        self.get(id).is_some()
+    }
+
     fn get(&self, id: &str) -> Option<Arc<Terminal>> {
         self.map().get(id).cloned()
     }
@@ -424,6 +435,23 @@ impl Terminals {
             })
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// Repères d'agent de tous les terminaux ; `None` après le premier appel.
+    pub(crate) fn take_agent_signals(
+        &self,
+    ) -> Option<mpsc::UnboundedReceiver<session::AgentSignal>> {
+        self.agent_signals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// Verdict de la sonde 7501 `seq` du terminal `id` (agent du catalogue au premier plan ou non).
+    pub(crate) fn status_verdict(&self, id: &str, seq: u64, agent: bool) {
+        if let Some(term) = self.get(id) {
+            term.send(Cmd::StatusVerdict(seq, agent));
+        }
     }
 
     /// Espace du terminal `terminal_id`, `None` hors espace ou s'il est inconnu.
@@ -472,6 +500,22 @@ impl Terminals {
     /// `settings.json` du démon.
     pub(crate) fn settings_path(&self) -> &Path {
         &self.settings
+    }
+
+    /// `PATH` de l'environnement de connexion s'il est résolu, sinon celui du démon ; sans attendre.
+    pub(crate) fn login_path_now(&self) -> Option<std::ffi::OsString> {
+        if let LoginEnv::Resolved(env) = &*self.login_env.borrow() {
+            let path = env.iter().rev().find(|(k, _)| k == "PATH");
+            if let Some((_, v)) = path {
+                return Some(v.into());
+            }
+        }
+        std::env::var_os("PATH")
+    }
+
+    /// L'environnement de connexion est résolu ou en échec : `login_path_now` ne changera plus.
+    pub(crate) fn login_settled(&self) -> bool {
+        !matches!(&*self.login_env.borrow(), LoginEnv::Pending)
     }
 
     /// Diffuse `kind` à toutes les connexions.
@@ -526,11 +570,13 @@ impl Terminals {
     /// attendu en même temps (`HOST_WAIT` au plus) : un hôte d'avant `pty.batch.v1` ne reçoit
     /// jamais un script `.cmd`/`.bat` réglé, le shell par défaut part à sa place. `workspace_id` : son
     /// historique du shell (`history::apply`), le même à la création et à chaque relance.
+    /// `identity` (`agents::token::terminal_env`) est posée en dernier.
     fn command(
         &self,
         argv: Vec<String>,
         env: Vec<String>,
         workspace_id: Option<String>,
+        identity: Vec<String>,
     ) -> impl Future<Output = (Vec<String>, Vec<String>, Option<String>)> + Send + 'static {
         let integration = self
             .integration
@@ -584,6 +630,7 @@ impl Terminals {
             };
             let scope = history::Scope::read(&settings);
             history::apply(&mut env, &shell, workspace_id, root, scope);
+            env.extend(identity);
             (argv, env, notice)
         }
     }
@@ -793,7 +840,23 @@ impl Terminals {
             home_dir()
         };
         let workspace_id = term.meta().workspace_id.clone();
-        let command = self.command(Vec::new(), Vec::new(), workspace_id);
+        // Shell neuf, jeton neuf : son empreinte est rangée avant le `Spawn`.
+        let (identity, hash) =
+            crate::agents::token::terminal_env(&term.id, workspace_id.as_deref());
+        // L'empreinte d'avant, remise si ce `Spawn` est refusé alors qu'un shell d'avant vit (réponse d'un
+        // `Spawn` précédent perdue, `exists`) : ce shell porte encore l'ancien jeton.
+        let token_db = self.persist.as_ref().map(|p| p.db.clone());
+        let previous_hash = self.persist.as_ref().and_then(|p| {
+            let db = p.db();
+            let previous = db.agent_token_hash(&term.id).ok().flatten();
+            logged(
+                "jeton d'agent",
+                &term.id,
+                db.agent_token_set(&term.id, &hash),
+            );
+            previous
+        });
+        let command = self.command(Vec::new(), Vec::new(), workspace_id, identity);
         let host = self.host.clone();
         let reap = self.out.reap.clone();
         tokio::spawn(async move {
@@ -889,6 +952,17 @@ impl Terminals {
                     // entre-temps (`List` : un `Spawn` d'avant a abouti, celui-ci est refusé, `exists`) :
                     // le shell vit, une relance le remettrait à zéro.
                     meta.spawn_deferred = meta.pid == 0;
+                    if meta.pid != 0
+                        && let (Some(db), Some(previous)) = (&token_db, previous_hash)
+                    {
+                        drop(meta);
+                        let db = db.lock().unwrap_or_else(|e| e.into_inner());
+                        logged(
+                            "jeton d'agent",
+                            &term.id,
+                            db.agent_token_set(&term.id, &previous),
+                        );
+                    }
                 }
             }
         });
@@ -1165,8 +1239,11 @@ impl Terminals {
         // 10 s au pire (connexion tombée pendant l'attente), le délai du CLI.
         self.wait_restored().await;
         let workspace_id = workspace.as_ref().map(|(id, _)| id.clone());
+        let id = uuid::Uuid::now_v7().to_string();
+        let (identity, token_hash) =
+            crate::agents::token::terminal_env(&id, workspace_id.as_deref());
         let ((argv, env, notice), client) = tokio::join!(
-            self.command(req.argv, req.env, workspace_id),
+            self.command(req.argv, req.env, workspace_id, identity),
             self.wait_host()
         );
         client?;
@@ -1179,7 +1256,6 @@ impl Terminals {
         )?;
         // Plus aucune attente d'ici l'inscription : la réservation ne survit pas à un demandeur parti.
         let reserved = self.reserve()?;
-        let id = uuid::Uuid::now_v7().to_string();
         let (cols, rows) = size(
             if req.cols == 0 { 80 } else { req.cols },
             if req.rows == 0 { 24 } else { req.rows },
@@ -1203,6 +1279,7 @@ impl Terminals {
             p.db()
                 .in_transaction(|db| {
                     db.terminal_insert_in(&id, &cwd, background, workspace_id.as_deref())?;
+                    db.agent_token_set(&id, &token_hash)?;
                     if tab_title.is_some() || tab_color.is_some() {
                         db.terminal_set_tab_hints(&id, tab_title.as_deref(), tab_color.as_deref())?;
                     }
@@ -1302,6 +1379,7 @@ impl Terminals {
                     workspace_id: meta.workspace_id.clone().unwrap_or_default(),
                     tab_title: meta.tab_title.clone().unwrap_or_default(),
                     tab_color: meta.tab_color.clone().unwrap_or_default(),
+                    agent: None,
                 }
             })
             .collect();
@@ -1527,12 +1605,18 @@ impl Terminals {
 
     /// Un programme tourne-t-il dans le terminal (voir `TerminalProbe`) ?
     pub(crate) async fn probe(&self, id: &str) -> Result<v1::ProbeState, v1::Error> {
+        Ok(self.probe_full(id).await?.0)
+    }
+
+    /// `probe`, et le nom court du processus au premier plan quand ce n'est pas le shell (`Probe.command`,
+    /// vide : inconnu, pty-host d'avant J6).
+    pub(crate) async fn probe_full(&self, id: &str) -> Result<(v1::ProbeState, String), v1::Error> {
         self.wait_restored().await;
         let term = self.get(id).ok_or_else(|| not_found(id))?;
         let (pid, phase) = {
             let meta = term.meta();
             if meta.exit.is_some() {
-                return Ok(v1::ProbeState::Idle);
+                return Ok((v1::ProbeState::Idle, String::new()));
             }
             (meta.pid, meta.last_phase)
         };
@@ -1540,14 +1624,35 @@ impl Terminals {
         #[cfg(unix)]
         let foreground = self.foreground(id, pid).await;
         #[cfg(not(unix))]
-        let foreground = None;
-        Ok(probe_state(foreground, pid, phase))
+        let foreground: Option<(u32, String)> = None;
+        let command = match &foreground {
+            Some((fg, name)) if *fg != pid => name.clone(),
+            _ => String::new(),
+        };
+        let state = probe_state(foreground.map(|(fg, _)| fg), pid, phase);
+        Ok((state, command))
     }
 
-    /// Groupe au premier plan du PTY `id` (`pty.inspect.v1`) ; `None` sans shell lancé (`pid` 0), sans
-    /// la capacité, en cas d'échec, ou une fois l'enfant récolté (pid 0).
+    /// Groupe au premier plan du terminal `id` et son nom court ; `None` sans shell, sans la capacité,
+    /// en cas d'échec, ou sans nom (pty-host d'avant J6, tenu pour inconnu sans erreur ; Windows).
+    pub(crate) async fn foreground_name(&self, id: &str) -> Option<(u32, String)> {
+        #[cfg(unix)]
+        {
+            let pid = self.get(id)?.meta().pid;
+            let (fg, name) = self.foreground(id, pid).await?;
+            (!name.is_empty()).then_some((fg, name))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = id;
+            None
+        }
+    }
+
+    /// Groupe au premier plan du PTY `id` (`pty.inspect.v1`) et son nom (vide : inconnu) ; `None` sans
+    /// shell lancé (`pid` 0), sans la capacité, en cas d'échec, ou une fois l'enfant récolté (pid 0).
     #[cfg(unix)]
-    async fn foreground(&self, id: &str, pid: u32) -> Option<u32> {
+    async fn foreground(&self, id: &str, pid: u32) -> Option<(u32, String)> {
         if pid == 0 {
             return None;
         }
@@ -1556,7 +1661,7 @@ impl Terminals {
             return None;
         }
         match client.inspect(id).await {
-            Ok(found) => (found.pid != 0).then_some(found.pid),
+            Ok(found) => (found.pid != 0).then_some((found.pid, found.name)),
             Err(e) => {
                 tracing::debug!(pty_id = id, error = %e, "sonde");
                 None
@@ -1824,6 +1929,7 @@ pub(crate) mod tests {
                 db: None,
                 reap: mpsc::unbounded_channel().0,
                 local_url: Arc::default(),
+                agent: mpsc::unbounded_channel().0,
             },
             clients: Mutex::default(),
             streams: Arc::default(),
@@ -1831,11 +1937,20 @@ pub(crate) mod tests {
             settings: PathBuf::new(),
             login_env: watch::channel(LoginEnv::Failed).1,
             login_deadline: tokio::time::Instant::now(),
+            agent_signals: Mutex::new(None),
             restored: watch::Sender::new(true),
             activity: broadcast::channel(EVENTS).0,
             reborns: Notify::new(),
         };
         (terminals, host_tx)
+    }
+
+    /// `bare`, avec `settings` pour `settings.json`.
+    #[cfg(unix)]
+    pub(crate) fn bare_with_settings(settings: PathBuf) -> Terminals {
+        let (mut terminals, _) = bare();
+        terminals.settings = settings;
+        terminals
     }
 
     /// Terminal inscrit et vivant pour le démon, sans PTY (tests des autres modules).
@@ -1874,6 +1989,12 @@ pub(crate) mod tests {
     }
 
     /// Sortie notée du terminal `id`, sans évènement.
+    /// Terminal connu rattaché à l'espace `workspace_id`.
+    #[cfg(unix)]
+    pub(crate) fn set_workspace(terminals: &Terminals, id: &str, workspace_id: &str) {
+        terminals.get(id).unwrap().meta().workspace_id = Some(workspace_id.into());
+    }
+
     pub(crate) fn set_exit(terminals: &Terminals, id: &str, code: i32) {
         terminals.get(id).unwrap().meta().exit = Some(Some(code));
     }
@@ -2755,6 +2876,124 @@ pub(crate) mod tests {
             }
         });
         (client, seen)
+    }
+
+    /// Faux pty-host qui garde les octets de chaque `Write` (réponses de l'émulateur), dans l'ordre.
+    fn fake_host_writes() -> (Arc<PtyHostClient>, Arc<Mutex<Vec<u8>>>) {
+        use nyris_protocol::v1::{
+            HostResponse, PtyHostFrame, host_request::Method, host_response, pty_host_frame::Kind,
+        };
+        use nyris_protocol::{read_frame, write_frame};
+        let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let client = Arc::new(PtyHostClient::start(ours, Vec::new()));
+        let log = written.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(frame)) = read_frame::<_, PtyHostFrame>(&mut theirs).await {
+                let Some(Kind::Request(req)) = frame.kind else {
+                    continue;
+                };
+                if let Some(Method::Write(w)) = req.method {
+                    lock(&log).extend_from_slice(&w.data);
+                }
+                let frame = PtyHostFrame {
+                    kind: Some(Kind::Response(HostResponse {
+                        id: req.id,
+                        result: Some(host_response::Result::Done(v1::Done {})),
+                    })),
+                };
+                if write_frame(&mut theirs, &frame).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (client, written)
+    }
+
+    /// Terminaux, terminal `t`, ses écritures, ses repères d'agent.
+    type Probed = (
+        Terminals,
+        Arc<Terminal>,
+        Arc<Mutex<Vec<u8>>>,
+        mpsc::UnboundedReceiver<AgentSignal>,
+    );
+
+    /// Terminal `t` derrière un faux pty-host qui garde ses écritures, ses repères d'agent sur le
+    /// récepteur rendu.
+    fn probed() -> Probed {
+        let (mut terminals, host) = bare();
+        let (tx, rx) = mpsc::unbounded_channel();
+        terminals.out.agent = tx;
+        let (client, written) = fake_host_writes();
+        host.send_replace(Some(client));
+        std::mem::forget(host);
+        let term = add(&terminals, "t");
+        (terminals, term, written, rx)
+    }
+
+    /// Sonde 7501 puis DA1 dans le même bloc, verdict « agent » : la réponse à la sonde part avant celle
+    /// à DA1 (Claude conclut sinon que le terminal ignore le protocole).
+    #[tokio::test]
+    async fn probe_reply_precedes_da1() {
+        let (terminals, term, written, mut rx) = probed();
+        let data = b"\x1b]7501;?\x1b\\\x1b[c".to_vec();
+        let end = data.len() as u64;
+        term.feed(data, end);
+        let Some(AgentSignal::StatusQuery(id, seq)) = rx.recv().await else {
+            panic!("sonde attendue")
+        };
+        assert_eq!(id, "t");
+        // Rien ne part avant le verdict.
+        sleep(Duration::from_millis(50)).await;
+        assert!(lock(&written).is_empty(), "réponse partie avant le verdict");
+        terminals.status_verdict("t", seq, true);
+        until("réponses écrites", || {
+            lock(&written).len() > crate::agents::status_osc::PROBE_REPLY.len()
+        })
+        .await;
+        let out = lock(&written).clone();
+        assert!(
+            out.starts_with(crate::agents::status_osc::PROBE_REPLY),
+            "{out:?}"
+        );
+        assert!(
+            out[crate::agents::status_osc::PROBE_REPLY.len()..].starts_with(b"\x1b[?"),
+            "{out:?}"
+        );
+    }
+
+    /// Aucun verdict en 250 ms (simple shell, démon occupé) : DA1 part seul, sans réponse à la sonde.
+    #[tokio::test]
+    async fn probe_timeout_releases_replies() {
+        let (_terminals, term, written, mut rx) = probed();
+        let data = b"\x1b]7501;?\x07\x1b[c".to_vec();
+        let end = data.len() as u64;
+        term.feed(data, end);
+        assert!(matches!(
+            rx.recv().await,
+            Some(AgentSignal::StatusQuery(..))
+        ));
+        until("DA1 écrit", || !lock(&written).is_empty()).await;
+        let out = lock(&written).clone();
+        assert!(out.starts_with(b"\x1b[?"), "{out:?}");
+        assert!(!out.windows(5).any(|w| w == b"7501;"), "{out:?}");
+    }
+
+    /// Verdict « pas un agent » (`cat` d'un fichier forgé dans un shell) : aucune réponse à la sonde, DA1
+    /// part ; un rapport et une notification passent au côté asynchrone, qui jugera.
+    #[tokio::test]
+    async fn forged_probe_in_shell_gets_no_reply() {
+        let (terminals, term, written, mut rx) = probed();
+        let data = b"\x1b]7501;?\x07\x1b]7501;state=blocked:kind=permission\x07\x1b[c".to_vec();
+        let end = data.len() as u64;
+        term.feed(data, end);
+        let Some(AgentSignal::StatusQuery(_, seq)) = rx.recv().await else {
+            panic!("sonde attendue")
+        };
+        assert!(matches!(rx.recv().await, Some(AgentSignal::Status(..))));
+        terminals.status_verdict("t", seq, false);
+        until("DA1 écrit", || !lock(&written).is_empty()).await;
+        assert!(!lock(&written).windows(5).any(|w| w == b"7501;"));
     }
 
     /// Relance différée (pty-host injoignable), puis l'hôte revient : `relaunch` lance le shell tout

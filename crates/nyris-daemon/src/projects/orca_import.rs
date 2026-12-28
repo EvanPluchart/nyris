@@ -78,8 +78,16 @@ const CONSUMED: [&str; 17] = [
 ];
 
 /// Domaines lus, par nom (`repos`, `worktreeMeta`…).
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Domains(pub(crate) HashMap<String, Value>);
+
+/// Noms des domaines seulement : `settings` porte `agentDefaultEnv`, dont les valeurs peuvent être des
+/// clés d'API, jamais affichées.
+impl std::fmt::Debug for Domains {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
 
 impl Domains {
     fn get(&self, domain: &str) -> &Value {
@@ -97,6 +105,8 @@ pub(crate) struct Existing {
     /// La disposition `ui.sidebar` et sa version, si elle existe.
     pub sidebar: Option<(String, u64)>,
     pub trust: trust::Known,
+    /// Des réglages d'agent ont déjà été importés (`daemon_settings` clé `agents.orca`).
+    pub agent_settings: bool,
 }
 
 /// Ce qu'un import écrirait, et le rapport de l'aperçu.
@@ -111,6 +121,8 @@ pub(crate) struct ImportPlan {
     /// `ui.sidebar` à écrire et la version attendue.
     sidebar: Option<(String, u64)>,
     trusts: Vec<trust::Import>,
+    /// Réglages d'agent à poser (`agents.orca`), s'ils n'existent pas encore.
+    agent_settings: Option<Value>,
 }
 
 /// Dossier `userData` d'Orca (Electron, paquet `orca`) : macOS `~/Library/Application Support/orca`,
@@ -410,6 +422,68 @@ fn object_json(v: &Value) -> Option<String> {
     v.is_object().then(|| v.to_string())
 }
 
+/// `orca_id` de l'élément « Réglages des agents » du rapport : jamais celui d'un dépôt ni d'un groupe
+/// d'Orca (des identifiants générés).
+pub(crate) const AGENT_SETTINGS_ID: &str = "agents";
+
+/// Réglages d'agent d'Orca (J6a, spec §5.19), dans la forme que lit `agents::settings::read` :
+/// `defaultTuiAgent` → `default`, `disabledTuiAgents` → `disabled`, `agentCmdOverrides` → `commands`,
+/// `agentDefaultArgs` → `args` ; rangés pour J6b et J6c, sans code ici : `agentStatusHooksEnabled`,
+/// `notifications` (`enabled`, `agentTaskComplete`, `agentNeedsInput`, `terminalBell`, `suppressWhenFocused`,
+/// `dockUnreadBadge`), `keepComputerAwakeWhileAgentsRun`, `autoRenameBranchFromWork`. De `agentDefaultEnv`
+/// (valeurs possiblement secrètes), seulement les noms des variables, jamais importés. `None` : aucun
+/// réglage d'agent dans le profil.
+pub(crate) fn agent_settings(settings: &Value) -> (Option<Value>, Vec<String>) {
+    let mut out = serde_json::Map::new();
+    let mut copy = |from: &str, to: &str| {
+        let v = &settings[from];
+        if !v.is_null() {
+            out.insert(to.to_owned(), v.clone());
+        }
+    };
+    // `blank` (« aucun agent ») n'a pas d'équivalent en J6a : non importé (avertissement par l'appelant).
+    if settings["defaultTuiAgent"] != "blank" {
+        copy("defaultTuiAgent", "default");
+    }
+    // La liste vide est le défaut d'Orca : elle ne dit rien.
+    if settings["disabledTuiAgents"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+    {
+        copy("disabledTuiAgents", "disabled");
+    }
+    copy("agentCmdOverrides", "commands");
+    copy("agentDefaultArgs", "args");
+    copy("agentStatusHooksEnabled", "hooks_enabled");
+    copy("keepComputerAwakeWhileAgentsRun", "keep_awake");
+    copy("autoRenameBranchFromWork", "auto_rename_branch");
+    let notifications: serde_json::Map<String, Value> = [
+        "enabled",
+        "agentTaskComplete",
+        "agentNeedsInput",
+        "terminalBell",
+        "suppressWhenFocused",
+        "dockUnreadBadge",
+    ]
+    .into_iter()
+    .filter_map(|k| Some((k.to_owned(), settings["notifications"].get(k)?.clone())))
+    .collect();
+    if !notifications.is_empty() {
+        out.insert("notifications".into(), Value::Object(notifications));
+    }
+    // Noms seulement, toutes agents confondus, triés et sans doublon.
+    let mut names: Vec<String> = settings["agentDefaultEnv"]
+        .as_object()
+        .into_iter()
+        .flat_map(|by_agent| by_agent.values())
+        .filter_map(Value::as_object)
+        .flat_map(|vars| vars.keys().cloned())
+        .collect();
+    names.sort();
+    names.dedup();
+    ((!out.is_empty()).then_some(Value::Object(out)), names)
+}
+
 fn new_id() -> String {
     Uuid::now_v7().to_string()
 }
@@ -504,6 +578,7 @@ impl Existing {
             checkouts,
             workspaces: db.workspaces()?,
             sidebar: Some(db.layout_get(SIDEBAR)?).filter(|(_, v)| *v > 0),
+            agent_settings: db.setting_get(crate::agents::ORCA_SETTINGS_KEY)?.is_some(),
         })
     }
 }
@@ -1042,6 +1117,33 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
         }
     }
     plan.groups = groups.rows;
+    // Réglages d'agent : un élément à part (`orca_id` `AGENT_SETTINGS_ID`), importé avec la sélection
+    // par défaut ou nommé dans une liste explicite, comme un projet ; ajout seul, jamais d'écrasement.
+    let (agents, env_names) = agent_settings(domains.get("settings"));
+    if let Some(agents) = agents {
+        let bucket = if nyris.agent_settings { KNOWN } else { NEW };
+        plan.items.push(item(
+            "agent_settings",
+            AGENT_SETTINGS_ID,
+            "Réglages des agents",
+            "",
+            bucket,
+        ));
+        if imported(bucket, AGENT_SETTINGS_ID) {
+            plan.agent_settings = Some(agents);
+        }
+    }
+    if domains.get("settings")["defaultTuiAgent"] == "blank" {
+        plan.warnings.push(
+            "Agent par défaut d'Orca « aucun » non importé : Nyris choisit l'agent installé".into(),
+        );
+    }
+    if !env_names.is_empty() {
+        plan.warnings.push(format!(
+            "Variables d'environnement des agents non importées : {}",
+            env_names.join(", ")
+        ));
+    }
     plan
 }
 
@@ -1082,6 +1184,11 @@ pub(crate) fn apply(db: &Db, plan: &ImportPlan) -> rusqlite::Result<(Vec<String>
         copy_links(db, &plan.workspaces)?;
         for t in &plan.trusts {
             trust::import(db, t)?;
+        }
+        if let Some(agents) = &plan.agent_settings
+            && db.setting_get(crate::agents::ORCA_SETTINGS_KEY)?.is_none()
+        {
+            db.setting_put(crate::agents::ORCA_SETTINGS_KEY, agents)?;
         }
         let sidebar = match &plan.sidebar {
             Some((tree, version)) => db.layout_set(SIDEBAR, tree, Some(*version))?.is_ok(),
@@ -1969,6 +2076,118 @@ mod tests {
         let project = project_by_orca(&db.projects().unwrap(), id).id.clone();
         let mut all = db.checkouts().unwrap().into_iter();
         all.find(|c| c.project_id == project).unwrap()
+    }
+
+    fn agent_item(report: &v1::OrcaImportReport) -> Option<v1::OrcaImportBucket> {
+        let item = report.items.iter().find(|i| i.kind == "agent_settings")?;
+        Some(item.bucket())
+    }
+
+    /// Profil avec des réglages d'agent : `agents.orca` posé sans aucune valeur de variable, avertissement
+    /// avec les seuls noms ; aperçu sans écriture ; un second import ne remplace rien (`KNOWN`).
+    #[test]
+    fn imports_agent_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_data = tmp.path().join("orca");
+        let profile = orca_profile(&user_data, "p");
+        profile.put_document(
+            "settings",
+            &json!({
+                "defaultTuiAgent": "codex",
+                "disabledTuiAgents": ["gemini"],
+                "agentCmdOverrides": {"claude": "/opt/claude --x"},
+                "agentDefaultArgs": {"codex": "--search"},
+                "agentDefaultEnv": {"claude": {"ANTHROPIC_API_KEY": "sk-secret", "FOO": "1"}},
+                "agentStatusHooksEnabled": true,
+                "notifications": {"enabled": true, "terminalBell": false, "autre": 1},
+                "keepComputerAwakeWhileAgentsRun": true,
+                "autoRenameBranchFromWork": false
+            }),
+            1,
+        );
+        let projects = nyris(tmp.path());
+        // Aperçu : rien d'écrit.
+        let (preview, _, _) = run(&projects, &user_data, true, &[]);
+        assert_eq!(agent_item(&preview), Some(New));
+        assert!(
+            projects
+                .db()
+                .setting_get(crate::agents::ORCA_SETTINGS_KEY)
+                .unwrap()
+                .is_none()
+        );
+        let (report, _, _) = run(&projects, &user_data, false, &[]);
+        assert_eq!(agent_item(&report), Some(New));
+        let warning = report
+            .warnings
+            .iter()
+            .find(|w| w.starts_with("Variables d'environnement"))
+            .unwrap();
+        assert!(warning.ends_with("ANTHROPIC_API_KEY, FOO"), "{warning}");
+        let stored = projects
+            .db()
+            .setting_get(crate::agents::ORCA_SETTINGS_KEY)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored["default"], "codex");
+        assert_eq!(stored["commands"]["claude"], "/opt/claude --x");
+        assert_eq!(
+            stored["notifications"],
+            json!({"enabled": true, "terminalBell": false})
+        );
+        let text = format!("{report:?}{stored}");
+        assert!(!text.contains("sk-"), "{text}");
+        // Les réglages du démon : aucune valeur de variable.
+        let all: String = projects
+            .db()
+            .conn()
+            .query_row("SELECT group_concat(json) FROM daemon_settings", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(!all.contains("sk-secret"), "{all}");
+        // Lu par les réglages d'agent.
+        let read = crate::agents::settings::read(&tmp.path().join("absent.json"), Some(&stored));
+        assert_eq!(read.default.as_deref(), Some("codex"));
+        assert_eq!(read.commands["claude"], ["/opt/claude", "--x"]);
+        // Second import : connu, valeur inchangée même si Orca a changé.
+        profile.put_document("settings", &json!({"defaultTuiAgent": "aider"}), 2);
+        let (again, _, _) = run(&projects, &user_data, false, &[]);
+        assert_eq!(agent_item(&again), Some(Known));
+        let kept = projects
+            .db()
+            .setting_get(crate::agents::ORCA_SETTINGS_KEY)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept["default"], "codex");
+    }
+
+    /// Liste explicite : les réglages d'agent ne s'importent que nommés (`agents`), comme un projet.
+    #[test]
+    fn agent_settings_follow_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_data = tmp.path().join("orca");
+        let profile = orca_profile(&user_data, "p");
+        profile.put_document("settings", &json!({"defaultTuiAgent": "codex"}), 1);
+        let projects = nyris(tmp.path());
+        let stored = || {
+            projects
+                .db()
+                .setting_get(crate::agents::ORCA_SETTINGS_KEY)
+                .unwrap()
+        };
+        run(&projects, &user_data, false, &["autre"]);
+        assert!(stored().is_none(), "non nommés : rien d'écrit");
+        let (report, _, _) = run(&projects, &user_data, false, &[AGENT_SETTINGS_ID]);
+        assert_eq!(agent_item(&report), Some(New));
+        assert_eq!(stored().unwrap()["default"], "codex");
+    }
+
+    /// Sans réglage d'agent dans le profil : aucun élément, rien d'écrit.
+    #[test]
+    fn no_agent_settings_no_item() {
+        let (out, names) = agent_settings(&json!({"theme": "dark"}));
+        assert!(out.is_none() && names.is_empty());
     }
 
     #[test]

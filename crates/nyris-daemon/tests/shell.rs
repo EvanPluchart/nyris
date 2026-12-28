@@ -632,8 +632,12 @@ async fn probe_reports_busy_foreground() {
     probe_until(&conn, &id, Idle).await;
     conn.terminal_input(&id, b"sleep 30\n").await.unwrap();
     probe_until(&conn, &id, Busy).await;
+    // J6a : le nom du processus au premier plan (Linux, macOS ; Windows n'inspecte pas).
+    let probe = conn.terminal_probe_full(&id).await.unwrap();
+    assert_eq!(probe.command, "sleep", "{probe:?}");
     conn.terminal_input(&id, b"\x03").await.unwrap();
     probe_until(&conn, &id, Idle).await;
+    assert_eq!(conn.terminal_probe_full(&id).await.unwrap().command, "");
 }
 
 /// Sonde de `id` jusqu'à `want`, au plus `WAIT`.

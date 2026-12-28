@@ -1,0 +1,130 @@
+syntax = "proto3";
+package nyris.v1;
+
+// Agents (capacité `agent.v1`, J6a) : catalogue, détection, états par terminal, événements de hooks.
+// Feuille sans import : `daemon.proto` et `terminal.proto` l'importent. Chaînes vides : absent.
+// Codes d'erreur stables de J6a : `bad_agent_token`, `not_an_agent_terminal`, `invalid_argument`,
+// `unsupported`.
+//
+// États et motifs de blocage repris d'Orca (MIT, « Copyright (c) 2026 Lovecast Inc. », commit `aa011193`) :
+// `src/shared/program-status/protocol.ts` (vocabulaire d'OSC 7501) et
+// `src/shared/agent-status/contracts/agent-status-types.ts`, ramenés à cinq états.
+
+// `IDLE` au repos, `WORKING` travaille, `BLOCKED` a besoin de vous (voir `BlockKind`), `DONE` a fini (pas
+// encore vu), `ERROR` tour en échec.
+enum AgentStatus {
+  AGENT_STATUS_UNSPECIFIED = 0;
+  AGENT_STATUS_IDLE = 1;
+  AGENT_STATUS_WORKING = 2;
+  AGENT_STATUS_BLOCKED = 3;
+  AGENT_STATUS_DONE = 4;
+  AGENT_STATUS_ERROR = 5;
+}
+enum BlockKind {
+  BLOCK_KIND_NONE = 0;
+  BLOCK_KIND_PERMISSION = 1;
+  BLOCK_KIND_QUESTION = 2;
+  BLOCK_KIND_AUTH = 3;
+}
+// D'où vient l'état, du plus fort au plus faible : hooks, OSC 7501, titre, processus au premier plan.
+enum StateSource {
+  STATE_SOURCE_NONE = 0;
+  STATE_SOURCE_HOOK = 1;
+  STATE_SOURCE_OSC = 2;
+  STATE_SOURCE_TITLE = 3;
+  STATE_SOURCE_PROCESS = 4;
+}
+
+// État de l'agent d'un terminal. `agent` : identifiant du catalogue ; vide : aucun agent reconnu, seulement
+// un `notice`. `line` : `msg` d'OSC 7501, message de hook, ou OSC 9 / 777 d'un agent (sans contrôles C0, C1
+// ni bidi). `resumed_at` : ms depuis l'epoch, rempli en J6b. `since_ms` : ms depuis l'epoch de l'entrée dans
+// `status`. `notice` : dernier OSC 9 ou 777 hors agent (J6c le notifie).
+message AgentState {
+  string agent = 1;
+  AgentStatus status = 2;
+  BlockKind kind = 3;
+  string line = 4;
+  string session_id = 5;
+  string title = 6;
+  int64 resumed_at = 7;
+  bool seen = 8;
+  StateSource source = 9;
+  uint32 subagents = 10;
+  int64 since_ms = 11;
+  string notice = 12;
+}
+
+// `command` : commande effective (surcharge `agents.<id>.command` comprise), mots séparés par une espace.
+message AgentInfo {
+  string id = 1;
+  string name = 2;
+  bool installed = 3;
+  bool enabled = 4;
+  string command = 5;
+}
+// `detected_at` : ms depuis l'epoch de la dernière détection.
+message AgentCatalog {
+  repeated AgentInfo agents = 1;
+  string default_agent = 2;
+  int64 detected_at = 3;
+}
+
+// Requêtes.
+message AgentCatalogGet {}
+// `force` : redétecte même si la dernière détection a moins de 5 min.
+message AgentDetect { bool force = 1; }
+message AgentStatesGet {}
+// Empreintes (64 premiers bits du SHA-256) des lignes ajoutées par un outil d'écriture dans `path`.
+message LineHashes {
+  string path = 1;
+  repeated fixed64 hashes = 2;
+}
+// Événement de hook réduit par `nyris hook`. `token` : `NYRIS_AGENT_TOKEN` décodé (16 octets). `event` : nom de
+// l'agent tel quel, ou `StatusLine` pour `nyris hook <agent> statusline`. `stamp_ms` : horloge au lancement
+// du hook, en ms depuis l'epoch. `agent_pid` : pid de l'agent (parent du `sh -c` qui a lancé le hook). `prompt_hash` : SHA-256 de
+// l'invite normalisée. `config_dir` : `CLAUDE_CONFIG_DIR` ou `CODEX_HOME`.
+message AgentHookEvent {
+  string terminal_id = 1;
+  bytes token = 2;
+  string agent = 3;
+  string event = 4;
+  int64 stamp_ms = 5;
+  uint32 agent_pid = 6;
+  string session_id = 7;
+  string transcript_path = 8;
+  string cwd = 9;
+  string permission_mode = 10;
+  string model = 11;
+  string source = 12;
+  string reason = 13;
+  string notification_type = 14;
+  string message = 15;
+  string session_title = 16;
+  string tool_name = 17;
+  string agent_id = 18;
+  bytes prompt_hash = 19;
+  string prompt_title = 20;
+  string effort = 21;
+  string config_dir = 22;
+  string version = 23;
+  repeated LineHashes lines = 24;
+  // 25 réservé à J6d (`StatusLineUsage usage`).
+}
+
+// Réponses.
+message TerminalAgent {
+  string terminal_id = 1;
+  AgentState state = 2;
+}
+message AgentStates { repeated TerminalAgent items = 1; }
+// Réponse unique des requêtes d'agents (`Response` 45) : `Response` 44 a été pris par J5e
+// (`cleanup_started`), et 46 ouvre le bloc de J6b.
+message AgentReply {
+  oneof kind {
+    AgentCatalog catalog = 1;
+    AgentStates states = 2;
+  }
+}
+
+// Événement : les états de ces terminaux ont changé (regroupé sur 100 ms) ; relire par `AgentStatesGet`.
+message AgentChanged { repeated string terminal_ids = 1; }

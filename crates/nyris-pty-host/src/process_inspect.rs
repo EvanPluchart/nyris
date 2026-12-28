@@ -4,9 +4,10 @@
 //!
 //! Repris d'Orca, `native/orca-terminal-host/src/process_inspect.rs` (commit aa011193), Copyright (c)
 //! 2026 Lovecast Inc., licence MIT (voir `THIRD_PARTY_NOTICES.md` et `LICENSES/Orca-MIT.txt`). Gardé :
-//! `foreground_pgrp`. Retiré : noms de processus, enfants, identité de démarrage, job objects Windows.
-//! Ajouté : `process_cwd` (`proc_pidinfo(PROC_PIDVNODEPATHINFO)` sous macOS, `/proc/<pid>/cwd` sous
-//! Linux, comme `process-cwd.ts` d'Orca).
+//! `foreground_pgrp`. Retiré : enfants, identité de démarrage, job objects Windows. Ajouté :
+//! `process_cwd` (`proc_pidinfo(PROC_PIDVNODEPATHINFO)` sous macOS, `/proc/<pid>/cwd` sous Linux, comme
+//! `process-cwd.ts` d'Orca) et, en J6a, `process_name` (`proc_name` sous macOS, `/proc/<pid>/comm` sous
+//! Linux) : le nom court qui reconnaît un agent au premier plan.
 
 use std::os::fd::RawFd;
 
@@ -65,9 +66,62 @@ pub fn process_cwd(_pid: i32) -> Option<String> {
     None
 }
 
+/// Nom court du processus `pid` (`proc_name`), sans le chemin.
+#[cfg(target_os = "macos")]
+pub fn process_name(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    // `proc_name` écrit au plus `2 * MAXCOMLEN` octets et le NUL final.
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` est valide pour `buf.len()` octets pendant l'appel.
+    let n = unsafe {
+        libc::proc_name(
+            pid,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len() as u32,
+        )
+    };
+    let n = usize::try_from(n).ok().filter(|&n| n > 0)?;
+    let name = String::from_utf8_lossy(&buf[..n.min(buf.len())]).into_owned();
+    let name = name.trim_end_matches('\0').to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Nom court du processus `pid` (`/proc/<pid>/comm`, 15 octets au plus), sans le saut de ligne.
+#[cfg(target_os = "linux")]
+pub fn process_name(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let comm = std::fs::read(format!("/proc/{pid}/comm")).ok()?;
+    let comm = String::from_utf8_lossy(&comm);
+    let name = comm.trim_end_matches('\n');
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn process_name(_pid: i32) -> Option<String> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn reads_own_name() {
+        let name = process_name(std::process::id() as i32).unwrap();
+        assert!(!name.is_empty() && !name.contains('\n'), "{name:?}");
+        let exe = std::env::current_exe().unwrap();
+        let file = exe.file_name().unwrap().to_string_lossy();
+        assert!(
+            file.starts_with(&name[..name.len().min(15)]),
+            "{name} / {file}"
+        );
+        assert_eq!(process_name(0), None);
+    }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
