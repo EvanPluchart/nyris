@@ -1,5 +1,8 @@
 # J10c — Activité, vue Exécution, terminal miroir : plan d'implémentation
 
+> **Remplacé** le 2026-12-28 par les plans `2026-12-28-j10*.md` et la spec
+> `2026-12-28-j10-orchestration-taches-design.md` (lettres des plans redistribuées : voir la spec). Ne se construit plus.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Découpage :** J10 compte cinq plans, **J10a → (J10b ∥ J10d) → (J10c ∥ J10e)** (spec §7). **J10c** (ce plan, 8 tâches)

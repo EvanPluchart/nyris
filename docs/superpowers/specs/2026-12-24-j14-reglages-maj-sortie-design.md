@@ -1,5 +1,9 @@
 # J14 — Réglages, mises à jour et sortie : conception
 
+> **Remplacée** le 2026-12-28 par `2026-12-28-j14-reglages-maj-sortie-design.md` et ses plans
+> `2026-12-28-j14*.md` (numéros fixés par le coordinateur, réconciliation inter-jalons du 2026-12-28). Cette
+> spec et ses plans du 2026-12-24 ne se construisent plus ; ils restent comme trace.
+
 Date : 2026-12-24. Spec parente : `2026-12-17-nyris-architecture-design.md` (§2 « pas de v1 réduite », §3 licence MIT et
 « pas de compte Apple Developer », §5 copie stable du démon, cohabitation avec Orca, §7 aucun secret en clair, §12
 distribution et signature, « décision reportée à J14 », §17 essais en machines virtuelles avant la sortie, §18 tri du
