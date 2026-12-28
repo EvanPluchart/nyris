@@ -22,7 +22,8 @@ use crate::gpui_tokio::Tokio;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Badge {
     pub color: Hsla,
-    /// Icône du motif d'un `blocked`, ou d'un tour en échec.
+    /// Seconde marque, qui ne repose pas sur la couleur : l'activité pour « travaille », le motif d'un
+    /// `blocked`, ou un tour en échec.
     pub icon: Option<IconName>,
     /// Lu après le titre de l'onglet : « api, Claude travaille ».
     pub label: SharedString,

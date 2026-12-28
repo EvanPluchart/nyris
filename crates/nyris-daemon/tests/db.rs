@@ -634,8 +634,8 @@ fn meta_and_layout_delete() {
     assert_eq!(db.layout_get("ws:x").unwrap(), (String::new(), 0));
 }
 
-/// Base de J5 (migrations 1 à 9 ; `0010` de J5d n'est pas encore dans l'arbre) avec un terminal et un
-/// espace : la 11 s'applique ; `muted` vaut 0 et `agent_token_hash` NULL ; les huit tables de J6 sont là ;
+/// Base de J5 (migrations 1 à 9) avec un terminal et un espace : le lanceur applique la 10 (J5d), puis la
+/// 11 ; `muted` vaut 0 et `agent_token_hash` NULL ; les huit tables de J6 sont là ;
 /// une session sans terminal (chat de J7) est acceptée ; `usage_scan` porte ses colonnes de session et son
 /// index `(cwd)` ; `usage_keys` refuse un second `(provider, account_id, key)`.
 #[test]
