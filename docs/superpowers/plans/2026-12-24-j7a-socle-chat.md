@@ -1305,7 +1305,7 @@ Repris de la spec, mot pour mot pour ce qui touche J7a.
     - « Nouveau chat avec Claude » ouvre une feuille chat, qui ouvre d'abord le dialogue de confiance ; on accepte ;
     - « bonjour » ↩ ;
     - le texte s'affiche en flux ;
-    - la pastille passe d'ambre (`working`) à `done`, puis `idle` une fois l'onglet regardé ;
+    - la pastille passe du premier plan neutre avec l'icône d'activité (`working`) à `done`, puis `idle` une fois l'onglet regardé ;
     - la section Agents montre le chat ;
     - Échap pendant un second tour interrompt.
   - Bancs (`#[ignore]`, lancés à la main et rapportés) :

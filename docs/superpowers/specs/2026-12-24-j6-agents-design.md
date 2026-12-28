@@ -580,7 +580,8 @@ installé, comme `agentStatusHooksEnabled` d'Orca. Le démon pose, vérifie et r
 
 ### 5.8 Attention et notifications
 
-- **Pastilles** (jetons de J1 : ambre = travaille, danger = besoin de vous, succès = fini, atténué = au repos) :
+- **Pastilles** (jetons de J1 : premier plan neutre + icône d'activité = travaille, danger = besoin de vous, succès =
+  fini, atténué = au repos) :
   - onglet : point à gauche du titre ; un `blocked` ajoute l'icône du motif (cadenas, point d'interrogation, clé) ;
   - carte d'espace (reporté de J3 §8) : un point par état présent, avec un compte (`◉2`) ; la carte n'est jamais en
     veille tant qu'un agent y vit (report J3 §8) ; « Mettre en veille » liste les agents vivants avant de confirmer ;
@@ -836,8 +837,9 @@ les notifications de cet espace ».
 
 ### 5.21 Apparence
 
-Atelier : graphite `#0e0f11`, un seul accent ambre `#e0a458`, dense. L'ambre ne sert qu'à « travaille », au focus et
-au style « relancé » (J1) ; besoin de vous = danger, fini = succès, au repos = atténué ; la couleur ne porte jamais
+Atelier : graphite `#0e0f11`, un seul accent ambre `#e0a458`, dense. L'ambre reste réservé au focus, au non-lu, au
+setup en cours, à la ligne de dépôt et au style « relancé » (J1) ; « travaille » = premier plan neutre (`foreground`)
+avec l'icône d'activité, jamais confondu avec le point non-lu ambre ; besoin de vous = danger, fini = succès, au repos = atténué ; la couleur ne porte jamais
 seule l'information (icône du motif, texte de l'infobulle). Le marqueur d'attribution est un trait atténué, pas une
 couleur nouvelle. Thèmes clair et sombre recalculés par `NyrisTokens` (J1).
 
@@ -926,8 +928,8 @@ Les variables sont aussi posées dans le terminal hors de Nyris qui sert de tém
   `hooks.json` avec une entrée approuvée ; activer Claude et Codex ; relire les deux fichiers : entrées tierces
   intactes (égalité JSON), entrées Nyris marquées en fin, entrée tierce de Codex toujours approuvée ; ouvrir Codex : aucune demande d'approbation ; `claude` dans iTerm : rien
   de changé, `statusLine` d'origine affiché.
-- **États** : `claude` tapé à la main dans un terminal Nyris ; une invite → ambre ; une commande à permission →
-  danger + notification (fenêtre au second plan) ; fin → succès, non-lu sur la carte, `◌` puis `●` dans le titre.
+- **États** : `claude` tapé à la main dans un terminal Nyris ; une invite → premier plan neutre avec l'icône
+  d'activité (pas d'ambre) ; une commande à permission → danger + notification (fenêtre au second plan) ; fin → succès, non-lu sur la carte, `◌` puis `●` dans le titre.
 - **Reprise** : trois agents (deux Claude, un Codex) en cours, et un omp lancé par Nyris, redémarrer le Mac ; au retour, chacun repart sur sa
   session sans clic, badge « relancé » ; un agent fini avant l'arrêt ne repart pas.
 - **Lancement** : ⌘⌥T ; « Nouvel espace » avec agent et invite et `wait-for-setup` ; commande rapide d'invite.

@@ -953,14 +953,15 @@ impl TabArea {
             .filter(|p| !exited(p))
             .map(str::to_owned)
             .collect();
-        let probes: Vec<(String, gpui::Task<v1::ProbeState>)> = if close_guard::enabled(cx) {
-            panes
-                .into_iter()
-                .map(|p| (p.clone(), close_guard::probe(conn.clone(), p, cx)))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let probes: Vec<(String, gpui::Task<(v1::ProbeState, String)>)> =
+            if close_guard::enabled(cx) {
+                panes
+                    .into_iter()
+                    .map(|p| (p.clone(), close_guard::probe(conn.clone(), p, cx)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
         if probes.is_empty() && !pinned {
             self.doc.update(cx, |doc, cx| doc.close_tabs(&tabs, cx));
             return;
@@ -969,8 +970,9 @@ impl TabArea {
         cx.spawn_in(window, async move |this, cx| {
             let mut busy = Vec::new();
             for (id, probe) in probes {
-                if probe.await != v1::ProbeState::Idle {
-                    busy.push(id);
+                let (state, command) = probe.await;
+                if state != v1::ProbeState::Idle {
+                    busy.push((id, command));
                 }
             }
             this.update_in(cx, |area, window, cx| {
@@ -990,11 +992,12 @@ impl TabArea {
                     area.doc.update(cx, |doc, cx| doc.close_tabs(&tabs, cx));
                     return;
                 }
-                let titles: Vec<String> = busy
+                let titles: Vec<(String, String)> = busy
                     .iter()
-                    .map(|id| {
+                    .map(|(id, command)| {
                         let doc = area.doc.read(cx);
-                        doc.pane_name(id).unwrap_or_else(|| "Terminal".into())
+                        let title = doc.pane_name(id).unwrap_or_else(|| "Terminal".into());
+                        (title, command.clone())
                     })
                     .collect();
                 let (heading, description) = close_text(pinned, tabs.len(), &titles);
@@ -1209,7 +1212,7 @@ impl TabArea {
         }
         let probe = close_guard::probe(conn, id.clone(), cx);
         cx.spawn_in(window, async move |this, cx| {
-            let state = probe.await;
+            let (state, command) = probe.await;
             this.update_in(cx, |ws, window, cx| {
                 ws.probing.remove(&id);
                 // Panneau parti entre-temps (sorti, retiré ailleurs) : rien à fermer.
@@ -1232,7 +1235,7 @@ impl TabArea {
                 });
                 let heading = close_guard::heading(other.as_deref());
                 let this = cx.weak_entity();
-                close_guard::confirm(heading, window, cx, move |window, cx| {
+                close_guard::confirm(heading, &command, window, cx, move |window, cx| {
                     this.update(cx, |ws, cx| {
                         if ws.views.contains_key(&id) {
                             ws.close_pane(&id, cx);
@@ -1981,14 +1984,21 @@ pub(crate) type TestLinkEnds = (
 );
 
 /// Titre et texte de la confirmation de fermeture d'onglets : `pinned` (un onglet épinglé, même au
-/// repos), `count` onglets, `busy` titres des panneaux occupés.
-fn close_text(pinned: bool, count: usize, busy: &[String]) -> (String, String) {
+/// repos), `count` onglets, `busy` titres des panneaux occupés et leur programme au premier plan
+/// (`Probe.command`, vide : inconnu).
+fn close_text(pinned: bool, count: usize, busy: &[(String, String)]) -> (String, String) {
     let heading = match (pinned, count) {
         (true, _) => "Fermer l'onglet épinglé ?",
         (false, 1) => "Fermer l'onglet ?",
         _ => "Fermer les onglets ?",
     };
-    let names: Vec<String> = busy.iter().map(|t| format!("« {t} »")).collect();
+    let names: Vec<String> = busy
+        .iter()
+        .map(|(t, command)| match close_guard::running(command) {
+            Some(what) => format!("« {t} » ({what})"),
+            None => format!("« {t} »"),
+        })
+        .collect();
     let description = match names.len() {
         0 => "Il est épinglé.".to_owned(),
         1 => format!(
@@ -4764,7 +4774,7 @@ pub(crate) mod close_tests {
 
     use super::*;
     use crate::terminal::close_guard::PROBE_TIMEOUT;
-    use crate::terminal::close_guard::tests::{ASKED, FAKE, PROBES};
+    use crate::terminal::close_guard::tests::{ASKED, DESCRIBED, FAKE, FAKE_COMMAND, PROBES};
     use crate::test_support::{Killed, fake_daemon};
 
     pub(super) struct Setup<'a> {
@@ -4915,6 +4925,20 @@ pub(crate) mod close_tests {
         assert_eq!(s.panes(), ["a"], "fermé quand même");
         assert!(s.focused("a"), "focus au panneau restant");
         s.wait_killed("b");
+    }
+
+    /// `claude` au premier plan (`Probe.command`) : la confirmation dit « Claude travaille ».
+    #[gpui::test]
+    fn close_confirm_names_agent(cx: &mut TestAppContext) {
+        let mut s = setup(cx, None);
+        FAKE.with(|f| *f.borrow_mut() = Some(Some(v1::ProbeState::Busy)));
+        FAKE_COMMAND.with(|c| *c.borrow_mut() = "claude".into());
+        s.close();
+        assert!(s.dialog());
+        assert_eq!(
+            DESCRIBED.with(|a| a.borrow().clone()).as_deref(),
+            Some("Claude travaille. Le fermer l'arrêtera.")
+        );
     }
 
     /// Entrée sur « Annuler » focalisé annule : le programme tourne encore.
@@ -5908,7 +5932,7 @@ mod bar_tests {
     use super::harness::{Harness, frame, init, open, wait};
     use super::*;
     use crate::commands::{CloseTab, MoveTabLeft, MoveTabRight, RenameTab};
-    use crate::terminal::close_guard::tests::{ASKED, DESCRIBED, FAKE};
+    use crate::terminal::close_guard::tests::{ASKED, DESCRIBED, FAKE, FAKE_COMMAND};
 
     /// Onglets de l'app, dans l'ordre.
     fn tabs(h: &mut Harness) -> Vec<String> {
@@ -6489,12 +6513,13 @@ mod bar_tests {
         osc_title(&mut h, &ids[1], "build");
         osc_title(&mut h, &ids[2], "serveur");
         FAKE.with(|f| *f.borrow_mut() = Some(Some(v1::ProbeState::Busy)));
+        FAKE_COMMAND.with(|c| *c.borrow_mut() = "claude".into());
         h.ws()
             .update_in(h.cx, |ws, w, cx| ws.close_others(ids[0].clone(), w, cx));
         wait(&mut h, "dialogue", |h| h.dialog());
         let text = DESCRIBED.with(|a| a.borrow().clone()).unwrap();
         assert!(
-            text.contains("« build »") && text.contains("« serveur »"),
+            text.contains("« build » (Claude travaille)") && text.contains("« serveur »"),
             "{text}"
         );
     }

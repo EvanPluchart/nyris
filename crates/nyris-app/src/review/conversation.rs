@@ -1319,14 +1319,12 @@ mod tests {
         });
         until(cx, "envoyés", |_| actions(&p).len() >= 2);
         cx.run_until_parked();
-        // Les deux envois partent chacun dans sa tâche : leur ordre d'arrivée au faux n'est pas garanti.
-        let kinds: Vec<K> = actions(&p).iter().map(|a| a.kind()).collect();
-        let count = |k: K| kinds.iter().filter(|&&x| x == k).count();
-        assert_eq!(
-            (kinds.len(), count(K::Reply), count(K::Comment)),
-            (2, 1, 1),
-            "{kinds:?}"
-        );
+        // Les deux envois partent en parallèle : leur ordre d'arrivée n'est pas garanti (Windows).
+        let mut kinds: Vec<K> = actions(&p).iter().map(|a| a.kind()).collect();
+        kinds.sort();
+        let mut expected = [K::Reply, K::Comment];
+        expected.sort();
+        assert_eq!(kinds, expected);
     }
 
     /// « head moved » : la page relit puis redemande une action hors de la porte « diff vu » (fermer) ;

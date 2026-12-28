@@ -526,7 +526,7 @@ impl TabArea {
             for (tab, probes) in probes {
                 let mut busy = false;
                 for probe in probes {
-                    busy |= probe.await == v1::ProbeState::Busy;
+                    busy |= probe.await.0 == v1::ProbeState::Busy;
                 }
                 found.push((tab, busy));
             }
@@ -1125,11 +1125,13 @@ fn tab(
             .h(px(2.))
             .bg(color)
     });
+    // Points de 6 px au zoom de l'interface, comme la place réservée à la pastille.
+    let dot = nyris_ui::zoom::scaled(6., cx);
     let unread = t.unread.then(|| {
         div()
             .debug_selector(move || format!("tab-unread-{ix}"))
             .flex_shrink_0()
-            .size(px(6.))
+            .size(dot)
             .rounded_full()
             .bg(cx.theme().ring)
     });
@@ -1143,7 +1145,7 @@ fn tab(
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .flex_shrink_0()
             .gap_0p5()
-            .child(div().size(px(6.)).rounded_full().bg(b.color))
+            .child(div().size(dot).rounded_full().bg(b.color))
             .children(
                 b.icon
                     .map(|icon| Icon::new(icon).xsmall().text_color(b.color)),
@@ -1714,7 +1716,7 @@ mod menu_tests {
             .to_owned()
     }
 
-    /// Faux démon avec `agent.v1` : états relus à la connexion (`working` : point ambre, libellé
+    /// Faux démon avec `agent.v1` : états relus à la connexion (`working` : point `agent_working`, libellé
     /// « <titre>, Claude travaille »), puis à chaque `AgentChanged` (`blocked{permission}`).
     #[gpui::test]
     fn tab_shows_agent_badge(cx: &mut TestAppContext) {
@@ -1746,8 +1748,11 @@ mod menu_tests {
                 .unwrap()
                 .color
         });
-        let amber = f.cx.update(|_, cx| nyris_ui::tokens(cx).agent_working);
-        assert_eq!(color, amber);
+        use gpui_kit::component::ActiveTheme as _;
+        let (working, ring) =
+            f.cx.update(|_, cx| (nyris_ui::tokens(cx).agent_working, cx.theme().ring));
+        assert_eq!(color, working);
+        assert_ne!(color, ring, "jamais l'ambre du point non-lu");
         *f.agents.lock().unwrap() = vec![agent(
             "a",
             v1::AgentStatus::Blocked,

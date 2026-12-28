@@ -3319,8 +3319,8 @@ pub(crate) mod tests {
         assert!(toasts().contains(&"Le fichier a changé : diff rechargé".to_owned()));
     }
 
-    /// Démon J5a : `unknown_method` à `GitDiffFile` → un seul toast `OldDaemon`, le texte de J5a dans
-    /// le corps aussi.
+    /// Démon J5a : `unknown_method` à `GitDiffFile` → le toast `OldDaemon` dit git (après celui des
+    /// agents, montré à la connexion sous le même identifiant), le texte de J5a dans le corps aussi.
     #[gpui::test]
     fn old_daemon_unknown_method_toast(cx: &mut TestAppContext) {
         let d = diff_fake(cx, LEAF, vec![refused("unknown_method", "unknown method")]);
@@ -3331,7 +3331,13 @@ pub(crate) mod tests {
             })
         });
         let toasts = crate::daemon_link::OLD_DAEMON_TOASTS.with(|t| t.borrow().clone());
-        assert_eq!(toasts, ["Démon trop ancien : git indisponible"]);
+        assert_eq!(
+            toasts,
+            [
+                crate::daemon_link::NO_AGENT,
+                "Démon trop ancien : git indisponible"
+            ]
+        );
         assert!(shown(cx, &d, "diff-note-v-1"));
         let _ = &d.link;
     }

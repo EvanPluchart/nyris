@@ -239,6 +239,12 @@ fn fake_agent(home: &Path, script: &str) -> String {
             .find(|s| Path::new(s).is_file())
             .unwrap();
         std::fs::copy(shell, &claude).unwrap();
+        // macOS 27 tue au lancement la copie d'un binaire système (SIGKILL) : signature ad hoc.
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("/usr/bin/codesign")
+            .args(["-f", "-s", "-"])
+            .arg(&claude)
+            .output();
     }
     let frozen = FROZEN.replace('\'', r"'\''");
     let body = format!(
@@ -279,6 +285,34 @@ fn is(status: v1::AgentStatus, kind: v1::BlockKind) -> impl Fn(Option<&v1::Agent
 
 fn gate(home: &Path, n: u32) {
     std::fs::write(home.join(format!("gate-{n}")), "").unwrap();
+}
+
+/// Un OSC 133 A forgé pendant qu'un agent du catalogue est au premier plan ne clôt pas son état (spec §5.4 b).
+#[tokio::test]
+async fn forged_prompt_keeps_agent_state() {
+    use v1::{AgentStatus as S, BlockKind as K};
+    let home = Home::start(&[]).await;
+    let conn = home.conn().await;
+    let id = home.terminal(&conn).await;
+    let line = fake_agent(
+        &home.home,
+        "hook SessionStart; hook UserPromptSubmit; gate 1; printf '\\033]133;A\\007'; touch \"$HOME/forged\"; gate 2",
+    );
+    conn.terminal_input(&id, line.as_bytes()).await.unwrap();
+    state_until(&conn, &id, "travaille", is(S::Working, K::None)).await;
+    gate(&home.home, 1);
+    let deadline = Instant::now() + WAIT;
+    while !home.home.join("forged").exists() {
+        assert!(Instant::now() < deadline, "repère jamais écrit");
+        sleep(Duration::from_millis(30)).await;
+    }
+    // La sonde du premier plan (tâche à part) a le temps de conclure.
+    sleep(Duration::from_secs(1)).await;
+    let states = conn.agent_states().await.unwrap();
+    let state = states.iter().find(|t| t.terminal_id == id);
+    let state = state.and_then(|t| t.state.as_ref());
+    assert!(is(S::Working, K::None)(state), "{state:?}");
+    gate(&home.home, 2);
 }
 
 /// Un faux agent `claude` au premier plan lance ses hooks par la commande figée : états publiés dans
