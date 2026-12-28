@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-> **Attend que J11 soit construit** (R53), **que J11e soit fusionné dans `nyris-ios`** et **que J12m ait posé son
-> étiquette** dans le dépôt principal. Ce plan vit dans le dépôt **`nyris-ios`** (créé par J11e T1), **qui n'existe pas
-> encore** à la date de ce plan : ses fichiers sont décrits d'après le plan J11e du 2026-12-24
+> **Attend que J11 soit construit** (R53), **que J11l soit fusionné dans `nyris-ios`** et **que J12m ait posé son
+> étiquette** dans le dépôt principal. Ce plan vit dans le dépôt **`nyris-ios`** (créé par J11l T1), **qui n'existe pas
+> encore** à la date de ce plan : ses fichiers sont décrits d'après le plan J11l du 2026-12-24
 > (`2026-12-24-j11e-ios-piloter.md`) et l'ancien plan `2026-12-24-j12n-ios-telephone.md` (ancien J12n → J12o). La tâche 1
 > vérifie tout cela au Step 0 et s'arrête sinon.
 
@@ -12,15 +12,21 @@
 J12i) → (J12g ∥ J12h) → J12j → (J12k ∥ J12l) → J12m → (J12n ∥ J12o)**, 158 tâches (spec §7). **J12o** (ce plan,
 **6 tâches**, dépôt `nyris-ios`) part de **l'étiquette posée par J12m T7** (`link-v1.3` si J11 s'est arrêté à
 `link-v1.2`, sinon la suivante ; nom relevé au Step 0), **en parallèle de J12n** (dépôt `nyris-android`) : un agent par
-dépôt (R56 : « un plan par dépôt mobile comme J11d et J11e »). Les six tâches sont celles de J12n, écrites ici pour
+dépôt (R56 : « un plan par dépôt mobile comme J11k2 et J11l »). Les six tâches sont celles de J12n, écrites ici pour
 SwiftUI ; ce plan se lit seul. Il **ne touche pas au protocole du démon** (§7) : il lit `proto/` et les goldens à
-l'étiquette par le sous-module `core/` de J11e ; un manque découvert se corrige par un amendement au plan du dépôt
+l'étiquette par le sous-module `core/` de J11l ; un manque découvert se corrige par un amendement au plan du dépôt
 principal qui possède le message, avant une étiquette suivante.
 
 À la date de ce plan (2026-12-28), aucun plan J11 ni J12 n'est fusionné ; les plans J11 du 2026-12-24 sont en
 réécriture ; les plans J12a, J12b, J12l et J12m du 2026-12-28 sont écrits et ce plan reprend les noms de leurs
 messages. **La tâche 1 relève les noms réels**
-(types et fichiers de J11e et J11h, messages de J12 à l'étiquette) et corrige ce plan avant tout le reste.
+(types et fichiers de J11l et J11n, messages de J12 à l'étiquette) et corrige ce plan avant tout le reste.
+
+**Lettres des plans J11 (réconciliation du 2026-12-28).** Ce plan a été écrit sur les lettres des plans J11 du
+2026-12-24 ; elles sont remplacées ici par celles du 2026-12-28 : Android piloter **J11k2** (ancien J11d), iOS piloter
+**J11l** (ancien J11e), atelier Android **J11m** (ancien J11g), atelier iOS **J11n** (ancien J11h), cœur mobile et faux
+hôte `test-host` **J11k1** (ancien J11a1). Les numéros de tâche cités (« T1 », « T11 », …) sont ceux de l'ancien plan :
+la tâche 1 les relève dans le plan du 2026-12-28 avant tout le reste.
 
 **Goal :** depuis un iPhone, le propriétaire regarde et touche les onglets du navigateur d'un espace (vues « Mobile »
 et « Web »), un simulateur ou un émulateur diffusé avec le geste « secouer », l'aperçu d'un serveur de développement
@@ -28,28 +34,28 @@ dans un navigateur flottant au-dessus du fil **par la diffusion d'un onglet, jam
 l'image dans une rubrique « Navigateur » des Réglages, et répond aux cartes d'accord de J12 avec la preuve humaine de
 J11 (Face ID ou Touch ID) (spec §5.22, « Téléphone » ; §7, « Livré par plan »).
 
-**Architecture** (dépôt `nyris-ios`, conventions de J11e : `Nyris/UI/` vues, `Nyris/Model/` modèles Observation,
+**Architecture** (dépôt `nyris-ios`, conventions de J11l : `Nyris/UI/` vues, `Nyris/Model/` modèles Observation,
 `Nyris/Store/` données locales, `Nyris/Theme/` jetons ; paquet `NyrisLink/` pour le cœur et le protobuf) :
 - **Modèles** (`@Observable`) : `Nyris/Model/Browser/{BrowserTabsModel.swift,BrowserStreamModel.swift}`,
   `Nyris/Model/Devices/DeviceStreamModel.swift`, `Nyris/Model/Cards/ConsentCardsModel.swift`.
 - **Vues** (SwiftUI) : `Nyris/UI/Browser/{TabsView.swift,BrowserStreamView.swift,FloatingBrowser.swift}`,
   `Nyris/UI/Devices/{DevicesView.swift,DeviceStreamView.swift}`, `Nyris/UI/Cards/ConsentCardSheet.swift`,
-  `Nyris/UI/Settings/BrowserSettingsView.swift` (rubrique ajoutée aux Réglages de J11e T11).
+  `Nyris/UI/Settings/BrowserSettingsView.swift` (rubrique ajoutée aux Réglages de J11l T11).
 - **Média** : `Nyris/Media/{JpegFrames.swift,FrameView.swift,H264Layer.swift,ShakeRelay.swift}`.
 - **Données locales** : `Nyris/Store/BrowserPrefs.swift`.
 - **Tests** : `NyrisTests/{BrowserStreamModelTests.swift,DeviceStreamModelTests.swift,ShakeRelayTests.swift,
   FloatingBrowserTests.swift,BrowserSettingsTests.swift,ConsentCardsModelTests.swift,H264LayerTests.swift}` ; contrats
   dans `NyrisLink/Tests/NyrisLinkTests/{BrowserContractTests.swift,DevicesContractTests.swift,CardsContractTests.swift}`
-  (forme de `ContractTests.swift` de J11e, faux hôte `test-host`) ; `NyrisUITests/J12EndToEndUITests.swift`.
+  (forme de `ContractTests.swift` de J11l, faux hôte `test-host`) ; `NyrisUITests/J12EndToEndUITests.swift`.
 - **Cœur** : sous-module `core/` passé à l'étiquette de J12m ; messages régénérés par `scripts/gen-proto.sh`
-  (`protoc-gen-swift`) dans `NyrisLink/Sources/Proto/` ; XCFramework par `scripts/build-core.sh` (J11e T1) ; projet
+  (`protoc-gen-swift`) dans `NyrisLink/Sources/Proto/` ; XCFramework par `scripts/build-core.sh` (J11l T1) ; projet
   Xcode généré par XcodeGen (`project.yml`), jamais committé.
 
-**Tech Stack :** Swift, SwiftUI, Observation, iOS 17 et plus ; swift-protobuf (Apache-2.0, J11e) ;
+**Tech Stack :** Swift, SwiftUI, Observation, iOS 17 et plus ; swift-protobuf (Apache-2.0, J11l) ;
 `AVSampleBufferDisplayLayer` et `CMVideoFormatDescriptionCreateFromH264ParameterSets` (AVFoundation, CoreMedia :
 décodage matériel H.264, plateforme) ; `UIImage(data:)` (JPEG, PNG) ; secousse par `motionEnded(_:with:)` d'UIKit
-(plateforme, aucun accord) ; LocalAuthentication par `HumanGesture` (J11e) ; **aucune bibliothèque neuve** ; versions
-celles de J11e.
+(plateforme, aucun accord) ; LocalAuthentication par `HumanGesture` (J11l) ; **aucune bibliothèque neuve** ; versions
+celles de J11l.
 
 **Spec :** `docs/superpowers/specs/2026-12-28-j12-navigateur-emulateur-computer-use-design.md`. Sections utilisées :
 §1 ; §2 objectif 12 ; §3 (dépendances : « J12m, J12n et J12o supposent J11 » ; secrets ; licences ; Atelier) ; §5.5
@@ -97,7 +103,7 @@ Ligne de J12o dans la table fixe du §7 de la spec, **recopiée telle quelle** :
 
 | Plan | Sujet | Tâches | Dépend de | Capacité |
 |---|---|---|---|---|
-| J12o | iOS : navigateur et appareils sur le téléphone (`nyris-ios`) | 6 | J12m, **J11e** | — |
+| J12o | iOS : navigateur et appareils sur le téléphone (`nyris-ios`) | 6 | J12m, **J11l** | — |
 
 La table des numéros de tout J12 n'a **pas de colonne J12o** : « J12n et J12o ne touchent pas au protocole du démon. »
 Ce plan ne prend **aucun** numéro. Règles de la table (spec §7, recopiées) : « une case vide n'ajoute rien ; un plan qui
@@ -137,10 +143,10 @@ tests sur simulateur se font en CI (exécuteur macOS) ; sur la machine du propri
 
 | Phase | Tâches | Fichiers touchés |
 |---|---|---|
-| 1 | 1 | `.gitmodules`, `core`, `NyrisLink/Sources/Proto/*` (régénérés), `project.yml`, `Nyris/Model/Browser/*`, `Nyris/UI/Browser/{TabsView.swift,BrowserStreamView.swift}`, `Nyris/Media/{JpegFrames.swift,FrameView.swift}`, navigation de l'espace (J11e T9), `NyrisTests/BrowserStreamModelTests.swift`, `NyrisLink/Tests/NyrisLinkTests/BrowserContractTests.swift` |
+| 1 | 1 | `.gitmodules`, `core`, `NyrisLink/Sources/Proto/*` (régénérés), `project.yml`, `Nyris/Model/Browser/*`, `Nyris/UI/Browser/{TabsView.swift,BrowserStreamView.swift}`, `Nyris/Media/{JpegFrames.swift,FrameView.swift}`, navigation de l'espace (J11l T9), `NyrisTests/BrowserStreamModelTests.swift`, `NyrisLink/Tests/NyrisLinkTests/BrowserContractTests.swift` |
 | 2 | 2 | `Nyris/Model/Devices/*`, `Nyris/UI/Devices/*`, `Nyris/Media/{H264Layer.swift,ShakeRelay.swift}`, `NyrisTests/{DeviceStreamModelTests.swift,ShakeRelayTests.swift,H264LayerTests.swift}`, `NyrisLink/Tests/NyrisLinkTests/DevicesContractTests.swift` |
-| 2 | 3 | `Nyris/UI/Browser/FloatingBrowser.swift`, vue du fil (J11e T8 `Nyris/UI/Chat/ChatView.swift`), `Nyris/Model/Browser/BrowserStreamModel.swift`, `NyrisTests/FloatingBrowserTests.swift` |
-| 2 | 4 | `Nyris/UI/Settings/BrowserSettingsView.swift`, liste des Réglages (J11e T11), `Nyris/Store/BrowserPrefs.swift`, `NyrisTests/BrowserSettingsTests.swift` |
+| 2 | 3 | `Nyris/UI/Browser/FloatingBrowser.swift`, vue du fil (J11l T8 `Nyris/UI/Chat/ChatView.swift`), `Nyris/Model/Browser/BrowserStreamModel.swift`, `NyrisTests/FloatingBrowserTests.swift` |
+| 2 | 4 | `Nyris/UI/Settings/BrowserSettingsView.swift`, liste des Réglages (J11l T11), `Nyris/Store/BrowserPrefs.swift`, `NyrisTests/BrowserSettingsTests.swift` |
 | 2 | 5 | `Nyris/Model/Cards/*`, `Nyris/UI/Cards/*`, `NyrisTests/ConsentCardsModelTests.swift`, `NyrisLink/Tests/NyrisLinkTests/CardsContractTests.swift` |
 | 3 | 6 | `.github/workflows/ci.yml`, `NyrisUITests/J12EndToEndUITests.swift`, `NOTICE.md` ; dépôt principal : `docs/features.md` |
 
@@ -161,7 +167,7 @@ FloatingBrowserTests.swift,BrowserSettingsTests.swift,ConsentCardsModelTests.swi
 
 ## Global Constraints
 
-Celles de J11e valent sans changement ; s'y ajoutent, mot pour mot entre guillemets, celles de la spec qui touchent ce
+Celles de J11l valent sans changement ; s'y ajoutent, mot pour mot entre guillemets, celles de la spec qui touchent ce
 plan.
 
 **Protocole et portées**
@@ -189,12 +195,12 @@ le dépôt ; les tests utilisent des valeurs factices nommées `factice-…` » 
 `Logger`) ; aucune image diffusée écrite sur le disque.
 
 **Atelier** (R40) : graphite `#0e0f11`, barre latérale `#121316`, « accent ambre `#e0a458` réservé au focus, au
-non-lu, à un setup en cours et à la ligne de dépôt », par `Nyris/Theme/Tokens.swift` (J11e) ; cartes d'accord neutres,
+non-lu, à un setup en cours et à la ligne de dépôt », par `Nyris/Theme/Tokens.swift` (J11l) ; cartes d'accord neutres,
 « l'ambre n'y marque que le focus » ; le badge de l'agent prend la couleur de l'agent (ton de `BrowserTabAgent.tone`)
 et dit son nom (§5.30) ; textes d'interface en français. `zoom::scaled` est la règle de l'app de bureau : ici, les
-tailles viennent des jetons et suivent Dynamic Type (texte agrandi sans troncature des actions, J11e).
+tailles viennent des jetons et suivent Dynamic Type (texte agrandi sans troncature des actions, J11l).
 
-**Dépendances et licences** : aucune bibliothèque neuve ; licences de J11e (Apache-2.0, MIT, BSD, OFL ; GPL, LGPL
+**Dépendances et licences** : aucune bibliothèque neuve ; licences de J11l (Apache-2.0, MIT, BSD, OFL ; GPL, LGPL
 seule, AGPL interdites) ; formes d'Orca et de T3Code créditées dans `NOTICE.md`.
 
 **Machine et tests**
@@ -205,9 +211,9 @@ seule, AGPL interdites) ; formes d'Orca et de T3Code créditées dans `NOTICE.md
   sur la machine du propriétaire ; au plus deux agents lourds pour tout le chantier (J12n et J12o en ont un chacun).
 - **Pas d'attente fixe** dans les tests : horloge injectée (`Clock` de Swift, `ContinuousClock` remplacée par une
   horloge de test) pour 1 s et 30 s ; UI tests : `waitForExistence(timeout:)`.
-- **Aucune commande réseau** : faux hôte `test-host` du cœur (J11a1).
+- **Aucune commande réseau** : faux hôte `test-host` du cœur (J11k1).
 - **Portes** : `swift test` du paquet `NyrisLink`, `xcodebuild test` en CI, `swiftformat --lint` ou l'outil de format de
-  J11e s'il est posé, CI verte. Dans le dépôt principal (tâche 6, `features.md` seul) : aucune construction.
+  J11l s'il est posé, CI verte. Dans le dépôt principal (tâche 6, `features.md` seul) : aucune construction.
 - Commits : messages en français, fin selon les lignes d'attribution du dispatch ; `git add <fichiers nommés>`, jamais
   `git add -A` ; projet Xcode jamais committé ; actions GitHub épinglées par SHA. Aucun code GPL lu.
 
@@ -238,10 +244,10 @@ seule, AGPL interdites) ; formes d'Orca et de T3Code créditées dans `NOTICE.md
 `Nyris/UI/Browser/{TabsView.swift,BrowserStreamView.swift}`, `Nyris/Media/{JpegFrames.swift,FrameView.swift}`,
 `NyrisLink/Tests/NyrisLinkTests/BrowserContractTests.swift`, `NyrisTests/BrowserStreamModelTests.swift` ; Modify
 `.gitmodules` et `core` (→ étiquette de J12m), `NyrisLink/Sources/Proto/*` (régénérés), `project.yml`, la navigation
-de l'espace (J11e T9 : `Nyris/UI/Workspace/TabsSheet.swift`, entrée « Navigateur »).
+de l'espace (J11l T9 : `Nyris/UI/Workspace/TabsSheet.swift`, entrée « Navigateur »).
 
 **Interfaces :**
-- Consumes : `LinkClient` (requêtes et flux, J11e T1), `Links` (J11e T4) ; `BrowserTabList`, `BrowserTabs`,
+- Consumes : `LinkClient` (requêtes et flux, J11l T1), `Links` (J11l T4) ; `BrowserTabList`, `BrowserTabs`,
   `BrowserTab` (`agent` : `BrowserTabAgent { agent_session_id, label, tone }`), `BrowserTabOpen` (J12a) ; `BrowserView`,
   `BrowserViewOpened { stream_id, state }`, `BrowserViewClose { stream_id }`, `BrowserInput { tab_id, stream_id, oneof
   ev { mouse, wheel, key, ime, text } }` (`BrowserMouse { kind: MOUSE_DOWN|MOUSE_UP|MOUSE_MOVE, x, y, button,
@@ -265,7 +271,7 @@ de l'espace (J11e T9 : `Nyris/UI/Workspace/TabsSheet.swift`, entrée « Navigate
     `BrowserPrefs` (tâche 4) ;
   - portée `read` seule : vue permise, toucher désactivé, bandeau « Lecture seule » ;
   - curseur de l'agent : point à la couleur du ton de l'agent avec son nom (R40, jamais l'ambre).
-- [ ] **Step 0 :** J11 fusionné dans le dépôt principal ; J11e fusionné dans `nyris-ios` ; étiquette de J12m présente
+- [ ] **Step 0 :** J11 fusionné dans le dépôt principal ; J11l fusionné dans `nyris-ios` ; étiquette de J12m présente
   (`git -C core fetch --tags && git -C core tag -l 'link-v*'`) ; sinon arrêt (R53). `git -C core checkout
   <étiquette>`, `nice -n 10 scripts/gen-proto.sh`, `nice -n 10 scripts/build-core.sh`, `xcodegen generate` ; relever
   les noms réels (`LinkClient`, `Links`, `HumanGesture`, `Outbox`, `ContractTests`, vue du fil, Réglages ; messages de
@@ -324,7 +330,7 @@ DevicesContractTests.swift`, `NyrisTests/{DeviceStreamModelTests.swift,ShakeRela
 ### Task 3 : navigateur flottant au-dessus du fil pour le serveur de développement, par diffusion (l. 668)
 
 **Files :** Create `Nyris/UI/Browser/FloatingBrowser.swift`, `NyrisTests/FloatingBrowserTests.swift` ; Modify la vue du
-fil (J11e T8 : `Nyris/UI/Chat/ChatView.swift`), `Nyris/Model/Browser/BrowserStreamModel.swift`.
+fil (J11l T8 : `Nyris/UI/Chat/ChatView.swift`), `Nyris/Model/Browser/BrowserStreamModel.swift`.
 
 **Interfaces :**
 - Consumes : `PortsList` (78) → `Ports` (41) de J5e par le lien ; `BrowserTabList`, `BrowserTabOpen { url:
@@ -347,10 +353,10 @@ fil (J11e T8 : `Nyris/UI/Chat/ChatView.swift`), `Nyris/Model/Browser/BrowserStre
 ### Task 4 : réglages « Navigateur » (l. 651)
 
 **Files :** Create `Nyris/UI/Settings/BrowserSettingsView.swift`, `Nyris/Store/BrowserPrefs.swift`,
-`NyrisTests/BrowserSettingsTests.swift` ; Modify la liste des Réglages (J11e T11).
+`NyrisTests/BrowserSettingsTests.swift` ; Modify la liste des Réglages (J11l T11).
 
 **Interfaces :**
-- Consumes : préférences locales de J11e (`Nyris/Store/`) ; `BrowserStreamModel.attach`, `DeviceStreamModel`
+- Consumes : préférences locales de J11l (`Nyris/Store/`) ; `BrowserStreamModel.attach`, `DeviceStreamModel`
   (tâches 1, 2).
 - Produces : `struct BrowserPrefs { var quality: Quality; var defaultView: View; var deviceQuality: Quality }`
   (`Quality` : `.auto`, `.saver`, `.high` ; `View` : `.mobile`, `.web`) ; `func viewSize(screen: CGSize, scale: CGFloat,
@@ -368,13 +374,13 @@ fil (J11e T8 : `Nyris/UI/Chat/ChatView.swift`), `Nyris/Model/Browser/BrowserStre
 
 **Files :** Create `Nyris/Model/Cards/ConsentCardsModel.swift`, `Nyris/UI/Cards/ConsentCardSheet.swift`,
 `NyrisLink/Tests/NyrisLinkTests/CardsContractTests.swift`, `NyrisTests/ConsentCardsModelTests.swift` ; Modify les liens
-profonds de J11e (`Nyris/DeepLinks.swift` : ouverture d'une carte).
+profonds de J11l (`Nyris/DeepLinks.swift` : ouverture d'une carte).
 
 **Interfaces :**
 - Consumes : `ConsentList`, `ConsentCards`, `ConsentCard { id, kind, requester, subject, scope_options, workspace_id,
   detail, created_at_ms, expires_at_ms, requester_tone }`, `ConsentAnswer { card_id, choice }`, `ConsentRequested {
-  card, removed_id }` (J12a ; valeurs de `ConsentKind` à l'étiquette) ; `HumanGesture` et `HumanGestureSheet` (J11e
-  T9) ; notifications par l'app ntfy et liens `nyris://` (J11e T11).
+  card, removed_id }` (J12a ; valeurs de `ConsentKind` à l'étiquette) ; `HumanGesture` et `HumanGestureSheet` (J11l
+  T9) ; notifications par l'app ntfy et liens `nyris://` (J11l T11).
 - Produces :
   - feuille de carte : titre `subject`, corps `requester` et `detail`, **textes du démon tels quels** (écart 3) ;
     boutons selon `scope_options` (« Une fois », « Toujours », « Refuser », « Continuer ») inactifs pendant 1 s après
@@ -382,7 +388,7 @@ profonds de J11e (`Nyris/DeepLinks.swift` : ouverture d'une carte).
   - réponse → `HumanGesture` : résumé du démon montré tel quel, Face ID ou Touch ID, requête prouvée par le cœur ; refus
     ou annulation → rien d'envoyé ; **jamais gardée pour un envoi plus tard** ; refus du démon (`human_proof_invalid`,
     carte expirée) montré ;
-  - lien profond d'une notification générique (J11e : texte générique, aucun détail) qui ouvre la feuille ; aucune
+  - lien profond d'une notification générique (J11l : texte générique, aucun détail) qui ouvre la feuille ; aucune
     réponse possible depuis la notification.
 - [ ] **Step 1 : tests rouges** : `CardsContractTests` (`consent_list`, `consent_answer` avec preuve) ;
   `testCardTextsFromDaemon` ; `testCardAnswerNeedsProof` (biométrie refusée → aucune requête ; preuve rejouée → refus
@@ -401,13 +407,13 @@ des tâches 1 à 5 (libellés VoiceOver) ; dépôt principal : `docs/features.md
 
 **Interfaces :**
 - Consumes : tout ce qui précède ; `test-host` du cœur avec le faux Chrome de J12a et le faux `adb` de J12l (exécuteur
-  macOS de J11e T12).
+  macOS de J11l T12).
 - Produces :
   - `J12EndToEndUITests` (CI, simulateur iPhone, hôte de test) : onglets → vue → toucher → « Mobile » → appareil →
     image → secouer (événement simulé) → aperçu flottant → carte répondue avec une biométrie de test (`LAContext`
-    simulé par J11e) ;
+    simulé par J11l) ;
   - accessibilité (§5.30, R54) : chaque contrôle a un libellé VoiceOver ; la vue diffusée expose le titre, l'URL et le
-    résumé fourni par le démon (pas l'arbre de la page) ; badge de l'agent lu par son nom ; test d'accessibilité de J11e
+    résumé fourni par le démon (pas l'arbre de la page) ; badge de l'agent lu par son nom ; test d'accessibilité de J11l
     étendu aux vues de J12o ;
   - `NOTICE.md` : Orca (formes de `mobile/src/browser`, `mobile/app/settings.tsx`), T3Code (formes des appareils et du
     navigateur flottant, d'après `docs/features.md`) ;

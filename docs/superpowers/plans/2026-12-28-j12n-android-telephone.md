@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-> **Attend que J11 soit construit** (R53), **que J11d soit fusionné dans `nyris-android`** et **que J12m ait posé son
-> étiquette** dans le dépôt principal. Ce plan vit dans le dépôt **`nyris-android`** (créé par J11d T1), **qui n'existe
-> pas encore** à la date de ce plan : ses fichiers sont décrits d'après le plan J11d du 2026-12-24
+> **Attend que J11 soit construit** (R53), **que J11k2 soit fusionné dans `nyris-android`** et **que J12m ait posé son
+> étiquette** dans le dépôt principal. Ce plan vit dans le dépôt **`nyris-android`** (créé par J11k2 T1), **qui n'existe
+> pas encore** à la date de ce plan : ses fichiers sont décrits d'après le plan J11k2 du 2026-12-24
 > (`2026-12-24-j11d-android-piloter.md`) et l'ancien plan `2026-12-24-j12m-android-telephone.md` (ancien J12m → J12n).
 > La tâche 1 vérifie tout cela au Step 0 et s'arrête sinon.
 
@@ -13,14 +13,20 @@ J12i) → (J12g ∥ J12h) → J12j → (J12k ∥ J12l) → J12m → (J12n ∥ J1
 **6 tâches**, dépôt `nyris-android`) part de **l'étiquette posée par J12m T7** (`link-v1.3` si J11 s'est arrêté à
 `link-v1.2`, sinon la suivante ; nom relevé au Step 0), **en parallèle de J12o** (dépôt `nyris-ios`) : un agent par
 dépôt, donc un seul agent lourd ici. Ce plan **ne touche pas au protocole du démon** (§7 : « J12n et J12o ne touchent
-pas au protocole du démon ») : il lit `proto/` et les goldens à l'étiquette, par le sous-module `core/` de J11d ; un
+pas au protocole du démon ») : il lit `proto/` et les goldens à l'étiquette, par le sous-module `core/` de J11k2 ; un
 manque découvert se corrige par un amendement au plan du dépôt principal qui possède le message, dans son bloc, avant
 une étiquette suivante.
 
 À la date de ce plan (2026-12-28), aucun plan J11 ni J12 n'est fusionné ; les plans J11 du 2026-12-24 sont en
 réécriture ; les plans J12a, J12b, J12l et J12m du 2026-12-28 sont écrits et ce plan reprend les noms de leurs
 messages. **La tâche 1 relève les noms réels**
-(classes et fichiers de J11d et J11g, messages de J12 à l'étiquette) et corrige ce plan avant tout le reste.
+(classes et fichiers de J11k2 et J11m, messages de J12 à l'étiquette) et corrige ce plan avant tout le reste.
+
+**Lettres des plans J11 (réconciliation du 2026-12-28).** Ce plan a été écrit sur les lettres des plans J11 du
+2026-12-24 ; elles sont remplacées ici par celles du 2026-12-28 : Android piloter **J11k2** (ancien J11d), iOS piloter
+**J11l** (ancien J11e), atelier Android **J11m** (ancien J11g), atelier iOS **J11n** (ancien J11h), cœur mobile et faux
+hôte `test-host` **J11k1** (ancien J11a1). Les numéros de tâche cités (« T1 », « T11 », …) sont ceux de l'ancien plan :
+la tâche 1 les relève dans le plan du 2026-12-28 avant tout le reste.
 
 **Goal :** depuis un téléphone Android, le propriétaire regarde et touche les onglets du navigateur d'un espace (vues
 « Mobile » et « Web »), un simulateur ou un émulateur diffusé avec le geste « secouer », l'aperçu d'un serveur de
@@ -29,24 +35,24 @@ développement dans un navigateur flottant au-dessus du fil **par la diffusion d
 humaine de J11 (spec §5.22, « Téléphone » ; §7, « Livré par plan »).
 
 **Architecture** (dépôt `nyris-android` ; chemins relatifs à `app/src/main/kotlin/dev/nyris/android/`, conventions de
-J11d : `ui/` écrans, `model/` vues-modèles, `store/` données locales, `theme/` jetons) :
+J11k2 : `ui/` écrans, `model/` vues-modèles, `store/` données locales, `theme/` jetons) :
 - **Modèles** : `model/browser/{BrowserTabsViewModel.kt,BrowserStreamViewModel.kt}`,
   `model/devices/DeviceStreamViewModel.kt`, `model/cards/ConsentCardsViewModel.kt`.
 - **Écrans** (Jetpack Compose) : `ui/browser/{TabsScreen.kt,BrowserStreamView.kt,FloatingBrowser.kt}`,
   `ui/devices/{DevicesScreen.kt,DeviceStreamView.kt}`, `ui/cards/ConsentCardSheet.kt`,
-  `ui/settings/BrowserSettings.kt` (rubrique ajoutée aux Réglages de J11d T11).
+  `ui/settings/BrowserSettings.kt` (rubrique ajoutée aux Réglages de J11k2 T11).
 - **Média** : `media/{JpegFrames.kt,FrameSurface.kt,H264Decoder.kt,ShakeDetector.kt}`.
 - **Données locales** : `store/BrowserPrefs.kt` (préférences de la rubrique Navigateur).
 - **Tests** : JVM dans `app/src/test/kotlin/dev/nyris/android/` (`browser/`, `devices/`, `cards/`, `settings/`),
   contrats dans `app/src/test/kotlin/dev/nyris/android/contract/{BrowserContractTest.kt,DevicesContractTest.kt,
-  CardsContractTest.kt}` (forme de `ContractTest.kt` de J11d T12, faux hôte `test-host`), tests sur émulateur dans
+  CardsContractTest.kt}` (forme de `ContractTest.kt` de J11k2 T12, faux hôte `test-host`), tests sur émulateur dans
   `app/src/androidTest/kotlin/dev/nyris/android/` (CI seulement).
 - **Cœur** : sous-module `core/` (dépôt principal) passé à l'étiquette de J12m ; messages protobuf régénérés par Wire
-  dans le module `link/` (J11d T1).
+  dans le module `link/` (J11k2 T1).
 
-**Tech Stack :** Kotlin, Jetpack Compose, Wire (protobuf, Apache-2.0, J11d), `MediaCodec` (H.264, plateforme),
-`BitmapFactory` (JPEG, PNG, plateforme), `SensorManager` (accéléromètre, plateforme), `androidx.biometric` (J11d,
-par `HumanGesture`) ; **aucune bibliothèque neuve** ; versions celles de `gradle/libs.versions.toml` de J11d. Android 11
+**Tech Stack :** Kotlin, Jetpack Compose, Wire (protobuf, Apache-2.0, J11k2), `MediaCodec` (H.264, plateforme),
+`BitmapFactory` (JPEG, PNG, plateforme), `SensorManager` (accéléromètre, plateforme), `androidx.biometric` (J11k2,
+par `HumanGesture`) ; **aucune bibliothèque neuve** ; versions celles de `gradle/libs.versions.toml` de J11k2. Android 11
 (API 30) et plus ; aucun Google Play Services.
 
 **Spec :** `docs/superpowers/specs/2026-12-28-j12-navigateur-emulateur-computer-use-design.md`. Sections utilisées :
@@ -95,7 +101,7 @@ Ligne de J12n dans la table fixe du §7 de la spec, **recopiée telle quelle** :
 
 | Plan | Sujet | Tâches | Dépend de | Capacité |
 |---|---|---|---|---|
-| J12n | Android : navigateur et appareils sur le téléphone (`nyris-android`) | 6 | J12m, **J11d** | — |
+| J12n | Android : navigateur et appareils sur le téléphone (`nyris-android`) | 6 | J12m, **J11k2** | — |
 
 La table des numéros de tout J12 n'a **pas de colonne J12n** : « J12n et J12o ne touchent pas au protocole du démon. »
 Ce plan ne prend **aucun** numéro (ni `Request`, ni `Response`, ni `Event`, ni variante imbriquée, ni champ). Règles de
@@ -137,11 +143,11 @@ installé), **jamais un émulateur**.
 
 | Phase | Tâches | Fichiers touchés |
 |---|---|---|
-| 1 | 1 | `.gitmodules`, `core` (sous-module), `link/build.gradle.kts` (Wire régénéré), `model/browser/*`, `ui/browser/{TabsScreen.kt,BrowserStreamView.kt}`, `media/{JpegFrames.kt,FrameSurface.kt}`, navigation de l'espace (J11d T9), tests `browser/`, `contract/BrowserContractTest.kt` |
+| 1 | 1 | `.gitmodules`, `core` (sous-module), `link/build.gradle.kts` (Wire régénéré), `model/browser/*`, `ui/browser/{TabsScreen.kt,BrowserStreamView.kt}`, `media/{JpegFrames.kt,FrameSurface.kt}`, navigation de l'espace (J11k2 T9), tests `browser/`, `contract/BrowserContractTest.kt` |
 | 2 | 2 | `model/devices/*`, `ui/devices/*`, `media/{H264Decoder.kt,ShakeDetector.kt}`, tests `devices/`, `contract/DevicesContractTest.kt`, `androidTest/…/H264DecoderTest.kt` |
-| 2 | 3 | `ui/browser/FloatingBrowser.kt`, écran du fil (J11d T8 `ui/chat/ChatScreen.kt`), `model/browser/BrowserStreamViewModel.kt`, tests `browser/FloatingBrowserTest.kt` |
-| 2 | 4 | `ui/settings/BrowserSettings.kt`, liste des Réglages (J11d T11), `store/BrowserPrefs.kt`, tests `settings/` |
-| 2 | 5 | `model/cards/*`, `ui/cards/*`, notifications (J11d T11 `push/`), tests `cards/`, `contract/CardsContractTest.kt` |
+| 2 | 3 | `ui/browser/FloatingBrowser.kt`, écran du fil (J11k2 T8 `ui/chat/ChatScreen.kt`), `model/browser/BrowserStreamViewModel.kt`, tests `browser/FloatingBrowserTest.kt` |
+| 2 | 4 | `ui/settings/BrowserSettings.kt`, liste des Réglages (J11k2 T11), `store/BrowserPrefs.kt`, tests `settings/` |
+| 2 | 5 | `model/cards/*`, `ui/cards/*`, notifications (J11k2 T11 `push/`), tests `cards/`, `contract/CardsContractTest.kt` |
 | 3 | 6 | `.github/workflows/ci.yml`, `app/src/androidTest/…/J12EndToEndTest.kt`, `NOTICE.md` ; dépôt principal : `docs/features.md` |
 
 - Fichier touché par deux tâches : `model/browser/BrowserStreamViewModel.kt` (tâche 1 le crée, tâche 3 y ajoute
@@ -162,7 +168,7 @@ DevicesContractTest.kt,contract/CardsContractTest.kt}`, `app/src/androidTest/kot
 
 ## Global Constraints
 
-Celles de J11d valent sans changement ; s'y ajoutent, mot pour mot entre guillemets, celles de la spec qui touchent ce
+Celles de J11k2 valent sans changement ; s'y ajoutent, mot pour mot entre guillemets, celles de la spec qui touchent ce
 plan.
 
 **Protocole et portées**
@@ -182,8 +188,8 @@ plan.
 - Images : morceaux `StreamChunk` recollés par `item` (J12a) ; aucun accusé du client : le démon garde deux images en
   vol par connexion et saute les autres (`BrowserFrame.dropped`, J12a T11) ; décodage hors du fil principal
   (`Dispatchers.Default`) ; l'image précédente rendue à la mémoire (`Bitmap.recycle`) ; `MediaCodec` libéré à la sortie
-  de l'écran ou au passage en arrière-plan (liens fermés 30 s après, J11d).
-- Saisie : jamais mise en file hors ligne (J11d : « aucune saisie de terminal en file » vaut ici pour toute entrée de
+  de l'écran ou au passage en arrière-plan (liens fermés 30 s après, J11k2).
+- Saisie : jamais mise en file hors ligne (J11k2 : « aucune saisie de terminal en file » vaut ici pour toute entrée de
   navigateur ou d'appareil) ; un toucher pendant une coupure est perdu, pas rejoué.
 
 **Secrets** (§3) : « aucun mot de passe, cookie, en-tête d'autorisation, valeur saisie ni clé dans un journal […] ou
@@ -191,13 +197,13 @@ le dépôt ; les tests utilisent des valeurs factices nommées `factice-…` » 
 n'est journalisé (`Log`) ni gardé hors de la requête qui le porte ; aucune image diffusée écrite sur le disque.
 
 **Atelier** (R40) : graphite `#0e0f11`, barre latérale `#121316`, « accent ambre `#e0a458` réservé au focus, au
-non-lu, à un setup en cours et à la ligne de dépôt », par les jetons de J11d (`theme/Tokens.kt` généré de
+non-lu, à un setup en cours et à la ligne de dépôt », par les jetons de J11k2 (`theme/Tokens.kt` généré de
 `core/crates/nyris-ui/tokens.json`) ; « les cartes d'accord sont neutres […], l'ambre n'y marque que le focus » ; le
 badge de l'agent qui pilote un onglet prend « la couleur de l'agent » (ton de `BrowserTabAgent.tone`) et **dit son
 nom** (§5.30) ; textes d'interface en français. `zoom::scaled` est la règle de l'app de bureau : ici, toute taille vient
-des jetons et suit la taille de texte du système (texte à 200 % sans troncature des actions, J11d §5.32).
+des jetons et suit la taille de texte du système (texte à 200 % sans troncature des actions, J11k2 §5.32).
 
-**Dépendances et licences** : aucune bibliothèque neuve ; licences des dépendances Android de J11d (Apache-2.0, MIT,
+**Dépendances et licences** : aucune bibliothèque neuve ; licences des dépendances Android de J11k2 (Apache-2.0, MIT,
 BSD, OFL ; GPL, LGPL seule, AGPL interdites) ; formes d'Orca et de T3Code créditées dans `NOTICE.md`.
 
 **Machine et tests**
@@ -207,8 +213,8 @@ BSD, OFL ; GPL, LGPL seule, AGPL interdites) ; formes d'Orca et de T3Code crédi
   machine du propriétaire ; au plus deux agents lourds pour tout le chantier (J12n et J12o en ont un chacun).
 - **Pas d'attente fixe** dans les tests : horloge de test de Kotlin (`runTest`, `advanceTimeBy`) pour 1 s, 500 ms,
   30 s ; Compose : `waitUntil` à échéance.
-- **Aucune commande réseau** : le faux hôte `test-host` du cœur (J11a1) sert les goldens ; aucun serveur réel.
-- **Portes** : `nice -n 10 ./gradlew --max-workers=3 :app:testDebugUnitTest`, `:app:lintDebug`, `ktlintCheck` (si J11d
+- **Aucune commande réseau** : le faux hôte `test-host` du cœur (J11k1) sert les goldens ; aucun serveur réel.
+- **Portes** : `nice -n 10 ./gradlew --max-workers=3 :app:testDebugUnitTest`, `:app:lintDebug`, `ktlintCheck` (si J11k2
   l'a posé), CI verte (émulateur). Dans le dépôt principal (tâche 6, `features.md` seul) : aucune construction.
 - Commits : messages en français, fin selon les lignes d'attribution du dispatch ; `git add <fichiers nommés>`, jamais
   `git add -A` ; actions GitHub épinglées par SHA. Aucun code GPL lu.
@@ -241,11 +247,11 @@ BSD, OFL ; GPL, LGPL seule, AGPL interdites) ; formes d'Orca et de T3Code crédi
 **Files :** Create `model/browser/{BrowserTabsViewModel.kt,BrowserStreamViewModel.kt}`, `ui/browser/{TabsScreen.kt,
 BrowserStreamView.kt}`, `media/{JpegFrames.kt,FrameSurface.kt}`, `app/src/test/…/contract/BrowserContractTest.kt`,
 `app/src/test/…/browser/BrowserStreamViewModelTest.kt` ; Modify `.gitmodules` et `core` (→ étiquette de J12m),
-`link/build.gradle.kts` (Wire régénéré), la navigation de l'espace (J11d T9 : `ui/workspace/TabsSheet.kt`, entrée
+`link/build.gradle.kts` (Wire régénéré), la navigation de l'espace (J11k2 T9 : `ui/workspace/TabsSheet.kt`, entrée
 « Navigateur »).
 
 **Interfaces :**
-- Consumes : `LinkClient.request` et `subscribe` (J11d T1), `Links` (J11d T4) ; `BrowserTabList`, `BrowserTabs`,
+- Consumes : `LinkClient.request` et `subscribe` (J11k2 T1), `Links` (J11k2 T4) ; `BrowserTabList`, `BrowserTabs`,
   `BrowserTab` (`agent` : `BrowserTabAgent { agent_session_id, label, tone }`), `BrowserTabOpen` (J12a) ; `BrowserView`,
   `BrowserViewOpened { stream_id, state }`, `BrowserViewClose { stream_id }`, `BrowserInput { tab_id, stream_id, oneof
   ev { mouse, wheel, key, ime, text } }` (`BrowserMouse { kind: MOUSE_DOWN|MOUSE_UP|MOUSE_MOVE, x, y, button,
@@ -270,7 +276,7 @@ BrowserStreamView.kt}`, `media/{JpegFrames.kt,FrameSurface.kt}`, `app/src/test/�
   - portée `read` seule : vue permise, toucher désactivé, bandeau « Lecture seule » ;
   - curseur de l'agent : si `agent_activity` arrive pour l'onglet, un point à la couleur du ton de l'agent avec son nom
     (R40, jamais l'ambre).
-- [ ] **Step 0 :** J11 fusionné dans le dépôt principal ; J11d fusionné dans `nyris-android` ; étiquette de J12m
+- [ ] **Step 0 :** J11 fusionné dans le dépôt principal ; J11k2 fusionné dans `nyris-android` ; étiquette de J12m
   présente (`git -C core fetch --tags && git -C core tag -l 'link-v*'`) ; sinon arrêt (R53). `git -C core checkout
   <étiquette>` ; régénérer Wire ; `nice -n 10 ./gradlew --max-workers=3 :app:compileDebugKotlin` ; relever les noms
   réels (`LinkClient`, `Links`, `HumanGesture`, `Outbox`, `ContractTest`, écran du fil, Réglages ; messages de J12b
@@ -329,7 +335,7 @@ H264DecoderTest.kt` (CI).
 ### Task 3 : navigateur flottant au-dessus du fil pour le serveur de développement, par diffusion (l. 668)
 
 **Files :** Create `ui/browser/FloatingBrowser.kt`, `app/src/test/…/browser/FloatingBrowserTest.kt` ; Modify l'écran du
-fil (J11d T8 : `ui/chat/ChatScreen.kt`), `model/browser/BrowserStreamViewModel.kt`.
+fil (J11k2 T8 : `ui/chat/ChatScreen.kt`), `model/browser/BrowserStreamViewModel.kt`.
 
 **Interfaces :**
 - Consumes : `PortsList` (78) → `Ports` (41) de J5e par le lien (ports servis de l'espace) ; `BrowserTabList`,
@@ -355,10 +361,10 @@ fil (J11d T8 : `ui/chat/ChatScreen.kt`), `model/browser/BrowserStreamViewModel.k
 ### Task 4 : réglages « Navigateur » (l. 651)
 
 **Files :** Create `ui/settings/BrowserSettings.kt`, `store/BrowserPrefs.kt`, `app/src/test/…/settings/
-BrowserSettingsTest.kt` ; Modify la liste des Réglages (J11d T11, `ui/settings/`).
+BrowserSettingsTest.kt` ; Modify la liste des Réglages (J11k2 T11, `ui/settings/`).
 
 **Interfaces :**
-- Consumes : préférences locales de J11d (fichier privé de l'app) ; `BrowserStreamViewModel.attach`,
+- Consumes : préférences locales de J11k2 (fichier privé de l'app) ; `BrowserStreamViewModel.attach`,
   `DeviceStreamViewModel` (tâches 1, 2).
 - Produces : `BrowserPrefs { quality: Quality, defaultView: View, deviceQuality: Quality }` (`Quality` ∈
   `AUTO`, `SAVER`, `HIGH` ; `View` ∈ `MOBILE`, `WEB`) ; `fun viewSize(screen: Size, density: Float, q: Quality):
@@ -379,13 +385,13 @@ BrowserSettingsTest.kt` ; Modify la liste des Réglages (J11d T11, `ui/settings/
 
 **Files :** Create `model/cards/ConsentCardsViewModel.kt`, `ui/cards/ConsentCardSheet.kt`,
 `app/src/test/…/contract/CardsContractTest.kt`, `app/src/test/…/cards/ConsentCardsViewModelTest.kt` ; Modify les
-notifications de J11d T11 (`push/`, canal « Accords »).
+notifications de J11k2 T11 (`push/`, canal « Accords »).
 
 **Interfaces :**
 - Consumes : `ConsentList`, `ConsentCards`, `ConsentCard { id, kind, requester, subject, scope_options, workspace_id,
   detail, created_at_ms, expires_at_ms, requester_tone }`, `ConsentAnswer { card_id, choice }`, `ConsentRequested {
   card, removed_id }` (J12a ; valeurs de `ConsentKind` de J12a, J12c, J12g, J12j, J12l à l'étiquette) ;
-  `HumanGesture.run` et `HumanGestureSheet` (J11d T9) ; notifications (J11d T11).
+  `HumanGesture.run` et `HumanGestureSheet` (J11k2 T9) ; notifications (J11k2 T11).
 - Produces :
   - feuille de carte : titre `subject`, corps `requester` (marqué « fourni par <agent> » quand le démon l'a marqué) et
     `detail`, **textes du démon tels quels** (écart 3) ; boutons selon `scope_options` (« Une fois », « Toujours »,
@@ -413,7 +419,7 @@ notifications de J11d T11 (`push/`, canal « Accords »).
 
 **Interfaces :**
 - Consumes : tout ce qui précède ; `test-host` du cœur avec le faux Chrome de J12a et le faux `adb` de J12l (job Linux
-  de J11d T12).
+  de J11k2 T12).
 - Produces :
   - `J12EndToEndTest` (CI, émulateur Android, hôte de test) : onglets → vue → toucher → « Mobile » → appareil → image →
     secouer (simulé) → aperçu flottant → carte répondue avec une biométrie de test ;

@@ -1523,7 +1523,7 @@ Départs (§3.1) : `TerminalInfo` 28, `WorkspaceCreate` 23, `ProjectSettings` 23
 Règles (celles des tables de J7a à J9a) : une case vide n'ajoute rien ; un plan qui manque de place dans son bloc
 s'arrête et le signale, il ne déborde jamais ; dans un fichier partagé, chaque plan écrit dans sa section commentée ; les
 variantes des `oneof` de `MachineState`, `ExtrasResult` et `ExtrasChanged` sont numérotées par plan dans le message
-(J14h 1–9, J14j 10–19, J14k 20–29 ; J14l 1–9, J14m 10–19, J14n 20–29) ; si un plan amont a pris l'un de ces numéros à
+(J14h 1–9, 10–19 libres depuis que WSL est rendu à J11g, J14k 20–29 ; J14l 1–9, J14m 10–19, J14n 20–29) ; si un plan amont a pris l'un de ces numéros à
 sa fusion, la tâche 1 du plan qui le découvre renumérote dans le bloc de J14 et met à jour cette table **avant tout le
 reste**.
 

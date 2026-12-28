@@ -156,8 +156,8 @@ Les quatorze autres plans recopient cette section telle quelle. **Le nombre fait
 | J12k | Computer use sous Windows et Linux, SnapShot KDE et Hyprland | 9 | J12j | (plateformes dans `ComputerCapabilities`) |
 | J12l | Émulateurs | 14 | J12b, J12j (disposition du clavier) | `emulator.v1` |
 | J12m | Distant : navigateur et appareils sur un autre hôte | 7 | J12b, J12l, **J11** | `browser.remote.v1` |
-| J12n | Android : navigateur et appareils sur le téléphone (`nyris-android`) | 6 | J12m, **J11d** | — |
-| J12o | iOS : navigateur et appareils sur le téléphone (`nyris-ios`) | 6 | J12m, **J11e** | — |
+| J12n | Android : navigateur et appareils sur le téléphone (`nyris-android`) | 6 | J12m, **J11k2**, **J11m** | — |
+| J12o | iOS : navigateur et appareils sur le téléphone (`nyris-ios`) | 6 | J12m, **J11l**, **J11n** | — |
 
 Total : 158 tâches (14 + 15 + 12 + 7 + 13 + 12 + 7 + 12 + 7 + 16 + 9 + 14 + 7 + 6 + 6). J12 n'est fini qu'après les quinze plans.
 

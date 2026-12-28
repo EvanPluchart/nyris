@@ -1476,7 +1476,7 @@ pour un gain que des tâches de plus donnent aussi — si faux : un plan long, r
 
 Ruling R56: **J12e est un plan neuf (données du navigateur réel et mots de passe) ; les téléphones gardent deux plans
 (J12n Android, J12o iOS), un par dépôt** — R2 ramène quatre lignes en J12, trop pour se glisser dans J12a ou J12b ; un
-plan par dépôt mobile comme J11d et J11e — si faux : un plan de plus à relire, aucun travail perdu.
+plan par dépôt mobile comme J11k2 et J11l — si faux : un plan de plus à relire, aucun travail perdu.
 
 | Plan | Sujet | Tâches | Dépend de | Capacité |
 |---|---|---|---|---|
@@ -1493,8 +1493,8 @@ plan par dépôt mobile comme J11d et J11e — si faux : un plan de plus à reli
 | J12k | Computer use sous Windows et Linux, SnapShot KDE et Hyprland | 9 | J12j | (plateformes dans `ComputerCapabilities`) |
 | J12l | Émulateurs | 14 | J12b, J12j (disposition du clavier) | `emulator.v1` |
 | J12m | Distant : navigateur et appareils sur un autre hôte | 7 | J12b, J12l, **J11** | `browser.remote.v1` |
-| J12n | Android : navigateur et appareils sur le téléphone (`nyris-android`) | 6 | J12m, **J11d** | — |
-| J12o | iOS : navigateur et appareils sur le téléphone (`nyris-ios`) | 6 | J12m, **J11e** | — |
+| J12n | Android : navigateur et appareils sur le téléphone (`nyris-android`) | 6 | J12m, **J11k2**, **J11m** | — |
+| J12o | iOS : navigateur et appareils sur le téléphone (`nyris-ios`) | 6 | J12m, **J11l**, **J11n** | — |
 
 Total : 158 tâches (14 + 15 + 12 + 7 + 13 + 12 + 7 + 12 + 7 + 16 + 9 + 14 + 7 + 6 + 6). J12 n'est fini qu'après les quinze plans.
 

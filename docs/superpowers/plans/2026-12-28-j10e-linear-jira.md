@@ -39,7 +39,7 @@ et 6 ; §3 ; §4 (Rulings `curl`, trousseau, repli `file`) ; §5.9 (lignes sourc
 « Démarrer un espace », Intégrations) ; §5.15 ; §5.16 ; §5.19 (skills `nyris-linear`, `nyris-jira`) ; §5.20 (lignes
 `linear`, `jira`, `--current`, `--on`) ; §5.21 `tracker_sources` ; §5.22 (ligne J10e, codes) ; §5.23 (palette) ;
 §5.24 ; §5.25 ; §6 (page fraîche, trousseau) ; §7 (page Tâches, planche) ; §8 ; §9 ; §10.1 ; §11 (l. 136, 137, 427,
-486, 487, 553–557) ; §13 Q1–Q4 ; §14 (J12h, J14i) ; §15.1.4, §15.2 Q9, Q14, Q15, Q17, §15.3.2, 5, 8, 10 ; §15.4.
+486, 487, 553–557) ; §13 Q1–Q4 ; §14 (J12i, J13a, J14d) ; §16 ; §15.1.4, §15.2 Q9, Q14, Q15, Q17, §15.3.2, 5, 8, 10 ; §15.4.
 
 **Sources (MIT) :** Orca `aa011193` (« Copyright (c) 2026 Lovecast Inc. ») :
 - `src/main/linear/{requests,issues,teams,projects,custom-views}` : requêtes GraphQL, `branchName`, synchronisation
