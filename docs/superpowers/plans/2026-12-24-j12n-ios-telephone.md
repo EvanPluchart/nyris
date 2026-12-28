@@ -1,5 +1,8 @@
 # J12n — iOS : navigateur et appareils sur le téléphone : plan d'implémentation
 
+> **Remplacé** le 2026-12-28 par les plans `2026-12-28-j12*.md` et la spec
+> `2026-12-28-j12-navigateur-emulateur-computer-use-design.md` (lettres décalées à partir de J12e). Ne se construit plus.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 > **BLOQUÉ jusqu'à ce que J11 soit construit**, et jusqu'à l'étiquette `link-v1.3` posée par J12l (spec §7,
