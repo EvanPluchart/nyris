@@ -1985,9 +1985,18 @@ impl SpaceDoc {
         self.save();
         cx.notify();
         // Un terminal en route va remplir l'arbre (lancement qui oublie les terminaux sortis) : pas vide.
-        if emptied && self.creating == 0 {
+        // Lancement pas encore fait (réaffiché, chargement en route) : il en ouvrira un, pas vide non
+        // plus ; sinon une sortie avec 0 reçue juste après le réaffichage du flottant le recacherait
+        // (oubli du terminal avant la fin du chargement), sans terminal neuf.
+        if emptied && self.creating == 0 && !self.launch_pending() {
             cx.emit(DocEvent::Emptied);
         }
+    }
+
+    /// Le prochain chargement lancera le document (un terminal neuf s'il est vide) : montré, ni lu
+    /// sans être montré ni retenu, et pas encore lancé.
+    fn launch_pending(&self) -> bool {
+        !self.launched && !self.parked && !self.quiet && !self.hold_launch
     }
 
     /// Fin de glissement d'un séparateur de l'onglet `tab` : tailles de la scission `path`

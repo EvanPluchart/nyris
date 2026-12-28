@@ -3359,6 +3359,51 @@ pub(crate) mod tests {
         assert_eq!(floating.len(), 1, "{floating:#?}");
     }
 
+    /// Course de `floating_exited_while_hidden_reopens` : la sortie avec 0 du terminal caché n'est
+    /// livrée à l'app qu'après le réaffichage. Son oubli (`forget_exited`) finit avant le chargement
+    /// du réaffichage et retire le dernier panneau : le flottant ne se recache pas (`Emptied`), le
+    /// chargement ouvre un terminal neuf.
+    #[gpui::test]
+    fn floating_exit_seen_after_reshow_reopens(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let (mut h, shell) = open_shell(cx, daemon, conn);
+        with_floating(&mut h, &shell);
+        h.cx.dispatch_action(ToggleFloatingTerminal);
+        wait(&mut h, "un panneau flottant", |h| h.panes().len() == 1);
+        let f = h.panes()[0].clone();
+        h.ready(&f);
+        h.cx.dispatch_action(ToggleFloatingTerminal);
+        frame(h.cx);
+        assert!(!floating_shown(&shell, &mut h));
+        h.send(&f, b"exit\r");
+        wait(&mut h, "sorti avec 0", |h| {
+            h.list()
+                .iter()
+                .any(|t| t.terminal_id == f && t.exited && t.exit_code == Some(0))
+        });
+        // Oublié par le démon (la demande de `forget_exited`) ; puis, dans un même tour, réaffiché
+        // (chargement en route) et le panneau retiré comme à la réponse du démon.
+        let (conn, id) = (h.conn.clone(), f.clone());
+        h.block(async move { conn.terminal_kill_exited(&id).await.unwrap() });
+        let doc = h.doc();
+        shell.update_in(h.cx, |s, window, cx| {
+            s.toggle_floating(window, cx);
+            doc.update(cx, |doc, cx| doc.remove_pane(&f, cx));
+        });
+        wait(&mut h, "terminal neuf rattaché", |h| {
+            h.ws().read_with(h.cx, |ws, cx| {
+                ws.views.len() == 1
+                    && !ws.views.contains_key(&f)
+                    && ws.views.values().all(|v| v.read(cx).is_linked())
+            })
+        });
+        assert!(floating_shown(&shell, &mut h), "le panneau reste montré");
+        let floating: Vec<_> = h.list().into_iter().filter(|t| t.background).collect();
+        assert_eq!(floating.len(), 1, "{floating:#?}");
+    }
+
     /// Événements, resynchronisation, coupure et reconnexion atteignent aussi le flottant : une
     /// disposition `floating` écrite ailleurs y paraît ; démon arrêté, ses vues perdent leur lien ;
     /// relancé, elles se rattachent seules.
