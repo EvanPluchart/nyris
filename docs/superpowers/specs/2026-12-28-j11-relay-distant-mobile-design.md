@@ -959,7 +959,7 @@ J12.
   et `nyris` de **la même version** dans `~/.nyris/server/<version>/`. Ruling: **chaque publication porte un manifeste
   signé par une clé de publication P-256 dont la clé publique est compilée dans le client et vérifiée par `ring`
   (*réconciliation du 2026-12-28 : c'est le manifeste `nyris-release.json` de J14 §5.5 et ses clés par rôle, vérifiés par
-  `nyris_runtime::release::verify_manifest`, que J11f crée et que J14b étend ; `SHA256SUMS` reste publié, §17*) ; la clé privée est un secret de la CI ; la somme de l'archive est calculée sur l'hôte et comparée localement ;
+  `nyris_runtime::release::verify_manifest`, que J11f crée, avec un générateur `nyris-release manifest` minimal, et que J14b étend ; plus de `SHA256SUMS` à J11, §17*) ; la clé privée est un secret de la CI ; la somme de l'archive est calculée sur l'hôte et comparée localement ;
   un écart supprime l'archive (`install_checksum`), une signature fausse arrête tout (`install_signature`)** —
   pourquoi : une somme compilée dans le binaire est circulaire — coût si faux : perdre la clé de publication oblige à en
   compiler une nouvelle (question §14, Q6). Même plateforme : « Envoyer depuis cette machine » d'abord (archive poussée
@@ -1440,7 +1440,7 @@ messages, sorties), les clés (hôte, appareils, relais), la vie privée (où es
 | Injection par un nom d'appareil ou une recette dans `ssh` | commande distante à jetons fixes, données en première trame, `--`, `-o HostName` | §5.23 |
 | Clés du portable utilisées par les agents d'un hôte | `ForwardAgent=no`, `SSH_AUTH_SOCK` retiré | §5.23 |
 | Hôte SSH usurpé | `StrictHostKeyChecking` relevé à `ask`, clé changée refusée | §5.23 |
-| Binaire piégé installé sur un hôte | `SHA256SUMS` signé par une clé de publication compilée, somme calculée sur l'hôte | §5.23 |
+| Binaire piégé installé sur un hôte | `nyris-release.json` signé par une clé de publication compilée (J11f, format J14), somme calculée sur l'hôte | §5.23 |
 | Relais utilisé par n'importe qui | secret d'admission des hôtes ; routes à secret ; reprise par preuve | §5.13 |
 | Secrets qui fuient (journal, base, argument, sauvegarde) | trousseau du système ; repli fichier 0600 dit ; aucun secret en argument (`--relay-key-stdin`) ; test qui cherche les secrets dans journaux, base et `ps` | §5.2 |
 | VM clonée avec la même identité | `NYRIS_INSTANCE_ID` | §5.3 |
@@ -1791,7 +1791,7 @@ Chaque Ruling est écrit en entier à sa section ; ici, la liste pour relecture.
 53. `StrictHostKeyChecking` relevé à `ask` (§5.23).
 54. Aucune phrase de passe gardée (§5.23).
 55. Le pont rejoint le démon existant (§5.23).
-56. `SHA256SUMS` signé par une clé de publication compilée (§5.23).
+56. `nyris-release.json` signé par une clé de publication compilée (§5.23, format de J14 depuis la réconciliation).
 57. WSL par le même pont, démon dans la distribution (§5.24).
 58. Courrier distant relevé par le coordinateur (§5.25).
 59. Poursuivre un fil par import de la transcription sur l'hôte cible (§5.25).
@@ -1823,7 +1823,7 @@ Aucune ne bloque la suite : chaque question a une recommandation et un repli dé
 | Q3 | Héberger un relais (petit VPS, quelques euros par mois) ou s'en tenir à Tailscale ? | Tailscale d'abord ; un relais seulement si le VPN gêne sur le téléphone. | Tailscale et réseau local ; `nyris-relay` est livré et documenté, prêt à lancer. |
 | Q4 | Serveur ntfy : `ntfy.sh` public ou un serveur à soi ? | `ntfy.sh` avec des sujets secrets de 130 bits et le texte générique par défaut. | `ntfy.sh`. |
 | Q5 | Le téléphone est-il Android ou iPhone ? | Sans effet sur la spec (deux apps de première classe) ; ordonnerait seulement J11k2 et J11l si un seul agent est libre. | Les deux en parallèle. |
-| Q6 | Générer et garder la clé de publication P-256 (manifestes `SHA256SUMS`) et la clé de signature Android comme secrets de la CI ? | Oui : générées hors de la CI par le propriétaire, gardées dans son gestionnaire de mots de passe, copiées dans les secrets GitHub. | Les plans écrivent le code et les tests avec une clé de test ; l'installation d'un démon géré depuis les publications attend la vraie clé (« Envoyer depuis cette machine » marche sans). |
+| Q6 | Générer et garder la clé de publication P-256 (manifestes `nyris-release.json`) et la clé de signature Android comme secrets de la CI ? | Oui : générées hors de la CI par le propriétaire, gardées dans son gestionnaire de mots de passe, copiées dans les secrets GitHub. | Les plans écrivent le code et les tests avec une clé de test ; l'installation d'un démon géré depuis les publications attend la vraie clé (« Envoyer depuis cette machine » marche sans). |
 | Q7 | Veut-il un client web (piloter depuis un navigateur sans Nyris installé, l. 613, 655, 656) ? | Non : Nyris est natif ; l'app de bureau appairée et les apps mobiles couvrent l'usage. | Non construit ; à rouvrir en J14 avec une politique de page web dédiée. |
 | Q8 | Exposer un point MCP HTTP avec OAuth pour des agents hébergés (ChatGPT, l. 610) ? | Non pour v1 : il exige une exposition publique ; `nyris mcp-server` en stdio sert Claude Code, Codex et les agents de chaque machine appairée. | Non construit. |
 
@@ -2086,7 +2086,8 @@ d'après la table de leur spec (J12 §11, J13 §12, J14 §15).
   `register_cli = 7` de `WslHostAction` (inscription de la commande `nyris` dans la distribution), le champ
   `WslDistro.cli_registered`, `nyris wsl register` et le bouton de la page WSL ; la `Request` 402 de J14 reste `reserved`.
 - **Manifeste des publications (I6)** : J11f crée `nyris_runtime::release` au format de J14 §5.5 (`nyris-release.json`,
-  clés par rôle dans `packaging/keys/`, `signed_bytes`, `verify_manifest`) pour le démon géré ; J14b l'étend
+  clés par rôle en hexadécimal, `signed_bytes`, `verify_manifest`) et l'outil `nyris-release` minimal (`manifest`,
+  `signed-bytes`, `verify`) pour le démon géré ; J14b l'étend
   (fraîcheur, rotation, révocation, rangs de signature) et fond `server-release.yml` dans `release.yml`. Plus de
   `crates/nyris-daemon/keys/release-p256.pub`.
 - **`nyris://prompt` (I7)** : la seule grammaire est celle de J11e (`nyris_runtime::prompt_link::parse`), qui gagne le

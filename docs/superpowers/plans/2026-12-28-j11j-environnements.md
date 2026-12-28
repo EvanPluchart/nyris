@@ -481,7 +481,7 @@ hosts/ssh/{exec.rs,install.rs,bridge.rs},link/tunnel.rs,db.rs}`, `.github/workfl
     libc_probe: &str) -> Result<Platform, v1::Error>` (sonde fixe `sh -c 'ldd --version 2>&1 | head -n 1; ls
     /etc/alpine-release 2>/dev/null'` ; `musl` ou `alpine-release` → plateforme musl) ; `server-release.yml` :
     archives `linux-x64-musl`, `linux-arm64-musl` (cibles `*-unknown-linux-musl`, liaison statique) dans le même
-    `SHA256SUMS`.
+    `nyris-release.json` (`kind: server`, J11f).
   - `join.rs` :
     - `pub(crate) fn transport_of(env_id: &str, c: &Connect, home: &Path) -> Transport` (pure : `Ssh` → `SshCall`
       d'alias `nyris-env-<8 hex>`, destination par `-o HostName`, `known_hosts` de l'écart 4 ; `Exec` → le tableau tel

@@ -156,8 +156,8 @@ chacun. J14b ajoute : `Signing` et ses rangs, `Seen` et `NotNewer`, `FromFuture`
   - `pub enum Channel { Stable, Rc, Nightly }` ; `pub struct Version` (semver `MAJ.MIN.COR[-rc.N|-nightly.AAAAMMJJ.N]`,
     `Ord` semver) ;
   - `keys.rs` : `pub enum KeyRole { Stable, Nightly, Freshness, Recovery }` ; `pub static COMPILED_KEYS: &[(KeyRole,
-    &[u8; 65])]` (points P-256 non compressés, `include_bytes!("../../../../packaging/keys/<rôle>.pub")`) ; le dossier
-    `packaging/keys/` contient au départ des **clés de remplacement** marquées `PLACEHOLDER` dont la vérification échoue
+    &[u8; 65])]` (points P-256 non compressés, en hexadécimal dans `keys.rs` selon R25 ; source
+    `packaging/keys/<rôle>.pub.hex` ; **posé par J11f**) ; au départ des **clés de remplacement** marquées `PLACEHOLDER` dont la vérification échoue
     toujours (`KeyError::Placeholder`) tant que le propriétaire n'a pas commité les vraies (spec §13 Q4) ; `pub static
     REVOKED: &[[u8; 32]]` (empreintes SHA-256) ;
   - `pub fn signed_bytes(usage: Usage, body: &[u8]) -> Vec<u8>` ; `pub enum Usage { Manifest, Freshness, Sums, Rotation
@@ -184,8 +184,9 @@ chacun. J14b ajoute : `Signing` et ses rangs, `Seen` et `NotNewer`, `FromFuture`
 
 ### Task 3 : outil `nyris-release` (manifeste, sommes, fraîcheur, clés)
 
-**Files :** Create `crates/nyris-release/{Cargo.toml,src/main.rs}` (membre du workspace, `publish = false`) ; Test :
-`crates/nyris-release/tests/cli.rs`.
+**Files :** Modify `crates/nyris-release/{Cargo.toml,src/main.rs}` (**posés par J11f** : `manifest` réduit aux archives
+serveur, `signed-bytes`, `verify` ; réconciliation du 2026-12-28) ; Modify `scripts/release/sign-manifest.sh` (J11f) ;
+Test : `crates/nyris-release/tests/cli.rs` (J11f, complété).
 
 **Interfaces :**
 - Consumes : `nyris_runtime::release::*`.
@@ -294,8 +295,7 @@ nyris.sources.tmpl,AppRun}`, `scripts/package/linux.sh`, `scripts/release/linux-
 
 ### Task 7 : flux `release.yml`, `nightly.yml`, `freshness.yml`, `package-check`
 
-**Files :** Remove `.github/workflows/server-release.yml` (J11f, J11j : ses jobs `debian:bullseye`, musl et contrôle glibc passent dans `release.yml`, archives `nyris-server-*` gardées comme artefacts `kind: server` du manifeste ; réconciliation du 2026-12-28) ; Create `.github/workflows/{release.yml,nightly.yml,freshness.yml}`, `scripts/release/{sign-manifest.sh,
-publish.sh}`, `crates/nyris-release/tests/workflows.rs` ; Modify `.github/workflows/ci.yml`.
+**Files :** Remove `.github/workflows/server-release.yml` (J11f, J11j : ses jobs `debian:bullseye`, musl et contrôle glibc passent dans `release.yml`, archives `nyris-server-*` gardées comme artefacts `kind: server` du manifeste ; réconciliation du 2026-12-28) ; Create `.github/workflows/{release.yml,nightly.yml,freshness.yml}`, `scripts/release/publish.sh` (Modify `sign-manifest.sh` de J11f), `crates/nyris-release/tests/workflows.rs` ; Modify `.github/workflows/ci.yml`.
 
 **Interfaces :**
 - Produces :
