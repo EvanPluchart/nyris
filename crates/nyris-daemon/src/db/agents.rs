@@ -1,7 +1,7 @@
 //! Agents en base (J6a, migration `0011`) : empreinte du jeton d'agent de chaque terminal, lignes écrites
-//! par un agent. Les autres tables de J6 n'ont pas de code ici (J6b à J6e).
+//! par un agent, sessions d'agents (J6b). Les autres tables de J6 n'ont pas de code ici (J6c à J6e).
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Row, params};
 
 use super::Db;
 
@@ -11,7 +11,198 @@ pub(crate) const AGENT_LINES_MAX: i64 = 200_000;
 /// tri de l'espace à chaque appel.
 const AGENT_LINES_SLACK: i64 = 10_000;
 
+/// Une session d'agent (`agent_sessions`, spec §5.7) ; dates en ms depuis l'epoch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SessionRow {
+    pub id: String,
+    pub terminal_id: String,
+    pub workspace_id: Option<String>,
+    pub agent: String,
+    /// Identifiant chez le fournisseur.
+    pub session_id: String,
+    pub transcript_path: Option<String>,
+    pub cwd: String,
+    pub account_id: Option<String>,
+    /// Modèle, effort, permission : posés au lancement par Nyris (tâche 8) ; un événement ne remplit qu'une
+    /// colonne vide, et jamais la permission.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: Option<String>,
+    pub title: Option<String>,
+    /// État de l'agent au dernier événement : `idle`, `working`, `blocked`, `done`, `error`.
+    pub state: String,
+    pub started_at: i64,
+    pub last_event_at: i64,
+    /// Raison du dernier `SessionEnd`, même s'il n'a pas clos la session.
+    pub last_session_end_reason: Option<String>,
+    pub ended_at: Option<i64>,
+    pub end_reason: Option<String>,
+    pub resumed_at: Option<i64>,
+    pub resume_count: i64,
+}
+
+/// Ce qu'un événement change d'une session ouverte (`Db::session_touch`) ; `None` : inchangé.
+#[derive(Debug, Default)]
+pub(crate) struct SessionTouch<'a> {
+    pub at: i64,
+    pub state: Option<&'a str>,
+    /// Remplace le titre.
+    pub title: Option<&'a str>,
+    /// Titre seulement s'il n'y en a aucun (première invite).
+    pub first_title: Option<&'a str>,
+    /// Modèle et effort : seulement dans une colonne vide (ceux du lancement priment).
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub transcript_path: Option<&'a str>,
+    pub end_reason_seen: Option<&'a str>,
+}
+
+const SESSION_COLUMNS: &str = "id, terminal_id, workspace_id, agent, session_id, transcript_path, cwd, \
+     account_id, model, effort, permission_mode, title, state, started_at, last_event_at, \
+     last_session_end_reason, ended_at, end_reason, resumed_at, resume_count";
+
+fn session_row(r: &Row<'_>) -> rusqlite::Result<SessionRow> {
+    Ok(SessionRow {
+        id: r.get(0)?,
+        terminal_id: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+        workspace_id: r.get(2)?,
+        agent: r.get(3)?,
+        session_id: r.get(4)?,
+        transcript_path: r.get(5)?,
+        cwd: r.get(6)?,
+        account_id: r.get(7)?,
+        model: r.get(8)?,
+        effort: r.get(9)?,
+        permission_mode: r.get(10)?,
+        title: r.get(11)?,
+        state: r.get(12)?,
+        started_at: r.get(13)?,
+        last_event_at: r.get(14)?,
+        last_session_end_reason: r.get(15)?,
+        ended_at: r.get(16)?,
+        end_reason: r.get(17)?,
+        resumed_at: r.get(18)?,
+        resume_count: r.get(19)?,
+    })
+}
+
 impl Db {
+    /// Range une nouvelle session.
+    pub(crate) fn session_open(&self, row: &SessionRow) -> rusqlite::Result<()> {
+        self.conn.execute(
+            &format!(
+                "INSERT INTO agent_sessions ({SESSION_COLUMNS}) VALUES \
+                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)"
+            ),
+            params![
+                row.id,
+                row.terminal_id,
+                row.workspace_id,
+                row.agent,
+                row.session_id,
+                row.transcript_path,
+                row.cwd,
+                row.account_id,
+                row.model,
+                row.effort,
+                row.permission_mode,
+                row.title,
+                row.state,
+                row.started_at,
+                row.last_event_at,
+                row.last_session_end_reason,
+                row.ended_at,
+                row.end_reason,
+                row.resumed_at,
+                row.resume_count,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Applique `touch` à la session `id` si elle est ouverte ; vrai si elle l'était.
+    pub(crate) fn session_touch(
+        &self,
+        id: &str,
+        touch: &SessionTouch<'_>,
+    ) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE agent_sessions SET last_event_at = max(last_event_at, ?2), \
+             state = COALESCE(?3, state), title = COALESCE(?4, title, ?5), \
+             model = COALESCE(model, ?6), effort = COALESCE(effort, ?7), \
+             transcript_path = COALESCE(?8, transcript_path), \
+             last_session_end_reason = COALESCE(?9, last_session_end_reason) \
+             WHERE id = ?1 AND ended_at IS NULL",
+            params![
+                id,
+                touch.at,
+                touch.state,
+                touch.title,
+                touch.first_title,
+                touch.model,
+                touch.effort,
+                touch.transcript_path,
+                touch.end_reason_seen,
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Clôt la session `id` à `at` pour `reason` ; vrai si elle était ouverte (une session close le reste,
+    /// avec son premier motif).
+    pub(crate) fn session_close(&self, id: &str, at: i64, reason: &str) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE agent_sessions SET ended_at = ?2, end_reason = ?3 WHERE id = ?1 AND ended_at IS NULL",
+            params![id, at, reason],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Dernière session ouverte du terminal `terminal_id`.
+    pub(crate) fn session_current(
+        &self,
+        terminal_id: &str,
+    ) -> rusqlite::Result<Option<SessionRow>> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {SESSION_COLUMNS} FROM agent_sessions \
+                     WHERE terminal_id = ?1 AND ended_at IS NULL \
+                     ORDER BY started_at DESC, rowid DESC LIMIT 1"
+                ),
+                [terminal_id],
+                session_row,
+            )
+            .optional()
+    }
+
+    /// Le terminal a une session close d'identifiant `session_id`.
+    pub(crate) fn session_was_closed(
+        &self,
+        terminal_id: &str,
+        session_id: &str,
+    ) -> rusqlite::Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM agent_sessions WHERE terminal_id = ?1 AND session_id = ?2 \
+             AND ended_at IS NOT NULL)",
+            params![terminal_id, session_id],
+            |r| r.get(0),
+        )
+    }
+
+    /// Sessions ouvertes de l'espace `ws`, des plus anciennes aux plus récentes.
+    pub(crate) fn sessions_open_for_workspace(
+        &self,
+        ws: &str,
+    ) -> rusqlite::Result<Vec<SessionRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM agent_sessions WHERE workspace_id = ?1 AND ended_at IS NULL \
+             ORDER BY started_at, rowid"
+        ))?;
+        let rows = stmt.query_map([ws], session_row)?;
+        rows.collect()
+    }
+
     /// Range l'empreinte SHA-256 du jeton d'agent du shell vivant de `terminal_id`. Terminal inconnu :
     /// rien.
     pub(crate) fn agent_token_set(
@@ -91,6 +282,15 @@ impl Db {
 
 #[cfg(all(test, unix))]
 impl Db {
+    /// Toutes les sessions du terminal `terminal_id`, par ordre d'ouverture.
+    pub(crate) fn sessions_of(&self, terminal_id: &str) -> rusqlite::Result<Vec<SessionRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM agent_sessions WHERE terminal_id = ?1 ORDER BY started_at, rowid"
+        ))?;
+        let rows = stmt.query_map([terminal_id], session_row)?;
+        rows.collect()
+    }
+
     /// Lignes d'agent de l'espace `ws` : (chemin, nombre d'empreintes), par chemin.
     pub(crate) fn agent_lines_of(&self, ws: &str) -> rusqlite::Result<Vec<(String, i64)>> {
         let mut stmt = self.conn.prepare(
@@ -217,5 +417,102 @@ mod tests {
             .execute("DELETE FROM workspaces WHERE id = 'autre'", [])
             .unwrap();
         assert_eq!(lines(&db, "autre"), 0, "effacées avec l'espace");
+    }
+
+    /// Session rangée puis relue à l'identique ; touchée (titre, modèle et effort seulement dans une
+    /// colonne vide, première invite seulement sans titre) ; close une fois, avec son premier motif ;
+    /// une session close n'est plus touchée ni courante.
+    #[test]
+    fn session_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = with_workspaces(dir.path(), &["w"]);
+        let row = SessionRow {
+            id: "r1".into(),
+            terminal_id: "t".into(),
+            workspace_id: Some("w".into()),
+            agent: "claude".into(),
+            session_id: "s".into(),
+            transcript_path: Some("/h/.claude/s.jsonl".into()),
+            cwd: "/w".into(),
+            account_id: None,
+            model: Some("opus".into()),
+            effort: None,
+            permission_mode: Some("acceptEdits".into()),
+            title: None,
+            state: "idle".into(),
+            started_at: 10,
+            last_event_at: 10,
+            last_session_end_reason: None,
+            ended_at: None,
+            end_reason: None,
+            resumed_at: Some(5),
+            resume_count: 1,
+        };
+        db.session_open(&row).unwrap();
+        assert_eq!(db.session_current("t").unwrap(), Some(row.clone()));
+        assert_eq!(db.session_current("autre").unwrap(), None);
+        let touched = db
+            .session_touch(
+                "r1",
+                &SessionTouch {
+                    at: 20,
+                    state: Some("working"),
+                    first_title: Some("Invite"),
+                    model: Some("haiku"),
+                    effort: Some("high"),
+                    end_reason_seen: Some("other"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(touched);
+        let got = db.session_current("t").unwrap().unwrap();
+        assert_eq!(
+            (
+                got.state.as_str(),
+                got.title.as_deref(),
+                got.model.as_deref(),
+                got.effort.as_deref(),
+                got.last_event_at,
+                got.last_session_end_reason.as_deref(),
+            ),
+            (
+                "working",
+                Some("Invite"),
+                Some("opus"),
+                Some("high"),
+                20,
+                Some("other")
+            )
+        );
+        let touch = SessionTouch {
+            at: 15,
+            title: Some("Titre"),
+            first_title: Some("Autre invite"),
+            ..Default::default()
+        };
+        assert!(db.session_touch("r1", &touch).unwrap());
+        let got = db.session_current("t").unwrap().unwrap();
+        assert_eq!(
+            (got.title.as_deref(), got.last_event_at),
+            (Some("Titre"), 20)
+        );
+        assert_eq!(db.sessions_open_for_workspace("w").unwrap().len(), 1);
+        assert!(!db.session_was_closed("t", "s").unwrap());
+        assert!(db.session_close("r1", 30, "prompt").unwrap());
+        assert!(!db.session_close("r1", 40, "terminal_closed").unwrap());
+        assert!(!db.session_touch("r1", &touch).unwrap());
+        assert!(db.session_was_closed("t", "s").unwrap());
+        assert_eq!(db.session_current("t").unwrap(), None);
+        assert!(db.sessions_open_for_workspace("w").unwrap().is_empty());
+        let (ended, reason): (Option<i64>, Option<String>) = db
+            .conn
+            .query_row(
+                "SELECT ended_at, end_reason FROM agent_sessions WHERE id = 'r1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((ended, reason.as_deref()), (Some(30), Some("prompt")));
     }
 }

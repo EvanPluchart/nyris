@@ -63,12 +63,13 @@ pub(crate) struct Tracker {
     last: Option<v1::AgentState>,
     /// Un `done` non vu gardé à l'invite : le prochain agent au premier plan repart de rien.
     kept_done: bool,
-    /// Raison du dernier `SessionEnd` (la clôture de la session est J6b).
-    pub(crate) last_session_end_reason: String,
 }
 
 /// État d'un événement de hook (spec §5.4) ; `None` : l'événement ne change pas l'état.
-fn hook_state(ev: &v1::AgentHookEvent, seen: bool) -> Option<(v1::AgentStatus, v1::BlockKind)> {
+pub(crate) fn hook_state(
+    ev: &v1::AgentHookEvent,
+    seen: bool,
+) -> Option<(v1::AgentStatus, v1::BlockKind)> {
     use v1::{AgentStatus as S, BlockKind as K};
     Some(match ev.event.as_str() {
         "SessionStart" | "Interrupt" | "SessionEnd" => (S::Idle, K::None),
@@ -170,23 +171,11 @@ impl Tracker {
             self.agent = Some(def.id);
         }
         self.hook_at = Some(now_ms);
-        if !ev.session_id.is_empty() && ev.event != "StatusLine" {
-            if ev.session_id != self.session_id {
-                self.session_title.clear();
-            }
-            self.session_id.clone_from(&ev.session_id);
-        }
-        if !ev.session_title.is_empty() {
-            self.session_title = clean_notice(&ev.session_title, LINE_MAX);
-        }
         match ev.event.as_str() {
             "SubagentStart" => self.subagents += 1,
             "SubagentStop" => self.subagents = self.subagents.saturating_sub(1),
             "SessionStart" | "SessionEnd" => self.subagents = 0,
             _ => {}
-        }
-        if ev.event == "SessionEnd" {
-            self.last_session_end_reason.clone_from(&ev.reason);
         }
         if !ev.message.is_empty() {
             self.line = clean_notice(&ev.message, LINE_MAX);
@@ -201,6 +190,12 @@ impl Tracker {
                 at: now_ms,
             });
         }
+    }
+
+    /// Session courante du terminal (`agent_sessions`, J6b) : identifiant et titre, vides sans session.
+    pub(crate) fn set_session(&mut self, session_id: String, title: String) {
+        self.session_id = session_id;
+        self.session_title = title;
     }
 
     /// Fin de l'état (invite revenue, agent parti) : tout s'efface, sauf un `done` non vu si `keep_done`.
@@ -484,6 +479,7 @@ mod tests {
     #[test]
     fn done_kept_until_seen() {
         let mut t = Tracker::default();
+        t.set_session("s".into(), String::new());
         t.step(hook("UserPromptSubmit"), 0);
         t.step(hook("Stop"), 1);
         t.step(Input::Prompt, 2);

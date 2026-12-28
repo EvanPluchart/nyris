@@ -208,11 +208,14 @@ pub(crate) async fn run_with(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
     let (shutdown, mut shutdown_requests) = mpsc::channel(1);
+    // Barrière d'écriture, partagée avec les agents (fins de session venues des terminaux).
+    let writes = WriteGate::default();
     let agents = crate::agents::Agents::new(
         terminals.clone(),
         db.clone(),
         &paths.data_dir,
         crate::agents::AgentHomes::from_env(),
+        writes.clone(),
     );
     // Script du `statusLine` de Claude, réécrit à chaque démarrage (J6b).
     if let Err(e) = crate::agents::claude::write_script(&paths.data_dir) {
@@ -232,7 +235,7 @@ pub(crate) async fn run_with(
         agents,
         db: db.clone(),
         shutdown,
-        writes: WriteGate::default(),
+        writes,
         next_conn_id: AtomicU64::new(1),
     });
     // Intégrations des agents vérifiées au démarrage (J6b), hors du runtime, sous la barrière.
@@ -895,7 +898,16 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
                     command,
                 })
             }),
-        Some(Method::TerminalKill(kill)) => ok(terminals.kill(kill).await),
+        // Fermé par un client : la session de son agent est close (J6b) ; une mort du PTY sans `kill`
+        // (SIGTERM, redémarrage) la laisse reprenable.
+        Some(Method::TerminalKill(kill)) => {
+            let id = kill.terminal_id.clone();
+            let killed = terminals.kill(kill).await;
+            if killed.is_ok() {
+                state.agents.terminal_closed(&id).await;
+            }
+            ok(killed)
+        }
         Some(Method::TerminalSetClientInfo(info)) => {
             terminals.set_client_info(&conn, info);
             Done(v1::Empty {})
@@ -1825,11 +1837,13 @@ mod tests {
         let db = Arc::new(Mutex::new(db::open(&dir.join("nyris.db")).unwrap()));
         let terminals = Arc::new(crate::terminals::tests::bare().0);
         let projects = Projects::new(db.clone(), terminals.event_sender());
+        let writes = WriteGate::default();
         let agents = crate::agents::Agents::new(
             terminals.clone(),
             db.clone(),
             dir,
             crate::agents::AgentHomes::default(),
+            writes.clone(),
         );
         Arc::new(State {
             token: [0; 32],
@@ -1841,7 +1855,7 @@ mod tests {
             agents,
             db,
             shutdown: mpsc::channel(1).0,
-            writes: WriteGate::default(),
+            writes,
             next_conn_id: AtomicU64::new(1),
         })
     }

@@ -459,6 +459,14 @@ impl Terminals {
         self.get(terminal_id)?.meta().workspace_id.clone()
     }
 
+    /// Pid du shell du terminal `id`, et s'il est un shell neuf qui remplace un processus perdu
+    /// (`reborn`) ; `None` : terminal inconnu.
+    pub(crate) fn shell_of(&self, id: &str) -> Option<(u32, bool)> {
+        let term = self.get(id)?;
+        let meta = term.meta();
+        Some((meta.pid, meta.reborn))
+    }
+
     /// Fin du processus lancé dans le terminal `id` : `None` s'il vit, sinon son code (`None` : inconnu,
     /// terminal oublié, ou processus perdu et remplacé par un shell neuf sous le même identifiant).
     /// Jamais sous le verrou de la base : `note_exit` prend les métadonnées, puis la base.
@@ -1984,6 +1992,14 @@ pub(crate) mod tests {
         let mut meta = term.meta();
         meta.workspace_id = Some(workspace_id.into());
         meta.last_phase = phase;
+    }
+
+    /// Shell du terminal `id` : pid `pid`, neuf (`reborn`) ou non.
+    #[cfg(unix)]
+    pub(crate) fn set_shell(terminals: &Terminals, id: &str, pid: u32, reborn: bool) {
+        let term = terminals.get(id).unwrap();
+        let mut meta = term.meta();
+        (meta.pid, meta.reborn) = (pid, reborn);
     }
 
     pub(crate) fn kill_requested(terminals: &Terminals, id: &str) -> bool {

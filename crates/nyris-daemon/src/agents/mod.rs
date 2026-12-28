@@ -9,6 +9,7 @@ pub(crate) mod foreground;
 pub(crate) mod hooks;
 pub(crate) mod integrations;
 pub(crate) mod json_file;
+pub(crate) mod sessions;
 pub(crate) mod settings;
 pub(crate) mod spool;
 pub(crate) mod state;
@@ -26,6 +27,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::db::Db;
+use crate::server::WriteGate;
 use crate::terminals::{AgentSignal, Terminals};
 use detect::Detection;
 pub(crate) use integrations::AgentHomes;
@@ -81,6 +83,11 @@ pub(crate) struct Agents {
     integrations_write: tokio::sync::Mutex<()>,
     /// Projets déjà ouverts depuis le démarrage (confiance de Codex à la première ouverture).
     opened: Mutex<HashSet<String>>,
+    /// Session vue vivre dans le shell actuel de chaque terminal (J6b).
+    sessions: Mutex<HashMap<String, sessions::Live>>,
+    /// Barrière d'écriture du démon : les fins de session venues des terminaux (invite, fermeture)
+    /// écrivent sous elle.
+    writes: WriteGate,
 }
 
 impl Agents {
@@ -89,6 +96,7 @@ impl Agents {
         db: Arc<Mutex<Db>>,
         data_dir: &std::path::Path,
         homes: AgentHomes,
+        writes: WriteGate,
     ) -> Arc<Agents> {
         Arc::new(Agents {
             terminals,
@@ -110,6 +118,8 @@ impl Agents {
             integrations_last: Mutex::default(),
             integrations_write: tokio::sync::Mutex::default(),
             opened: Mutex::default(),
+            sessions: Mutex::default(),
+            writes,
         })
     }
 
@@ -217,22 +227,39 @@ impl Agents {
         self.foreground.lookup(read, id, max_age).await
     }
 
-    /// Un événement de hook appliqué passe à l'état du terminal.
-    fn apply(&self, ev: v1::AgentHookEvent, now_ms: i64) {
+    /// Un événement de hook appliqué passe à l'état du terminal, avec la session courante qui en résulte
+    /// (`None` : inchangée).
+    fn apply(&self, ev: v1::AgentHookEvent, now_ms: i64, session: Option<(String, String)>) {
         #[cfg(test)]
         self.last_event
             .lock()
             .unwrap()
             .insert(ev.terminal_id.clone(), ev.clone());
         let id = ev.terminal_id.clone();
-        self.step(&id, state::Input::Hook(Box::new(ev)), now_ms);
+        self.step_with(&id, state::Input::Hook(Box::new(ev)), now_ms, |t| {
+            if let Some((session_id, title)) = session {
+                t.set_session(session_id, title);
+            }
+        });
     }
 
     /// Applique `input` à l'état de `id` ; un changement est publié (regroupé sur 100 ms).
     fn step(&self, id: &str, input: state::Input, now_ms: i64) {
+        self.step_with(id, input, now_ms, |_| {});
+    }
+
+    /// `step`, `before` appliqué au suivi d'abord.
+    fn step_with(
+        &self,
+        id: &str,
+        input: state::Input,
+        now_ms: i64,
+        before: impl FnOnce(&mut state::Tracker),
+    ) {
         let changed = {
             let mut trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
             let tracker = trackers.entry(id.to_owned()).or_default();
+            before(tracker);
             let changed = tracker.step(input, now_ms);
             if tracker.state().is_none() {
                 trackers.remove(id);
@@ -464,6 +491,7 @@ impl Agents {
                             && matches!(agents.terminals.probe(&id).await, Ok(v1::ProbeState::Idle))
                         {
                             agents.step(&id, state::Input::Prompt, now);
+                            agents.prompt_returned(&id).await;
                         }
                     });
                 }
@@ -546,7 +574,7 @@ pub(crate) mod tests {
     pub(crate) fn bare_with(dir: &std::path::Path, homes: AgentHomes) -> Arc<Agents> {
         let db = Arc::new(Mutex::new(crate::db::open(&dir.join("nyris.db")).unwrap()));
         let terminals = crate::terminals::tests::bare_with_settings(dir.join("settings.json"));
-        Agents::new(Arc::new(terminals), db, dir, homes)
+        Agents::new(Arc::new(terminals), db, dir, homes, WriteGate::default())
     }
 
     /// Défaut : `agents.default` installé et activé, sinon `claude`, sinon le premier installé.

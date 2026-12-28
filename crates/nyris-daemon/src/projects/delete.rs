@@ -665,9 +665,9 @@ async fn merged(
     git::git(repo, &args, &[], Mode::Read).await.is_ok()
 }
 
-/// Efface l'espace (et toute ligne parue à son chemin), sa disposition, et remonte ses enfants à la
-/// racine ; retire `retire` des noms de l'emplacement. Une seule transaction, puis les terminaux de ces
-/// lignes fermés.
+/// Efface l'espace (et toute ligne parue à son chemin), sa disposition, clôt ses sessions d'agents
+/// (`workspace_deleted`), et remonte ses enfants à la racine ; retire `retire` des noms de
+/// l'emplacement. Une seule transaction, puis les terminaux de ces lignes fermés.
 async fn forget(
     ctx: &OpCtx,
     checkout_id: &str,
@@ -697,7 +697,10 @@ async fn forget(
             db.workspace_upsert(&child)?;
         }
         forget_rows(db, &ids)?;
+        // Sessions d'agents closes, gardées dans l'historique (J6b).
+        let now = crate::db::now_ms();
         for id in &ids {
+            crate::agents::sessions::close_workspace(db, id, now)?;
             db.workspace_delete(id)?;
         }
         if let Some(name) = retire {

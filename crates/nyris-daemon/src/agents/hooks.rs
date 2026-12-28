@@ -214,7 +214,9 @@ impl Agents {
         if ev.event == "StatusLine" && ev.agent == "claude" {
             self.note_claude_version(&ev.version);
         }
-        self.apply(ev, now_ms);
+        // Session (J6b) : seulement d'un événement appliqué, jamais d'un jeté.
+        let session = self.on_session_event(&id, &ev, now_ms);
+        self.apply(ev, now_ms, session);
         drop(reception);
         Ok(Accepted::Applied)
     }
@@ -261,6 +263,7 @@ impl Agents {
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
         self.foreground.drop_terminal(id);
+        self.forget_live_session(id);
         let had = self
             .trackers
             .lock()
