@@ -1,5 +1,5 @@
 //! Réglages des agents (J6a, spec §5.2) : `agents.default`, `agents.disabled`, `agents.<id>.command`,
-//! `agents.<id>.args` dans `settings.json`, clé par clé au-dessus de l'import d'Orca (`daemon_settings`
+//! `agents.<id>.args`, `agents.setupStartup` (J6b) dans `settings.json`, clé par clé au-dessus de l'import d'Orca (`daemon_settings`
 //! clé `agents.orca`), lui-même au-dessus des défauts. Pas de variables d'environnement par
 //! agent (spec, décision 18) : `agents.<id>.env` est ignoré.
 
@@ -15,6 +15,18 @@ pub(crate) struct AgentSettings {
     pub disabled: Option<Vec<String>>,
     pub commands: HashMap<String, Vec<String>>,
     pub args: HashMap<String, Vec<String>>,
+    /// `agents.setupStartup` : `start-immediately` ou `wait-for-setup` (J6b) ; autre valeur ignorée.
+    pub setup_startup: Option<String>,
+}
+
+impl AgentSettings {
+    /// L'agent `def` est désactivé : listé dans `agents.disabled`, ou, sans liste, désactivé par défaut.
+    pub(crate) fn disabled(&self, def: &nyris_runtime::agents::AgentDef) -> bool {
+        match &self.disabled {
+            Some(list) => list.iter().any(|d| d == def.id),
+            None => def.default_disabled,
+        }
+    }
 }
 
 /// Mots d'une commande ou d'arguments : un tableau de chaînes, ou une chaîne coupée aux espaces (forme
@@ -44,6 +56,12 @@ fn apply(out: &mut AgentSettings, src: &Map<String, Value>, from: &str) {
             {
                 Some(list) => out.disabled = Some(list),
                 None => tracing::warn!(from, "agents.disabled ignoré : tableau de chaînes attendu"),
+            },
+            "setupStartup" => match value.as_str() {
+                Some(s @ ("start-immediately" | "wait-for-setup")) => {
+                    out.setup_startup = Some(s.to_owned())
+                }
+                _ => tracing::warn!(from, "agents.setupStartup ignoré : valeur inconnue"),
             },
             // Forme de l'import d'Orca : `commands` et `args`, par agent.
             "commands" | "args" => {
@@ -155,6 +173,21 @@ mod tests {
         assert_eq!(s, AgentSettings::default());
         std::fs::write(&p, "{pas du json").unwrap();
         assert_eq!(read(&p, None), AgentSettings::default());
+    }
+
+    #[test]
+    fn setup_startup_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = file(
+            dir.path(),
+            json!({"agents": {"setupStartup": "wait-for-setup"}}),
+        );
+        assert_eq!(
+            read(&p, None).setup_startup.as_deref(),
+            Some("wait-for-setup")
+        );
+        let p = file(dir.path(), json!({"agents": {"setupStartup": "plus-tard"}}));
+        assert_eq!(read(&p, None).setup_startup, None);
     }
 
     #[test]

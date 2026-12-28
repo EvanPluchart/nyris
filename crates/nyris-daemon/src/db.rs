@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 mod agents;
+pub(crate) use agents::{SessionRow, SessionTouch};
 pub mod forge;
 pub mod projects;
 pub mod scm;

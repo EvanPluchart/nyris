@@ -174,6 +174,124 @@ mod tests {
         );
     }
 
+    /// J6b : `TerminalCreate.agent` (10) et `WorkspaceCreate.agent` (14) se relisent à l'identique, invite
+    /// multiligne comprise ; des messages d'avant J6b se relisent sans agent ; `TerminalInfo` porte
+    /// `pending_launch` (13) et `banner` (14) ; requêtes 89 à 93, réponse 46 et événement 15 sur le fil.
+    #[test]
+    fn agent_launch_roundtrip() {
+        let launch = v1::AgentLaunch {
+            agent: "claude".into(),
+            prompt: "corrige\nle test".into(),
+            model: "opus".into(),
+            effort: "high".into(),
+            permission: v1::Permission::FullAccess as i32,
+            account_id: String::new(),
+        };
+        let create = v1::TerminalCreate {
+            cwd: "/w".into(),
+            workspace_id: "w".into(),
+            agent: Some(launch.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            v1::TerminalCreate::decode(create.encode_to_vec().as_slice()).unwrap(),
+            create
+        );
+        let ws = v1::WorkspaceCreate {
+            project_id: "p".into(),
+            from_issue: "github:4".into(),
+            approved_issue_hash: "h".into(),
+            agent: Some(launch),
+            ..Default::default()
+        };
+        assert_eq!(
+            v1::WorkspaceCreate::decode(ws.encode_to_vec().as_slice()).unwrap(),
+            ws
+        );
+        let old = v1::TerminalCreate {
+            cwd: "/w".into(),
+            ..Default::default()
+        };
+        let read = v1::TerminalCreate::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert!(read.agent.is_none());
+        let old = v1::WorkspaceCreate {
+            project_id: "p".into(),
+            ..Default::default()
+        };
+        let read = v1::WorkspaceCreate::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert!(read.agent.is_none());
+        let info = v1::TerminalInfo {
+            terminal_id: "t".into(),
+            pending_launch: true,
+            banner: Some(v1::AgentBanner {
+                kind: v1::BannerKind::ResumeFailed as i32,
+                text: "Reprise échouée".into(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            v1::TerminalInfo::decode(info.encode_to_vec().as_slice()).unwrap(),
+            info
+        );
+        use v1::request::Method;
+        for method in [
+            Method::AgentIntegrationGet(v1::AgentIntegrationGet {}),
+            Method::AgentIntegrationSet(v1::AgentIntegrationSet {
+                agent: "codex".into(),
+                account_id: String::new(),
+                enabled: true,
+            }),
+            Method::AgentLaunchNow(v1::AgentLaunchNow {
+                terminal_id: "t".into(),
+            }),
+            Method::AgentResume(v1::AgentResume {
+                terminal_id: "t".into(),
+            }),
+            Method::AgentBannerDismiss(v1::AgentBannerDismiss {
+                terminal_id: "t".into(),
+            }),
+        ] {
+            let request = v1::Request {
+                id: 9,
+                method: Some(method),
+            };
+            assert_eq!(
+                v1::Request::decode(request.encode_to_vec().as_slice()).unwrap(),
+                request
+            );
+        }
+        let reply = v1::Response {
+            id: 9,
+            result: Some(v1::response::Result::AgentIntegrations(
+                v1::AgentIntegrations {
+                    items: vec![v1::AgentIntegration {
+                        agent: "claude".into(),
+                        enabled: true,
+                        hooks: v1::IntegrationState::Posed as i32,
+                        statusline: v1::IntegrationState::Unreadable as i32,
+                        shell_function: v1::IntegrationState::Unsupported as i32,
+                        path: "/h/.claude/settings.json".into(),
+                        detail: "illisible".into(),
+                        ..Default::default()
+                    }],
+                },
+            )),
+        };
+        assert_eq!(
+            v1::Response::decode(reply.encode_to_vec().as_slice()).unwrap(),
+            reply
+        );
+        let event = v1::Event {
+            kind: Some(v1::event::Kind::AgentIntegrationsChanged(
+                v1::AgentIntegrationsChanged {},
+            )),
+        };
+        assert_eq!(
+            v1::Event::decode(event.encode_to_vec().as_slice()).unwrap(),
+            event
+        );
+    }
+
     #[test]
     fn clone_url_is_not_in_debug() {
         let clone = v1::ProjectClone {

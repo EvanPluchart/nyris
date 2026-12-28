@@ -12,6 +12,7 @@ use nyris_protocol::v1;
 
 use super::bases::{self, Base, ExistingBranch, Refresh};
 use super::config::{LocalHooks, Tab, checkout_kind};
+use super::default_tabs::{self, SetupWait};
 use super::discovery::{db_err, refresh_lock};
 use super::git::{self, Mode, WorktreeEntry};
 use super::mutate::{forget_rows, forgotten, workspace_parent};
@@ -21,9 +22,9 @@ use super::naming::{
 };
 use super::operations::{self, OpCtx, OpHandle};
 use super::runner::{start_setup, target};
+use super::shared_files;
 use super::trust::{self, Setup};
 use super::{GitFacts, Projects, err, lock, path_key};
-use super::{default_tabs, shared_files};
 use crate::db::{CheckoutRow, Db, WorkspaceRow, now_ms};
 use crate::forge::items::{IssueStart, ReviewStart};
 use crate::scm;
@@ -288,6 +289,10 @@ pub(crate) async fn start(
         }
         (checkout, folder)
     };
+    // Agent demandé : refusé avant tout git s'il ne peut pas partir (non installé, désactivé, invalide).
+    if let (Some(launch), Some(agents)) = (&req.agent, &ctx.agents) {
+        agents.prepare_launch(launch).await?;
+    }
     let (setup, local_only) = main_setup(ctx, &checkout, folder).await?;
     if needs_decision(&req, &setup, local_only) {
         return Err(err(
@@ -317,12 +322,103 @@ pub(crate) async fn start(
     // Hors de la requête, qui tient la barrière d'écriture : la tâche la prend elle-même.
     tokio::spawn(async move {
         let outcome = create(&ctx, &op, &req).await;
-        if let Err(e) = &outcome {
-            tracing::warn!(op = %op.op_id, code = %e.code, "création d'espace : {}", e.message);
+        match &outcome {
+            Ok(_) => trust_for_codex(&ctx, &req.project_id),
+            Err(e) => {
+                tracing::warn!(op = %op.op_id, code = %e.code, "création d'espace : {}", e.message)
+            }
         }
         op.done(outcome);
     });
     Ok(v1::response::Result::OperationStarted(started))
+}
+
+/// Projet `pre-trust` (importé d'Orca) : Codex fait confiance à la racine de son checkout principal, jamais à
+/// un worktree (Codex résout la confiance d'un worktree sur elle ; J6b, spec §5.5). Dans sa propre tâche,
+/// sous la barrière d'écriture, lectures de la base hors du runtime ; jamais bloquant, un échec est
+/// journalisé. Sans effet si l'intégration de Codex est coupée, Codex absent ou `NYRIS_AGENT_INTEGRATIONS=0`.
+pub(crate) fn trust_for_codex(ctx: &OpCtx, project_id: &str) {
+    spawn_codex_trust(ctx, Project::Id(project_id.to_owned()));
+}
+
+/// `WorkspaceActivate` : à la première ouverture d'un projet depuis le démarrage du démon (tant que la
+/// confiance n'a pas été posée), `trust_for_codex`.
+pub(crate) fn trust_on_open(ctx: &OpCtx, workspace_id: &str) {
+    spawn_codex_trust(ctx, Project::OfWorkspace(workspace_id.to_owned()));
+}
+
+/// Projet dont Codex doit approuver la racine.
+enum Project {
+    Id(String),
+    /// Projet de l'espace ; ignoré si sa confiance est déjà posée depuis le démarrage.
+    OfWorkspace(String),
+}
+
+fn spawn_codex_trust(ctx: &OpCtx, project: Project) {
+    let Some(agents) = ctx.agents.clone() else {
+        return;
+    };
+    let (projects, writes) = (ctx.projects.clone(), ctx.writes.clone());
+    tokio::spawn(async move {
+        let lookup = {
+            let agents = agents.clone();
+            tokio::task::spawn_blocking(move || codex_trust_target(&projects, &agents, &project))
+        };
+        let Ok(Some((project_id, root))) = lookup.await else {
+            return;
+        };
+        let Ok(_entered) = writes.enter().await else {
+            return;
+        };
+        match agents.trust_codex_project(root.clone()).await {
+            Ok(true) => {
+                agents.mark_opened(&project_id);
+                tracing::info!(root = %root.display(), "dossier approuvé dans Codex");
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
+                root = %root.display(),
+                code = e.code,
+                "confiance de Codex non posée : {}",
+                e.message
+            ),
+        }
+    });
+}
+
+/// Projet `pre-trust` visé et racine de son checkout principal ; `None` : rien à faire. Lit la base.
+fn codex_trust_target(
+    projects: &Projects,
+    agents: &crate::agents::Agents,
+    project: &Project,
+) -> Option<(String, PathBuf)> {
+    let db = projects.db();
+    let project_id = match project {
+        Project::Id(id) => id.clone(),
+        Project::OfWorkspace(workspace_id) => {
+            let checkout_id = db.workspace(workspace_id).ok()??.checkout_id?;
+            let id = db
+                .checkouts()
+                .ok()?
+                .into_iter()
+                .find(|c| c.id == checkout_id)?
+                .project_id;
+            if agents.opened(&id) {
+                return None;
+            }
+            id
+        }
+    };
+    let pre_trust = db
+        .projects()
+        .ok()?
+        .iter()
+        .any(|p| p.id == project_id && p.agent_trust.as_deref() == Some("pre-trust"));
+    if !pre_trust {
+        return None;
+    }
+    let (checkout, _) = checkout_kind(&db, &project_id).ok()?;
+    Some((project_id, PathBuf::from(checkout.path)))
 }
 
 /// Script du dépôt pas encore approuvé, ou politique `ask`, sans que la demande ait tranché.
@@ -702,12 +798,21 @@ async fn create_folder(
     let id = ctx
         .projects
         .db()
-        .in_transaction(|db| write_metadata(db, row));
+        .in_transaction(|db| write_metadata(db, row.clone()));
     let id = id.map_err(db_err)?;
     ctx.projects.changed();
+    let mut warnings = Vec::new();
+    if let Some(launch) = &req.agent {
+        let ws = WorkspaceRow {
+            id: id.clone(),
+            ..row
+        };
+        warnings = agent_tab(ctx, &ws, launch, None, None, SetupWait::No).await;
+    }
     Ok(v1::OperationResult {
         project_id: req.project_id.clone(),
         workspace_id: id,
+        warnings,
         ..Default::default()
     })
 }
@@ -936,10 +1041,22 @@ async fn create_worktree(
     };
 
     op.progress("Setup", None, "");
+    let before = warnings.len();
     let setup = run_setup(ctx, op, req, checkout, &ws, &mut warnings, strict).await?;
+    // `wait-for-setup` (J6b) : les commandes d'onglet et l'agent attendent la réussite du setup ; un
+    // setup voulu mais pas lancé (confiance refusée, lancement en échec) vaut un échec.
+    let commands = setup.tabs.iter().any(|t| t.command.is_some());
+    let not_started = setup.skipped == "setup_trust_mismatch"
+        || warnings[before..].iter().any(|w| w == "setup_start_failed");
+    let wait_setup =
+        match (commands || req.agent.is_some()) && waits_for_setup(ctx, checkout, &ws).await {
+            false => SetupWait::No,
+            true if not_started => SetupWait::NotStarted,
+            true => SetupWait::Outcome,
+        };
     // Sans attendre la fin du setup ; créés avant la fin de l'opération, l'espace activé les montre.
     if op.check().is_ok() {
-        let tabs = default_tabs::open(ctx, &ws, &setup.tabs, setup.approved).await;
+        let tabs = default_tabs::open(ctx, &ws, &setup.tabs, setup.approved, wait_setup).await;
         warnings.extend(tabs);
     }
     // PR ou issue : `issueCommand` (spec §5.15), URL et numéro de l'élément.
@@ -955,16 +1072,26 @@ async fn create_worktree(
         }
         None => None,
     };
-    if let Some((title, url, host, number)) = linked
-        && op.check().is_ok()
-    {
-        let linked = Linked {
-            title,
-            url,
-            host,
-            number,
-        };
-        warnings.extend(issue_tab(ctx, req, checkout, &ws, &linked, strict).await);
+    match (linked, &req.agent) {
+        _ if op.check().is_err() => {}
+        // L'agent remplace `issueCommand` : l'URL de l'élément (validée) pour invite si elle est vide.
+        (Some((title, url, host, _)), Some(launch)) => {
+            let url = nyris_runtime::quote::artifact_url_ok(url, host).then_some(url.as_str());
+            warnings.extend(agent_tab(ctx, &ws, launch, Some(title), url, wait_setup).await);
+        }
+        (Some((title, url, host, number)), None) => {
+            let linked = Linked {
+                title,
+                url,
+                host,
+                number,
+            };
+            warnings.extend(issue_tab(ctx, req, checkout, &ws, &linked, strict).await);
+        }
+        (None, Some(launch)) => {
+            warnings.extend(agent_tab(ctx, &ws, launch, None, None, wait_setup).await);
+        }
+        (None, None) => {}
     }
     Ok(v1::OperationResult {
         project_id: req.project_id.clone(),
@@ -973,6 +1100,55 @@ async fn create_worktree(
         setup_skipped: setup.skipped,
         ..Default::default()
     })
+}
+
+/// Politique `wait-for-setup` de l'espace `ws` (`config::waits_for_setup`), lue hors du runtime.
+async fn waits_for_setup(ctx: &OpCtx, checkout: &CheckoutRow, ws: &WorkspaceRow) -> bool {
+    let hooks = LocalHooks::from_json(&checkout.hook_settings_json);
+    let (root, settings) = (PathBuf::from(&ws.path), ctx.settings.clone());
+    let read = move || {
+        let fallback = crate::agents::settings::read(&settings, None).setup_startup;
+        super::config::waits_for_setup(&hooks, &root, fallback.as_deref())
+    };
+    tokio::task::spawn_blocking(read).await.unwrap_or(false)
+}
+
+/// Onglet d'agent d'un nouvel espace (`WorkspaceCreate.agent`, J6b) : titre `title` (élément lié), invite
+/// `issue_url` si celle demandée est vide ; `wait_setup` : ce que la commande attend du setup.
+/// Un échec n'est qu'un avertissement (`agent_launch_failed`) : l'espace existe.
+async fn agent_tab(
+    ctx: &OpCtx,
+    ws: &WorkspaceRow,
+    launch: &v1::AgentLaunch,
+    title: Option<String>,
+    issue_url: Option<&str>,
+    wait_setup: SetupWait,
+) -> Vec<String> {
+    let Some(agents) = &ctx.agents else {
+        return vec!["agent_launch_failed".into()];
+    };
+    let mut launch = launch.clone();
+    if launch.prompt.trim().is_empty()
+        && let Some(url) = issue_url
+    {
+        launch.prompt = url.into();
+    }
+    let create = v1::TerminalCreate {
+        workspace_id: ws.id.clone(),
+        cwd: ws.path.clone(),
+        background: true,
+        tab_title: title.unwrap_or_default(),
+        agent: Some(launch),
+        ..Default::default()
+    };
+    let hold = wait_setup.hold(&ctx.projects, &ws.id);
+    match agents.launch_terminal(create, hold).await {
+        Ok(_) => Vec::new(),
+        Err(e) => {
+            tracing::warn!(workspace = %ws.id, code = %e.code, "agent non lancé : {}", e.message);
+            vec!["agent_launch_failed".into()]
+        }
+    }
 }
 
 /// PR ou issue d'où part un espace, pour `issue_tab` : titre de l'onglet (`#5`, `!45`), URL, hôte, numéro.
@@ -1042,7 +1218,7 @@ async fn issue_tab(
         command,
         color: None,
     };
-    warnings.extend(default_tabs::open(ctx, ws, &[tab], true).await);
+    warnings.extend(default_tabs::open(ctx, ws, &[tab], true, SetupWait::No).await);
     warnings
 }
 
@@ -1624,6 +1800,7 @@ pub(crate) mod tests {
             terminals: Arc::new(crate::terminals::tests::bare().0),
             writes: Default::default(),
             settings: dir.join("settings.json"),
+            agents: None,
         }
     }
 

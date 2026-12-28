@@ -299,6 +299,25 @@ pub(crate) fn read(root: &Path) -> Option<Result<RepoConfig, String>> {
     Some(read_text(&path).and_then(|text| parse(file, &text)))
 }
 
+/// Politique de démarrage des agents et des `defaultTabs` d'un nouvel espace (J6b, spec §5.6) : réglage
+/// local du projet (`hooks`), sinon `setupAgentStartupPolicy` du fichier du worktree `root`, sinon
+/// `fallback` (`agents.setupStartup` de `settings.json`), sinon `start-immediately`. Vrai :
+/// `wait-for-setup`. Une valeur inconnue passe à la source suivante. Lit le disque (bloquant).
+pub(crate) fn waits_for_setup(hooks: &LocalHooks, root: &Path, fallback: Option<&str>) -> bool {
+    const KNOWN: [&str; 2] = ["start-immediately", "wait-for-setup"];
+    let local = Some(hooks.setup_agent_startup_policy.clone());
+    let file = || {
+        read(root)
+            .and_then(Result::ok)
+            .and_then(|c| c.setup_agent_startup_policy)
+    };
+    let policy = local
+        .filter(|p| KNOWN.contains(&p.as_str()))
+        .or_else(|| file().filter(|p| KNOWN.contains(&p.as_str())))
+        .or_else(|| fallback.map(str::to_owned));
+    policy.as_deref() == Some("wait-for-setup")
+}
+
 /// Surcharge de `issueCommand`, relative à la racine (Orca `issue-command-file.ts`) : passe avant le
 /// fichier du dépôt.
 pub(crate) const ISSUE_FILE: &str = ".orca/issue-command";
@@ -752,6 +771,43 @@ fn with_forge_remote(json: &str, remote: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Réglage local, puis le fichier, puis `settings.json` ; valeur inconnue : source suivante.
+    #[test]
+    fn setup_startup_policy_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = |p: &str| LocalHooks {
+            setup_agent_startup_policy: p.into(),
+            ..Default::default()
+        };
+        assert!(!waits_for_setup(&local(""), dir.path(), None));
+        assert!(waits_for_setup(
+            &local(""),
+            dir.path(),
+            Some("wait-for-setup")
+        ));
+        std::fs::write(
+            dir.path().join("orca.yaml"),
+            "setupAgentStartupPolicy: start-immediately\n",
+        )
+        .unwrap();
+        assert!(!waits_for_setup(
+            &local(""),
+            dir.path(),
+            Some("wait-for-setup")
+        ));
+        assert!(waits_for_setup(&local("wait-for-setup"), dir.path(), None));
+        std::fs::write(
+            dir.path().join("orca.yaml"),
+            "setupAgentStartupPolicy: bof\n",
+        )
+        .unwrap();
+        assert!(waits_for_setup(
+            &local("bof"),
+            dir.path(),
+            Some("wait-for-setup")
+        ));
+    }
 
     const ORCA: &str = r##"
 scripts:

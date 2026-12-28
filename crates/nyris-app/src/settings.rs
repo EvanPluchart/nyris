@@ -107,6 +107,67 @@ impl Settings {
         self.rest.insert(key.into(), value);
     }
 
+    /// Dernière permission choisie au lancement de l'agent `agent` (`agents.<id>.lastPermission`,
+    /// J6b), telle qu'écrite ; absente ou pas une chaîne : `None`.
+    pub fn last_permission(&self, agent: &str) -> Option<&str> {
+        self.agent_value(Some(agent), "lastPermission")?.as_str()
+    }
+
+    /// Écrit `agents.<id>.lastPermission` ; les autres clés d'`agents` (lues par le démon) restent.
+    pub fn set_last_permission(&mut self, agent: &str, value: &str) {
+        self.set_agent_value(Some(agent), "lastPermission", Some(Value::from(value)));
+    }
+
+    /// `agents.<key>` (`agent` absent) ou `agents.<agent>.<key>`, tel qu'écrit.
+    pub fn agent_value(&self, agent: Option<&str>, key: &str) -> Option<&Value> {
+        let agents = self.rest.get("agents")?;
+        match agent {
+            Some(id) => agents.get(id)?.get(key),
+            None => agents.get(key),
+        }
+    }
+
+    /// Écrit (`Some`) ou retire (`None`) `agents.<key>` ou `agents.<agent>.<key>` ; les autres clés
+    /// d'`agents` (lues par le démon) restent, et un `agents.<agent>` vidé par le retrait part avec.
+    /// `agents` ou `agents.<agent>` qui n'est pas un objet (fichier écrit à la main) : rien n'est écrit.
+    pub fn set_agent_value(&mut self, agent: Option<&str>, key: &str, value: Option<Value>) {
+        if value.is_none() && self.agent_value(agent, key).is_none() {
+            return;
+        }
+        let Value::Object(agents) = self
+            .rest
+            .entry("agents")
+            .or_insert_with(|| Value::Object(Map::new()))
+        else {
+            return;
+        };
+        let Some(id) = agent else {
+            match value {
+                Some(v) => agents.insert(key.into(), v),
+                None => agents.shift_remove(key),
+            };
+            return;
+        };
+        let Value::Object(per) = agents
+            .entry(id)
+            .or_insert_with(|| Value::Object(Map::new()))
+        else {
+            return;
+        };
+        match value {
+            Some(v) => {
+                per.insert(key.into(), v);
+            }
+            None => {
+                // `remove` déplacerait la dernière clé à la place de celle retirée (`preserve_order`).
+                per.shift_remove(key);
+                if per.is_empty() {
+                    agents.shift_remove(id);
+                }
+            }
+        }
+    }
+
     /// Réglages du terminal. Une valeur invalide garde le défaut et ajoute un avertissement (en
     /// français, nommant la clé) ; le reste du fichier reste valide. Les nombres hors bornes sont
     /// ramenés dans leurs bornes, avec un avertissement (`bounded`, pour toute clé bornée).
@@ -709,6 +770,32 @@ mod tests {
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["editor"]["x"], 1);
         assert_eq!(saved["theme"], "dark");
+    }
+
+    /// Retirer une clé d'`agents.codex` (ou un agent vidé d'`agents`) garde l'ordre des autres.
+    #[test]
+    fn agent_value_removal_keeps_key_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(
+            dir.path(),
+            r#"{"agents":{"codex":{"command":"c","args":"a","lastPermission":"default","x":1},"claude":{"args":"z"},"default":"codex","setupStartup":"wait-for-setup"}}"#,
+        );
+        let Loaded::Ok(mut settings) = load(&path) else {
+            panic!("réglages attendus");
+        };
+        settings.set_agent_value(Some("codex"), "command", None);
+        settings.set_agent_value(Some("claude"), "args", None);
+        let keys = |v: Option<&Value>| -> Vec<String> {
+            v.and_then(Value::as_object)
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default()
+        };
+        let agents = settings.root_value("agents");
+        assert_eq!(
+            keys(agents.and_then(|a| a.get("codex"))),
+            ["args", "lastPermission", "x"]
+        );
+        assert_eq!(keys(agents), ["codex", "default", "setupStartup"]);
     }
 
     #[test]

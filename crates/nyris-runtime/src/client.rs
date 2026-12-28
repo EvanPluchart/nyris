@@ -1023,6 +1023,66 @@ impl Connection {
         }
     }
 
+    /// État des intégrations de Claude et Codex (J6b).
+    pub async fn agent_integrations(&self) -> Result<Vec<v1::AgentIntegration>, ClientError> {
+        match self
+            .agent_request(Method::AgentIntegrationGet(v1::AgentIntegrationGet {}))
+            .await?
+        {
+            Reply::AgentIntegrations(list) => Ok(list.items),
+            other => Err(unexpected("AgentIntegrations", other)),
+        }
+    }
+
+    /// Active ou coupe l'intégration de `agent` pour `account_id` (vide : le compte du système) ; rend
+    /// l'état de toutes les intégrations.
+    pub async fn agent_integration_set(
+        &self,
+        agent: &str,
+        account_id: &str,
+        enabled: bool,
+    ) -> Result<Vec<v1::AgentIntegration>, ClientError> {
+        let set = v1::AgentIntegrationSet {
+            agent: agent.to_owned(),
+            account_id: account_id.to_owned(),
+            enabled,
+        };
+        match self.agent_request(Method::AgentIntegrationSet(set)).await? {
+            Reply::AgentIntegrations(list) => Ok(list.items),
+            other => Err(unexpected("AgentIntegrations", other)),
+        }
+    }
+
+    async fn agent_terminal_request(&self, method: Method) -> Result<(), ClientError> {
+        match self.agent_request(method).await? {
+            Reply::Ok(_) => Ok(()),
+            other => Err(unexpected("Ok", other)),
+        }
+    }
+
+    /// « Lancer quand même » : la commande d'agent en attente du terminal est écrite tout de suite.
+    pub async fn agent_launch_now(&self, terminal_id: &str) -> Result<(), ClientError> {
+        let terminal_id = terminal_id.to_owned();
+        self.agent_terminal_request(Method::AgentLaunchNow(v1::AgentLaunchNow { terminal_id }))
+            .await
+    }
+
+    /// « Réessayer » : la reprise de la session ouverte du terminal est refaite.
+    pub async fn agent_resume(&self, terminal_id: &str) -> Result<(), ClientError> {
+        let terminal_id = terminal_id.to_owned();
+        self.agent_terminal_request(Method::AgentResume(v1::AgentResume { terminal_id }))
+            .await
+    }
+
+    /// « Fermer » : le bandeau du terminal est effacé pour tous les clients.
+    pub async fn agent_banner_dismiss(&self, terminal_id: &str) -> Result<(), ClientError> {
+        let terminal_id = terminal_id.to_owned();
+        self.agent_terminal_request(Method::AgentBannerDismiss(v1::AgentBannerDismiss {
+            terminal_id,
+        }))
+        .await
+    }
+
     /// Événement de hook d'agent (`nyris hook`), réduit par la CLI.
     pub async fn agent_hook_event(&self, ev: v1::AgentHookEvent) -> Result<(), ClientError> {
         match self
@@ -1971,7 +2031,7 @@ mod tests {
             });
     }
 
-    /// Démon sans `agent.v1` : les quatre méthodes d'agents échouent en `unknown_method` sans rien
+    /// Démon sans `agent.v1` : les neuf méthodes d'agents (J6a, J6b) échouent en `unknown_method` sans rien
     /// envoyer ; avec elle, `AgentStatesGet` (87) part et sa réponse (45) revient.
     #[test]
     fn agent_methods_need_agent_cap() {
@@ -2001,6 +2061,14 @@ mod tests {
                     code(std::pin::pin!(conn.agent_detect(true)).poll(&mut cx)),
                     code(std::pin::pin!(conn.agent_states()).poll(&mut cx)),
                     code(std::pin::pin!(conn.agent_hook_event(Default::default())).poll(&mut cx)),
+                    code(std::pin::pin!(conn.agent_integrations()).poll(&mut cx)),
+                    code(
+                        std::pin::pin!(conn.agent_integration_set("claude", "", true))
+                            .poll(&mut cx),
+                    ),
+                    code(std::pin::pin!(conn.agent_launch_now("t")).poll(&mut cx)),
+                    code(std::pin::pin!(conn.agent_resume("t")).poll(&mut cx)),
+                    code(std::pin::pin!(conn.agent_banner_dismiss("t")).poll(&mut cx)),
                 ];
                 assert!(codes.iter().all(|c| c == "unknown_method"), "{codes:?}");
                 drop(conn);
@@ -2040,6 +2108,64 @@ mod tests {
                 });
                 let items = conn.agent_states().await.unwrap();
                 assert_eq!(items[0].terminal_id, "t");
+                drop(fake.await.unwrap());
+            });
+    }
+
+    /// Avec `agent.v1`, `AgentIntegrationSet` (90) part avec ses champs et `AgentIntegrations` (46) revient ;
+    /// `AgentResume` (92) rend `Ok`.
+    #[test]
+    fn agent_integration_round_trip() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+                let conn = conn_with(&[nyris_protocol::CAP_AGENT], ours);
+                let fake = tokio::spawn(async move {
+                    for _ in 0..2 {
+                        let request = match read_frame::<_, Envelope>(&mut daemon).await.unwrap() {
+                            Some(Envelope {
+                                kind: Some(Kind::Request(request)),
+                            }) => request,
+                            other => panic!("requête attendue : {other:?}"),
+                        };
+                        let result = match request.method {
+                            Some(Method::AgentIntegrationSet(set)) => {
+                                assert_eq!(
+                                    (set.agent.as_str(), set.account_id.as_str(), set.enabled),
+                                    ("codex", "", false)
+                                );
+                                Reply::AgentIntegrations(v1::AgentIntegrations {
+                                    items: vec![v1::AgentIntegration {
+                                        agent: "codex".into(),
+                                        ..Default::default()
+                                    }],
+                                })
+                            }
+                            Some(Method::AgentResume(r)) => {
+                                assert_eq!(r.terminal_id, "t");
+                                Reply::Ok(v1::Empty {})
+                            }
+                            other => panic!("{other:?}"),
+                        };
+                        let response = Envelope {
+                            kind: Some(Kind::Response(v1::Response {
+                                id: request.id,
+                                result: Some(result),
+                            })),
+                        };
+                        write_frame(&mut daemon, &response).await.unwrap();
+                    }
+                    daemon
+                });
+                let items = conn
+                    .agent_integration_set("codex", "", false)
+                    .await
+                    .unwrap();
+                assert_eq!(items[0].agent, "codex");
+                conn.agent_resume("t").await.unwrap();
                 drop(fake.await.unwrap());
             });
     }

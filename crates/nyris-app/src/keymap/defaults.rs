@@ -1,20 +1,24 @@
 //! Raccourcis par défaut, par OS.
+//!
+//! ⌘⌥T (nouvel onglet d'agent, macOS seulement) repris d'Orca (MIT, « Copyright (c) 2026 Lovecast
+//! Inc. », commit `aa011193`) : `tab.newAgent`. Valeur seulement, code écrit pour Nyris.
 
 use gpui::{Action, NoAction};
 
+use crate::agents::launch_dialog::{NextField as AgentNextField, PrevField as AgentPrevField};
 use crate::commands::{
     AddProject, ClosePane, CloseTab, CloseWindow, DeleteWorkspace, FocusNextPane, FocusNextRegion,
     FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, GitUndo,
     GoToTab1, GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7, GoToTab8, GoToTab9,
     GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6,
     GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, MinimizeWindow, MoveTabLeft, MoveTabRight,
-    NewTerminal, NewWindow, NewWorkspace, NextTab, NextTabSameKind, NextWorkspace, OpenGitGraph,
-    OpenJumpPalette, OpenKeybindings, OpenPalette, OpenSettings, PrevTab, PrevTabSameKind,
-    PrevWorkspace, Quit, RecentTab, RenameTab, RenameWorkspace, ShowSourceControl, SplitDown,
-    SplitRight, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
-    TerminalSelectAll, TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal,
-    ToggleFullScreen, TogglePortsPanel, ToggleRightSidebar, ToggleSidebar, ToggleZoomPane, ZoomIn,
-    ZoomOut, ZoomReset,
+    NewAgentTab, NewTerminal, NewWindow, NewWorkspace, NextTab, NextTabSameKind, NextWorkspace,
+    OpenGitGraph, OpenJumpPalette, OpenKeybindings, OpenPalette, OpenSettings, PrevTab,
+    PrevTabSameKind, PrevWorkspace, Quit, RecentTab, RenameTab, RenameWorkspace, ShowSourceControl,
+    SplitDown, SplitRight, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious,
+    TerminalPaste, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
+    ToggleFloatingTerminal, ToggleFullScreen, TogglePortsPanel, ToggleRightSidebar, ToggleSidebar,
+    ToggleZoomPane, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::conflict::ConflictSave;
 use crate::diff::notes::DiffAddNote;
@@ -303,12 +307,22 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         // Ctrl-R reste la recherche du shell : ⌘R sous macOS seulement.
         bindings.push(("cmd-r", Box::new(RenameTab), None));
         bindings.push(("backspace", Box::new(CloseTab), Some("TabBar")));
+        // J6b : nouvel onglet d'agent, ⌘⌥T sous macOS seulement (Orca : `tab.newAgent`) ; aucun défaut
+        // ailleurs : Ctrl-Alt est AltGr sous Windows et Ctrl-Alt-T ouvre un terminal sous Linux.
+        bindings.push(("cmd-alt-t", Box::new(NewAgentTab), None));
     }
     // Palette de saut (J4d) : mêmes frappes partout, hors terminal (son champ a le focus).
     bindings.push(("ctrl-n", Box::new(JumpNext), Some("JumpPalette")));
     bindings.push(("ctrl-p", Box::new(JumpPrev), Some("JumpPalette")));
     bindings.push(("tab", Box::new(NextFilter), Some("JumpPalette")));
     bindings.push(("shift-tab", Box::new(PrevFilter), Some("JumpPalette")));
+    // Champs d'agent (J6b) : Tab quitte l'invite multiligne au lieu d'y écrire une tabulation.
+    bindings.push(("tab", Box::new(AgentNextField), Some("AgentFields > Input")));
+    bindings.push((
+        "shift-tab",
+        Box::new(AgentPrevField),
+        Some("AgentFields > Input"),
+    ));
     // Barre d'onglets focalisée (spec J4 §5.10).
     bindings.push(("f2", Box::new(RenameTab), Some("TabBar")));
     bindings.push(("alt-left", Box::new(MoveTabLeft), Some("TabBar")));
@@ -605,6 +619,20 @@ mod tests {
         ),
         ("tab", "tab", "tab", "jump::NextFilter", Some("JumpPalette")),
         (
+            "tab",
+            "tab",
+            "tab",
+            "agent_fields::NextField",
+            Some("AgentFields > Input"),
+        ),
+        (
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "agent_fields::PrevField",
+            Some("AgentFields > Input"),
+        ),
+        (
             "shift-tab",
             "shift-tab",
             "shift-tab",
@@ -696,6 +724,9 @@ mod tests {
         ("cmd-alt-[", "", "", "nyris::PrevTabSameKind", None),
         ("cmd-]", "", "", "nyris::FocusNextPane", Some("Terminal")),
         ("cmd-[", "", "", "nyris::FocusPrevPane", Some("Terminal")),
+        // J6b : nouvel onglet d'agent (⌘⌥T) ; macOS seulement (Ctrl-Alt est AltGr sous Windows,
+        // Ctrl-Alt-T ouvre un terminal sous Linux).
+        ("cmd-alt-t", "", "", "nyris::NewAgentTab", None),
         // J4b T8 : la place d'une vue non terminal focalisée a les touches de panneau d'un terminal.
         (
             "cmd-w",
@@ -1757,6 +1788,24 @@ mod tests {
                 assert!(names(keys, "SourceControl").is_empty(), "{os:?} : {keys}");
                 assert_eq!(names(keys, "CommitMessage"), ["zed::NoAction"]);
             }
+        }
+    }
+
+    /// ⌘⌥T (J6b, spec J6 §5.20) : « Nouvel onglet d'agent », global, sous macOS seulement ; aucune
+    /// liaison de `NewAgentTab` ailleurs.
+    #[test]
+    fn cmd_alt_t_mac_only() {
+        for os in ALL {
+            let found: Vec<(&str, Option<&str>)> = default_bindings(os)
+                .iter()
+                .filter(|(_, action, _)| action.name() == "nyris::NewAgentTab")
+                .map(|(keys, _, context)| (*keys, *context))
+                .collect();
+            let expected: &[(&str, Option<&str>)] = match os {
+                Os::MacOs => &[("cmd-alt-t", None)],
+                _ => &[],
+            };
+            assert_eq!(found, expected, "{os:?}");
         }
     }
 

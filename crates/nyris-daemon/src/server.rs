@@ -208,7 +208,24 @@ pub(crate) async fn run_with(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
     let (shutdown, mut shutdown_requests) = mpsc::channel(1);
-    let agents = crate::agents::Agents::new(terminals.clone(), db.clone(), &paths.data_dir);
+    // Barrière d'écriture, partagée avec les agents (fins de session venues des terminaux).
+    let writes = WriteGate::default();
+    let agents = crate::agents::Agents::new(
+        terminals.clone(),
+        db.clone(),
+        &paths.data_dir,
+        // Tests en processus : jamais les dossiers d'agents du vrai `HOME`, même hors de cargo.
+        if cfg!(test) {
+            crate::agents::AgentHomes::default()
+        } else {
+            crate::agents::AgentHomes::from_env()
+        },
+        writes.clone(),
+    );
+    // Script du `statusLine` de Claude, réécrit à chaque démarrage (J6b).
+    if let Err(e) = crate::agents::claude::write_script(&paths.data_dir) {
+        tracing::warn!(error = %e, "script du statusLine de Claude non écrit");
+    }
     // Dossier d'attente des hooks : vidé maintenant, puis toutes les 5 s tant qu'il n'est pas vide.
     let spool = tokio::spawn(agents.clone().spool_loop());
     // États des agents : repères des terminaux, titres, phases du shell ; `AgentChanged` regroupé.
@@ -223,9 +240,11 @@ pub(crate) async fn run_with(
         agents,
         db: db.clone(),
         shutdown,
-        writes: WriteGate::default(),
+        writes,
         next_conn_id: AtomicU64::new(1),
     });
+    // Intégrations des agents vérifiées au démarrage (J6b), hors du runtime, sous la barrière.
+    let integrations = tokio::spawn(verify_integrations(state.clone()));
     let ctx = state.op_ctx();
     let setups = runner::watch_setups(ctx.clone());
     let forge_poll = crate::forge::cadence::spawn(
@@ -299,6 +318,7 @@ pub(crate) async fn run_with(
         ports,
         space,
         cleanup,
+        integrations,
     ] {
         task.abort();
         let _ = task.await;
@@ -400,7 +420,9 @@ impl ClientCaps {
             }
             Some(v1::event::Kind::GitChanged(_)) => self.git,
             Some(v1::event::Kind::UpkeepChanged(_)) => self.upkeep,
-            Some(v1::event::Kind::AgentChanged(_)) => self.agent,
+            Some(
+                v1::event::Kind::AgentChanged(_) | v1::event::Kind::AgentIntegrationsChanged(_),
+            ) => self.agent,
             Some(v1::event::Kind::LayoutChanged(l)) => {
                 // ponytail: une lecture JSON par événement et par connexion, à mettre en cache par
                 // version si les dispositions grossissent.
@@ -813,6 +835,10 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::SpaceScan(_)
                 | Method::CleanupPolicySet(_)
                 | Method::AgentHookEvent(_)
+                | Method::AgentIntegrationSet(_)
+                | Method::AgentLaunchNow(_)
+                | Method::AgentResume(_)
+                | Method::AgentBannerDismiss(_)
         )
     )
 }
@@ -841,6 +867,14 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
     }
     match method {
         Some(Method::GetStatus(_)) => response::Result::Status(status(&state)),
+        // Terminal d'agent (J6b) : shell, puis la commande de l'agent à la première invite.
+        Some(Method::TerminalCreate(create)) if create.agent.is_some() => state
+            .agents
+            .launch_terminal(create, None)
+            .await
+            .map_or_else(Error, |terminal_id| {
+                response::Result::TerminalCreated(v1::TerminalCreated { terminal_id })
+            }),
         Some(Method::TerminalCreate(create)) => terminals
             .create(create)
             .await
@@ -851,6 +885,8 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             let mut items = terminals.list().await;
             for t in &mut items {
                 t.agent = state.agents.state_of(&t.terminal_id);
+                t.banner = state.agents.banner_of(&t.terminal_id);
+                t.pending_launch = state.agents.pending_launch(&t.terminal_id);
             }
             response::Result::Terminals(v1::Terminals { items })
         }
@@ -877,7 +913,16 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
                     command,
                 })
             }),
-        Some(Method::TerminalKill(kill)) => ok(terminals.kill(kill).await),
+        // Fermé par un client : la session de son agent est close (J6b) ; une mort du PTY sans `kill`
+        // (SIGTERM, redémarrage) la laisse reprenable.
+        Some(Method::TerminalKill(kill)) => {
+            let id = kill.terminal_id.clone();
+            let killed = terminals.kill(kill).await;
+            if killed.is_ok() {
+                state.agents.terminal_closed(&id).await;
+            }
+            ok(killed)
+        }
         Some(Method::TerminalSetClientInfo(info)) => {
             terminals.set_client_info(&conn, info);
             Done(v1::Empty {})
@@ -984,9 +1029,14 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             ok(close_workspaces(terminals, removed).await)
         }
         Some(Method::WorkspaceActivate(a)) => {
-            ok(state
+            let done = state
                 .projects
-                .activate(conn.id, &a.workspace_id, || !conn.tx.is_closed()))
+                .activate(conn.id, &a.workspace_id, || !conn.tx.is_closed());
+            // Première ouverture d'un projet `pre-trust` : confiance de Codex, dans sa propre tâche.
+            if done.is_ok() && !a.workspace_id.is_empty() {
+                create::trust_on_open(&state.op_ctx(), &a.workspace_id);
+            }
+            ok(done)
         }
         Some(Method::ProjectRefresh(r)) => ok(refresh(&state.projects, &r.project_id).await),
         Some(Method::ImportOrca(req)) => import_orca(&state, req)
@@ -1191,7 +1241,12 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             }),
         // Agents (J6a). Le catalogue lit le disque (détection, réglages) : hors du runtime.
         Some(Method::AgentCatalogGet(_)) => agent_catalog(&state, false).await,
-        Some(Method::AgentDetect(r)) => agent_catalog(&state, r.force).await,
+        // Chaque détection vérifie aussi les intégrations (une entrée retirée est remise).
+        Some(Method::AgentDetect(r)) => {
+            let catalog = agent_catalog(&state, r.force).await;
+            verify_integrations(state.clone()).await;
+            catalog
+        }
         Some(Method::AgentStatesGet(_)) => response::Result::AgentReply(v1::AgentReply {
             kind: Some(v1::agent_reply::Kind::States(v1::AgentStates {
                 items: state.agents.states(),
@@ -1210,6 +1265,36 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
                 Err(e) => Error(e),
             }
         }
+        // Intégrations (J6b) : lectures de fichiers hors du runtime ; `Set` sous la barrière, mené à son terme
+        // dans sa propre tâche (serveur d'app de Codex compris) même si le client part.
+        Some(Method::AgentIntegrationGet(_)) => {
+            let agents = state.agents.clone();
+            match tokio::task::spawn_blocking(move || agents.integrations()).await {
+                Ok(items) => response::Result::AgentIntegrations(v1::AgentIntegrations { items }),
+                Err(e) => Error(projects::err("io", e.to_string())),
+            }
+        }
+        Some(Method::AgentIntegrationSet(r)) => {
+            let agents = state.agents.clone();
+            match tokio::spawn(async move {
+                agents
+                    .set_integration(&r.agent, &r.account_id, r.enabled)
+                    .await
+            })
+            .await
+            {
+                Ok(Ok(items)) => {
+                    response::Result::AgentIntegrations(v1::AgentIntegrations { items })
+                }
+                Ok(Err(e)) => Error(e),
+                Err(e) => Error(projects::err("io", e.to_string())),
+            }
+        }
+        // Reprise et bandeaux (J6b, tâche 7), sous la barrière d'écriture (`mutates`).
+        Some(Method::AgentResume(r)) => ok(state.agents.resume_request(&r.terminal_id).await),
+        Some(Method::AgentBannerDismiss(r)) => ok(state.agents.dismiss_banner(&r.terminal_id)),
+        // « Lancer quand même » (J6b), sous la barrière d'écriture (`mutates`).
+        Some(Method::AgentLaunchNow(r)) => ok(state.agents.launch_now(&r.terminal_id).await),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1218,6 +1303,23 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             })
         }
     }
+}
+
+/// Vérifie les intégrations des agents sous la barrière d'écriture ; arrêt commencé : rien.
+async fn verify_integrations(state: Arc<State>) {
+    // Environnement de connexion d'abord (au plus son délai) : une app lancée du Finder n'a qu'un `PATH`
+    // minimal, où ni `claude` ni `codex` ne seraient trouvés. Hors de la barrière : l'arrêt n'attend pas.
+    let _ = state.terminals.login_path().await;
+    let Ok(entered) = state.writes.enter().await else {
+        return;
+    };
+    let agents = state.agents.clone();
+    // La garde vit avec l'écriture : une requête abandonnée (client parti) ne la rend pas avant la fin.
+    let _ = tokio::spawn(async move {
+        let _entered = entered;
+        agents.verify_integrations().await;
+    })
+    .await;
 }
 
 /// Catalogue des agents (`AgentReply::Catalog`), détection refaite si `force` ou trop vieille.
@@ -1564,6 +1666,7 @@ impl State {
             terminals: self.terminals.clone(),
             writes: self.writes.clone(),
             settings: self.terminals.settings_path().to_path_buf(),
+            agents: Some(self.agents.clone()),
         }
     }
 }
@@ -1753,7 +1856,14 @@ mod tests {
         let db = Arc::new(Mutex::new(db::open(&dir.join("nyris.db")).unwrap()));
         let terminals = Arc::new(crate::terminals::tests::bare().0);
         let projects = Projects::new(db.clone(), terminals.event_sender());
-        let agents = crate::agents::Agents::new(terminals.clone(), db.clone(), dir);
+        let writes = WriteGate::default();
+        let agents = crate::agents::Agents::new(
+            terminals.clone(),
+            db.clone(),
+            dir,
+            crate::agents::AgentHomes::default(),
+            writes.clone(),
+        );
         Arc::new(State {
             token: [0; 32],
             host_id: "h".into(),
@@ -1764,7 +1874,7 @@ mod tests {
             agents,
             db,
             shutdown: mpsc::channel(1).0,
-            writes: WriteGate::default(),
+            writes,
             next_conn_id: AtomicU64::new(1),
         })
     }
@@ -2324,6 +2434,64 @@ mod tests {
             error_code(reply(rx.recv().await.unwrap())),
             "not_an_agent_terminal"
         );
+    }
+
+    /// Requêtes 89 à 93 (J6b) routées : 90 à 93 passent par la barrière d'écriture, 89 non ; 89 et 90
+    /// servies (tâche 3) ; 91 (tâche 8), 92 et 93 (tâche 7) : `not_found` pour un terminal inconnu ou
+    /// sans rien en attente.
+    #[tokio::test]
+    async fn j6b_requests_routed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let get = Method::AgentIntegrationGet(Default::default());
+        assert!(!mutates(Some(&get)));
+        let (request, mut rx) = request_of(&state, get).await;
+        request.await;
+        let response::Result::AgentIntegrations(list) = reply(rx.recv().await.unwrap()) else {
+            panic!("AgentIntegrations attendu")
+        };
+        let agents: Vec<&str> = list.items.iter().map(|i| i.agent.as_str()).collect();
+        assert_eq!(agents, ["claude", "codex"]);
+        let set = Method::AgentIntegrationSet(Default::default());
+        assert!(mutates(Some(&set)));
+        let (request, mut rx) = request_of(&state, set).await;
+        request.await;
+        assert_eq!(
+            error_code(reply(rx.recv().await.unwrap())),
+            "invalid_argument"
+        );
+        let writes = [
+            (Method::AgentLaunchNow(Default::default()), "not_found"),
+            (Method::AgentResume(Default::default()), "not_found"),
+            (Method::AgentBannerDismiss(Default::default()), "not_found"),
+        ];
+        for (method, code) in writes {
+            let name = format!("{method:?}");
+            assert!(mutates(Some(&method)), "{name}");
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            assert_eq!(error_code(reply(rx.recv().await.unwrap())), code, "{name}");
+        }
+    }
+
+    /// `AgentIntegrationsChanged` ne part qu'aux clients `agent.v1`.
+    #[test]
+    fn integrations_changed_only_to_agent_clients() {
+        let changed = v1::Event {
+            kind: Some(v1::event::Kind::AgentIntegrationsChanged(
+                v1::AgentIntegrationsChanged {},
+            )),
+        };
+        let agent = ClientCaps::from_hello(&[nyris_protocol::CAP_AGENT.into()]);
+        assert!(agent.forwards(&changed));
+        let others = ClientCaps::from_hello(&[
+            nyris_protocol::CAP_PROJECT.into(),
+            nyris_protocol::CAP_WORKTREE.into(),
+            nyris_protocol::CAP_GIT.into(),
+            nyris_protocol::CAP_FORGE.into(),
+            nyris_protocol::CAP_UPKEEP.into(),
+        ]);
+        assert!(!others.forwards(&changed));
     }
 
     /// `agent.v1` est annoncé, les états se lisant (J6a).

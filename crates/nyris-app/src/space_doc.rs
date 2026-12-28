@@ -354,6 +354,8 @@ pub(crate) struct SpaceDoc {
     /// demandée avant eux ne les a pas, ils n'en sont pas retirés (deux chargements croisés).
     born: Vec<(String, u64)>,
     pub(crate) loaded: Loaded,
+    /// Titres de session des agents (J6b), par terminal : copiés d'`AgentStates` par la liaison.
+    agent_titles: Arc<HashMap<String, String>>,
 }
 
 impl SpaceDoc {
@@ -410,6 +412,19 @@ impl SpaceDoc {
             list_from: None,
             born: Vec::new(),
             loaded: Loaded::default(),
+            agent_titles: Arc::default(),
+        }
+    }
+
+    /// Titres de session des agents relus (`AgentStates::titles`) ; rendu s'ils ont changé.
+    pub(crate) fn set_agent_titles(
+        &mut self,
+        titles: Arc<HashMap<String, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if !Arc::ptr_eq(&self.agent_titles, &titles) {
+            self.agent_titles = titles;
+            cx.notify();
         }
     }
 
@@ -846,23 +861,32 @@ impl SpaceDoc {
         let Some(doc) = &self.doc else {
             return Vec::new();
         };
-        let names: Vec<Option<String>> = doc
+        let panes: Vec<Option<String>> = doc
             .tabs
             .iter()
-            .map(|t| self.pane_name(t.tree.active()?))
+            .map(|t| t.tree.pane_title(t.tree.active()?))
             .collect();
         let inputs: Vec<TitleInput> = doc
             .tabs
             .iter()
-            .zip(&names)
-            .map(|(t, name)| TitleInput {
+            .zip(&panes)
+            .map(|(t, pane)| TitleInput {
                 title: t.title.as_deref(),
                 label: t.label.as_deref(),
                 view: t.tree.active_leaf().and_then(|l| t.tree.view_kind(l)),
                 view_title: t.tree.active_leaf().and_then(|l| {
                     crate::view_slot::view_title(t.tree.view_kind(l)?, t.tree.view_extra(l)?)
                 }),
-                osc: name.as_deref(),
+                pane: pane.as_deref(),
+                agent: t
+                    .tree
+                    .active()
+                    .and_then(|p| self.agent_titles.get(p))
+                    .map(String::as_str),
+                osc: t
+                    .tree
+                    .active()
+                    .and_then(|p| self.infos.get(p)?.title.as_deref()),
                 cwd: t
                     .tree
                     .active()
@@ -874,7 +898,7 @@ impl SpaceDoc {
     }
 
     /// Onglet du panneau `terminal`.
-    fn tab_of(&self, terminal: &str) -> Option<String> {
+    pub(crate) fn tab_of(&self, terminal: &str) -> Option<String> {
         Some(self.doc.as_ref()?.tab_of(terminal)?.to_owned())
     }
 
@@ -1158,6 +1182,34 @@ impl SpaceDoc {
         placement: Placement,
         focus: bool,
         cwd: Option<String>,
+        size: (u16, u16),
+        cx: &mut Context<Self>,
+    ) {
+        self.create_with(argv, None, placement, focus, cwd, size, cx)
+    }
+
+    /// `create`, le démon écrivant dans le shell la commande de l'agent `launch` (J6b,
+    /// `TerminalCreate.agent`) ; refusé : un toast « Agent non lancé ».
+    pub(crate) fn create_agent(
+        &mut self,
+        launch: v1::AgentLaunch,
+        placement: Placement,
+        focus: bool,
+        cwd: Option<String>,
+        size: (u16, u16),
+        cx: &mut Context<Self>,
+    ) {
+        self.create_with(Vec::new(), Some(launch), placement, focus, cwd, size, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_with(
+        &mut self,
+        argv: Vec<String>,
+        agent: Option<v1::AgentLaunch>,
+        placement: Placement,
+        focus: bool,
+        cwd: Option<String>,
         (cols, rows): (u16, u16),
         cx: &mut Context<Self>,
     ) {
@@ -1198,6 +1250,8 @@ impl SpaceDoc {
         // Son dossier, jusqu'au prochain chargement : le démon n'annonce que ses changements.
         let asked = cwd.clone();
         let lister = conn.clone();
+        let is_agent = agent.is_some();
+        let asked_agent = agent.as_ref().map(|a| a.agent.clone()).unwrap_or_default();
         let create = Tokio::spawn(cx, async move {
             conn.terminal_create(v1::TerminalCreate {
                 cwd,
@@ -1206,6 +1260,7 @@ impl SpaceDoc {
                 rows: rows.into(),
                 background,
                 workspace_id,
+                agent,
                 ..Default::default()
             })
             .await
@@ -1248,7 +1303,11 @@ impl SpaceDoc {
                 Ok(Err(e)) => {
                     let gone =
                         matches!(&e, ClientError::Daemon(e) if e.code == "unknown_workspace");
-                    (e.to_string(), gone)
+                    let text = match is_agent {
+                        true => crate::agents::launch_error_text(&e, &asked_agent),
+                        false => e.to_string(),
+                    };
+                    (text, gone)
                 }
                 Err(e) => (e.to_string(), false),
             };
@@ -1269,7 +1328,11 @@ impl SpaceDoc {
             if gone {
                 return;
             }
-            cx.update(|cx| show_toast(Notification::error(error).title("Terminal non créé"), cx));
+            let title = match is_agent {
+                true => "Agent non lancé",
+                false => "Terminal non créé",
+            };
+            cx.update(|cx| show_toast(Notification::error(error).title(title), cx));
         })
         .detach();
     }
@@ -1922,9 +1985,18 @@ impl SpaceDoc {
         self.save();
         cx.notify();
         // Un terminal en route va remplir l'arbre (lancement qui oublie les terminaux sortis) : pas vide.
-        if emptied && self.creating == 0 {
+        // Lancement pas encore fait (réaffiché, chargement en route) : il en ouvrira un, pas vide non
+        // plus ; sinon une sortie avec 0 reçue juste après le réaffichage du flottant le recacherait
+        // (oubli du terminal avant la fin du chargement), sans terminal neuf.
+        if emptied && self.creating == 0 && !self.launch_pending() {
             cx.emit(DocEvent::Emptied);
         }
+    }
+
+    /// Le prochain chargement lancera le document (un terminal neuf s'il est vide) : montré, ni lu
+    /// sans être montré ni retenu, et pas encore lancé.
+    fn launch_pending(&self) -> bool {
+        !self.launched && !self.parked && !self.quiet && !self.hold_launch
     }
 
     /// Fin de glissement d'un séparateur de l'onglet `tab` : tailles de la scission `path`

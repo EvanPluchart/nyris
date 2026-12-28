@@ -1,9 +1,17 @@
 //! Agents (J6a) : catalogue effectif et détection. Le catalogue lui-même vit dans
 //! `nyris_runtime::agents`.
 
+pub(crate) mod claude;
+pub(crate) mod codex;
+pub(crate) mod codex_rpc;
 pub(crate) mod detect;
 pub(crate) mod foreground;
 pub(crate) mod hooks;
+pub(crate) mod integrations;
+pub(crate) mod json_file;
+pub(crate) mod launch;
+pub(crate) mod resume;
+pub(crate) mod sessions;
 pub(crate) mod settings;
 pub(crate) mod spool;
 pub(crate) mod state;
@@ -21,8 +29,10 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::db::Db;
+use crate::server::WriteGate;
 use crate::terminals::{AgentSignal, Terminals};
 use detect::Detection;
+pub(crate) use integrations::AgentHomes;
 
 /// Âge au-delà duquel une détection est refaite (spec §5.2).
 const DETECT_MAX_AGE: Duration = Duration::from_secs(5 * 60);
@@ -63,6 +73,32 @@ pub(crate) struct Agents {
     /// établi : une détection faite avant (`PATH` du démon, minimal pour une app lancée du Finder) est
     /// refaite à la lecture suivante.
     detection: Mutex<Option<(Instant, Detection, bool)>>,
+    /// Dossiers des agents et droit d'y écrire (intégrations, J6b).
+    homes: AgentHomes,
+    /// `$NYRIS_HOME/agents/nyris-claude-statusline.sh`.
+    statusline_script: PathBuf,
+    /// Plus petite `version` des `statusLine` de Claude reçus.
+    claude_statusline_version: Mutex<Option<String>>,
+    /// Dernier état des intégrations publié.
+    integrations_last: Mutex<Option<Vec<v1::AgentIntegration>>>,
+    /// Sérialise les écritures des intégrations, serveur d'app de Codex compris.
+    integrations_write: tokio::sync::Mutex<()>,
+    /// Projets déjà ouverts depuis le démarrage (confiance de Codex à la première ouverture).
+    opened: Mutex<HashSet<String>>,
+    /// Session vue vivre dans le shell actuel de chaque terminal (J6b).
+    sessions: Mutex<HashMap<String, sessions::Live>>,
+    /// Bandeau de chaque terminal qui en a un (`TerminalInfo.banner`, J6b).
+    banners: Mutex<HashMap<String, v1::AgentBanner>>,
+    /// Terminaux où une commande (reprise, lancement) est en cours d'écriture (`resume::Writing`).
+    writing: Mutex<HashSet<String>>,
+    /// Lancements d'agents en attente de l'invite ou du setup, par terminal (J6b, `launch.rs`).
+    launches: Mutex<HashMap<String, launch::Pending>>,
+    /// Choix du lancement d'un agent sans identifiant de session choisi (Codex), rangés dans la première
+    /// session qu'il ouvre dans ce terminal.
+    chosen: Mutex<HashMap<String, launch::Chosen>>,
+    /// Barrière d'écriture du démon : les fins de session venues des terminaux (invite, fermeture)
+    /// écrivent sous elle.
+    writes: WriteGate,
 }
 
 impl Agents {
@@ -70,6 +106,8 @@ impl Agents {
         terminals: Arc<Terminals>,
         db: Arc<Mutex<Db>>,
         data_dir: &std::path::Path,
+        homes: AgentHomes,
+        writes: WriteGate,
     ) -> Arc<Agents> {
         Arc::new(Agents {
             terminals,
@@ -85,6 +123,18 @@ impl Agents {
             spool_notify: Notify::new(),
             foreground: foreground::ForegroundCache::default(),
             detection: Mutex::new(None),
+            homes,
+            statusline_script: data_dir.join("agents").join(claude::STATUSLINE_FILE),
+            claude_statusline_version: Mutex::default(),
+            integrations_last: Mutex::default(),
+            integrations_write: tokio::sync::Mutex::default(),
+            opened: Mutex::default(),
+            sessions: Mutex::default(),
+            banners: Mutex::default(),
+            writing: Mutex::default(),
+            launches: Mutex::default(),
+            chosen: Mutex::default(),
+            writes,
         })
     }
 
@@ -130,10 +180,6 @@ impl Agents {
     pub(crate) fn catalog(&self, force: bool) -> v1::AgentCatalog {
         let detection = self.detection(force);
         let settings = self.settings();
-        let disabled = |id: &str| match &settings.disabled {
-            Some(list) => list.iter().any(|d| d == id),
-            None => CATALOG.iter().any(|d| d.id == id && d.default_disabled),
-        };
         let path = self.terminals.login_path_now().unwrap_or_default();
         let agents: Vec<v1::AgentInfo> = CATALOG
             .iter()
@@ -152,7 +198,7 @@ impl Agents {
                     id: def.id.into(),
                     name: def.name.into(),
                     installed,
-                    enabled: !disabled(def.id),
+                    enabled: !settings.disabled(def),
                     command: words.join(" "),
                 }
             })
@@ -192,24 +238,41 @@ impl Agents {
         self.foreground.lookup(read, id, max_age).await
     }
 
-    /// Un événement de hook appliqué passe à l'état du terminal.
-    fn apply(&self, ev: v1::AgentHookEvent, now_ms: i64) {
+    /// Un événement de hook appliqué passe à l'état du terminal, avec la session courante qui en résulte
+    /// (`None` : inchangée).
+    fn apply(&self, ev: v1::AgentHookEvent, now_ms: i64, session: Option<(String, String)>) {
         #[cfg(test)]
         self.last_event
             .lock()
             .unwrap()
             .insert(ev.terminal_id.clone(), ev.clone());
         let id = ev.terminal_id.clone();
-        self.step(&id, state::Input::Hook(Box::new(ev)), now_ms);
+        self.step_with(&id, state::Input::Hook(Box::new(ev)), now_ms, |t| {
+            if let Some((session_id, title)) = session {
+                t.set_session(session_id, title);
+            }
+        });
     }
 
     /// Applique `input` à l'état de `id` ; un changement est publié (regroupé sur 100 ms).
     fn step(&self, id: &str, input: state::Input, now_ms: i64) {
+        self.step_with(id, input, now_ms, |_| {});
+    }
+
+    /// `step`, `before` appliqué au suivi d'abord.
+    fn step_with(
+        &self,
+        id: &str,
+        input: state::Input,
+        now_ms: i64,
+        before: impl FnOnce(&mut state::Tracker),
+    ) {
         let changed = {
             let mut trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
             let tracker = trackers.entry(id.to_owned()).or_default();
+            before(tracker);
             let changed = tracker.step(input, now_ms);
-            if tracker.state().is_none() {
+            if tracker.idle() {
                 trackers.remove(id);
             }
             changed
@@ -403,6 +466,15 @@ impl Agents {
             AgentSignal::Notify(id, title, body) => {
                 self.step(&id, state::Input::Notify(title, body), now);
             }
+            // Shell neuf : rien de l'ancien processus ne vaut plus ; après la perte du PTY, la session
+            // restée ouverte est reprise.
+            AgentSignal::Reborn(id, lost) => {
+                self.forget_terminal(&id);
+                if lost {
+                    let agents = self.clone();
+                    tokio::spawn(async move { agents.resume_restored(&id).await });
+                }
+            }
         }
     }
 
@@ -417,6 +489,7 @@ impl Agents {
             }
             Some(Kind::TerminalCommand(c)) => match c.phase() {
                 v1::CommandPhase::Running => {
+                    self.launch_ran(&c.terminal_id);
                     self.foreground.forget(&c.terminal_id);
                     self.after_command(&c.terminal_id);
                 }
@@ -430,6 +503,14 @@ impl Agents {
                 v1::CommandPhase::Prompt => {
                     self.foreground.forget(&c.terminal_id);
                     let (agents, id) = (self.clone(), c.terminal_id);
+                    // Session courante à l'arrivée du repère : seule elle peut être close par lui.
+                    // Celle d'un lancement dont la commande n'a pas encore tourné, jamais : cette
+                    // invite précède l'agent.
+                    let unarmed = self.launch_unarmed(&id);
+                    let row = match unarmed {
+                        true => None,
+                        false => self.current_row(&id),
+                    };
                     tokio::spawn(async move {
                         let shell = matches!(
                             agents.foreground_lookup(&id, Duration::ZERO).await,
@@ -439,6 +520,8 @@ impl Agents {
                             && matches!(agents.terminals.probe(&id).await, Ok(v1::ProbeState::Idle))
                         {
                             agents.step(&id, state::Input::Prompt, now);
+                            agents.prompt_back(&id, !unarmed);
+                            agents.prompt_returned(&id, row).await;
                         }
                     });
                 }
@@ -449,16 +532,49 @@ impl Agents {
         }
     }
 
-    /// Terminaux sortis ou oubliés dont un état reste (sortie manquée) : effacés, tout ce qui les
-    /// concerne oublié.
+    /// Terminaux sortis ou oubliés dont quelque chose reste (sortie manquée) : effacés, tout ce qui les
+    /// concerne oublié. Un terminal restauré avec un shell neuf vit : son état et la session vue vivre
+    /// en lui sont gardés (l'ancien processus a été oublié au lancement du shell neuf, signal `Reborn`).
     fn sweep(&self) {
-        let ids: Vec<String> = {
-            let trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
-            trackers.keys().cloned().collect()
-        };
+        // Tout ce qui est tenu par terminal : états, bandeaux, lancements, choix, sessions vues vivre.
+        let mut ids: HashSet<String> = HashSet::new();
+        ids.extend(
+            self.trackers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned(),
+        );
+        ids.extend(
+            self.banners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned(),
+        );
+        ids.extend(
+            self.launches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned(),
+        );
+        ids.extend(
+            self.chosen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned(),
+        );
+        ids.extend(
+            self.sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned(),
+        );
         for id in ids {
-            // `ended` : `Some` une fois sorti, ou terminal oublié.
-            if self.terminals.ended(&id).is_some() {
+            if self.terminals.gone(&id) {
                 self.forget_terminal(&id);
             }
         }
@@ -512,11 +628,16 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// Agents sur des terminaux nus et une base sous `dir`.
+    /// Agents sur des terminaux nus et une base sous `dir` ; aucun dossier d'agent, rien d'écrit chez eux.
     pub(crate) fn bare(dir: &std::path::Path) -> Arc<Agents> {
+        bare_with(dir, AgentHomes::default())
+    }
+
+    /// `bare`, avec les dossiers d'agents `homes`.
+    pub(crate) fn bare_with(dir: &std::path::Path, homes: AgentHomes) -> Arc<Agents> {
         let db = Arc::new(Mutex::new(crate::db::open(&dir.join("nyris.db")).unwrap()));
         let terminals = crate::terminals::tests::bare_with_settings(dir.join("settings.json"));
-        Agents::new(Arc::new(terminals), db, dir)
+        Agents::new(Arc::new(terminals), db, dir, homes, WriteGate::default())
     }
 
     /// Défaut : `agents.default` installé et activé, sinon `claude`, sinon le premier installé.
@@ -596,6 +717,24 @@ pub(crate) mod tests {
         assert_eq!(c.terminal_ids, ["t"]);
         tokio::time::advance(Duration::from_millis(500)).await;
         assert!(events.try_recv().is_err(), "un seul AgentChanged");
+    }
+
+    /// Le balayage voit tout ce qui est tenu par terminal (bandeau, choix d'un lancement), pas seulement
+    /// les états : un terminal inconnu ou sorti n'en garde rien.
+    #[tokio::test]
+    async fn sweep_forgets_every_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        let b = resume::banner(v1::BannerKind::NotResumed, "x".into());
+        agents.set_banner("parti-1", Some(b));
+        agents
+            .chosen
+            .lock()
+            .unwrap()
+            .insert("parti-2".into(), launch::Chosen::default());
+        agents.sweep();
+        assert!(agents.banner_of("parti-1").is_none());
+        assert!(agents.chosen.lock().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

@@ -1,6 +1,8 @@
 //! Titre automatique d'un onglet (spec J4 §5.6). D'après Orca (MIT, commit `aa011193`) :
-//! `tab-title-resolution.ts:104-121`, ramené à ce que J4 connaît (le titre généré d'un agent → J6).
-//! Valeurs et comportement seulement, code écrit pour Nyris.
+//! `tab-title-resolution.ts:104-121`, ramené à ce que J4 connaît. Valeurs et comportement seulement,
+//! code écrit pour Nyris. J6b (spec J6 §5.6) : le titre de session de l'agent du panneau actif
+//! (`AgentState.title`) passe avant le titre du programme ; un titre choisi par l'utilisateur
+//! (onglet ou panneau) gagne toujours.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -19,6 +21,10 @@ pub(crate) struct TitleInput<'a> {
     pub(crate) view: Option<&'a str>,
     /// Titre propre de cette vue, tiré de sa feuille (« Δ app.rs », `view_slot::view_title`).
     pub(crate) view_title: Option<String>,
+    /// Titre choisi pour le panneau actif (renommage du panneau).
+    pub(crate) pane: Option<&'a str>,
+    /// Titre de session de l'agent du panneau actif (J6b).
+    pub(crate) agent: Option<&'a str>,
     /// Titre (OSC) du panneau actif.
     pub(crate) osc: Option<&'a str>,
     /// Dossier courant du panneau actif.
@@ -34,8 +40,9 @@ pub(crate) fn folder(cwd: &str) -> Option<String> {
 }
 
 /// Titre montré de chaque onglet, dans l'ordre de la barre : `title`, sinon `label`, sinon le titre
-/// propre de sa vue active (« Δ app.rs »), sinon le nom de sa sorte (« Éditeur »), sinon le titre OSC du panneau actif, sinon le nom de son
-/// dossier (deux « api » : « api », « api · 2 »), sinon « Terminal N » (N : sa place dans la barre, à
+/// propre de sa vue active (« Δ app.rs »), sinon le nom de sa sorte (« Éditeur »), sinon le titre
+/// choisi du panneau actif, sinon le titre de session de son agent, sinon son titre OSC, sinon le nom
+/// de son dossier (deux « api » : « api », « api · 2 »), sinon « Terminal N » (N : sa place dans la barre, à
 /// partir de 1).
 pub(crate) fn titles(tabs: &[TitleInput]) -> Vec<String> {
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -52,6 +59,7 @@ pub(crate) fn titles(tabs: &[TitleInput]) -> Vec<String> {
             if let Some(named) = named([t.title, t.label])
                 .or_else(|| t.view.and(t.view_title.clone()))
                 .or_else(|| t.view.map(kind_label))
+                .or_else(|| named([t.pane, t.agent]))
                 .or_else(|| named([t.osc, None]))
             {
                 return named;
@@ -87,9 +95,33 @@ mod tests {
             label,
             view: None,
             view_title: None,
+            pane: None,
+            agent: None,
             osc,
             cwd,
         }
+    }
+
+    /// Titre choisi (onglet ou panneau) > titre de session de l'agent > titre OSC > dossier.
+    #[test]
+    fn user_title_beats_session_title() {
+        let agent = |title, pane, osc| TitleInput {
+            pane,
+            agent: Some("Corrige le test de connexion"),
+            ..input(title, None, osc, Some("/code/api"))
+        };
+        assert_eq!(
+            titles(&[
+                agent(Some("Serveur"), Some("Volet"), Some("claude")),
+                agent(None, Some("Volet"), Some("claude")),
+                agent(None, None, Some("claude")),
+                TitleInput {
+                    agent: Some("  "),
+                    ..input(None, None, Some("claude"), None)
+                },
+            ]),
+            ["Serveur", "Volet", "Corrige le test de connexion", "claude"]
+        );
     }
 
     /// Titre propre d'une vue avant le nom de sa sorte.

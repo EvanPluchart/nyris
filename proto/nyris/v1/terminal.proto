@@ -127,6 +127,10 @@ message TerminalCreate {
   // vides : aucun.
   string tab_title = 8;
   string tab_color = 9;
+  // J6b (`agent.v1`) : terminal d'agent. Un shell est créé et la commande de l'agent (construite par le
+  // démon depuis le catalogue) y est écrite au premier OSC 133 A (sinon après 2 s). Avec `agent`, `argv`
+  // doit être vide (sinon `invalid_argument`).
+  AgentLaunch agent = 10;
 }
 message TerminalCreated { string terminal_id = 1; }
 
@@ -150,6 +154,11 @@ message TerminalInfo {
   // État de l'agent reconnu dans ce terminal (`agent.v1`) ; absent : ni agent ni notification ; `agent.agent`
   // vide : seulement un `notice` (OSC 9 / 777).
   AgentState agent = 12;
+  // J6b : une commande d'agent attend l'invite du shell ou la fin du setup.
+  bool pending_launch = 13;
+  // J6b : bandeau au-dessus du terminal (reprise refusée ou échouée, accès complet non rejoué, setup en
+  // échec) ; absent : aucun.
+  AgentBanner banner = 14;
 }
 message Terminals { repeated TerminalInfo items = 1; }
 

@@ -225,7 +225,12 @@ pub(crate) fn reduce(
             .unwrap_or_default(),
         _ => text(&v, "model", TEXT_MAX),
     };
-    let title = text(&v, "session_title", TEXT_MAX);
+    // Le `statusLine` porte le nom de la session dans `session_name` : rangé dans le même champ, son
+    // événement (`StatusLine`) dit d'où il vient.
+    let title = match mode {
+        Mode::StatusLine => text(&v, "session_name", TEXT_MAX),
+        Mode::Event => text(&v, "session_title", TEXT_MAX),
+    };
     let config_dir = match agent {
         "claude" => env("CLAUDE_CONFIG_DIR"),
         "codex" => env("CODEX_HOME"),
@@ -569,7 +574,8 @@ mod tests {
         let status = reduce(
             "claude",
             Mode::StatusLine,
-            json!({"session_id": "abc", "version": "2.1.90", "model": {"id": "opus", "display_name": "Opus"}})
+            json!({"session_id": "abc", "version": "2.1.90", "model": {"id": "opus", "display_name": "Opus"},
+                   "session_name": "Corriger le test", "effort": {"level": "high"}})
                 .to_string()
                 .as_bytes(),
             &no_env,
@@ -579,9 +585,11 @@ mod tests {
             (
                 status.event.as_str(),
                 status.model.as_str(),
-                status.version.as_str()
+                status.version.as_str(),
+                status.session_title.as_str(),
+                status.effort.as_str()
             ),
-            ("StatusLine", "opus", "2.1.90")
+            ("StatusLine", "opus", "2.1.90", "Corriger le test", "high")
         );
     }
 

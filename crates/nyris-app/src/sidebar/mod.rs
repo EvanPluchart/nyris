@@ -191,6 +191,17 @@ fn refusal_text(e: &ClientError) -> String {
         // J6a : refus d'un événement de hook d'agent.
         "bad_agent_token" => "Jeton d'agent refusé : relancez le terminal".into(),
         "not_an_agent_terminal" => "Ce terminal n'est pas connu du démon".into(),
+        // J6b : intégrations, lancement, reprise.
+        "agent_not_installed" => "Cet agent n'est pas installé".into(),
+        "agent_disabled" => "Cet agent est désactivé dans les réglages".into(),
+        "integration_unreadable" => {
+            format!("Réglages de l'agent illisibles, laissés tels quels : {message}")
+        }
+        "integration_needs_approval" => {
+            "Ouvrez Codex : il proposera d'approuver les hooks de Nyris".into()
+        }
+        "resume_invalid" => "Session non reprise : identifiant ou dossier invalide".into(),
+        "codex_app_server_failed" => "Le serveur d'app de Codex a échoué".into(),
         // J3c (C22).
         "setup_decision_required" => "Script de setup non approuvé".into(),
         "branch_exists" => "Cette branche existe déjà ou est extraite ailleurs".into(),
@@ -397,6 +408,8 @@ pub fn warning_text(code: &str) -> String {
             "Copie de .worktreeinclude arrêtée : 2 Gio ou 50 000 entrées atteints".into()
         }
         "include_copy_failed" => "Une entrée de .worktreeinclude n'a pas été copiée".into(),
+        // J6b : l'agent demandé à la création n'a pas pu être lancé ; l'espace reste.
+        "agent_launch_failed" => "Agent non lancé : l'espace est créé sans lui".into(),
         "include_not_ignored" => {
             "Fichier de .worktreeinclude non ignoré par la branche du nouvel espace : non copié"
                 .into()
@@ -806,6 +819,15 @@ mod tests {
         assert_eq!(
             warning_text("base_refresh_untrusted"),
             "Branche de base locale non avancée : dépôt non approuvé"
+        );
+        // J6b : agent demandé à la création, non lancé ; un shell occupé.
+        assert_eq!(
+            warning_text("agent_launch_failed"),
+            "Agent non lancé : l'espace est créé sans lui"
+        );
+        assert_eq!(
+            error_text(&refused("busy", "")),
+            "Terminal occupé : réessayez"
         );
     }
 }

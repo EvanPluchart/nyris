@@ -4,7 +4,7 @@ package nyris.v1;
 import "nyris/v1/worktree.proto";
 
 // Contrôle de source d'un espace (capacité `git.v1`) : statut, indexation, validation, opérations
-// distantes et de références, annulation. N'importe que `worktree.proto`, qui n'importe rien :
+// distantes et de références, annulation. N'importe que `worktree.proto`, qui n'importe que la feuille `agent.proto` :
 // `daemon.proto` et `project.proto` l'importent tous deux sans cycle. Chaînes vides : absent.
 // Codes d'erreur : `transport_not_allowed` (URL refusée par Nyris avant git) et `protocol_blocked`
 // (transport refusé par git, `GIT_ALLOW_PROTOCOL`) sont deux couches distinctes ; un espace de genre
@@ -221,7 +221,7 @@ message GitChanged {
 }
 
 // J5c : graphe des commits (capacité `git.v1`, chaînes vides = absent). `GraphInfo.error` importe
-// `worktree.proto` (`Error`, fichier feuille). `GitChanged.kinds` gagne `graph` : graphes de l'emplacement
+// `worktree.proto` (`Error`). `GitChanged.kinds` gagne `graph` : graphes de l'emplacement
 // `checkout_id` republiés, `workspace_id` vide. Un flux `git log` par
 // emplacement et par filtre, partagé par les onglets de tous ses espaces, servi par pages, libéré 5 min
 // après le dernier accès (`not_found` « graph expired » : rouvrir). Les requêtes portent `workspace_id`,

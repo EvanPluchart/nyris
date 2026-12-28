@@ -42,7 +42,7 @@ use crate::tab_bar::{self, BarState};
 use crate::tab_drag::{DragState, DraggedPane, DropHint, Pressed, drop_target};
 use crate::terminal::clipboard::{ContextSource, context_text};
 use crate::terminal::close_guard;
-use crate::terminal::header::HEADER_HEIGHT;
+use crate::terminal::header::{BannerAction, HEADER_HEIGHT};
 use crate::terminal::link::{Link, Started, spawn_link, started};
 use crate::terminal::model::sanitize_title;
 use crate::terminal::view::{TerminalEvent, TerminalView, offline_hint};
@@ -714,6 +714,60 @@ impl TabArea {
         let window = self.scope.window().map(str::to_owned);
         self.doc.update(cx, |doc, cx| {
             doc.create(Placement::Tab { window }, true, cwd, size, cx)
+        });
+    }
+
+    /// Un onglet neuf avec l'agent `launch` (J6b, ⌘⌥T, menu ▾, dialogue « Nouvel agent… ») : le
+    /// terminal part dans le dossier du panneau actif, le démon y écrit la commande de l'agent. Arbre
+    /// nu (flottant) : un panneau à droite, comme ⌘T. Démon sans `agent.v1` : rien.
+    pub(crate) fn new_agent_tab(&mut self, launch: v1::AgentLaunch, cx: &mut Context<Self>) {
+        self.new_agent_tab_from(launch, None, cx);
+    }
+
+    /// `new_agent_tab` depuis le panneau `from` (commande d'invite de son clic droit) : son dossier et
+    /// sa taille, et, sans onglets, à côté de lui ; `None` : le panneau actif.
+    fn new_agent_tab_from(
+        &mut self,
+        launch: v1::AgentLaunch,
+        from: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conn) = self.connection(cx) else {
+            offline_hint(cx);
+            return;
+        };
+        if !conn.supports(nyris_protocol::CAP_AGENT) {
+            return;
+        }
+        let view = match from {
+            Some(id) => self.views.get(id).cloned(),
+            None => self.active_view(cx),
+        };
+        let (cwd, size) = match view {
+            Some(view) => {
+                let view = view.read(cx);
+                (view.cwd.clone(), view.grid_size())
+            }
+            None => (None, DEFAULT_SIZE),
+        };
+        let tabbed = Self::tabbed(self.doc.read(cx));
+        let scope = self.scope.clone();
+        let from = from.map(str::to_owned);
+        self.doc.update(cx, |doc, cx| {
+            let beside = from.and_then(|target| Some((doc.tab_of(&target)?, target)));
+            let placement = match (tabbed, beside) {
+                (true, _) => Placement::Tab {
+                    window: scope.window().map(str::to_owned),
+                },
+                (false, Some((tab, target))) => Placement::Split {
+                    tab,
+                    target,
+                    axis: Axis::H,
+                    window: scope.window().map(str::to_owned),
+                },
+                (false, None) => doc.after_active(&scope, Axis::H),
+            };
+            doc.create_agent(launch, placement, true, cwd, size, cx)
         });
     }
 
@@ -1866,6 +1920,10 @@ impl TabArea {
                 self.doc.update(cx, |doc, cx| doc.remove_pane(id, cx));
             }
             TerminalEvent::Renamed(title) => self.set_title(id, title.clone(), cx),
+            TerminalEvent::LaunchAgent(launch) => {
+                self.new_agent_tab_from(launch.clone(), Some(id), cx)
+            }
+            TerminalEvent::Banner(action) => self.banner_action(id, *action, cx),
             TerminalEvent::Hovered => {
                 // Le focus est dans un autre terminal, pas dans un champ de texte (recherche,
                 // renommage, dialogue, palette) : il suit la souris.
@@ -1878,6 +1936,38 @@ impl TabArea {
                 }
             }
         }
+    }
+
+    /// Bouton du bandeau d'agent du terminal `id` : sa requête au démon (`agent.v1`) ; un refus en
+    /// toast (`banner_error_text`), le bandeau suit le démon (`AgentChanged`).
+    pub(crate) fn banner_action(&mut self, id: &str, action: BannerAction, cx: &mut Context<Self>) {
+        let Some(conn) = self.connection(cx) else {
+            offline_hint(cx);
+            return;
+        };
+        if !conn.supports(nyris_protocol::CAP_AGENT) {
+            return;
+        }
+        let id = id.to_owned();
+        let sent = crate::sidebar::call(cx, async move {
+            match action {
+                BannerAction::Retry => conn.agent_resume(&id).await,
+                BannerAction::LaunchNow => conn.agent_launch_now(&id).await,
+                BannerAction::Dismiss => conn.agent_banner_dismiss(&id).await,
+            }
+        });
+        let title = match action {
+            BannerAction::Retry => "Reprise non relancée",
+            BannerAction::LaunchNow => "Agent non lancé",
+            BannerAction::Dismiss => "Bandeau non fermé",
+        };
+        cx.spawn(async move |_, cx| {
+            if let Err(e) = sent.await {
+                let text = crate::agents::banner_error_text(&e, action);
+                cx.update(|cx| show_toast(Notification::error(text).title(title), cx));
+            }
+        })
+        .detach();
     }
 
     /// Shell d'un panneau pas encore lancé (lancement refusé, différé par le pty-host, restauration
@@ -3265,6 +3355,52 @@ pub(crate) mod tests {
         let g = h.panes()[0].clone();
         wait(&mut h, "refocalisé", |h| h.focused(&g));
         wait(&mut h, "l'ancien oublié", |h| !h.known(&f));
+        let floating: Vec<_> = h.list().into_iter().filter(|t| t.background).collect();
+        assert_eq!(floating.len(), 1, "{floating:#?}");
+    }
+
+    /// Course de `floating_exited_while_hidden_reopens` : la sortie avec 0 du terminal caché n'est
+    /// livrée à l'app qu'après le réaffichage. Son oubli (`forget_exited`) finit avant le chargement
+    /// du réaffichage et retire le dernier panneau : le flottant ne se recache pas (`Emptied`), le
+    /// chargement ouvre un terminal neuf.
+    #[gpui::test]
+    fn floating_exit_seen_after_reshow_reopens(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let (mut h, shell) = open_shell(cx, daemon, conn);
+        with_floating(&mut h, &shell);
+        h.cx.dispatch_action(ToggleFloatingTerminal);
+        wait(&mut h, "un panneau flottant", |h| h.panes().len() == 1);
+        let f = h.panes()[0].clone();
+        h.ready(&f);
+        // Comme `floating_exited_while_hidden_reopens` : tapé par la vue, sorti une fois caché.
+        h.type_in(&f, b"sleep 1; exit\r");
+        h.cx.dispatch_action(ToggleFloatingTerminal);
+        frame(h.cx);
+        assert!(!floating_shown(&shell, &mut h));
+        wait(&mut h, "sorti avec 0", |h| {
+            h.list()
+                .iter()
+                .any(|t| t.terminal_id == f && t.exited && t.exit_code == Some(0))
+        });
+        // Oublié par le démon (la demande de `forget_exited`) ; puis, dans un même tour, réaffiché
+        // (chargement en route) et le panneau retiré comme à la réponse du démon.
+        let (conn, id) = (h.conn.clone(), f.clone());
+        h.block(async move { conn.terminal_kill_exited(&id).await.unwrap() });
+        let doc = h.doc();
+        shell.update_in(h.cx, |s, window, cx| {
+            s.toggle_floating(window, cx);
+            doc.update(cx, |doc, cx| doc.remove_pane(&f, cx));
+        });
+        wait(&mut h, "terminal neuf rattaché", |h| {
+            h.ws().read_with(h.cx, |ws, cx| {
+                ws.views.len() == 1
+                    && !ws.views.contains_key(&f)
+                    && ws.views.values().all(|v| v.read(cx).is_linked())
+            })
+        });
+        assert!(floating_shown(&shell, &mut h), "le panneau reste montré");
         let floating: Vec<_> = h.list().into_iter().filter(|t| t.background).collect();
         assert_eq!(floating.len(), 1, "{floating:#?}");
     }

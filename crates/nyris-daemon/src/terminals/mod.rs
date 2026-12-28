@@ -381,6 +381,13 @@ async fn supervise(
     }
 }
 
+/// Nom court du programme de `argv` (`/bin/zsh` → `zsh`, `C:\…\pwsh.exe` → `pwsh.exe`).
+fn program_name(argv: &[String]) -> Option<String> {
+    let first = argv.first()?;
+    let name = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 impl Terminals {
     fn map(&self) -> MutexGuard<'_, HashMap<String, Arc<Terminal>>> {
         lock(&self.map)
@@ -459,6 +466,14 @@ impl Terminals {
         self.get(terminal_id)?.meta().workspace_id.clone()
     }
 
+    /// Pid du shell du terminal `id`, et s'il est un shell neuf qui remplace un processus perdu
+    /// (`reborn`) ; `None` : terminal inconnu.
+    pub(crate) fn shell_of(&self, id: &str) -> Option<(u32, bool)> {
+        let term = self.get(id)?;
+        let meta = term.meta();
+        Some((meta.pid, meta.reborn))
+    }
+
     /// Fin du processus lancé dans le terminal `id` : `None` s'il vit, sinon son code (`None` : inconnu,
     /// terminal oublié, ou processus perdu et remplacé par un shell neuf sous le même identifiant).
     /// Jamais sous le verrou de la base : `note_exit` prend les métadonnées, puis la base.
@@ -468,6 +483,35 @@ impl Terminals {
         };
         let meta = term.meta();
         if meta.reborn { Some(None) } else { meta.exit }
+    }
+
+    /// Le terminal `id` est sorti ou oublié. Un shell neuf (`reborn`) qui vit ne l'est pas, à la
+    /// différence de `ended`.
+    pub(crate) fn gone(&self, id: &str) -> bool {
+        self.get(id).is_none_or(|term| term.meta().exit.is_some())
+    }
+
+    /// Le shell du terminal `id` a affiché son invite (premier OSC 133 A), et son dossier courant ;
+    /// `None` : terminal inconnu.
+    pub(crate) fn readiness(&self, id: &str) -> Option<(bool, String)> {
+        let term = self.get(id)?;
+        let meta = term.meta();
+        Some((meta.shell_ready, meta.cwd.clone()))
+    }
+
+    /// Une frappe d'un client est arrivée dans `id` depuis son dernier repère OSC 133 A ou B.
+    pub(crate) fn typed_since_prompt(&self, id: &str) -> bool {
+        self.get(id).is_some_and(|t| t.meta().typed)
+    }
+
+    /// Nom court du programme lancé par le démon dans le PTY de `id` (son shell) ; `None` : inconnu.
+    pub(crate) fn launched_shell(&self, id: &str) -> Option<String> {
+        self.get(id)?.meta().shell.clone()
+    }
+
+    /// Repères OSC 133 A lus dans le terminal `id` depuis le lancement du démon ; `None` : inconnu.
+    pub(crate) fn prompts(&self, id: &str) -> Option<u64> {
+        Some(self.get(id)?.meta().prompts)
     }
 
     /// Les `n` dernières lignes de texte du terminal `id`, historique puis écran : lignes repliées
@@ -859,6 +903,9 @@ impl Terminals {
         let command = self.command(Vec::new(), Vec::new(), workspace_id, identity);
         let host = self.host.clone();
         let reap = self.out.reap.clone();
+        // Annoncé aux agents une fois le shell lancé : sans `exit_ack`, le PTY a disparu (restauration).
+        let agent = self.out.agent.clone();
+        let lost = exit_ack.is_none();
         tokio::spawn(async move {
             // Le nouveau PTY porte le même identifiant : avant lui, l'accusé de l'ancien flux est remis
             // à zéro, et celui qui était peut-être en route est parti. Thread arrêté : terminal fermé
@@ -877,6 +924,11 @@ impl Terminals {
             }
             drop(term.acks_turn.lock().await);
             let (argv, env, notice) = command.await;
+            {
+                let mut meta = term.meta();
+                meta.shell = program_name(&argv);
+                meta.typed = false;
+            }
             // Après le séparateur, avant tout octet du nouveau PTY.
             if let Some(notice) = notice {
                 term.send(Cmd::Notice(notice));
@@ -930,8 +982,12 @@ impl Terminals {
                         meta.kill_requested
                     };
                     // `kill` arrivé pendant `Spawn` : il a laissé le signal à cette tâche.
-                    if killed && let Err(e) = client.kill(&term.id, 0).await {
-                        tracing::warn!(pty_id = term.id, error = %e, "shell relancé non tué");
+                    if killed {
+                        if let Err(e) = client.kill(&term.id, 0).await {
+                            tracing::warn!(pty_id = term.id, error = %e, "shell relancé non tué");
+                        }
+                    } else {
+                        let _ = agent.send(AgentSignal::Reborn(term.id.clone(), lost));
                     }
                 }
                 // Jamais « sorti » : la base et l'historique seraient effacés au démarrage suivant.
@@ -1302,6 +1358,7 @@ impl Terminals {
             Ok(term) => {
                 let mut meta = term.meta();
                 meta.workspace_id = workspace_id.clone();
+                meta.shell = program_name(&argv);
                 meta.tab_title = tab_title;
                 meta.tab_color = tab_color;
                 drop(meta);
@@ -1380,6 +1437,8 @@ impl Terminals {
                     tab_title: meta.tab_title.clone().unwrap_or_default(),
                     tab_color: meta.tab_color.clone().unwrap_or_default(),
                     agent: None,
+                    pending_launch: false,
+                    banner: None,
                 }
             })
             .collect();
@@ -1519,6 +1578,11 @@ impl Terminals {
         permit: mpsc::OwnedPermit<Envelope>,
     ) {
         let result = self.queue(conn, &req.terminal_id, None, Some(Op::Write(req.data)));
+        if result.is_ok()
+            && let Some(term) = self.get(&req.terminal_id)
+        {
+            term.meta().typed = true;
+        }
         if result.is_ok()
             && let Some(ws) = self.workspace_of(&req.terminal_id)
         {
@@ -1982,6 +2046,14 @@ pub(crate) mod tests {
         let mut meta = term.meta();
         meta.workspace_id = Some(workspace_id.into());
         meta.last_phase = phase;
+    }
+
+    /// Shell du terminal `id` : pid `pid`, neuf (`reborn`) ou non.
+    #[cfg(unix)]
+    pub(crate) fn set_shell(terminals: &Terminals, id: &str, pid: u32, reborn: bool) {
+        let term = terminals.get(id).unwrap();
+        let mut meta = term.meta();
+        (meta.pid, meta.reborn) = (pid, reborn);
     }
 
     pub(crate) fn kill_requested(terminals: &Terminals, id: &str) -> bool {

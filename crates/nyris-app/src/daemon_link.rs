@@ -224,6 +224,8 @@ pub(crate) struct Link {
     _quit: Subscription,
     /// Préférences de la barre d'état changées : le relevé suit.
     _prefs: Subscription,
+    /// États des agents relus : leurs titres de session vont à chaque document (titres d'onglet).
+    _agent_titles: Subscription,
 }
 
 impl Link {
@@ -236,6 +238,13 @@ impl Link {
             let projects = cx.new(|_| ProjectsModel::new());
             model::set_current(&projects, cx);
             let agents = AgentStates::install(cx);
+            crate::agents::Catalog::install(cx);
+            let agent_titles = cx.observe(&agents, |link: &mut Link, agents, cx| {
+                let titles = agents.read(cx).titles();
+                for doc in link.docs.values() {
+                    doc.update(cx, |d, cx| d.set_agent_titles(titles.clone(), cx));
+                }
+            });
             Link {
                 paths,
                 daemon: DaemonState::Connecting,
@@ -270,6 +279,7 @@ impl Link {
                 // Sortie de l'app : les écritures retenues partent, attendues dans le délai de gpui.
                 _quit: cx.on_app_quit(Self::flush_all),
                 _prefs: cx.observe_global::<StatusPrefs>(Self::sync_status_poll),
+                _agent_titles: agent_titles,
             }
         });
         cx.set_global(LinkHandle(link.clone()));
@@ -387,11 +397,15 @@ impl Link {
         focus: bool,
         cx: &mut Context<Self>,
     ) -> Entity<SpaceDoc> {
+        let titles = self.agents.read(cx).titles();
         self.docs
             .entry(SharedString::from(name.to_owned()))
             .or_insert_with(|| {
-                cx.new(|_| {
-                    SpaceDoc::new(name.to_owned().into(), dir.to_owned()).launch_focus(focus)
+                cx.new(|cx| {
+                    let mut doc =
+                        SpaceDoc::new(name.to_owned().into(), dir.to_owned()).launch_focus(focus);
+                    doc.set_agent_titles(titles, cx);
+                    doc
                 })
             })
             .clone()
@@ -419,7 +433,12 @@ impl Link {
             if self.docs.contains_key(&name) {
                 continue;
             }
-            let doc = cx.new(|_| SpaceDoc::new(name.clone(), dir.clone()).quiet());
+            let titles = self.agents.read(cx).titles();
+            let doc = cx.new(|cx| {
+                let mut doc = SpaceDoc::new(name.clone(), dir.clone()).quiet();
+                doc.set_agent_titles(titles, cx);
+                doc
+            });
             self.docs.insert(name, doc.clone());
             if let Some(conn) = &conn {
                 self.attach(&doc, conn, false, cx);
@@ -614,6 +633,10 @@ impl Link {
         }
         let agents_conn = conn.clone();
         self.agents.update(cx, |m, cx| m.connected(agents_conn, cx));
+        if let Some(catalog) = crate::agents::Catalog::global(cx) {
+            let conn = conn.clone();
+            catalog.update(cx, |m, cx| m.connected(conn, cx));
+        }
         // Chaque connexion reçoit son `GitWatch`, même vide (sa réponse dit un git trop ancien) ;
         // chaque espace suivi est relu.
         self.git_watched = None;
@@ -774,6 +797,9 @@ impl Link {
         }
         self.projects.update(cx, |m, cx| m.disconnected(cx));
         self.agents.update(cx, |m, cx| m.disconnected(cx));
+        if let Some(catalog) = crate::agents::Catalog::global(cx) {
+            catalog.update(cx, |m, cx| m.disconnected(cx));
+        }
         self.stable = Task::ready(());
         let reconnect = reconnect || std::mem::take(&mut self.restarting);
         self.reconnecting = reconnect;

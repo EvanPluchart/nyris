@@ -2,8 +2,11 @@ syntax = "proto3";
 package nyris.v1;
 
 // Worktrees et scripts (capacité `project.worktree.v1`) : opérations longues (création, suppression,
-// clonage), aperçus, réglages et confiance des scripts d'un projet. Fichier feuille, sans import :
-// `daemon.proto` et `project.proto` l'importent tous deux. Chaînes vides : absent.
+// clonage), aperçus, réglages et confiance des scripts d'un projet. N'importe que la feuille
+// `agent.proto` (J6b, `WorkspaceCreate.agent`) : `daemon.proto` et `project.proto` l'importent tous deux.
+// Chaînes vides : absent.
+
+import "nyris/v1/agent.proto";
 
 // Erreur d'une requête ou d'une opération : `code` stable, message anglais. Ici plutôt que dans
 // `daemon.proto` pour éviter un cycle d'import ; même nom complet (`nyris.v1.Error`), même fil.
@@ -72,6 +75,9 @@ message WorkspaceCreate {
   // `forge.v1` (J5d T11) : empreinte de `issueCommand` approuvée dans le dialogue
   // (`CreatePreview.issue_command.hash`) ; seule celle-ci exacte la lance.
   string approved_issue_hash = 13;
+  // J6b (`agent.v1`) : agent lancé dans un onglet du nouvel espace, après ses `defaultTabs`. Avec
+  // `from_issue`, il remplace `issueCommand`. 15 : libre dans le bloc de J6b.
+  AgentLaunch agent = 14;
 }
 message WorkspaceCreatePreview {
   string project_id = 1;

@@ -27,6 +27,8 @@ pub(crate) struct OpCtx {
     pub writes: WriteGate,
     /// `settings.json` du démon.
     pub settings: PathBuf,
+    /// Agents du démon (confiance de Codex d'un projet `pre-trust`) ; `None` dans les tests sans agents.
+    pub agents: Option<Arc<crate::agents::Agents>>,
 }
 
 /// Phase d'une opération annulée dont le git réseau finit seul (`OpHandle::abandon`) : l'app affiche

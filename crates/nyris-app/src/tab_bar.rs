@@ -8,6 +8,11 @@
 //! (`TabStripTooltipProvider.tsx`), bouton du milieu sans action par défaut à l'appui ni au
 //! relâchement (`middle-button-default-guard.ts`), puces des fenêtres d'onglets de la complète
 //! (`TabWindowStripChips.tsx`). Valeurs et comportement seulement, code écrit pour Nyris.
+//!
+//! J6b (spec J6 §5.7, §5.20) : un onglet dont un agent a été relancé après un redémarrage
+//! (`AgentState.resumed_at`) prend le style « relancé » de J1 (fond ambre sourd, texte ambre, icône et
+//! infobulle « Relancé après le redémarrage du <date> ») jusqu'à ce qu'il soit montré dans cette
+//! fenêtre ; le menu d'un onglet d'agent propose « Copier l'identifiant de session ».
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -29,7 +34,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, ThemeStyled as _, h_flex, v_flex};
 use nyris_protocol::v1;
 use nyris_runtime::layout::{self, Axis};
-use nyris_runtime::tabs::Side;
+use nyris_runtime::tabs::{Side, Tab as DocTab};
 use nyris_ui::TAB_TONES;
 
 use crate::agent_badge::{AgentStates, Badge, badge};
@@ -38,6 +43,7 @@ use crate::space_doc::Scope;
 use crate::tab_area::{TabArea, zoomed_leaf};
 use crate::tab_drag::{DraggedPane, DraggedTab, Preview, started};
 use crate::terminal::close_guard;
+use crate::terminal::header::BannerAction;
 use crate::terminal::model::sanitize_title;
 
 actions!(tab_bar, [OpenMenu]);
@@ -86,6 +92,9 @@ pub(crate) struct BarState {
     /// Largeur mise en forme de chaque titre, pour la police et la taille où elle l'a été : un titre
     /// est mis en forme une fois, pas à chaque image (200 onglets).
     widths: RefCell<Widths>,
+    /// Terminaux relancés déjà montrés dans cette fenêtre (onglet actif), avec la marque
+    /// `resumed_at` vue : une nouvelle reprise rallume le style. Noté au rendu de la barre.
+    seen_resumed: RefCell<HashMap<String, i64>>,
 }
 
 /// Cache des largeurs de titre : police et taille de la mesure, puis largeur du texte seul par titre
@@ -106,6 +115,7 @@ impl BarState {
             unchanged: String::new(),
             busy: HashSet::new(),
             widths: RefCell::default(),
+            seen_resumed: RefCell::default(),
         }
     }
 }
@@ -161,6 +171,10 @@ pub(crate) enum Item {
     /// Fenêtre d'onglets : « Revenir à la fenêtre principale ».
     ReturnToMain,
     CopyId,
+    /// « Copier l'identifiant de session » d'un onglet d'agent : la session.
+    CopySession(String),
+    /// Bouton du bandeau d'agent du panneau actif (J6b, au clavier) : le terminal, l'action.
+    Banner(String, BannerAction),
 }
 
 impl Item {
@@ -190,6 +204,10 @@ impl Item {
             Item::ToWindow(_, title) => title,
             Item::ReturnToMain => "Revenir à la fenêtre principale",
             Item::CopyId => "Copier l'identifiant",
+            Item::CopySession(_) => "Copier l'identifiant de session",
+            Item::Banner(_, BannerAction::Retry) => "Réessayer",
+            Item::Banner(_, BannerAction::LaunchNow) => "Lancer quand même",
+            Item::Banner(_, BannerAction::Dismiss) => "Fermer le bandeau",
         }
     }
 
@@ -225,6 +243,52 @@ pub(crate) fn tab_widths(natural: &[f32], available: f32, zoom: f32) -> Vec<f32>
     widths.iter().map(|w| w.min(cap).max(min)).collect()
 }
 
+/// Session de l'agent de l'onglet `tab` : celle de son panneau actif, sinon du premier panneau qui
+/// en a une ; aucune sans agent ou sans session connue.
+fn session_of(tab: &DocTab, cx: &App) -> Option<String> {
+    let states = AgentStates::global(cx)?;
+    let states = states.read(cx);
+    tab.tree
+        .active()
+        .into_iter()
+        .chain(tab.tree.leaf_ids())
+        .filter_map(|id| states.get(id))
+        .find(|s| !s.agent.is_empty() && !s.session_id.is_empty())
+        .map(|s| s.session_id.clone())
+}
+
+/// Boutons du bandeau d'agent du panneau actif de `tab`, en entrées du menu : le menu s'ouvre au
+/// clavier (`OpenMenu`), le bandeau du terminal non (le terminal garde Tab).
+fn banner_items(tab: &DocTab, cx: &App) -> Vec<Item> {
+    let Some(id) = tab.tree.active() else {
+        return Vec::new();
+    };
+    let Some(states) = AgentStates::global(cx) else {
+        return Vec::new();
+    };
+    let Some(kind) = states.read(cx).banner(id).map(|b| b.kind()) else {
+        return Vec::new();
+    };
+    crate::terminal::header::banner_buttons(kind)
+        .into_iter()
+        .map(|(.., action)| Item::Banner(id.to_owned(), action))
+        .collect()
+}
+
+/// « 28/12/2026 à 14:05 » de l'instant `ms` (ms Unix), à l'heure locale décalée de `offset` secondes ;
+/// décalage inconnu : « … UTC ».
+fn short_date(ms: i64, offset: Option<i64>) -> String {
+    let (y, m, d, h, min) = crate::graph::civil(ms.div_euclid(1000) + offset.unwrap_or(0));
+    let utc = if offset.is_some() { "" } else { " UTC" };
+    format!("{d:02}/{m:02}/{y:04} à {h:02}:{min:02}{utc}")
+}
+
+/// Infobulle du style « relancé » : « Relancé après le redémarrage du 28/12/2026 à 14:05 ».
+fn resumed_tip(ms: i64) -> String {
+    let offset = nyris_runtime::clock::utc_offset(ms.div_euclid(1000));
+    format!("Relancé après le redémarrage du {}", short_date(ms, offset))
+}
+
 /// Libellé lu de l'onglet : « Serveur, épinglé, non lu, 2 panneaux, dossier /code/api, commande en
 /// cours, panneau agrandi » (le nombre de panneaux à partir de deux). Tout ce que montre sa carte y
 /// est aussi (spec §5.14).
@@ -233,6 +297,14 @@ fn bar_label(t: &Shown) -> String {
     if let Some(agent) = &t.agent {
         label.push_str(", ");
         label.push_str(&agent.label);
+    }
+    if let Some(at) = t.resumed {
+        label.push_str(", ");
+        label.push_str(&resumed_tip(at).replacen('R', "r", 1));
+    }
+    if let Some(banner) = &t.banner {
+        label.push_str(", ");
+        label.push_str(banner);
     }
     if t.pinned {
         label.push_str(", épinglé");
@@ -354,6 +426,8 @@ impl TabArea {
                     items.push(Item::ReturnToMain);
                 }
                 items.push(Item::CopyId);
+                items.extend(session_of(this, cx).map(Item::CopySession));
+                items.extend(banner_items(this, cx));
                 items
             }
             MenuLevel::Tabs => {
@@ -614,6 +688,8 @@ impl TabArea {
             Item::ReturnToMain => self.move_to_window(tab, String::new(), cx),
             Item::MoveToSplit | Item::ToTab(..) | Item::MoveToWindow => {}
             Item::CopyId => cx.write_to_clipboard(ClipboardItem::new_string(tab)),
+            Item::CopySession(session) => cx.write_to_clipboard(ClipboardItem::new_string(session)),
+            Item::Banner(id, action) => self.banner_action(&id, action, cx),
         }
     }
 
@@ -731,6 +807,11 @@ struct Shown {
     truncated: bool,
     /// Pastille de l'agent le plus urgent de ses panneaux (J6a).
     agent: Option<Badge>,
+    /// Un agent de ses panneaux a été relancé (`resumed_at`, ms) et l'onglet n'a pas été montré
+    /// depuis : style « relancé » (J6b).
+    resumed: Option<i64>,
+    /// Texte du bandeau d'agent d'un de ses panneaux (le panneau actif d'abord), lu avec l'onglet.
+    banner: Option<String>,
 }
 
 /// Largeur naturelle de chaque titre (texte mesuré, plus les marges et la pastille ✕). Mise en
@@ -801,6 +882,33 @@ pub(crate) fn render_bar(
     let agents = AgentStates::global(cx);
     let agents = agents.as_ref().map(|a| a.read(cx));
     let tokens = nyris_ui::tokens(cx);
+    let shown = doc.shown(&area.scope).map(|t| t.id.clone());
+    // L'onglet montré : ses agents relancés sont vus (dans cette fenêtre, en mémoire).
+    let mut seen = area.bar.seen_resumed.borrow_mut();
+    // Élagué : terminal oublié ou marque effacée par le démon.
+    seen.retain(|id, _| {
+        agents
+            .and_then(|a| a.get(id))
+            .is_some_and(|s| s.resumed_at != 0)
+    });
+    if let (Some(a), Some(tab)) = (agents, shown.as_ref().and_then(|id| d.tab(id))) {
+        for leaf in tab.tree.leaf_ids() {
+            if let Some(at) = a.get(leaf).map(|s| s.resumed_at).filter(|at| *at != 0) {
+                seen.insert(leaf.to_owned(), at);
+            }
+        }
+    }
+    let resumed = |t: &DocTab| {
+        let a = agents?;
+        t.tree
+            .leaf_ids()
+            .into_iter()
+            .filter_map(|id| {
+                let at = a.get(id)?.resumed_at;
+                (at != 0 && seen.get(id) != Some(&at)).then_some(at)
+            })
+            .max()
+    };
     let tabs: Vec<Shown> = d
         .tabs
         .iter()
@@ -825,9 +933,20 @@ pub(crate) fn render_bar(
             agent: agents
                 .and_then(|a| a.most_urgent(t.tree.leaf_ids()))
                 .and_then(|s| badge(s, tokens)),
+            resumed: resumed(t),
+            banner: agents.and_then(|a| {
+                let leaves = t.tree.leaf_ids();
+                t.tree
+                    .active()
+                    .into_iter()
+                    .chain(leaves.iter().copied())
+                    .find_map(|id| a.banner(id))
+                    .map(|b| crate::terminal::hyperlink::display(&b.text))
+                    .filter(|text| !text.is_empty())
+            }),
         })
         .collect();
-    let shown = doc.shown(&area.scope).map(|t| t.id.clone());
+    drop(seen);
     let selected = tabs
         .iter()
         .position(|t| shown.as_ref() == Some(&t.id))
@@ -844,7 +963,9 @@ pub(crate) fn render_bar(
                 Some(_) => BADGE_WIDTH,
                 None => 0.,
             };
-            w + zoom * (if t.pinned { 16. } else { 0. } + if t.unread { 10. } else { 0. } + agent)
+            let resumed = if t.resumed.is_some() { ICON_WIDTH } else { 0. };
+            let unread = if t.unread { 10. } else { 0. };
+            w + zoom * (if t.pinned { 16. } else { 0. } + unread + agent + resumed)
         })
         .collect();
     // Viewport de la dernière image ; aucune encore : largeurs naturelles, bornées.
@@ -894,9 +1015,15 @@ pub(crate) fn render_bar(
                         .accessibility_label("Nouveau…")
                         .ghost()
                         .xsmall()
-                        .dropdown_menu(|menu, _, _| {
-                            menu.menu("Nouvel onglet", Box::new(NewTerminal))
-                                .menu("Commandes rapides…", Box::new(OpenQuickCommands))
+                        .dropdown_menu({
+                            let area = cx.weak_entity();
+                            move |menu, _, cx| {
+                                let menu = menu
+                                    .menu("Nouvel onglet", Box::new(NewTerminal))
+                                    .menu("Commandes rapides…", Box::new(OpenQuickCommands));
+                                // J6b : un élément par agent installé et activé, « Nouvel agent… ».
+                                crate::agents::menu::extend(menu, area.clone(), cx)
+                            }
                         }),
                 ),
         );
@@ -1087,6 +1214,11 @@ fn tab(
     context.add("BarTab");
     context.set("tab", t.id.clone());
     let group = SharedString::from(format!("tab-{ix}"));
+    // Style « relancé » (J1) : fond ambre sourd, texte ambre, icône et infobulle.
+    let relaunched = t.resumed.map(|at| {
+        let tokens = nyris_ui::tokens(cx);
+        (at, tokens.relaunched_bg, tokens.relaunched_fg)
+    });
     let label: AnyElement = match &area.bar.renaming {
         // Contexte à lui : les touches de la barre ne visent jamais le champ ; Échap annule.
         Some((id, input)) if *id == t.id => div()
@@ -1108,6 +1240,7 @@ fn tab(
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
+                .when_some(relaunched, |d, (_, _, fg)| d.text_color(fg))
                 .child(t.title.clone());
             if t.truncated {
                 card(&t, text, cx)
@@ -1151,6 +1284,23 @@ fn tab(
                     .map(|icon| Icon::new(icon).xsmall().text_color(b.color)),
             )
     });
+    let (resumed_bg, resumed_icon) = match relaunched {
+        Some((at, bg, fg)) => {
+            let tip = SharedString::from(resumed_tip(at));
+            (
+                Some(div().absolute().inset_0().bg(bg)),
+                Some(
+                    div()
+                        .id(SharedString::from(format!("tab-resumed-{ix}")))
+                        .debug_selector(move || format!("tab-resumed-{ix}"))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .flex_shrink_0()
+                        .child(Icon::new(IconName::RotateCw).xsmall().text_color(fg)),
+                ),
+            )
+        }
+        None => (None, None),
+    };
     let close = {
         let id = t.id.clone();
         div()
@@ -1189,9 +1339,11 @@ fn tab(
         .group(group)
         .debug_selector(move || format!("tab-{ix}"))
         .w(px(width))
+        .children(resumed_bg)
         .children(stripe)
         .children(unread)
         .children(agent)
+        .children(resumed_icon)
         .when(t.pinned, |tab| {
             tab.prefix(
                 Icon::new(IconName::Pin)
@@ -1454,6 +1606,8 @@ mod tests {
             zoomed: busy,
             truncated: false,
             agent: None,
+            resumed: None,
+            banner: None,
         };
         assert_eq!(
             bar_label(&shown(true, None, false)),
@@ -1473,6 +1627,11 @@ mod tests {
         assert_eq!(
             bar_label(&agent),
             "Serveur, Claude travaille, épinglé, non lu, 2 panneaux"
+        );
+        agent.banner = Some("Reprise échouée".into());
+        assert_eq!(
+            bar_label(&agent),
+            "Serveur, Claude travaille, Reprise échouée, épinglé, non lu, 2 panneaux"
         );
     }
 
@@ -1787,7 +1946,161 @@ mod menu_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(f.cx.debug_bounds("tab-agent-0").is_none());
+        assert!(states.read_with(f.cx, |s, _| s.get("a").is_none()));
         assert_eq!(f.agent_reads.load(SeqCst), 0);
+    }
+
+    /// État d'agent `claude` posé sans démon sur le terminal `id`.
+    fn set_state(f: &mut Fake, id: &str, state: v1::AgentState) {
+        let states = f.cx.update(|_, cx| AgentStates::global(cx).unwrap());
+        let state = v1::AgentState {
+            agent: "claude".into(),
+            status: v1::AgentStatus::Idle as i32,
+            ..state
+        };
+        states.update(f.cx, |s, cx| s.set(id, state, cx));
+        f.frame();
+    }
+
+    /// Libellé lu de l'onglet de rang `ix`.
+    fn tab_label(f: &mut Fake, ix: usize) -> String {
+        use crate::test_support::{a11y_role, a11y_tree};
+        f.frame();
+        let (nodes, _) = a11y_tree(f.cx);
+        a11y_role(&nodes, "Tab")[ix]["label"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// Date courte de l'infobulle, à l'heure locale (décalage connu) ou en UTC.
+    #[test]
+    fn resumed_date_is_short_french() {
+        let ms = 1_798_303_500_000;
+        assert_eq!(super::short_date(ms, Some(3_600)), "26/12/2026 à 17:45");
+        assert_eq!(super::short_date(ms, None), "26/12/2026 à 16:45 UTC");
+    }
+
+    /// Agent relancé (`resumed_at`) dans B, non montré : style « relancé » (icône, libellé lu) ; A,
+    /// montré, jamais. B montré une fois : le style s'éteint, même revenu sur A ; une nouvelle reprise
+    /// le rallume.
+    #[gpui::test]
+    fn resumed_style_until_shown(cx: &mut TestAppContext) {
+        let mut f = setup(cx, ABC, 3);
+        f.cx.simulate_accessibility_activation();
+        let resumed = |at| v1::AgentState {
+            resumed_at: at,
+            ..Default::default()
+        };
+        set_state(&mut f, "a", resumed(1_798_303_500_000));
+        set_state(&mut f, "b", resumed(1_798_303_500_000));
+        assert!(shown(&mut f, "tab-resumed-1"), "B relancé, pas montré");
+        assert!(!shown(&mut f, "tab-resumed-0"), "A montré");
+        assert!(
+            tab_label(&mut f, 1).contains(", relancé après le redémarrage du 26/12/2026 à "),
+            "{}",
+            tab_label(&mut f, 1)
+        );
+        click(&mut f, "tab-1");
+        assert!(!shown(&mut f, "tab-resumed-1"), "B montré");
+        click(&mut f, "tab-0");
+        assert!(!shown(&mut f, "tab-resumed-1"), "vu une fois suffit");
+        assert!(!tab_label(&mut f, 1).contains("relancé"));
+        set_state(&mut f, "b", resumed(1_798_303_600_000));
+        assert!(shown(&mut f, "tab-resumed-1"), "nouvelle reprise");
+        set_state(&mut f, "b", resumed(0));
+        assert!(
+            !shown(&mut f, "tab-resumed-1"),
+            "marque effacée par le démon"
+        );
+        let seen = f
+            .area
+            .read_with(f.cx, |a, _| a.bar.seen_resumed.borrow().contains_key("b"));
+        assert!(!seen, "élagué avec la marque");
+    }
+
+    /// Menu de l'onglet ouvert au clavier (`OpenMenu`) : les boutons du bandeau du panneau actif y
+    /// sont, selon son genre, et envoient leurs requêtes ; sans bandeau, aucun.
+    #[gpui::test]
+    fn banner_actions_in_tab_menu(cx: &mut TestAppContext) {
+        let caps = [
+            "mux.v1",
+            nyris_protocol::CAP_LAYOUT_TABS,
+            nyris_protocol::CAP_AGENT,
+        ];
+        let mut f = crate::view_slot::daemon_tests::fake_with(cx, ABC, &["a", "b", "c"], &caps);
+        f.wait("onglets montrés", |f| {
+            f.cx.debug_bounds("tab-2").is_some()
+                && f.area.read_with(f.cx, |a, _| !a.views.is_empty())
+        });
+        let states = f.cx.update(|_, cx| AgentStates::global(cx).unwrap());
+        let set = |f: &mut Fake, kind: Option<v1::BannerKind>| {
+            let banner = kind.map(|kind| v1::AgentBanner {
+                kind: kind as i32,
+                text: "x".into(),
+            });
+            states.update(f.cx, |s, cx| s.set_extra("a", banner, false, cx));
+            f.frame();
+        };
+        let open = |f: &mut Fake| {
+            f.cx.dispatch_action(super::OpenMenu);
+            f.frame();
+            assert!(shown(f, "tab-menu"), "menu ouvert au clavier");
+        };
+        let requests = |f: &Fake| {
+            f.noted()
+                .into_iter()
+                .filter(|n| !n.starts_with("set ") && n != "create")
+                .collect::<Vec<_>>()
+        };
+        open(&mut f);
+        assert!(!shown(&mut f, "tab-menu-Fermer le bandeau"), "sans bandeau");
+        f.cx.simulate_keystrokes("escape");
+        set(&mut f, Some(v1::BannerKind::ResumeFailed));
+        open(&mut f);
+        assert!(!shown(&mut f, "tab-menu-Lancer quand même"));
+        // Dernières entrées : « Réessayer », « Fermer le bandeau ».
+        f.cx.simulate_keystrokes("end up enter");
+        f.wait("reprise", |f| requests(f).len() == 1);
+        open(&mut f);
+        f.cx.simulate_keystrokes("end enter");
+        f.wait("fermeture", |f| requests(f).len() == 2);
+        set(&mut f, Some(v1::BannerKind::SetupFailed));
+        open(&mut f);
+        assert!(!shown(&mut f, "tab-menu-Réessayer"));
+        f.cx.simulate_keystrokes("end up enter");
+        f.wait("lancement", |f| requests(f).len() == 3);
+        assert_eq!(requests(&f), ["resume a", "dismiss a", "launch-now a"]);
+    }
+
+    /// Menu d'un onglet d'agent avec session : « Copier l'identifiant de session » la copie ; onglet
+    /// sans agent, ou agent sans session : pas d'entrée.
+    #[gpui::test]
+    fn copy_session_id(cx: &mut TestAppContext) {
+        const SESSION: &str = "0b6f9a3e-8c1d-4e2f-9a7b-3c5d6e7f8a9b";
+        const COPY: &str = "tab-menu-Copier l'identifiant de session";
+        let mut f = setup(cx, ABC, 3);
+        set_state(
+            &mut f,
+            "b",
+            v1::AgentState {
+                session_id: SESSION.into(),
+                ..Default::default()
+            },
+        );
+        set_state(&mut f, "c", v1::AgentState::default());
+        right_click(&mut f, "tab-0");
+        assert!(shown(&mut f, "tab-menu-Renommer"));
+        assert!(!shown(&mut f, COPY), "A sans agent");
+        f.cx.simulate_keystrokes("escape");
+        right_click(&mut f, "tab-2");
+        assert!(!shown(&mut f, COPY), "C sans session");
+        f.cx.simulate_keystrokes("escape");
+        right_click(&mut f, "tab-1");
+        click(&mut f, COPY);
+        let copied = f.cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied.as_deref(), Some(SESSION));
+        assert!(!shown(&mut f, "tab-menu"), "menu fermé");
     }
 
     /// Avec une puce, un clic sur l'onglet de rang 1 (C) active toujours C.

@@ -855,7 +855,9 @@ pub struct LaunchSpec<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub session_id: Option<&'a str>,
-    pub permission: Option<&'a str>,
+    /// Drapeaux de permission choisis par le démon (`--permission-mode acceptEdits`,
+    /// `-s workspace-write`…), posés après le modèle et l'effort, avant l'invite.
+    pub permission_args: &'a [String],
 }
 
 /// Reprise d'une session.
@@ -870,7 +872,8 @@ pub struct ResumeSpec<'a> {
 }
 
 /// Arguments de modèle, d'effort et de permission. Codex prend l'effort par `-c` ; une permission
-/// `default` ou `bypassPermissions` n'est jamais émise (spec §5.7), et seul Claude en prend une.
+/// `default` ou `bypassPermissions` n'est jamais émise (spec §5.7) ; Claude prend la sienne par
+/// `--permission-mode`, Codex seulement `acceptEdits` (`-s workspace-write`).
 fn options(
     def: &AgentDef,
     model: Option<&str>,
@@ -888,11 +891,15 @@ fn options(
             out.extend([flag.to_owned(), e.to_owned()]);
         }
     }
-    if def.id == "claude"
-        && let Some(p) =
-            permission.filter(|p| !p.is_empty() && *p != "default" && *p != "bypassPermissions")
-    {
-        out.extend(["--permission-mode".to_owned(), p.to_owned()]);
+    let permission =
+        permission.filter(|p| !p.is_empty() && *p != "default" && *p != "bypassPermissions");
+    match (def.id, permission) {
+        ("claude", Some(p)) => out.extend(["--permission-mode".to_owned(), p.to_owned()]),
+        // « Modifications acceptées » de Codex : son bac à sable `workspace-write`.
+        ("codex", Some("acceptEdits")) => {
+            out.extend(["-s".to_owned(), "workspace-write".to_owned()])
+        }
+        _ => {}
     }
     out
 }
@@ -907,7 +914,8 @@ pub fn launch_argv(def: &AgentDef, spec: &LaunchSpec) -> Vec<String> {
     if let (Some(flag), Some(id)) = (def.session_flag, spec.session_id) {
         argv.extend([flag.to_owned(), id.to_owned()]);
     }
-    argv.extend(options(def, spec.model, spec.effort, spec.permission));
+    argv.extend(options(def, spec.model, spec.effort, None));
+    argv.extend(spec.permission_args.iter().cloned());
     if let Some(prompt) = spec.prompt.map(str::trim).filter(|p| !p.is_empty()) {
         match def.prompt {
             PromptMode::Argv => {
@@ -1284,6 +1292,24 @@ mod tests {
             resume_argv(find("codex").unwrap(), &with(None)).unwrap(),
             s(&["codex", "resume", "--no-daemon", "id"])
         );
+        assert_eq!(
+            resume_argv(find("codex").unwrap(), &with(Some("acceptEdits"))).unwrap(),
+            s(&[
+                "codex",
+                "resume",
+                "--no-daemon",
+                "-s",
+                "workspace-write",
+                "id"
+            ])
+        );
+        for p in ["bypassPermissions", "plan"] {
+            assert_eq!(
+                resume_argv(find("codex").unwrap(), &with(Some(p))).unwrap(),
+                s(&["codex", "resume", "--no-daemon", "id"]),
+                "{p}"
+            );
+        }
         let command = s(&["/opt/claude"]);
         let over = ResumeSpec {
             command: Some(&command),

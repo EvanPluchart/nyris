@@ -18,7 +18,8 @@ prost.workspace = true
 regex = "1"
 rusqlite.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# `preserve_order` : la fusion des réglages d'agents (`agents::json_file`) garde l'ordre des clés.
+serde_json = { workspace = true, features = ["preserve_order"] }
 sha2.workspace = true
 getrandom.workspace = true
 thiserror.workspace = true

@@ -2083,6 +2083,13 @@ fn on_tab<A: gpui::Action, E: InteractiveElement>(
 /// en J3 : jamais tous les terminaux d'un arbre nu fermés par ⌘W hors d'un terminal.
 pub(crate) fn tab_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) -> E {
     let el = on::<NewTerminal, _>(el, ws, |ws, w, cx| ws.new_tab(w, cx));
+    // J6b : l'agent par défaut, sans invite ; le dialogue vise cette même zone.
+    let el = on::<crate::commands::NewAgentTab, _>(el, ws, |ws, _, cx| {
+        ws.new_agent_tab(Default::default(), cx)
+    });
+    let el = on::<crate::commands::NewAgentDialog, _>(el, ws, |ws, w, cx| {
+        crate::agents::launch_dialog::open(cx.weak_entity(), ws.connection(cx), w, cx)
+    });
     let el = on_tab::<CloseTab, _>(el, ws, |ws, t, w, cx| ws.close_tab(t, w, cx));
     let el = on_tab::<CloseOtherTabs, _>(el, ws, |ws, t, w, cx| ws.close_others(t, w, cx));
     let el = on_tab::<CloseTabsToRight, _>(el, ws, |ws, t, w, cx| ws.close_to_right(t, w, cx));
@@ -2599,6 +2606,155 @@ pub(crate) mod tests {
                 );
             }
         });
+    }
+
+    /// Un onglet A{a}, pour les commandes d'agents.
+    const AGENT_DOC: &str = r#"{"v":2,"tabs":[{"id":"A","tree":{"terminal":"a","active":true}}],
+        "active":"A","mru":["A"]}"#;
+
+    /// Faux démon aux capacités `caps`, onglet montré, focus dans la zone principale.
+    fn agent_fake<'a>(
+        cx: &'a mut TestAppContext,
+        caps: &[&str],
+    ) -> crate::view_slot::daemon_tests::Fake<'a> {
+        let mut f = crate::view_slot::daemon_tests::fake_with(cx, AGENT_DOC, &["a"], caps);
+        f.wait("onglet montré", |f| f.cx.debug_bounds("tab-0").is_some());
+        let shell = f.shell.clone();
+        f.cx.update(|window, cx| {
+            window.activate_window();
+            let main = shell.read(cx).region(Region::Main).clone();
+            window.focus(&main, cx);
+        });
+        f.frame();
+        f
+    }
+
+    fn palette_names(f: &mut crate::view_slot::daemon_tests::Fake) -> Vec<&'static str> {
+        f.cx.update(|_, cx| {
+            crate::palette::palette_commands(cx)
+                .iter()
+                .map(|c| c.action.name())
+                .collect()
+        })
+    }
+
+    /// Démon sans `agent.v1` : les quatre commandes d'agents (« Nouvel onglet d'agent », « Nouvel
+    /// agent… », « Agents : intégrations », « Agents : redétecter ») absentes de la palette (les autres
+    /// y restent), ⌘⌥T, le dialogue et les réglages des agents sans effet : aucun `TerminalCreate`,
+    /// aucun catalogue demandé, aucune fenêtre.
+    #[gpui::test]
+    fn hidden_without_agent_cap(cx: &mut TestAppContext) {
+        use crate::commands::{NewAgentDialog, NewAgentTab};
+        let mut f = agent_fake(cx, &["mux.v1", nyris_protocol::CAP_LAYOUT_TABS]);
+        let names = palette_names(&mut f);
+        assert!(!names.contains(&"nyris::NewAgentTab"), "{names:?}");
+        assert!(!names.contains(&"nyris::NewAgentDialog"), "{names:?}");
+        assert!(names.contains(&"nyris::NewTerminal"));
+        assert!(!names.contains(&"nyris::OpenAgentSettings"), "{names:?}");
+        assert!(!names.contains(&"nyris::RedetectAgents"), "{names:?}");
+        assert_eq!(names.len() + 4, commands().len());
+        let windows = f.cx.update(|_, cx| cx.windows().len());
+        f.cx.dispatch_action(NewAgentTab);
+        f.cx.dispatch_action(NewAgentDialog);
+        f.cx.dispatch_action(crate::commands::OpenAgentSettings);
+        f.cx.dispatch_action(crate::commands::RedetectAgents);
+        for _ in 0..5 {
+            f.frame();
+        }
+        assert!(f.created().is_empty(), "{:?}", f.created());
+        assert!(
+            f.cx.debug_bounds("agent-launch").is_none(),
+            "pas de dialogue"
+        );
+        let reads = f.catalog_reads.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(reads, 0, "catalogue demandé");
+        assert_eq!(
+            f.cx.update(|_, cx| cx.windows().len()),
+            windows,
+            "aucune fenêtre"
+        );
+    }
+
+    /// Menu ▾ du « + » : l'élément « Codex » du catalogue lu, choisi au clavier, demande un terminal
+    /// avec Codex, sans invite (branchement de `agents::menu::extend`).
+    #[gpui::test]
+    fn agent_menu_item_launches_agent(cx: &mut TestAppContext) {
+        let caps = [
+            "mux.v1",
+            nyris_protocol::CAP_LAYOUT_TABS,
+            nyris_protocol::CAP_AGENT,
+        ];
+        let mut f = agent_fake(cx, &caps);
+        let catalog =
+            f.cx.update(|_, cx| crate::agents::Catalog::global(cx).unwrap());
+        let conn = f.conn.clone();
+        catalog.update(f.cx, |m, cx| m.connected(conn, cx));
+        f.wait("catalogue lu", |f| {
+            catalog.read_with(f.cx, |m, _| m.get().is_some())
+        });
+        let at = f.cx.debug_bounds("tab-new-more").unwrap().center();
+        f.cx.simulate_click(at, gpui::Modifiers::default());
+        f.frame();
+        // Nouvel onglet, Commandes rapides…, Claude, Codex (séparateurs sautés).
+        for _ in 0..4 {
+            f.cx.simulate_keystrokes("down");
+        }
+        f.cx.simulate_keystrokes("enter");
+        f.wait("terminal demandé", |f| !f.created().is_empty());
+        let created = f.created();
+        assert_eq!(
+            created[0].agent,
+            Some(v1::AgentLaunch {
+                agent: "codex".into(),
+                ..Default::default()
+            })
+        );
+    }
+
+    /// Démon avec `agent.v1` : les deux commandes dans la palette ; ⌘⌥T (`NewAgentTab`) demande un
+    /// terminal avec l'agent par défaut (agent vide), sans invite, dans l'espace de la zone (`ws:w2` :
+    /// son identifiant, son dossier).
+    #[gpui::test]
+    fn new_agent_tab_launches_default_agent(cx: &mut TestAppContext) {
+        use crate::commands::NewAgentTab;
+        let caps = [
+            "mux.v1",
+            nyris_protocol::CAP_LAYOUT_TABS,
+            nyris_protocol::CAP_LAYOUT_WORKSPACE,
+            nyris_protocol::CAP_AGENT,
+        ];
+        let mut f = agent_fake(cx, &caps);
+        let names = palette_names(&mut f);
+        assert!(names.contains(&"nyris::NewAgentTab") && names.contains(&"nyris::NewAgentDialog"));
+        assert!(
+            names.contains(&"nyris::OpenAgentSettings") && names.contains(&"nyris::RedetectAgents")
+        );
+        f.cx.dispatch_action(NewAgentTab);
+        f.wait("terminal demandé", |f| !f.created().is_empty());
+        let created = f.created();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].agent, Some(v1::AgentLaunch::default()));
+        assert!(created[0].argv.is_empty());
+        assert_eq!(created[0].workspace_id, "", "zone principale");
+        // Zone de l'espace `w2` (`ws:w2`) : son identifiant et son dossier.
+        let (shell, conn) = (f.shell.clone(), f.conn.clone());
+        let projects = shell.read_with(f.cx, |s, _| s.projects.clone());
+        projects.update(f.cx, |m, cx| {
+            m.set_snapshot(crate::sidebar::plan::fixture(), cx)
+        });
+        shell.update_in(f.cx, |s, window, cx| {
+            s.activate_workspace("w2", false, window, cx)
+        });
+        let area = shell.read_with(f.cx, |s, _| s.workspace.clone().unwrap());
+        area.update(f.cx, |a, cx| a.set_connection(conn, cx));
+        let doc = area.read_with(f.cx, |a, cx| a.doc.read(cx).name.to_string());
+        assert_eq!(doc, "ws:w2");
+        area.update(f.cx, |a, cx| a.new_agent_tab(Default::default(), cx));
+        f.wait("second terminal demandé", |f| f.created().len() == 2);
+        let created = &f.created()[1];
+        assert_eq!(created.agent, Some(v1::AgentLaunch::default()));
+        assert_eq!(created.workspace_id, "w2");
+        assert_eq!(created.cwd, "/r/w2");
     }
 
     /// Espaces supprimés (absents de l'instantané) : leurs zones d'onglets lâchées, l'affiché

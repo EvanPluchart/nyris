@@ -23,7 +23,7 @@ use nyris_runtime::client::TerminalUpdate;
 
 use super::clipboard::{paste_bytes, quote_paths, save_pasted_image};
 use super::element::{A11yRow, LineInput, TerminalElement, italic_fonts};
-use super::header::{Bell, Rename};
+use super::header::{AgentBar, Bell, Rename};
 use super::hyperlink::{self, LinkHit, LinkMenu, link_at};
 use super::keys::{KeyEncodeCtx, KeyEventKind, committed_bytes, encode};
 use super::link::{INBOUND_CAPACITY, Inbound, Link, Outbound};
@@ -81,6 +81,10 @@ pub enum TerminalEvent {
     Renamed(Option<String>),
     /// Survolé, focus qui suit la souris : il veut le focus si aucun champ de texte ne l'a.
     Hovered,
+    /// Commande rapide d'invite (J6b) : un onglet d'agent dans la zone du panneau.
+    LaunchAgent(v1::AgentLaunch),
+    /// Bouton du bandeau d'agent (J6b) : la requête du démon pour ce terminal.
+    Banner(super::header::BannerAction),
 }
 
 /// Avis « presse-papiers rempli » au plus une fois par intervalle, « copie ignorée » par panneau.
@@ -107,6 +111,8 @@ pub struct TerminalView {
     pub(crate) drag_press: Option<crate::tab_drag::Pressed>,
     pub(super) rename: Option<Rename>,
     pub(super) bell: Bell,
+    /// Bandeau d'agent et lancement en attente de ce terminal (J6b), lus d'`AgentStates`.
+    pub(super) agent_bar: AgentBar,
     /// `None` : connexion perdue, l'écran reste affiché jusqu'à la réattache.
     link: Option<Link>,
     focus_handle: FocusHandle,
@@ -289,15 +295,16 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.on_focus_in(&focus_handle, window, |v, _, cx| v.focus_in(cx)),
             cx.on_focus_out(&focus_handle, window, |v, _, _, cx| v.focus_out(cx)),
             cx.observe_global::<Theme>(|v, cx| v.theme_changed(cx)),
             // Fichier de `terminal-themes/` changé : la palette choisie a pu changer.
             cx.observe_global::<TermThemes>(|v, cx| v.theme_changed(cx)),
         ];
+        subscriptions.extend(AgentBar::watch(cx));
         let inbound = listen(&link, cx);
-        Self {
+        let mut view = Self {
             terminal_id,
             workspace_id: String::new(),
             model: ScreenModel::from_snapshot(&v1::TerminalSnapshot::default()),
@@ -309,6 +316,7 @@ impl TerminalView {
             drag_press: None,
             rename: None,
             bell: Bell::default(),
+            agent_bar: AgentBar::default(),
             link: Some(link),
             focus_handle,
             window: window.window_handle(),
@@ -371,7 +379,9 @@ impl TerminalView {
             painted_mark: None,
             #[cfg(test)]
             painted_matches: Vec::new(),
-        }
+        };
+        view.agent_changed(cx);
+        view
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -1869,6 +1879,7 @@ impl Render for TerminalView {
         } else {
             (None, header)
         };
+        let agent_bar = self.agent_bar(cx);
         let id = self.terminal_id.clone();
         div()
             .debug_selector(move || format!("terminal-{id}"))
@@ -1887,6 +1898,7 @@ impl Render for TerminalView {
             .flex()
             .flex_col()
             .children(column_header)
+            .children(agent_bar)
             .child(TerminalElement::new(cx.entity()))
             .children(banner)
             .children(reconnecting)

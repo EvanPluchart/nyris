@@ -1,6 +1,7 @@
 //! Pastille d'état des agents sur les onglets (J6a) : couleur, icône du motif et libellé lu d'un
-//! `AgentState`, et le modèle `AgentStates` qui tient l'état de chaque terminal, relu par
-//! `AgentStatesGet` à la connexion et à chaque `AgentChanged`.
+//! `AgentState`, et le modèle `AgentStates` qui tient l'état de chaque terminal (relu par
+//! `AgentStatesGet`), son bandeau et son lancement en attente (J6b, relus par `TerminalList`), à la
+//! connexion et à chaque `AgentChanged`.
 //!
 //! Ordre d'urgence des états d'un onglet à plusieurs panneaux repris d'Orca (MIT, « Copyright (c)
 //! 2026 Lovecast Inc. », commit `aa011193`) : `AGENT_LIST_STATUS_RANK` de
@@ -9,6 +10,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+
+use crate::terminal::model::sanitize_title;
 
 use gpui::{App, AppContext as _, Context, Entity, Global, Hsla, SharedString, Task};
 use gpui_kit::assets::IconName;
@@ -92,14 +95,42 @@ fn rank(state: &v1::AgentState) -> u8 {
     }
 }
 
+/// Bandeau et lancement en attente d'un terminal (J6b, `TerminalInfo.banner`, `.pending_launch`).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Extra {
+    banner: Option<v1::AgentBanner>,
+    pending_launch: bool,
+}
+
+/// Une relecture : une seule en vol ; une demande reçue pendant ce temps en relance une seule autre,
+/// à la fin de celle-ci.
+#[derive(Default)]
+struct Reader {
+    reading: Option<Task<()>>,
+    again: bool,
+}
+
+/// Ce qu'une relecture lit : les états (`AgentStatesGet`, rapide : la pastille suit en moins de
+/// 150 ms) ou les bandeaux et attentes (`TerminalList`, que l'inspection des dossiers du démon peut
+/// retenir jusqu'à 1 s).
+#[derive(Clone, Copy)]
+enum Read {
+    States,
+    Extras,
+}
+
 /// États des agents de l'app, par terminal ; vide si le démon n'annonce pas `agent.v1` ou hors
-/// ligne. Une relecture en vol à la fois : un `AgentChanged` reçu pendant ce temps en demande une
-/// seule autre, à la fin de celle-ci.
+/// ligne. Chaque `AgentChanged` (le démon en publie un à chaque changement de bandeau) lance deux
+/// relectures indépendantes, appliquées chacune à sa réponse : les états, puis bandeaux et attentes.
 pub(crate) struct AgentStates {
     conn: Option<Arc<Connection>>,
     states: HashMap<String, v1::AgentState>,
-    reading: Option<Task<()>>,
-    again: bool,
+    /// Terminaux qui ont un bandeau ou un lancement en attente.
+    extras: HashMap<String, Extra>,
+    /// Titre de session de chaque agent qui en a un, nettoyé (titre d'onglet, `tab_title`).
+    titles: Arc<HashMap<String, String>>,
+    states_read: Reader,
+    extras_read: Reader,
 }
 
 struct AgentStatesHandle(Entity<AgentStates>);
@@ -115,8 +146,10 @@ impl AgentStates {
         let states = cx.new(|_| AgentStates {
             conn: None,
             states: HashMap::new(),
-            reading: None,
-            again: false,
+            extras: HashMap::new(),
+            titles: Arc::default(),
+            states_read: Reader::default(),
+            extras_read: Reader::default(),
         });
         cx.set_global(AgentStatesHandle(states.clone()));
         states
@@ -128,9 +161,23 @@ impl AgentStates {
     }
 
     /// État de l'agent du terminal `id`.
-    #[cfg(test)]
     pub(crate) fn get(&self, id: &str) -> Option<&v1::AgentState> {
         self.states.get(id)
+    }
+
+    /// Bandeau posé par le démon sur le terminal `id`.
+    pub(crate) fn banner(&self, id: &str) -> Option<&v1::AgentBanner> {
+        self.extras.get(id)?.banner.as_ref()
+    }
+
+    /// Une commande d'agent attend l'invite ou le setup dans le terminal `id`.
+    pub(crate) fn pending_launch(&self, id: &str) -> bool {
+        self.extras.get(id).is_some_and(|e| e.pending_launch)
+    }
+
+    /// Titres de session des agents, par terminal (partagés : copiés sans frais par les documents).
+    pub(crate) fn titles(&self) -> Arc<HashMap<String, String>> {
+        self.titles.clone()
     }
 
     /// État le plus urgent parmi les terminaux `ids` (les panneaux d'un onglet) qui ont un agent.
@@ -157,10 +204,12 @@ impl AgentStates {
     /// Connexion perdue : plus de pastille (un état gardé mentirait), relecture en vol lâchée.
     pub(crate) fn disconnected(&mut self, cx: &mut Context<Self>) {
         self.conn = None;
-        self.reading = None;
-        self.again = false;
-        if !self.states.is_empty() {
+        self.states_read = Reader::default();
+        self.extras_read = Reader::default();
+        if !self.states.is_empty() || !self.extras.is_empty() {
             self.states.clear();
+            self.extras.clear();
+            self.titles = Arc::default();
             cx.notify();
         }
     }
@@ -172,53 +221,157 @@ impl AgentStates {
         }
     }
 
-    /// Relecture de tous les états (`AgentStatesGet`).
+    /// Relecture des états et, à part, des bandeaux et attentes.
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.reread(Read::States, cx);
+        self.reread(Read::Extras, cx);
+    }
+
+    fn reader(&mut self, what: Read) -> &mut Reader {
+        match what {
+            Read::States => &mut self.states_read,
+            Read::Extras => &mut self.extras_read,
+        }
+    }
+
+    /// Relecture `what` ; une déjà en vol : une autre à sa fin.
+    fn reread(&mut self, what: Read, cx: &mut Context<Self>) {
         let Some(conn) = self.conn.clone() else {
             return;
         };
-        if self.reading.is_some() {
-            self.again = true;
+        let reader = self.reader(what);
+        if reader.reading.is_some() {
+            reader.again = true;
             return;
         }
-        let read = {
-            let conn = conn.clone();
-            Tokio::spawn(cx, async move { conn.agent_states().await })
-        };
-        self.reading = Some(cx.spawn(async move |this, cx| {
-            let read = read.await;
-            this.update(cx, |me, cx| {
-                // Connexion remplacée entre-temps : sa réponse ne vaut plus.
-                if !me.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn)) {
-                    return;
-                }
-                me.reading = None;
-                match read {
-                    Ok(Ok(items)) => {
-                        let states: HashMap<_, _> = items
-                            .into_iter()
-                            .filter_map(|t| Some((t.terminal_id, t.state?)))
-                            .collect();
-                        if states != me.states {
-                            me.states = states;
-                            cx.notify();
+        let c = conn.clone();
+        let task = match what {
+            Read::States => {
+                let read = Tokio::spawn(cx, async move { c.agent_states().await });
+                cx.spawn(async move |this, cx| {
+                    let read = read.await;
+                    this.update(cx, |me, cx| {
+                        if me.answered(what, &conn) {
+                            match read {
+                                Ok(Ok(items)) => me.read_states(items, cx),
+                                Ok(Err(e)) => tracing::warn!("états des agents : {e}"),
+                                Err(e) => tracing::warn!("états des agents : {e}"),
+                            }
+                            me.again(what, cx);
                         }
-                    }
-                    Ok(Err(e)) => tracing::warn!("états des agents : {e}"),
-                    Err(e) => tracing::warn!("états des agents : {e}"),
-                }
-                if std::mem::take(&mut me.again) {
-                    me.refresh(cx);
-                }
+                    })
+                    .ok();
+                })
+            }
+            Read::Extras => {
+                let read = Tokio::spawn(cx, async move { c.terminal_list().await });
+                cx.spawn(async move |this, cx| {
+                    let read = read.await;
+                    this.update(cx, |me, cx| {
+                        if me.answered(what, &conn) {
+                            match read {
+                                Ok(Ok(items)) => me.read_extras(items, cx),
+                                Ok(Err(e)) => tracing::warn!("bandeaux des agents : {e}"),
+                                Err(e) => tracing::warn!("bandeaux des agents : {e}"),
+                            }
+                            me.again(what, cx);
+                        }
+                    })
+                    .ok();
+                })
+            }
+        };
+        self.reader(what).reading = Some(task);
+    }
+
+    /// Réponse de la relecture `what` arrivée sur `conn` : vaut si la connexion est toujours celle-ci
+    /// (sinon elle ne vaut plus) ; la relecture n'est plus en vol.
+    fn answered(&mut self, what: Read, conn: &Arc<Connection>) -> bool {
+        if !self.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, conn)) {
+            return false;
+        }
+        self.reader(what).reading = None;
+        true
+    }
+
+    /// Demandée pendant le vol : relancée une fois.
+    fn again(&mut self, what: Read, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.reader(what).again) {
+            self.reread(what, cx);
+        }
+    }
+
+    /// États relus : rendu seulement s'ils ont changé.
+    fn read_states(&mut self, items: Vec<v1::TerminalAgent>, cx: &mut Context<Self>) {
+        let states: HashMap<_, _> = items
+            .into_iter()
+            .filter_map(|t| Some((t.terminal_id, t.state?)))
+            .collect();
+        if states != self.states {
+            self.states = states;
+            self.retitle();
+            cx.notify();
+        }
+    }
+
+    /// Terminaux relus : seuls bandeaux et attentes en sont pris ; rendu s'ils ont changé.
+    fn read_extras(&mut self, items: Vec<v1::TerminalInfo>, cx: &mut Context<Self>) {
+        let extras: HashMap<_, _> = items
+            .into_iter()
+            .map(|t| {
+                let extra = Extra {
+                    banner: t.banner,
+                    pending_launch: t.pending_launch,
+                };
+                (t.terminal_id, extra)
             })
-            .ok();
-        }));
+            .filter(|(_, e)| *e != Extra::default())
+            .collect();
+        if extras != self.extras {
+            self.extras = extras;
+            cx.notify();
+        }
+    }
+
+    /// Titres de session recalculés depuis les états (nouvel `Arc` seulement s'ils changent).
+    fn retitle(&mut self) {
+        let titles: HashMap<String, String> = self
+            .states
+            .iter()
+            .filter(|(_, s)| !s.agent.is_empty())
+            .map(|(id, s)| (id.clone(), sanitize_title(&s.title)))
+            .filter(|(_, t)| !t.trim().is_empty())
+            .collect();
+        if *self.titles != titles {
+            self.titles = Arc::new(titles);
+        }
     }
 
     /// États posés sans démon (tests).
     #[cfg(test)]
     pub(crate) fn set(&mut self, id: &str, state: v1::AgentState, cx: &mut Context<Self>) {
         self.states.insert(id.to_owned(), state);
+        self.retitle();
+        cx.notify();
+    }
+
+    /// Bandeau et attente posés sans démon (tests).
+    #[cfg(test)]
+    pub(crate) fn set_extra(
+        &mut self,
+        id: &str,
+        banner: Option<v1::AgentBanner>,
+        pending_launch: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let extra = Extra {
+            banner,
+            pending_launch,
+        };
+        match extra == Extra::default() {
+            true => self.extras.remove(id),
+            false => self.extras.insert(id.to_owned(), extra),
+        };
         cx.notify();
     }
 }

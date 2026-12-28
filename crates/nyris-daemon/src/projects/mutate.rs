@@ -583,10 +583,15 @@ pub(crate) fn workspace_forget(projects: &Projects, id: &str) -> Result<(), v1::
     Ok(())
 }
 
-/// Ce qui survit en base aux espaces `ids` : leurs dispositions `ws:`, et l'espace actif s'il en est.
+/// Ce qui survit en base aux espaces `ids` : leurs dispositions `ws:`, l'espace actif s'il en est, et
+/// leurs sessions d'agents ouvertes (closes).
 pub(super) fn forget_rows(db: &Db, ids: &[String]) -> rusqlite::Result<()> {
+    // Sessions d'agents encore ouvertes : closes (`workspace_forgotten`), gardées dans l'historique (J6b).
+    let now = crate::db::now_ms();
+    let forgotten = crate::agents::sessions::EndReason::WorkspaceForgotten;
     for id in ids {
         db.layout_delete(&format!("ws:{id}"))?;
+        crate::agents::sessions::close_workspace(db, id, now, forgotten)?;
     }
     if db
         .meta_get("active_workspace")?
@@ -1203,8 +1208,22 @@ mod tests {
         }
         assert_eq!(code(workspace_forget(&p, &live)), "not_gone");
         assert_eq!(code(workspace_forget(&p, "nope")), "unknown_workspace");
+        // Une session d'agent ouverte dans l'espace oublié : close, gardée (J6b).
+        let session = crate::db::SessionRow {
+            id: uid(),
+            terminal_id: "t".into(),
+            workspace_id: Some(gone.clone()),
+            agent: "claude".into(),
+            session_id: "s".into(),
+            cwd: "/nulle-part".into(),
+            state: "idle".into(),
+            ..Default::default()
+        };
+        p.db().session_open(&session).unwrap();
         let mut events = p.events();
         workspace_forget(&p, &gone).unwrap();
+        let rows = p.db().sessions_of("t").unwrap();
+        assert_eq!(rows[0].end_reason.as_deref(), Some("workspace_forgotten"));
         assert_eq!(changes(&mut events), 1);
         assert!(ws(&p, &gone).is_none() && ws(&p, &live).is_some());
         {

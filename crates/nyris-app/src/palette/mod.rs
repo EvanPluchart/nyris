@@ -24,7 +24,7 @@ pub fn open_palette(window: &mut Window, cx: &mut App) {
     };
     let view = cx.new(|cx| Palette {
         state: cx.new(|cx| CommandState::new(window, cx)),
-        commands: commands(),
+        commands: palette_commands(cx),
         query: String::new(),
         app_focus,
     });
@@ -35,6 +35,15 @@ pub fn open_palette(window: &mut Window, cx: &mut App) {
             .w(px(560.))
             .child(view.clone())
     });
+}
+
+/// Commandes de la palette : le registre, moins celles qu'un démon sans leur capacité ne sait pas
+/// faire (agents sans `agent.v1`).
+pub(crate) fn palette_commands(cx: &App) -> Vec<CommandInfo> {
+    commands()
+        .into_iter()
+        .filter(|c| crate::agents::shown_in_palette(c, cx))
+        .collect()
 }
 
 struct Palette {

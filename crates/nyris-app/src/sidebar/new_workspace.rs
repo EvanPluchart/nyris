@@ -3,6 +3,12 @@
 //! devient actif à la fin si l'utilisateur n'a pas changé d'espace entre-temps (C7). Le dialogue est
 //! construit de ses données (`CreatePreview`), sans démon dans les tests (C13).
 //!
+//! Section repliable « Agent » (J6b, spec §5.6) : fermée par défaut ; ouverte, la case « Lancer un
+//! agent » et les champs partagés avec « Nouvel agent… » (`AgentFields`) posent `WorkspaceCreate.agent`.
+//! Depuis une PR ou une issue dont le dépôt a une `issueCommand`, le choix « Lancer un agent » ou
+//! « Commande du dépôt » la remplace ; l'invite se préremplit de l'URL de l'élément. Démon sans
+//! `agent.v1` : rien de tout cela.
+//!
 //! Modes Smart, GitHub et GitLab d'après Orca (MIT), `smart-workspace-name-field-model.ts` (nom proposé
 //! depuis une PR, une MR ou une issue). Code écrit pour Nyris.
 
@@ -20,6 +26,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogFooter, DialogId};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{
@@ -33,6 +40,7 @@ use super::operations::{self, Claim};
 use super::text_order::compare_text;
 use super::trust::{self, TrustChoice};
 use super::{call, error_text, menu, model, plan, project_conn};
+use crate::agents::launch_dialog::{AgentFields, AgentFieldsEvent};
 use crate::commands::NewWorkspace as NewWorkspaceAction;
 use crate::keymap::shortcut_text;
 use crate::menus::show_toast;
@@ -130,6 +138,9 @@ pub(crate) struct Init {
     pub smart: bool,
     /// Hébergeur (`github`, `gitlab`) de chaque projet qui en a un.
     pub forges: Vec<(String, String)>,
+    /// Catalogue des agents ; `None` (démon sans `agent.v1`, catalogue illisible) : pas de section
+    /// « Agent ».
+    pub agents: Option<v1::AgentCatalog>,
 }
 
 impl Init {
@@ -175,6 +186,7 @@ impl Init {
             item: String::new(),
             smart: false,
             forges,
+            agents: None,
         }
     }
 }
@@ -352,10 +364,22 @@ fn open_with(
         name: name.clone(),
         ..Default::default()
     };
+    // Catalogue lu en même temps que l'aperçu ; illisible, la section « Agent » manque.
+    let catalog = conn.supports(nyris_protocol::CAP_AGENT).then(|| {
+        let conn = conn.clone();
+        call(cx, async move { conn.agent_catalog().await })
+    });
     cx.spawn_in(window, async move |_, cx| {
         let preview = {
             let conn = conn.clone();
             call(cx, async move { conn.workspace_create_preview(req).await }).await
+        };
+        let agents = match catalog {
+            Some(read) => read
+                .await
+                .inspect_err(|e| tracing::warn!("catalogue des agents : {e}"))
+                .ok(),
+            None => None,
         };
         cx.update(|window, cx| {
             // Un autre dialogue ouvert pendant la lecture : il garde la place.
@@ -365,6 +389,7 @@ fn open_with(
                 init.base = base;
                 init.item = item;
                 init.smart = smart;
+                init.agents = agents;
                 show(init, Some(conn), launch, window, cx);
             }
         })
@@ -603,6 +628,19 @@ pub(crate) struct NewWorkspace {
     /// `issueCommand` de l'aperçu lancée à la création : (PR ou issue choisie, empreinte) approuvés par
     /// la case, qui ne valent que pour cet élément-là et tant que l'aperçu montre cette empreinte-là.
     issue_approved: Option<(String, String)>,
+    /// Champs de la section « Agent » ; `None` : démon sans `agent.v1`.
+    agent: Option<Entity<AgentFields>>,
+    /// Section « Agent » ouverte, et sa case « Lancer un agent » : l'agent ne part que les deux vrais.
+    agent_open: bool,
+    pub(crate) agent_on: bool,
+    /// Depuis une PR ou une issue avec `issueCommand` : « Lancer un agent » (vrai) ou « Commande du
+    /// dépôt ».
+    pub(crate) issue_agent: bool,
+    /// URL mise dans l'invite au dernier choix d'élément : remplacée au suivant tant qu'on n'y a pas
+    /// touché.
+    prefilled: String,
+    /// Prochaine image : l'invite reçoit l'URL de l'élément choisi.
+    prefill: bool,
     /// Résultats de la dernière recherche de références, et le champ qui les a demandés.
     refs: Vec<v1::Ref>,
     searching: Option<Field>,
@@ -713,6 +751,23 @@ impl NewWorkspace {
             })
             .ok();
         }));
+        // Défaut depuis une issue : l'agent si celui par défaut est installé et activé.
+        let issue_agent = init
+            .agents
+            .as_ref()
+            .is_some_and(|c| crate::agents::launchable(c).any(|a| a.id == c.default_agent));
+        let agent = init.agents.as_ref().map(|catalog| {
+            let fields = cx.new(|cx| AgentFields::new("new-workspace-agent", catalog, window, cx));
+            // ⌘↩ : déjà pris par l'interception ci-dessus.
+            subs.push(cx.subscribe(&fields, |v, _, e: &AgentFieldsEvent, cx| {
+                if matches!(e, AgentFieldsEvent::Edited | AgentFieldsEvent::Agent(_))
+                    && v.error.take().is_some()
+                {
+                    cx.notify();
+                }
+            }));
+            fields
+        });
         let mut view = Self {
             conn,
             launch,
@@ -734,6 +789,12 @@ impl NewWorkspace {
             items: Vec::new(),
             chosen: None,
             issue_approved: None,
+            agent,
+            agent_open: false,
+            agent_on: false,
+            issue_agent,
+            prefilled: String::new(),
+            prefill: false,
             refs: Vec::new(),
             searching: None,
             advanced: false,
@@ -820,6 +881,7 @@ impl NewWorkspace {
     fn choose_item(&mut self, item: v1::WorkItem, cx: &mut Context<Self>) {
         self.chosen = Some(item);
         self.issue_approved = None;
+        self.prefill = true;
         self.items.clear();
         self.clear_errors();
         cx.notify();
@@ -849,6 +911,23 @@ impl NewWorkspace {
         Some((info, expanded))
     }
 
+    /// Choix « Lancer un agent » / « Commande du dépôt » montré : PR ou issue choisie dont le dépôt a
+    /// une `issueCommand`, démon avec `agent.v1`.
+    fn issue_choice(&self) -> bool {
+        self.agent.is_some()
+            && matches!(self.tab, Tab::Smart | Tab::Forge)
+            && self.issue_command().is_some()
+    }
+
+    /// `WorkspaceCreate.agent` part : « Lancer un agent » choisi depuis l'issue, sinon la section ouverte
+    /// et sa case cochée.
+    pub(crate) fn sends_agent(&self) -> bool {
+        match self.issue_choice() {
+            true => self.issue_agent,
+            false => self.agent.is_some() && self.agent_open && self.agent_on,
+        }
+    }
+
     /// Case de la commande d'issue cochée (`Some(empreinte)`) ou non, pour l'élément choisi.
     pub(crate) fn approve_issue(&mut self, hash: Option<String>) {
         let key = self.chosen.as_ref().map(item_key);
@@ -869,6 +948,23 @@ impl NewWorkspace {
         info.trusted && self.chosen.as_ref().is_none_or(|i| i.kind != "pr")
     }
 
+    /// L'URL de l'élément choisi dans l'invite, si l'invite est vide ou porte encore l'URL d'avant.
+    /// Aucun élément choisi : l'URL encore intacte est retirée de l'invite.
+    fn prefill_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(fields) = self.agent.clone() else {
+            return;
+        };
+        let url = self
+            .chosen
+            .as_ref()
+            .map_or(String::new(), |i| i.url.clone());
+        let typed = fields.read(cx).prompt_text(cx);
+        let untouched = typed.trim().is_empty() || typed == self.prefilled;
+        if untouched && typed != url {
+            self.prefilled = fields.update(cx, |f, cx| f.prefill(&url, window, cx));
+        }
+    }
+
     /// Le focus est dans ce dialogue, pas dans un autre posé dessus.
     fn has_focus(&self, window: &Window, cx: &App) -> bool {
         let container = self.container.as_ref();
@@ -876,6 +972,7 @@ impl NewWorkspace {
     }
 
     /// Requête que « Créer » envoie, d'après le formulaire (pure) ; « Nom » vide : le nom proposé.
+    /// L'agent (champs d'une autre vue) est ajouté par `submit`.
     pub fn request(&self) -> v1::WorkspaceCreate {
         let f = &self.form;
         if matches!(self.tab, Tab::Smart | Tab::Forge) {
@@ -883,7 +980,9 @@ impl NewWorkspace {
             let chosen = self.chosen.as_ref();
             let review = chosen.filter(|i| i.kind == "pr").map(link);
             let issue = chosen.filter(|i| i.kind == "issue").map(link);
+            // L'agent remplace `issueCommand` : rien à approuver.
             let approved_issue_hash = match self.issue_command() {
+                _ if self.sends_agent() => String::new(),
                 Some((info, Some(_))) if self.issue_approved_for(&info) => info.hash,
                 _ => String::new(),
             };
@@ -992,6 +1091,7 @@ impl NewWorkspace {
         }
         if field == Field::Item {
             self.chosen = None;
+            self.prefill_prompt(window, cx);
             self.find_items(value, window, cx);
             cx.notify();
             return;
@@ -1044,6 +1144,7 @@ impl NewWorkspace {
         self.item_search = Task::ready(());
         self.items.clear();
         self.chosen = None;
+        self.prefill_prompt(window, cx);
         self.issue_approved = None;
         if self.tab == Tab::Forge && self.provider().is_empty() {
             self.tab = Tab::Smart;
@@ -1185,6 +1286,7 @@ impl NewWorkspace {
             self.focus_field = true;
             self.items.clear();
             self.chosen = None;
+            self.prefill_prompt(window, cx);
             if matches!(tab, Tab::Smart | Tab::Forge) && !self.form.item.trim().is_empty() {
                 self.find_items(self.form.item.clone(), window, cx);
             }
@@ -1200,11 +1302,21 @@ impl NewWorkspace {
         if self.busy || self.closed {
             return;
         }
-        let req = self.request();
+        let mut req = self.request();
         if matches!(self.tab, Tab::Smart | Tab::Forge) && self.chosen.is_none() {
             self.error = Some("Choisissez une PR ou une issue".into());
             cx.notify();
             return;
+        }
+        if let Some(fields) = self.agent.as_ref().filter(|_| self.sends_agent()) {
+            match fields.read(cx).launch(cx) {
+                Ok(launch) => req.agent = Some(launch),
+                Err(why) => {
+                    self.error = Some(why.into());
+                    cx.notify();
+                    return;
+                }
+            }
         }
         if !self.ask_trust(&req, window, cx) {
             self.send(req, window, cx);
@@ -1263,7 +1375,7 @@ impl NewWorkspace {
         let sent = (self.launch)(req.clone(), !self.create_more, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let sent = sent.await;
-            let refused = sent.as_ref().err().map(error_text);
+            let refused = sent.as_ref().err().map(|e| refusal_text(&req, e));
             let open = this.update_in(cx, |v, window, cx| {
                 if !v.closed {
                     v.answered(req, sent, window, cx);
@@ -1310,11 +1422,11 @@ impl NewWorkspace {
                 }
             }
             Err(e) => {
+                self.error = Some(refusal_text(&req, &e));
                 if matches!(&e, ClientError::Daemon(d) if d.code == "setup_decision_required") {
                     self.decision_required = true;
                     self.ask_again(req, window, cx);
                 }
-                self.error = Some(error_text(&e));
             }
         }
         cx.notify();
@@ -1467,6 +1579,9 @@ impl Render for NewWorkspace {
             };
             field.update(cx, |i, cx| i.focus(window, cx));
         }
+        if std::mem::take(&mut self.prefill) {
+            self.prefill_prompt(window, cx);
+        }
         let theme = cx.theme();
         let (muted, danger) = (theme.muted_foreground, theme.danger);
         let label = |text: &'static str| div().text_sm().text_color(muted).child(text);
@@ -1498,7 +1613,7 @@ impl Render for NewWorkspace {
                 .text_sm()
                 .child(format!("Depuis : {}", item_line(item)))
         });
-        let issue_row = self
+        let command_row = self
             .issue_command()
             .filter(|_| by_item)
             .map(|(info, expanded)| {
@@ -1530,6 +1645,88 @@ impl Render for NewWorkspace {
                             })),
                     ),
                 }
+            });
+        // Depuis une PR ou une issue avec `issueCommand` : l'agent ou la commande du dépôt.
+        let issue_row = match self.issue_choice() {
+            false => command_row.map(IntoElement::into_any_element),
+            true => {
+                let this = cx.weak_entity();
+                let choice = RadioGroup::vertical("new-workspace-issue-choice")
+                    .child(
+                        Radio::new("new-workspace-issue-agent")
+                            .label("Lancer un agent")
+                            .accessibility_label("Lancer un agent")
+                            .debug_selector(|| "new-workspace-issue-agent".into()),
+                    )
+                    .child(
+                        Radio::new("new-workspace-issue-repo")
+                            .label("Commande du dépôt")
+                            .accessibility_label("Commande du dépôt")
+                            .debug_selector(|| "new-workspace-issue-repo".into()),
+                    )
+                    .selected_index(Some(if self.issue_agent { 0 } else { 1 }))
+                    .on_click(move |ix, _, cx| {
+                        this.update(cx, |v, cx| {
+                            v.issue_agent = *ix == 0;
+                            v.error = None;
+                            cx.notify();
+                        })
+                        .ok();
+                    });
+                let shown = match self.issue_agent {
+                    true => self.agent.clone().map(IntoElement::into_any_element),
+                    false => command_row.map(IntoElement::into_any_element),
+                };
+                Some(
+                    v_flex()
+                        .gap_2()
+                        .debug_selector(|| "new-workspace-issue-choice".into())
+                        .child(choice)
+                        .children(shown)
+                        .into_any_element(),
+                )
+            }
+        };
+        // Section « Agent » : fermée par défaut ; la case, puis les champs.
+        let agent_section = self
+            .agent
+            .clone()
+            .filter(|_| !self.issue_choice())
+            .map(|fields| {
+                let open = self.agent_open;
+                v_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("new-workspace-agent")
+                            .label(if open { "▾ Agent" } else { "▸ Agent" })
+                            .accessibility_label("Agent")
+                            .aria_expanded(open)
+                            .ghost()
+                            .small()
+                            .debug_selector(|| "new-workspace-agent".into())
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.agent_open = !v.agent_open;
+                                v.error = None;
+                                cx.notify();
+                            })),
+                    )
+                    .when(open, |c| {
+                        c.child(
+                            div()
+                                .debug_selector(|| "new-workspace-agent-on".into())
+                                .child(
+                                    Checkbox::new("new-workspace-agent-on")
+                                        .label("Lancer un agent")
+                                        .checked(self.agent_on)
+                                        .on_click(cx.listener(|v, checked: &bool, _, cx| {
+                                            v.agent_on = *checked;
+                                            v.error = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when(self.agent_on, |c| c.child(fields))
+                    })
             });
         let base_results = self.results(Field::Base, cx);
         let branch_results = self.results(Field::Existing, cx);
@@ -1614,6 +1811,7 @@ impl Render for NewWorkspace {
                     .children(branch_results)
             })
             .children(told)
+            .children(agent_section)
             .child(
                 Button::new("new-workspace-advanced")
                     .label(if self.advanced {
@@ -1621,6 +1819,7 @@ impl Render for NewWorkspace {
                     } else {
                         "▸ Avancé"
                     })
+                    .aria_expanded(self.advanced)
                     .ghost()
                     .small()
                     .debug_selector(|| "new-workspace-advanced".into())
@@ -1667,6 +1866,15 @@ impl Render for NewWorkspace {
     }
 }
 
+/// Refus de « Créer » : avec un agent, les textes du dialogue « Nouvel agent… »
+/// (`agents::launch_error_text`), sinon ceux des espaces.
+fn refusal_text(req: &v1::WorkspaceCreate, e: &ClientError) -> String {
+    match &req.agent {
+        Some(launch) => crate::agents::launch_error_text(e, &launch.agent),
+        None => error_text(e),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::RefCell;
@@ -1678,6 +1886,46 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::sidebar::{pending, trust};
+
+    /// Refus de « Créer » avec un agent : textes du dialogue « Nouvel agent… » ; sans agent, ceux des
+    /// espaces.
+    #[test]
+    fn agent_refusals_read_like_the_dialog() {
+        let refused = |code: &str, message: &str| {
+            ClientError::Daemon(v1::Error {
+                code: code.into(),
+                message: message.into(),
+            })
+        };
+        let with = |agent: &str| v1::WorkspaceCreate {
+            agent: Some(v1::AgentLaunch {
+                agent: agent.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            refusal_text(
+                &with(""),
+                &refused("agent_not_installed", "aucun agent installé")
+            ),
+            "Aucun agent installé et activé : Réglages > Agents"
+        );
+        assert_eq!(
+            refusal_text(
+                &with("claude"),
+                &refused("invalid_argument", "modèle invalide")
+            ),
+            "Modèle invalide"
+        );
+        assert_eq!(
+            refusal_text(
+                &v1::WorkspaceCreate::default(),
+                &refused("invalid_name", "x")
+            ),
+            "Nom invalide"
+        );
+    }
 
     thread_local! {
         /// Dernier dialogue « Nouvel espace » ouvert.
@@ -3471,5 +3719,219 @@ pub(crate) mod tests {
         frame(cx);
         let two = height(cx);
         assert!(two > one, "{one:?} → {two:?}");
+    }
+
+    /// `opened`, démon avec `agent.v1` : catalogue des tests (Claude par défaut).
+    fn opened_agents(
+        cx: &mut VisualTestContext,
+        preview: v1::CreatePreview,
+        catalog: v1::AgentCatalog,
+    ) -> (Entity<NewWorkspace>, Sent) {
+        let sent: Sent = Rc::default();
+        let noted = sent.clone();
+        let launch: Launch = Rc::new(move |req, activate, _, _| {
+            noted.borrow_mut().push((req, activate));
+            Task::ready(Ok(()))
+        });
+        cx.update(|window, cx| {
+            let mut init = Init::new(&plan::fixture(), "p-orca", Ok(preview));
+            init.agents = Some(catalog);
+            show(init, None, launch, window, cx);
+        });
+        frame(cx);
+        (OPEN.with(|c| c.borrow().clone()).expect("dialogue"), sent)
+    }
+
+    /// Frappe `text` dans l'invite de la section « Agent ».
+    fn type_prompt(cx: &mut VisualTestContext, view: &Entity<NewWorkspace>, text: &str) {
+        let fields = view.read_with(cx, |v, _| v.agent.clone().expect("champs d'agent"));
+        let prompt = fields.read_with(cx, |f, _| f.prompt.clone());
+        cx.update(|window, cx| prompt.update(cx, |p, cx| p.focus(window, cx)));
+        cx.simulate_input(text);
+        frame(cx);
+    }
+
+    fn prompt_of(cx: &mut VisualTestContext, view: &Entity<NewWorkspace>) -> String {
+        let fields = view.read_with(cx, |v, _| v.agent.clone().expect("champs d'agent"));
+        fields.read_with(cx, |f, cx| f.prompt_text(cx))
+    }
+
+    /// Section « Agent » ouverte, « Lancer un agent » cochée, invite tapée : `WorkspaceCreate.agent`
+    /// porte l'agent par défaut et l'invite ; une invite refusée reste dans le dialogue.
+    #[gpui::test]
+    fn agent_section_sends_launch(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let (view, sent) = opened_agents(cx, preview(), crate::agents::tests::catalog());
+        assert!(
+            cx.debug_bounds("new-workspace-agent-on").is_none(),
+            "fermée"
+        );
+        click(cx, "new-workspace-agent");
+        click(cx, "new-workspace-agent-on");
+        assert!(view.read_with(cx, |v, _| v.agent_on));
+        assert!(cx.debug_bounds("new-workspace-agent-agent").is_some());
+        type_prompt(cx, &view, "a\\b");
+        click(cx, "new-workspace-create");
+        assert!(sent.borrow().is_empty(), "invite refusée");
+        assert!(cx.debug_bounds("new-workspace-error").is_some());
+        let fields = view.read_with(cx, |v, _| v.agent.clone().unwrap());
+        let prompt = fields.read_with(cx, |f, _| f.prompt.clone());
+        cx.update(|window, cx| prompt.update(cx, |p, cx| p.set_value("", window, cx)));
+        type_prompt(cx, &view, "Corrige le test");
+        let (model, effort) = fields.read_with(cx, |f, _| (f.model.clone(), f.effort.clone()));
+        type_in(cx, &model, "o p u s");
+        type_in(cx, &effort, "h i g h");
+        click(cx, "new-workspace-create");
+        let sent = sent.borrow();
+        let req = &sent.first().expect("envoyée").0;
+        assert_eq!(
+            req.agent,
+            Some(v1::AgentLaunch {
+                agent: "claude".into(),
+                prompt: "Corrige le test".into(),
+                model: "opus".into(),
+                effort: "high".into(),
+                ..Default::default()
+            })
+        );
+    }
+
+    /// Section fermée (défaut), ou refermée après la case cochée : aucun agent ; démon sans `agent.v1`
+    /// (aucun catalogue) : pas de section.
+    #[gpui::test]
+    fn agent_section_closed_sends_nothing(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let (view, sent) = opened_agents(cx, preview(), crate::agents::tests::catalog());
+        create_more(cx, &view);
+        click(cx, "new-workspace-create");
+        click(cx, "new-workspace-agent");
+        click(cx, "new-workspace-agent-on");
+        type_prompt(cx, &view, "rien");
+        click(cx, "new-workspace-agent");
+        click(cx, "new-workspace-create");
+        let agents: Vec<_> = sent.borrow().iter().map(|(r, _)| r.agent.clone()).collect();
+        assert_eq!(agents, [None, None]);
+        cx.update(|window, cx| window.close_dialog(cx));
+        frame(cx);
+        let (_, sent) = opened(cx, preview());
+        assert!(cx.debug_bounds("new-workspace-agent").is_none());
+        click(cx, "new-workspace-create");
+        assert_eq!(sent.borrow()[0].0.agent, None);
+    }
+
+    /// Depuis une issue dont le dépôt a une `issueCommand` : « Lancer un agent » par défaut (Claude,
+    /// défaut du catalogue, installé et activé), invite préremplie de l'URL, sans approbation de la
+    /// commande ; « Commande du dépôt » : pas d'`agent`, l'approbation de la commande. Agent par
+    /// défaut non installé : la commande par défaut.
+    #[gpui::test]
+    fn issue_mode_agent_choice(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let mut p = preview();
+        p.issue_command = Some(v1::SetupInfo {
+            source: "file".into(),
+            file: ".orca/issue-command".into(),
+            script: "claude {{artifact_url}}".into(),
+            hash: "h1".into(),
+            ..Default::default()
+        });
+        let (view, sent) = opened_agents(cx, p.clone(), crate::agents::tests::catalog());
+        create_more(cx, &view);
+        view.update_in(cx, |v, window, cx| {
+            v.set_tab(Tab::Smart, window, cx);
+            v.choose_item(issue_item(), cx);
+        });
+        frame(cx);
+        assert!(cx.debug_bounds("new-workspace-issue-choice").is_some());
+        assert!(
+            cx.debug_bounds("new-workspace-agent").is_none(),
+            "pas deux choix"
+        );
+        assert!(view.read_with(cx, |v, _| v.issue_agent));
+        assert_eq!(prompt_of(cx, &view), "https://github.com/o/r/issues/5");
+        assert!(cx.debug_bounds("new-workspace-issue-command").is_none());
+        click(cx, "new-workspace-create");
+        click(cx, "new-workspace-issue-repo");
+        assert!(cx.debug_bounds("new-workspace-issue-command").is_some());
+        view.update(cx, |v, _| v.approve_issue(Some("h1".into())));
+        click(cx, "new-workspace-create");
+        {
+            let sent = sent.borrow();
+            let (agent, command) = (&sent[0].0, &sent[1].0);
+            assert_eq!(agent.from_issue, "github:5");
+            assert_eq!(agent.approved_issue_hash, "");
+            assert_eq!(
+                agent.agent,
+                Some(v1::AgentLaunch {
+                    agent: "claude".into(),
+                    prompt: "https://github.com/o/r/issues/5".into(),
+                    ..Default::default()
+                })
+            );
+            assert_eq!(command.from_issue, "github:5");
+            assert_eq!(command.agent, None);
+            assert_eq!(command.approved_issue_hash, "h1");
+        }
+        // Une autre issue : l'URL encore intacte suit.
+        click(cx, "new-workspace-issue-agent");
+        let other = v1::WorkItem {
+            number: 6,
+            url: "https://github.com/o/r/issues/6".into(),
+            ..issue_item()
+        };
+        view.update(cx, |v, cx| v.choose_item(other, cx));
+        frame(cx);
+        assert_eq!(prompt_of(cx, &view), "https://github.com/o/r/issues/6");
+        cx.update(|window, cx| window.close_dialog(cx));
+        frame(cx);
+        let mut catalog = crate::agents::tests::catalog();
+        catalog.default_agent = "gemini".into();
+        let (view, _) = opened_agents(cx, p, catalog);
+        assert!(!view.read_with(cx, |v, _| v.issue_agent));
+    }
+
+    /// L'URL préremplie suit l'élément tant qu'on n'y touche pas : retirée quand l'élément disparaît
+    /// (onglet Nom), remise au choix suivant ; un texte tapé n'est jamais écrasé par une autre issue.
+    #[gpui::test]
+    fn prefilled_url_follows_item(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let mut p = preview();
+        p.issue_command = Some(v1::SetupInfo {
+            source: "file".into(),
+            file: ".orca/issue-command".into(),
+            script: "claude {{artifact_url}}".into(),
+            hash: "h1".into(),
+            ..Default::default()
+        });
+        let (view, _) = opened_agents(cx, p, crate::agents::tests::catalog());
+        view.update_in(cx, |v, window, cx| {
+            v.set_tab(Tab::Smart, window, cx);
+            v.choose_item(issue_item(), cx);
+        });
+        frame(cx);
+        assert_eq!(prompt_of(cx, &view), "https://github.com/o/r/issues/5");
+        view.update_in(cx, |v, window, cx| v.set_tab(Tab::Name, window, cx));
+        frame(cx);
+        assert_eq!(prompt_of(cx, &view), "", "élément parti : URL retirée");
+        view.update_in(cx, |v, window, cx| {
+            v.set_tab(Tab::Smart, window, cx);
+            v.choose_item(issue_item(), cx);
+        });
+        frame(cx);
+        assert_eq!(prompt_of(cx, &view), "https://github.com/o/r/issues/5");
+        let fields = view.read_with(cx, |v, _| v.agent.clone().unwrap());
+        let prompt = fields.read_with(cx, |f, _| f.prompt.clone());
+        cx.update(|window, cx| prompt.update(cx, |p, cx| p.set_value("", window, cx)));
+        type_prompt(cx, &view, "Mon texte");
+        let other = v1::WorkItem {
+            number: 6,
+            url: "https://github.com/o/r/issues/6".into(),
+            ..issue_item()
+        };
+        view.update(cx, |v, cx| v.choose_item(other, cx));
+        frame(cx);
+        assert_eq!(prompt_of(cx, &view), "Mon texte");
+        view.update_in(cx, |v, window, cx| v.set_tab(Tab::Name, window, cx));
+        frame(cx);
+        assert_eq!(prompt_of(cx, &view), "Mon texte", "texte tapé gardé");
     }
 }

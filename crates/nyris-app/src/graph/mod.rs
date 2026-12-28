@@ -193,7 +193,14 @@ pub(crate) fn relative(now: i64, t: i64) -> String {
 /// « 2026-12-26 15:45 » de l'instant `t` (secondes Unix), en heure locale décalée de `offset` secondes
 /// (`nyris_runtime::clock::utc_offset`, comme le recul des Ports) ; décalage inconnu : « … UTC ».
 fn absolute(t: i64, offset: Option<i64>) -> String {
-    let local = t + offset.unwrap_or(0);
+    let (y, m, d, h, min) = civil(t + offset.unwrap_or(0));
+    let utc = if offset.is_some() { "" } else { " UTC" };
+    format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}{utc}")
+}
+
+/// Année, mois, jour, heure et minute de l'instant `local` (secondes Unix déjà décalées à l'heure
+/// voulue).
+pub(crate) fn civil(local: i64) -> (i64, i64, i64, i64, i64) {
     let (days, secs) = (local.div_euclid(86_400), local.rem_euclid(86_400));
     // Jours civils depuis 1970-01-01 (algorithme de H. Hinnant).
     let z = days + 719_468;
@@ -205,12 +212,7 @@ fn absolute(t: i64, offset: Option<i64>) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    let utc = if offset.is_some() { "" } else { " UTC" };
-    format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02}{utc}",
-        secs / 3_600,
-        secs % 3_600 / 60
-    )
+    (y, m, d, secs / 3_600, secs % 3_600 / 60)
 }
 
 /// `absolute` en heure locale du système.

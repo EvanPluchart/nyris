@@ -297,6 +297,8 @@ mod tests {
             label: None,
             view: Some("review"),
             view_title: view_title("review", &gh),
+            pane: None,
+            agent: None,
             osc: None,
             cwd: None,
         };
@@ -329,6 +331,7 @@ mod tests {
 /// terminaux tués relevés.
 #[cfg(test)]
 pub(crate) mod daemon_tests {
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -351,7 +354,11 @@ pub(crate) mod daemon_tests {
         {"id":"B","tree":{"view":"chat","id":"v-2","active":true}}
     ],"active":"A","mru":["B","A"]}"#;
 
-    /// Requêtes notées : `set <json>` (disposition écrite), `kill <terminal>`, `create`.
+    /// Bandeau et `pending_launch` de chaque terminal, rendus dans `TerminalList`.
+    pub(crate) type Banners = Arc<Mutex<HashMap<String, (Option<v1::AgentBanner>, bool)>>>;
+
+    /// Requêtes notées : `set <json>` (disposition écrite), `kill <terminal>`, `create`, et les
+    /// boutons du bandeau d'agent : `resume <terminal>`, `launch-now <terminal>`, `dismiss <terminal>`.
     type Noted = Arc<Mutex<Vec<String>>>;
 
     pub(crate) struct Fake<'a> {
@@ -363,9 +370,16 @@ pub(crate) mod daemon_tests {
         pub(crate) cx: &'a mut VisualTestContext,
         /// Connexion au faux démon.
         pub(crate) conn: Arc<nyris_runtime::client::Connection>,
-        /// États rendus par `AgentStatesGet`, et le nombre de ces requêtes reçues.
+        /// États rendus par `AgentStatesGet` (et dans `TerminalList`, `TerminalInfo.agent`), et le
+        /// nombre d'`AgentStatesGet` reçus.
         pub(crate) agents: Arc<Mutex<Vec<v1::TerminalAgent>>>,
         pub(crate) agent_reads: Arc<std::sync::atomic::AtomicUsize>,
+        /// Bandeau et `pending_launch` rendus dans `TerminalList`, par terminal.
+        pub(crate) banners: Banners,
+        /// Nombre d'`AgentCatalogGet` reçus.
+        pub(crate) catalog_reads: Arc<std::sync::atomic::AtomicUsize>,
+        /// Chaque `TerminalCreate` reçu, entier (`agent` compris).
+        created: Arc<Mutex<Vec<v1::TerminalCreate>>>,
         _dir: tempfile::TempDir,
     }
 
@@ -409,6 +423,12 @@ pub(crate) mod daemon_tests {
         let agents: Arc<Mutex<Vec<v1::TerminalAgent>>> = Arc::default();
         let agent_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (states, reads) = (agents.clone(), agent_reads.clone());
+        let banners = Banners::default();
+        let extras = banners.clone();
+        let catalog_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let catalogs = catalog_reads.clone();
+        let created: Arc<Mutex<Vec<v1::TerminalCreate>>> = Arc::default();
+        let creates = created.clone();
         let conn =
             cx.update(|cx| Tokio::handle(cx))
                 .block_on(crate::test_support::fake_daemon_answering(
@@ -430,16 +450,45 @@ pub(crate) mod daemon_tests {
                                 layout("", 1 + log.len() as u64)
                             }
                             Some(Method::TerminalList(_)) => {
+                                let states = states.lock().unwrap();
+                                let extras = extras.lock().unwrap();
+                                let extra = |id: &str| extras.get(id).cloned().unwrap_or_default();
+                                let agent = |id: &str| {
+                                    states
+                                        .iter()
+                                        .find(|t| t.terminal_id == id)
+                                        .and_then(|t| t.state.clone())
+                                };
                                 response::Result::Terminals(v1::Terminals {
                                     items: terminals
                                         .iter()
                                         .map(|id| v1::TerminalInfo {
                                             terminal_id: (*id).into(),
                                             pid: 1,
+                                            agent: agent(id),
+                                            banner: extra(id).0,
+                                            pending_launch: extra(id).1,
                                             ..Default::default()
                                         })
                                         .collect(),
                                 })
+                            }
+                            Some(Method::AgentResume(r)) => {
+                                log.lock()
+                                    .unwrap()
+                                    .push(format!("resume {}", r.terminal_id));
+                                response::Result::Ok(v1::Empty {})
+                            }
+                            Some(Method::AgentLaunchNow(r)) => {
+                                let id = &r.terminal_id;
+                                log.lock().unwrap().push(format!("launch-now {id}"));
+                                response::Result::Ok(v1::Empty {})
+                            }
+                            Some(Method::AgentBannerDismiss(r)) => {
+                                log.lock()
+                                    .unwrap()
+                                    .push(format!("dismiss {}", r.terminal_id));
+                                response::Result::Ok(v1::Empty {})
                             }
                             Some(Method::TerminalAttach(a)) => {
                                 response::Result::TerminalAttached(v1::TerminalAttached {
@@ -455,9 +504,18 @@ pub(crate) mod daemon_tests {
                                 typed.lock().unwrap().push(bytes);
                                 response::Result::Ok(v1::Empty {})
                             }
-                            Some(Method::TerminalCreate(_)) => {
+                            Some(Method::TerminalCreate(c)) => {
                                 log.lock().unwrap().push("create".into());
+                                creates.lock().unwrap().push(c.clone());
                                 response::Result::Ok(v1::Empty {})
+                            }
+                            Some(Method::AgentCatalogGet(_)) => {
+                                catalogs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                response::Result::AgentReply(v1::AgentReply {
+                                    kind: Some(v1::agent_reply::Kind::Catalog(
+                                        crate::agents::tests::catalog(),
+                                    )),
+                                })
                             }
                             Some(Method::AgentStatesGet(_)) => {
                                 reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -490,6 +548,9 @@ pub(crate) mod daemon_tests {
             conn,
             agents,
             agent_reads,
+            banners,
+            catalog_reads,
+            created,
             _dir: dir,
         }
     }
@@ -518,6 +579,11 @@ pub(crate) mod daemon_tests {
 
         pub(crate) fn noted(&self) -> Vec<String> {
             self.noted.lock().unwrap().clone()
+        }
+
+        /// `TerminalCreate` reçus, dans l'ordre.
+        pub(crate) fn created(&self) -> Vec<v1::TerminalCreate> {
+            self.created.lock().unwrap().clone()
         }
 
         /// Octets reçus par les terminaux, une entrée par envoi.

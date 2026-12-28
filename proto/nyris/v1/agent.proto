@@ -2,7 +2,7 @@ syntax = "proto3";
 package nyris.v1;
 
 // Agents (capacité `agent.v1`, J6a) : catalogue, détection, états par terminal, événements de hooks.
-// Feuille sans import : `daemon.proto` et `terminal.proto` l'importent. Chaînes vides : absent.
+// Feuille sans import : `daemon.proto`, `terminal.proto` et `worktree.proto` l'importent. Chaînes vides : absent.
 // Codes d'erreur stables de J6a : `bad_agent_token`, `not_an_agent_terminal`, `invalid_argument`,
 // `unsupported`.
 //
@@ -128,3 +128,82 @@ message AgentReply {
 
 // Événement : les états de ces terminaux ont changé (regroupé sur 100 ms) ; relire par `AgentStatesGet`.
 message AgentChanged { repeated string terminal_ids = 1; }
+
+// --- J6b : intégrations, lancement, reprise (`agent.v1`). Codes d'erreur stables de J6b :
+// `agent_not_installed`, `agent_disabled`, `integration_unreadable`, `integration_needs_approval`,
+// `resume_invalid`, `codex_app_server_failed`, `invalid_argument`, `not_found`.
+
+// Permission d'un lancement : `DEFAULT` celle de la CLI (aucun drapeau), `ACCEPT_EDITS` modifications
+// acceptées, `FULL_ACCESS` accès complet (jamais rejoué à la reprise).
+enum Permission {
+  PERMISSION_DEFAULT = 0;
+  PERMISSION_ACCEPT_EDITS = 1;
+  PERMISSION_FULL_ACCESS = 2;
+}
+// Agent à lancer (`TerminalCreate.agent`, `WorkspaceCreate.agent`). `agent` vide : l'agent par défaut.
+// `account_id` : vide, le compte du système (rempli en J6d). `argv` est toujours construit par le démon.
+message AgentLaunch {
+  string agent = 1;
+  string prompt = 2;
+  string model = 3;
+  string effort = 4;
+  Permission permission = 5;
+  string account_id = 6;
+  // 7 réservé à J7.
+}
+
+// État d'une pièce d'intégration : posée, absente, fichier illisible (jamais réécrit), hooks à approuver
+// (Codex), non prise en charge (Windows : J14).
+enum IntegrationState {
+  INTEGRATION_STATE_UNSPECIFIED = 0;
+  INTEGRATION_STATE_POSED = 1;
+  INTEGRATION_STATE_ABSENT = 2;
+  INTEGRATION_STATE_UNREADABLE = 3;
+  INTEGRATION_STATE_NEEDS_APPROVAL = 4;
+  INTEGRATION_STATE_UNSUPPORTED = 5;
+}
+// Intégration d'un agent (Claude, Codex) pour un compte (`account_id` vide : celui du système). `path` :
+// fichier de réglages concerné ; `detail` : texte français prêt à afficher (chemin illisible, « Ouvrez
+// Codex… », « Hooks sous Windows : J14 »…). `statusline` : Claude seulement ; `shell_function` : Codex
+// seulement ; sans objet : `UNSPECIFIED`.
+message AgentIntegration {
+  string agent = 1;
+  string account_id = 2;
+  bool enabled = 3;
+  IntegrationState hooks = 4;
+  IntegrationState statusline = 5;
+  IntegrationState shell_function = 6;
+  string path = 7;
+  string detail = 8;
+}
+message AgentIntegrations { repeated AgentIntegration items = 1; }
+
+// Requêtes de J6b.
+message AgentIntegrationGet {}
+message AgentIntegrationSet {
+  string agent = 1;
+  string account_id = 2;
+  bool enabled = 3;
+}
+// « Lancer quand même » : la commande d'agent en attente (setup en échec) est écrite tout de suite.
+message AgentLaunchNow { string terminal_id = 1; }
+// « Réessayer » : la reprise de la session ouverte du terminal est refaite.
+message AgentResume { string terminal_id = 1; }
+// « Fermer » : le bandeau du terminal est effacé pour tous les clients.
+message AgentBannerDismiss { string terminal_id = 1; }
+
+// Bandeau au-dessus d'un terminal (`TerminalInfo.banner`) ; `text` en français, prêt à afficher.
+enum BannerKind {
+  BANNER_KIND_NONE = 0;
+  BANNER_KIND_NOT_RESUMED = 1;
+  BANNER_KIND_RESUME_FAILED = 2;
+  BANNER_KIND_FULL_ACCESS_NOT_REPLAYED = 3;
+  BANNER_KIND_SETUP_FAILED = 4;
+}
+message AgentBanner {
+  BannerKind kind = 1;
+  string text = 2;
+}
+
+// Événement : l'état des intégrations a changé ; relire par `AgentIntegrationGet`.
+message AgentIntegrationsChanged {}

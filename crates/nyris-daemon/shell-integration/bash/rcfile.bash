@@ -125,6 +125,62 @@ if [ -n "$__nyris_login" ]; then
   trap __nyris_logout EXIT
 fi
 unset __nyris_login
+
+# Fonction `codex`, d'après Orca `codex-shell-function.ts` (MIT ; commit aa011193, Copyright (c) 2026
+# Lovecast Inc., voir `THIRD_PARTY_NOTICES.md`). La TUI de Codex (0.156 et suivants) démarre sinon un
+# serveur d'app partagé qui lance les hooks de tous les Codex avec l'environnement du premier terminal :
+# `--no-daemon` en tête pour la TUI seule (sans sous-commande, `resume`, `fork`), jamais devant une autre
+# sous-commande ni avec `--remote` ou un `--no-daemon` déjà là. Sous-commande : le premier argument (avant
+# `--`) que liste la section `Commands:` de `codex --help`, lue une fois par shell (au premier appel où
+# `codex` est trouvé). Définie seulement dans un terminal de Nyris (`NYRIS_HOOK`) et si l'utilisateur n'a
+# pas sa propre fonction ; le mot `function` empêche un alias `codex` de réécrire l'en-tête, et l'alias
+# reste le sien. `set -u` et `set -e` tenus.
+if [ -n "${NYRIS_HOOK-}" ] && ! declare -F codex >/dev/null 2>&1; then
+  function codex {
+    local __nyris_a __nyris_l __nyris_help= __nyris_in= __nyris_sub= __nyris_skip=
+    if [ -z "${__nyris_codex_nd-}" ] && type -P codex >/dev/null 2>&1; then
+      __nyris_codex_nd=0
+      __nyris_codex_cmds=' agents queue '
+      __nyris_help=$(command codex --help 2>/dev/null </dev/null) || :
+      case $__nyris_help in *--no-daemon*) __nyris_codex_nd=1 ;; esac
+      while IFS= read -r __nyris_l; do
+        if [ -z "$__nyris_in" ]; then
+          [ "$__nyris_l" != 'Commands:' ] || __nyris_in=1
+          continue
+        fi
+        [ -n "$__nyris_l" ] || break
+        case $__nyris_l in
+          '  '[!\ ]*) __nyris_a=${__nyris_l#  }; __nyris_codex_cmds+="${__nyris_a%% *} " ;;
+        esac
+        case $__nyris_l in
+          *'[alias'*': '*']'*)
+            __nyris_a=${__nyris_l#*\[alias}; __nyris_a=${__nyris_a#*: }; __nyris_a=${__nyris_a%%\]*}
+            __nyris_codex_cmds+="${__nyris_a//,/ } "
+            ;;
+        esac
+      done <<<"$__nyris_help"
+    fi
+    if [ "${__nyris_codex_nd-}" = 1 ]; then
+      for __nyris_a in "$@"; do
+        case $__nyris_a in
+          --) break ;;
+          --no-daemon|--remote|--remote=*) __nyris_skip=1; break ;;
+          ''|-*|*[[:space:]]*) ;;
+          *)
+            if [ -z "$__nyris_sub" ]; then
+              case $__nyris_codex_cmds in *" $__nyris_a "*) __nyris_sub=$__nyris_a ;; esac
+            fi
+            ;;
+        esac
+      done
+      case $__nyris_skip/$__nyris_sub in
+        /|/resume|/fork) set -- --no-daemon "$@" ;;
+      esac
+    fi
+    command codex "$@"
+  }
+fi
+
 # Première invite à `$?` = 0, quoi qu'aient laissé les fichiers lus avant (macOS : dernière ligne de
 # `/etc/bashrc` sans `TERM_PROGRAM` reconnu) : sinon `exit` seul sortirait avec 1.
 builtin true
