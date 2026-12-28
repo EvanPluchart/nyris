@@ -231,7 +231,8 @@ est public : aucun chemin, compte, site, appareil ni réglage du propriétaire n
   - features `Win32_UI_Accessibility`, `Win32_UI_Input_KeyboardAndMouse`, `Win32_Security_Cryptography`,
         `Win32_Media_MediaFoundation`, `Win32_System_Com`, `Win32_System_Variant`, `Win32_System_Ole`,
     `Win32_System_DataExchange`, `Win32_System_Threading`, `Win32_System_Pipes`, `Win32_Security`,
-    `Win32_UI_WindowsAndMessaging`, `Win32_Graphics_Gdi`, `Foundation`, `Security_Credentials_UI` du crate `windows`
+    `Win32_UI_WindowsAndMessaging`, `Win32_Graphics_Gdi`, `Foundation`, `Win32_Security_WinTrust` (Authenticode ;
+    `windows-sys` 0.61 suffit pour elle et pour `CreateProcessW`), `Security_Credentials_UI` du crate `windows`
     **0.62.2** (celui de gpui, au lock) pris en dépendance directe (le workspace n'a que `windows-sys`, qui n'a ni COM ni
     WinRT) ; `atspi`, `zbus`, `x11rb` (feature `xtest`), `ashpd` (MIT, portails GlobalShortcuts et capture) et `oo7`
     (MIT, Secret Service), déjà au lock ;
@@ -972,7 +973,8 @@ file open` (J9) quand l'extension la désigne (`preview::route_by_mime`, un seul
   un navigateur porte le profil réel — si faux : un agent ne pilote pas un terminal tiers, qu'il remplace par son
   propre shell.
 - **Arrière-plan d'abord.** Une action qui demanderait le premier plan sort avec 1, `foreground_required`, sauf
-  `--restore-window` sur une app dont l'accord le permet ; alors refus si l'humain a tapé ou bougé depuis moins de
+  `--restore-window` sur une app dont l'accord le permet (avec `--restore-window` et sans cet accord : sortie 3, carte
+  « premier plan » `CONSENT_COMPUTER_FOREGROUND`) ; alors refus si l'humain a tapé ou bougé depuis moins de
   1 s (`user_active`, lu par `CGEventSourceSecondsSinceLastEventType` sans accord TCC) ; la fenêtre vient devant, le
   pointeur revient ; tout mouvement de l'humain interrompt. Sous Windows, UIPI bloque `SendInput` vers une fenêtre
   élevée : échec sûr, raison « fenêtre élevée ».
@@ -1013,9 +1015,12 @@ file open` (J9) quand l'extension la désigne (`preview::route_by_mime`, un seul
   tâche 1, un assembleur de paquet de développement (`cargo xtask dev-bundle`, crate `xtask` du workspace) qui produit
   `target/<profil>/Nyris.app/Contents/{MacOS/nyris-daemon, MacOS/nyris-app, Helpers/Nyris Computer Use.app,
   Info.plist}` ; J14a le reprend pour la version publiée ; J12f s'en sert pour déclarer `http`, `https` et
-  `public.html`** — l'aide, sa vérification du pair et le navigateur par défaut exigent un paquet — si faux : J14a
+  `public.html` ; comme J12f passe avant J12j (R55), **le premier des deux plans fusionné crée `xtask` et l'assembleur,
+  l'autre le reprend** (il remplace aussi le `scripts/macos-dev-app.sh` promis par J6c, et le paquet porte
+  `nyris-pty-host` et la CLI, que le démon et l'app cherchent à côté de leur exécutable)** — l'aide, sa vérification du pair et le navigateur par défaut exigent un paquet — si faux : J14a
   remplace l'assembleur, rien d'autre ne change. Comme `open` ne transmet pas l'environnement, l'aide lit son
-  `NYRIS_HOME` dans `Contents/Resources/nyris-home` (écrit par le démon avant le lancement, 0600), jamais dans
+  `NYRIS_HOME` dans `Nyris.app/Contents/Resources/nyris-home` — le paquet de l'app, pas celui de l'aide, dont la
+  signature casserait — (écrit par le démon avant le lancement, 0600 ; pour un paquet signé, J14a déplacera ce fichier), jamais dans
   l'environnement ni `argv`.
 - Ruling R28: **en développement, l'aide est un artefact mis en cache par l'empreinte de ses entrées (sources, extrait
   du `Cargo.lock`, version du compilateur) : tant que l'empreinte ne bouge pas, le même binaire est recopié et
@@ -1614,6 +1619,11 @@ Aucune ne bloque : chaque plan suit la recommandation tant que la réponse n'est
 - **Q4 — Appareils physiques.** Un téléphone Android branché et un Mac avec Xcode et `idb` sont nécessaires aux
   vérifications manuelles (§6). *Recommandation* : faire ces vérifications à la fin de J12l, sur les appareils du
   propriétaire, sans rien en écrire dans le dépôt.
+- **Q6 — Artefacts binaires de tiers.** `scrcpy-server` (fichier, SHA-256, NOTICE) et une courte vidéo H.264 de
+  test doivent entrer dans le dépôt, et les agents de construction ne font aucune commande réseau. *Recommandation* :
+  le propriétaire (ou la CI, à l'étape de build, version et empreinte épinglées) les récupère une fois depuis la
+  publication officielle de scrcpy 2.4 ; jamais à l'exécution. Les crates neufs du §3 se téléchargent normalement par
+  `cargo` au build.
 - **Q5 — Partager une page en artefact (l. 718, `[cloud]`).** Il faut un service d'hébergement (compte tiers ou
   serveur). *Recommandation* : hors v1 ; si on le veut, le faire après J11 par un lien servi par le relais auto-hébergé,
   sans tiers.

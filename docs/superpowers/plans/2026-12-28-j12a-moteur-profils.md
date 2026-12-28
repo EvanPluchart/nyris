@@ -461,7 +461,7 @@ et `debug_never_prints_values` (tâche 1).
 
 **Atelier** (R40) : J12a ne dessine rien ; ses données le préparent : « l'ambre `#e0a458` garde ses quatre usages
 (focus, non-lu, setup en cours, ligne de dépôt) ; le curseur de l'agent, son badge et la bordure du computer use
-prennent la couleur de l'agent (un des 9 `TAB_TONES`, jamais l'ambre) ; les cartes d'accord sont neutres (fond
+prennent la couleur de l'agent (`TAB_TONES[hash(agent_session_id) % 6]`, six tons sans orange, jaune ni gris, R40) ; les cartes d'accord sont neutres (fond
 `#121316`, bordure du thème, boutons neutres) ». Graphite `#0e0f11` ; textes d'interface en français ; toute taille par
 `zoom::scaled`. `ConsentCard`, `BrowserTabAgent` portent le **ton** de l'agent (indice de `TAB_TONES`), jamais une
 couleur.
