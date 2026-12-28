@@ -231,7 +231,7 @@ est public : aucun chemin, compte, site, appareil ni réglage du propriétaire n
   - features `Win32_UI_Accessibility`, `Win32_UI_Input_KeyboardAndMouse`, `Win32_Security_Cryptography`,
         `Win32_Media_MediaFoundation`, `Win32_System_Com`, `Win32_System_Variant`, `Win32_System_Ole`,
     `Win32_System_DataExchange`, `Win32_System_Threading`, `Win32_System_Pipes`, `Win32_Security`,
-    `Win32_UI_WindowsAndMessaging`, `Win32_Graphics_Gdi`, `Foundation`, `Win32_Security_WinTrust` (Authenticode ;
+    `Win32_UI_WindowsAndMessaging`, `Win32_Graphics_Gdi`, `Foundation`, `Win32_System_WinRT` (Windows Hello), `Win32_Security_WinTrust` (Authenticode ;
     `windows-sys` 0.61 suffit pour elle et pour `CreateProcessW`), `Security_Credentials_UI` du crate `windows`
     **0.62.2** (celui de gpui, au lock) pris en dépendance directe (le workspace n'a que `windows-sys`, qui n'a ni COM ni
     WinRT) ; `atspi`, `zbus`, `x11rb` (feature `xtest`), `ashpd` (MIT, portails GlobalShortcuts et capture) et `oo7`
@@ -585,8 +585,8 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
   (règle R13) ; fermer la fenêtre vaut « Rattacher »** — le moteur sert tout le
   profil, donc tous les espaces qui l'utilisent ; la fenêtre peut afficher `chrome://` — si faux : un moteur détaché
   par espace serait possible, au prix d'un second processus sur le même dossier de profil, que Chrome refuse.
-- **Émulation d'appareil** (l. 708, 528) : préréglages (iPhone, Pixel, iPad, bureau 1280, 1440, 1920 ; liste d'Orca,
-  créditée) et taille libre ; `Emulation.setDeviceMetricsOverride`, `setTouchEmulationEnabled`, agent utilisateur
+- **Émulation d'appareil** (l. 708, 528) : préréglages d'Orca (Mobile S, M, L, Tablet, Laptop, Laptop L,
+  Desktop ; crédités) et taille libre ; `Emulation.setDeviceMetricsOverride`, `setTouchEmulationEnabled`, agent utilisateur
   mobile ; l'image garde le rapport de l'appareil.
 - **Terminal flottant** (l. 704) : il n'a pas de barre d'onglets ; un lien ouvert depuis lui, ou ⌘T dans lui, ajoute
   une feuille `browser` en split dans la disposition `floating` (`floating.rs`).
@@ -697,7 +697,7 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
   d'entrées, période), extensions (noms) ; texte en clair : « Ces cookies vous connectent à ces sites. Un agent n'y
   aura accès qu'avec votre accord, une fois par session. »
 - **Cookies** (`daemon::browser::import::cookies`) : la base `<profil>/Network/Cookies` (Chromium 96 et suivants ;
-  `<profil>/Cookies` avant) est **copiée** (avec son `-journal`) dans un dossier temporaire 0700, ouverte en lecture
+  `<profil>/Cookies` avant) est **copiée** (avec ses `-journal` et `-wal`, selon le mode de la base) dans un dossier temporaire 0700, ouverte en lecture
   seule par `rusqlite`, puis effacée ; sous Windows la base est verrouillée tant que le navigateur tourne : la copie
   échoue en `import_source_locked` (« Fermez <navigateur> puis réessayez »). Depuis `meta.version` ≥ 24, le clair
   commence par le SHA-256 (32 octets) de `host_key`, vérifié puis retiré, sur tous les OS. Conversions :
@@ -732,18 +732,19 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
 
 ### 5.10 Gestionnaire de mots de passe (l. 711)
 
-- **Coffre** (`daemon::secrets::vault`) : fichier `<NYRIS_HOME>/secrets/browser-passwords.vault` (0600), index (sites,
+- **Coffre** (`daemon::secrets::vault`) : un fichier par coffre (format ci-dessous), index (sites,
   identifiants, dates) scellé par AES-256-GCM, chaque mot de passe et chaque note scellés à part (R6). Clé maîtresse de
   256 bits tirée par `getrandom`, gardée dans le magasin du système : élément de trousseau `Nyris — coffre` (macOS,
   `security-framework`), blob `CryptProtectData` lié à l'utilisateur (Windows), élément Secret Service
-  (`zbus`, collection par défaut) sous Linux. Pas de magasin (Linux sans Secret Service) : le coffre est désactivé
+  (`oo7`, collection par défaut) sous Linux. Pas de magasin (Linux sans Secret Service) : le coffre est désactivé
   avec une ligne du guide ; **jamais de clé dans un fichier en clair**.
 - **Plusieurs coffres** (« vaults » d'Orca) : un coffre par profil de Nyris qui en a l'usage, plus le coffre « Commun » ;
   chaque profil `ask` ou `deny` choisit le sien. **Format** : un fichier par coffre,
   `<NYRIS_HOME>/secrets/vaults/<vault_id>.vault` (0600), JSON `{ "version": 1, "index": <scellé>, "passwords": {
   <entry_id>: <scellé> }, "notes": { <entry_id>: <scellé> } }` ; chaque scellé est AES-256-GCM avec un nonce aléatoire
   de 96 bits et, en données associées, `vault_id ‖ entry_id ‖ "password" | "note" | "index"` (sinon qui peut écrire
-  le fichier échangerait les scellés de deux sites, défaut présent chez Orca) ; écriture atomique (temporaire,
+  le fichier échangerait les scellés de deux sites ; Orca lie de même type, identifiant et origine, que le
+  plan J12e encode à longueur préfixée) ; écriture atomique (temporaire,
   `fsync`, `rename`) ; une clé maîtresse par coffre ; « Changer la clé » descelle tout, rescelle, puis remplace
   l'élément du magasin. Sous Windows, la clé est un blob `CryptProtectData` dans
   `secrets/vaults/<vault_id>.key.dpapi` ; sous Linux, un élément Secret Service par `oo7`.
@@ -798,7 +799,8 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
 - **Clés d'accès** : clés USB (FIDO2) et clés d'accès de la plate-forme dans la fenêtre détachée seulement (Chrome sait
   les servir avec une fenêtre) ; dans la feuille diffusée, une demande WebAuthn montre « Cette page demande une clé —
   Ouvrir dans une fenêtre Chrome ». Détection sans activer le domaine `WebAuthn` (qui détournerait toutes les
-  demandes vers un authentificateur virtuel) : le script du monde isolé de §5.10 enveloppe
+  demandes vers un authentificateur virtuel) : un script du **monde principal** (un monde isolé ne voit pas
+  les appels de la page) enveloppe
   `navigator.credentials.create` et `get` et signale l'appel par sa liaison, sans rien bloquer. L'authentificateur virtuel de CDP reste un outil d'agent (`set credentials`).
 - **Identité** : §5.2.
 
@@ -1295,7 +1297,7 @@ Fichiers neufs, importés par `daemon.proto` (ordre alphabétique) ; chaque plan
   - J12d : `BrowserDesign { tab_id, oneof op { enter, pick, annotate, edit, remove, list, send, draw } }` →
     `BrowserDesignResult`, `BrowserRecording { oneof op { start, stop, list, export_mp4, remove } }` ;
   - J12e : `BrowserData { oneof op { import_scan, import_preview, import_run, vault_list, vault_save, vault_delete,
-    vault_reveal, vault_copy, vault_fill, vault_import_csv, vault_export_csv, vault_never } }` → `BrowserDataResult` ;
+    vault_reveal, vault_copy, vault_fill, vault_edit, vault_import_csv, vault_export_csv, vault_never } }` → `BrowserDataResult` ;
     `BrowserPageEvent.password_offer` (sans mot de passe) ; `reveal` et `copy` ne répondent qu'à une connexion
     `Desktop` après réauthentification (§5.10). **Trames qui portent un mot de passe** : réponses de
     `vault_reveal` et `vault_copy` (le démon, en tâche de fond, n'a pas le presse-papiers de la session), requêtes de
