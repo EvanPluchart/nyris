@@ -629,7 +629,7 @@ téléphone.
   les empreintes avant de décoder ; les cibles sont nommées par identifiants immuables** — pourquoi : protobuf n'a pas
   d'encodage canonique entre prost, Wire et swift-protobuf ; signer des octets ferme l'écart entre l'action montrée et
   l'action exécutée — coût si faux : le client garde les octets de la requête entre défi et envoi.
-- **Réponses ordinaires** (« Oui » une fois, « Non », courrier, portes `--human`, `ApprovalAnswer` de J10) : `control`
+- **Réponses ordinaires** (« Oui » une fois, « Non », courrier, portes `--human`, `HumanAnswer` de J10) : `control`
   de genre humain, sans preuve — pourquoi : équivalent de taper la réponse dans le terminal de l'agent, ce que
   `control` permet ; une biométrie à chaque « Oui » rendrait le téléphone inutilisable pour l'usage du propriétaire.
 - **Récapitulatif** :
@@ -638,7 +638,7 @@ téléphone.
   |---|---|---|---|
   | accès complet, élargir une permission | preuve humaine | tunnel de l'app | sortie 3 |
   | confiance d'un dépôt ou d'une recette, source de tickets, plan de skill ou plugin | preuve humaine | tunnel de l'app | sortie 3 (`--approve` de J8 garde son sens local) |
-  | « Oui » une fois, `ApprovalAnswer`, porte `--human` | oui | oui | sortie 3 |
+  | « Oui » une fois, `HumanAnswer`, porte `--human` | oui | oui | sortie 3 |
   | « Non » | oui | oui | oui |
   | saisie vers une permission ou une question de Nyris | oui | oui | `term_send_refused` |
   | commandes rapides, importer une session d'agent | oui | oui | non |
@@ -2058,3 +2058,19 @@ chacun est écrit en entier, avec son pourquoi et son coût, dans la section « 
 
 **Ordre.** Ruling: **les parties « app » des tâches 9 à 11 de J11f et sa tâche 12 partent après la fusion de J11e** —
 pourquoi : elles ont besoin de `Hosts` — coût si faux : J11f et J11e ne sont parallèles que pour le démon.
+
+## 17. Réconciliation inter-jalons (2026-12-28)
+
+Cette section vient de la relecture croisée des specs et plans J10 à J14 (`.superpowers/sdd/docs-j10-j14-cross-review.md`
+dans l'arbre de travail du coordinateur). **Elle prime sur le texte qui précède** là où elle le précise ou le contredit ;
+les plans du 2026-12-28 de ce jalon sont corrigés en conséquence. Règle générale : le premier jalon de la chaîne
+J10 → J11 → J12 → J13 → J14 qui pose un module, une capacité, une table, un message ou une grammaire le possède ; les
+suivants l'étendent (« Modify », `ALTER`, variantes neuves) et ne le recréent jamais.
+
+### 17.1 Portées (C1)
+
+`link::scope::rule(&Method) -> Rule` (§5.10, J11a2) est **le seul** mécanisme de portée de Nyris : ni option
+`(nyris.scope)`, ni `Scope` propre à un domaine. J11a2 classe les requêtes de J0 à J10 sous leurs noms réels ; pour J10,
+ceux de la spec J10 du 2026-12-28 (§10.1), et non ceux du 2026-12-24 (`worker_stop`, `approval_answer`, `orch_brief`…
+n'existent plus). J12, J13 et J14 ajoutent chacun le bras de chaque requête qu'ils créent, dans la tâche qui la crée,
+d'après la table de leur spec (J12 §11, J13 §12, J14 §15).

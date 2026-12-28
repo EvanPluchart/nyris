@@ -1565,3 +1565,19 @@ Un sous-agent neuf a relu cette spec comme un constructeur (2026-12-27). Ses ré
   - `ChatSend.sender = 60` ;
   - `AgentHookEvent.tool_input = 26` (J10b).
 - **Note pour J6** (§14) : `agent_working` sur l'ambre contredit la règle « ambre réservé » ; J10 ne s'en sert pas.
+
+## 16. Réconciliation inter-jalons (2026-12-28)
+
+Cette section vient de la relecture croisée des specs et plans J10 à J14 (`.superpowers/sdd/docs-j10-j14-cross-review.md`
+dans l'arbre de travail du coordinateur). **Elle prime sur le texte qui précède** là où elle le précise ou le contredit ;
+les plans du 2026-12-28 de ce jalon sont corrigés en conséquence. Règle générale : le premier jalon de la chaîne
+J10 → J11 → J12 → J13 → J14 qui pose un module, une capacité, une table, un message ou une grammaire le possède ; les
+suivants l'étendent (« Modify », `ALTER`, variantes neuves) et ne le recréent jamais.
+
+### 16.1 Portées sur un lien (C1)
+
+J11a2 classe toutes les requêtes de J10 (216 à 259) dans `link::scope::rule`, sous leurs noms du 2026-12-28 (§10.1) :
+`orch_dispatch { show, brief }` en `Read`, `{ inject }` en `Control` ; `worker_end` et `worker_permission { deny }` en
+`Control`, `worker_permission { approve }` par `refusal(conn)` ; `human_answer` en `ControlHuman` ; `tracker_source_set`
+et `tracker_source_remove` en `HumanGesture` ; `j10_settings_set` en `LocalOnly`. J10 n'a rien à écrire dans
+`link/scope.rs`, qui n'existe pas encore à sa fusion.

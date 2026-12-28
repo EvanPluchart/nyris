@@ -12,6 +12,11 @@ les autres partagent et rien de visible pour l'humain hors d'une fiche de régla
 - le filtre de sortie (`outbound/filter.rs`) ;
 - les coutures de test (`Seams` de J8a étendues) et les faux services HTTP en boucle locale.
 
+**Portées (réconciliation du 2026-12-28, spec §12.1).** Chaque tâche de ce plan qui branche une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J13A`), variante par variante selon la table
+du §12.1 de la spec, avec sa ligne de `scope_rule_exhaustive` et un cas de `tests/link.rs` (lien `read` : une lecture
+permise, une écriture `scope_denied`).
+
 **Goal :** un secret posé dans l'app vit dans le trousseau, n'apparaît dans aucun journal, aucun `argv`, aucun
 environnement d'enfant, aucune réponse du démon ; un appel HTTP sortant le porte sans le montrer à `ps` ; un texte qui
 le contient, sous n'importe laquelle de ses formes encodées, est retenu.

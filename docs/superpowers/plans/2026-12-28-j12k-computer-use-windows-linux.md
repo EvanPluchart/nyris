@@ -14,6 +14,11 @@ est poussé sur `origin/j6a` sans être fusionné ; J6b à J11 n'existent qu'en 
 2026-12-28 sont écrits mais aucun n'est construit (J12a, J12b et J12j relus pour leurs noms). Chaque nom repris est cité avec son plan ; **la tâche 1 relève les noms réels** (Step 0) et corrige ce plan
 avant tout le reste si l'un a changé.
 
+**Portées (réconciliation du 2026-12-28, spec §11.1).** Chaque tâche de ce plan qui ajoute une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J12K`) : lecture → `Read`, carte ou geste
+humain → `HumanGesture`, reste → `LocalOnly` (J12m ouvre ensuite `Control` et `ControlHuman`) ; test : la ligne de
+`scope_rule_exhaustive` (J11a2). Pas d'option `(nyris.scope)`.
+
 **Goal :** le même `nyris computer …` marche sous Windows (UI Automation en arrière-plan, `SendInput` au premier plan
 accordé, captures par `windows-capture`) et sous Linux (AT-SPI ; X11 : XTest et `XGetImage` ; Wayland : arbre, actions
 AT-SPI et captures KDE, Hyprland et Sway, **sans entrée de synthèse** jusqu'à J14, R30), avec les mêmes refus

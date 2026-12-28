@@ -17,6 +17,11 @@ existent), **J12a et J12b non plus** : leurs plans du 2026-12-28 (`2026-12-28-j1
 plans du 2026-12-24 cités. **La tâche 1 relève tous les noms réels (Step 0) et corrige ce plan avant tout le reste**
 si l'un a changé à la fusion.
 
+**Portées (réconciliation du 2026-12-28, spec §11.1).** Chaque tâche de ce plan qui ajoute une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J12C`) : lecture → `Read`, carte ou geste
+humain → `HumanGesture`, reste → `LocalOnly` (J12m ouvre ensuite `Control` et `ControlHuman`) ; test : la ligne de
+`scope_rule_exhaustive` (J11a2). Pas d'option `(nyris.scope)`.
+
 **Goal :** à la fin de J12c, un agent lit, pilote et teste une page de son espace par toutes les commandes `nyris
 browser` d'Orca (instantané à références, vraies entrées, lectures, attente, captures, console, réseau, interception,
 émulation, stockage, cookies, presse-papiers de l'onglet, identité, extensions), sans l'app, sous la règle du profil et
@@ -511,8 +516,8 @@ log.rs}`, `crates/nyris-cli/src/browser_agent/mod.rs` ; Test : `#[cfg(test)]` de
   --test-threads=3 agent_ j12c_ debug_never hello_ack_announces_browser_agent verbs_closed names_match log_` → FAIL.
 - [ ] **Step 3 : implémenter** le proto, la constante, les `Debug`, la méthode du client, la branche de `act::act`, le
   bras 335, `exit_for`, le squelette de la CLI.
-- [ ] **Step 4 :** même commande → PASS ; `every_request_has_explicit_scope` (J11a1, s'il est fusionné : 335 →
-  `SCOPE_READ`) vert ; portes ; porte Windows du démon.
+- [ ] **Step 4 :** même commande → PASS ; `scope_rule_exhaustive` (J11a2 ; 335 →
+  `Read`) vert ; portes ; porte Windows du démon.
 - [ ] **Step 5 : commit** « protocole : browser.agent.v1 (J12c), verbes 10–119, journal des agents ».
 
 ### Task 2 : verbes d'agent sur le bras 334 — espace de l'agent et carte `workspace_access`, cibles, profil, journal (voie L)

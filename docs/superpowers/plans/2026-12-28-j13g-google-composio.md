@@ -7,6 +7,11 @@ fusion de J13c et J13d, en parallèle de J13h. Il donne aux bots Gmail, l'agenda
 le client OAuth du propriétaire, les déclencheurs courrier et agenda, et les outils Composio par un relais MCP en stdio
 qui garde la clé dans le démon.
 
+**Portées (réconciliation du 2026-12-28, spec §12.1).** Chaque tâche de ce plan qui branche une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J13G`), variante par variante selon la table
+du §12.1 de la spec, avec sa ligne de `scope_rule_exhaustive` et un cas de `tests/link.rs` (lien `read` : une lecture
+permise, une écriture `scope_denied`).
+
 **Goal :** contre un faux Google, l'humain importe son client, se connecte (PKCE, écoute locale fermée après usage) ;
 un bot écrit un brouillon ; son `send` devient une carte ; un nouveau courriel lance l'automatisation qui l'écoute ;
 un appel d'outil Composio passe par le relais sans que la clé quitte le démon.

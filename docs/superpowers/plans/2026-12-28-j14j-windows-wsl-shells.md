@@ -8,6 +8,10 @@ de parité (au plus deux agents lourds). Numéros : table de `2026-12-28-j14a-so
 `TerminalInfo` 68 `shell_kind`, `Spawn` 48 `bundled_conpty` (`pty_host.proto`), capacités `wsl.v1` et
 `terminal.shell_kind.v1`).
 
+**Portées (réconciliation du 2026-12-28, spec §15.1).** Chaque tâche de ce plan qui ajoute une requête (ou une variante
+d'une requête existante) ajoute au même commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc
+`// J14J`), selon la table du §15.1 de la spec, avec sa ligne de `scope_rule_exhaustive`.
+
 **Goal :** « les chemins collés sont cités selon le vrai shell du terminal ; Windows a un terminal administrateur séparé,
 le ConPTY livré, les hooks d'agents, les notifications et le badge ; WSL est servi par `wsl.exe` et l'interopérabilité,
 CLI, agents, Codex et git compris » (spec §4.8, §5.16, R13, R38).

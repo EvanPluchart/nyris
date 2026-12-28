@@ -59,7 +59,7 @@ reprend `continue_on` et le chemin de dépôt de la tâche 5), J11j (relu : tabl
 Plans de J10 du 2026-12-24 (réécrits en parallèle : **chaque nom de message, de table et de fichier de J10 est « (J10,
 nom à relire sur J10 fusionné) »**) : J10a (`orchestration.proto`, `OrchSend`, `OrchMessage`, `OrchChanged`,
 `orch_runs`, `orch_dispatches`, `orch_messages`, `orch_requests`, adresses `run:`, `dispatch:`, `terminal:`, `chat:`),
-J10b (`WorkerStart`, `Worker`, `Liveness::LIVENESS_UNVERIFIABLE`, `WorkerApprove`, `WorkerDeny`, `orch_approvals`,
+J10b (`WorkerStart`, `Worker`, `Liveness::LIVENESS_UNVERIFIABLE`, `WorkerPermission { approve }`, `WorkerPermission { deny }`, `orch_approvals`,
 `placement_unsupported`, `CAP_ORCH_WORKERS`), J10c (activité, puce `@<modèle>`). Plans J6a et J6b (`ResumeSpec`,
 `resume_argv`, `agent_sessions`, `AgentResume`), J6e (historique des sessions), J8a (`--json`, sortie 3, test « un
 humain répond », `agent-context`, guides), J8b (`agent list|send|wait`), J8c (`SkillPlan`, `SkillApply`, `--approve`),
@@ -244,14 +244,14 @@ aucun implémenteur ne lance l'app, aucun processus laissé, attentes à échéa
 1. **Un expéditeur forgé** : un courrier reçu par la session pair de B qui prétend venir de C, ou dont le corps dit
    « sur mac-mini » → l'en-tête est posé par le démon qui reçoit, d'après l'appareil de la session (« sur b »). →
    tâche 2 (`sender_host_from_tunnel`).
-2. **Un pair qui sort de son exécution** : `OrchSend`, `OrchGateResolve`, `WorkerStop` vers une exécution que ce pair
+2. **Un pair qui sort de son exécution** : `OrchSend`, `OrchGateResolve`, `WorkerEnd { stop }` vers une exécution que ce pair
    n'a pas ouverte ; `TerminalInput` vers un terminal ouvert par l'humain ; `OrchMailboxSync` qui demande le courrier
    d'un autre → `scope_denied`. → tâche 1 (`peer_bound_to_run`, `peer_input_only_own_terminals`,
    `mailbox_sync_own_only`).
 3. **Un accès complet distant sans humain de l'hôte** : `WorkerStart { permission: full }` reçu d'un pair → carte sur
-   B, rien lancé ; `WorkerApprove` par le pair ou par une CLI distante → `human_required` ; par l'app d'un autre
+   B, rien lancé ; `WorkerPermission { approve }` par le pair ou par une CLI distante → `human_required` ; par l'app d'un autre
    ordinateur connectée à B par tunnel de l'app → lancé. → tâche 3 (`remote_full_access_needs_host_human`).
-4. **Un arrêt sans preuve** : B coupé → affectations `unverifiable`, aucun `WorkerStop`, aucune relance ; à la
+4. **Un arrêt sans preuve** : B coupé → affectations `unverifiable`, aucun `WorkerEnd { stop }`, aucune relance ; à la
    reconnexion, état relu, courrier relevé une fois. → tâche 3 (`unreachable_host_unverifiable_nothing_stopped`),
    tâche 2 (`federation_mailbox_offline`).
 5. **Une transcription qui écrit hors de son dossier** : `session_id` `../../.ssh/authorized_keys`, `cwd` qui sort de
@@ -319,7 +319,7 @@ Test : `#[cfg(test)]` de `nyris-protocol/src/lib.rs`, `client.rs`, `link/scope.r
   - `client.rs` : `federation_methods_need_cap`.
   - `tests/federation.rs` (A coordinateur, B hôte ; A appairé à B en `machine`) : `federation_capability_announced` ;
     `peer_bound_to_run` (session pair de A sur B : `OrchSend` vers l'exécution qu'il a ouverte → accepté ; vers une
-    exécution locale de B → `scope_denied` ; `WorkerStop` d'une affectation d'une autre exécution → `scope_denied`) ;
+    exécution locale de B → `scope_denied` ; `WorkerEnd { stop }` d'une affectation d'une autre exécution → `scope_denied`) ;
     `peer_input_only_own_terminals` (terminal ouvert par le pair → saisie acceptée ; ouvert par l'humain →
     `scope_denied`) ; `peer_never_human` (`human_challenge`, `pair_decision`, `quick_command_edit` → refusés) ;
     `coordinator_device_column_added` (base ouverte deux fois → colonne présente une fois).
@@ -393,24 +393,24 @@ relire) ; Test : `#[cfg(test)]` de `mail.rs`, `tests/federation.rs`, `crates/nyr
 `tests/federation.rs`.
 
 **Interfaces :**
-- Consumes : `Liveness::LIVENESS_UNVERIFIABLE`, `WorkerApprove`, `WorkerDeny`, `orch_approvals`, `lifts_permissions`
+- Consumes : `Liveness::LIVENESS_UNVERIFIABLE`, `WorkerPermission { approve }`, `WorkerPermission { deny }`, `orch_approvals`, `lifts_permissions`
   (J8b règle 9, repris par J10b) (J10, noms à relire) ; règles de geste humain de J11a2 et J11b (`desktop` par tunnel de
   l'app, `mobile` avec preuve) ; `PeerLinks` (tâche 2).
 - Produces :
   - sur l'hôte : `WorkerStart { permission: full }` venu d'un pair → affectation `starting`, `waiting = "full_access"`,
     carte d'approbation « Lancer <agent> en accès complet dans <espace>, demandé par <machine A> » (dans l'app de B,
     dans l'app de tout ordinateur connecté à B par tunnel de l'app, sur les téléphones appairés à B) ; rien n'est lancé ;
-    `WorkerApprove` qui lève une permission est un geste humain (`HumanGesture`) : `desktop` par tunnel de l'app ou
-    local, `mobile` avec preuve → lancé ; pair, `cli` distante → `human_required` (sortie 3) ; `WorkerDeny` →
+    `WorkerPermission { approve }` qui lève une permission est un geste humain (`HumanGesture`) : `desktop` par tunnel de l'app ou
+    local, `mobile` avec preuve → lancé ; pair, `cli` distante → `human_required` (sortie 3) ; `WorkerPermission { deny }` →
     affectation `failed`, `stop_reason = "full_access_denied"`.
   - sur le coordinateur : session pair perdue → chaque affectation miroir vivante passe `LIVENESS_UNVERIFIABLE`
-    (« invérifiable — <machine> hors ligne ») ; **aucun** `WorkerStop`, aucune relance, aucun règlement automatique
+    (« invérifiable — <machine> hors ligne ») ; **aucun** `WorkerEnd { stop }`, aucune relance, aucun règlement automatique
     (ni l'auto-libération de J10b) tant qu'elle l'est ; reconnexion → `WorkerGet` sur l'hôte, état recopié, puis
     règlement ordinaire ; le coordinateur ne marque jamais adopté un agent distant en accès complet.
 - [ ] **Step 1 : tests rouges** (`tests/federation.rs`) : `remote_full_access_needs_host_human` (carte sur B ;
-  `WorkerApprove` par le pair → `human_required` ; par une CLI distante → `human_required`, sortie 3 ; par l'app de test
+  `WorkerPermission { approve }` par le pair → `human_required` ; par une CLI distante → `human_required`, sortie 3 ; par l'app de test
   de A connectée à B par tunnel de l'app → lancé) ; `remote_full_access_denied` ;
-  `unreachable_host_unverifiable_nothing_stopped` (B coupé : `unverifiable`, journal de B sans `WorkerStop`, aucune
+  `unreachable_host_unverifiable_nothing_stopped` (B coupé : `unverifiable`, journal de B sans `WorkerEnd { stop }`, aucune
   relance, horloge simulée au-delà de l'auto-libération → rien) ; `reconnect_rereads_state` (le travailleur a fini
   pendant la coupure → réglé `done` à la reconnexion, une seule fois).
 - [ ] **Step 2 :** `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 -p nyris-daemon -- --test-threads=3

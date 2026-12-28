@@ -427,7 +427,7 @@ PathLabel.swift}`, `Nyris/Core/Sessions.swift`, `Nyris/Store/TraceEntry.swift` ;
 UndoBanner.swift}` ; Test : `NyrisTests/Agents/AgentsModelTests.swift`, `NyrisUITests/AgentsUITests.swift`.
 
 **Interfaces :**
-- Consumes : activité de J10 (version du 2026-12-24 ; `ActivityList`, `ActivityChanged`, `ApprovalAnswer`, porte
+- Consumes : activité de J10 (version du 2026-12-24 ; `ActivityList`, `ActivityChanged`, `HumanAnswer`, porte
   `--human` ; noms à relire) avec `snoozed_until` (1010), `settled_at` (1011) ; `AttentionSet` (281, R37) ;
   `ChatRespond` (J7) ; `Outbox.enqueue` (T10) ; `HumanGesture` (T9).
 - Produces : comme J11k2 T6 : sections, non lus en ambre ; `.swipeActions` « Classer », « Plus tard » (`SnoozeSheet` :
@@ -438,7 +438,7 @@ UndoBanner.swift}` ; Test : `NyrisTests/Agents/AgentsModelTests.swift`, `NyrisUI
 - [ ] **Step 1 : tests rouges** : `agents_sorted_needs_you_first`, `snoozed_hidden_until_due`,
   `swipe_undo_sends_nothing`, `swipe_settle_sends_client_op_id`, `snooze_times`, `yes_once_no_biometric`,
   `widen_permission_needs_human`, `subagent_request_in_parent_card`, contrats `golden_activity_list_replays`,
-  `golden_approval_answer_replays`, `golden_attention_set_replays` ; XCUITest `swipe_actions_in_accessibility_rotor`.
+  `golden_human_answer_replays`, `golden_attention_set_replays` ; XCUITest `swipe_actions_in_accessibility_rotor`.
 - [ ] **Step 2 :** → FAIL. **Step 3 :** implémenter. **Step 4 :** → PASS.
 - [ ] **Step 5 :** commit « ios : agents de toutes les machines, glisser avec annulation, besoin de vous ».
 

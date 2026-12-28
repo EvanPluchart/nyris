@@ -208,7 +208,7 @@ Repris de la spec, mot pour mot pour ce qui touche J11k2.
   usage ; la clé humaine demande la biométrie à chaque geste humain** ».
 - R2 : « une requête prouvée laisse `Request.method` vide et met dans `human_proof.method` l'encodage d'un `Request`
   qui n'a que son `oneof` (ni `id`, ni `human_proof`) ». « Réponses ordinaires (« Oui » une fois, « Non », courrier,
-  portes `--human`, `ApprovalAnswer` de J10) : `control` de genre humain, sans preuve ».
+  portes `--human`, `HumanAnswer` de J10) : `control` de genre humain, sans preuve ».
 - « **Gestes humains** : l'invite biométrique dit l'action en clair (« Lancer Claude en accès complet dans api-fix, sur
   mac-mini »), lue par le lecteur d'écran avant la biométrie. »
 
@@ -499,7 +499,7 @@ PairFlowTest.kt` (CI).
 `agents/AgentsViewModelTest.kt`, `app/src/androidTest/…/agents/AgentsScreenTest.kt` (CI).
 
 **Interfaces :**
-- Consumes : activité de J10 (version du 2026-12-24 : `ActivityList`, `ActivityChanged`, `ApprovalAnswer`, porte
+- Consumes : activité de J10 (version du 2026-12-24 : `ActivityList`, `ActivityChanged`, `HumanAnswer`, porte
   `--human` `OrchGateResolve` ; noms à relire sur le kit) avec `snoozed_until` (1010) et `settled_at` (1011) ;
   `AttentionSet { client_op_id, oneof target { activity_event_id, terminal_id }, oneof action { read, settle,
   snooze_until_ms, reopen } }` (281, R37, J11d T1) ; cartes de permission du chat (`ChatRespond`, J7) ; `Outbox` (T9, interface : `enqueue`) ;
@@ -513,13 +513,13 @@ PairFlowTest.kt` (CI).
     `Outbox.enqueue(AttentionSet)` avec un `client_op_id` neuf (UUID) ; mêmes actions dans les actions personnalisées
     d'accessibilité.
   - `NeedsYouCard` : question ou permission (« Oui », « Non » : réponses ordinaires sans preuve ; « Oui, et ne plus
-    demander » → `HumanGesture`) ; proposition d'`approve` (`ApprovalAnswer`) ; porte `--human` ; demande d'un
+    demander » → `HumanGesture`) ; proposition d'`approve` (`HumanAnswer`) ; porte `--human` ; demande d'un
     sous-agent montrée dans la carte du fil parent (l. 678).
 - [ ] **Step 1 : tests rouges** : `agents_sorted_needs_you_first` ; `snoozed_hidden_until_due` ;
   `swipe_undo_sends_nothing` (temps virtuel : « Annuler » à 4 s → aucune requête) ; `swipe_settle_sends_client_op_id`
   (à 5 s → une `AttentionSet` en file avec un `client_op_id`) ; `snooze_times` (ce soir, demain, fuseau du téléphone) ;
   `yes_once_no_biometric` ; `widen_permission_needs_human` ; `subagent_request_in_parent_card` ; contrats
-  `golden_activity_list_replays`, `golden_approval_answer_replays`, `golden_attention_set_replays` ; Compose (CI)
+  `golden_activity_list_replays`, `golden_human_answer_replays`, `golden_attention_set_replays` ; Compose (CI)
   `swipe_actions_in_accessibility_menu`.
 - [ ] **Step 2 :** → FAIL. **Step 3 :** implémenter. **Step 4 :** → PASS ; CI verte.
 - [ ] **Step 5 :** commit « android : agents de toutes les machines, glisser avec annulation, besoin de vous ».

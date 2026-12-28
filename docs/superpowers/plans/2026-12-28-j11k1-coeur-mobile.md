@@ -542,7 +542,7 @@ host-testing.sh,check-release-symbols.sh}`, `crates/nyris-daemon/tests/mobile_go
     octet) ; un scénario par fichier, **repris sans doublon** si J11a1 à J11d en ont déjà enregistré un du même nom :
     `status` (`GetStatus`), `projects` (`ProjectList`), `terminal_attach` (`TerminalAttach` en pilote puis
     `observer`), `terminal_input`, `terminal_scrollback`, `chat_attach` (`after_seq`, J7), `chat_send` (deux fois le
-    même `message_id` → une seule réponse effective, J7), `chat_respond` (J7), `activity_list` et `approval_answer` (J10,
+    même `message_id` → une seule réponse effective, J7), `chat_respond` (J7), `activity_list` et `human_answer` (J10,
     version du 2026-12-24, noms à relire), `attention_set` (deux fois le même `client_op_id` → même reçu),
     `human_challenge_full_access` (`HumanChallenge` puis requête prouvée, R2), `pair_pending_decision` (`PairPending`,
     `PairDecision` avec preuve), `remote_host_list`, `notify_register_unifiedpush`, `notify_register_ntfy`,

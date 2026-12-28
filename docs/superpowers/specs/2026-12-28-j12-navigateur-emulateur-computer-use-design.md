@@ -1288,7 +1288,7 @@ Fichiers neufs, importés par `daemon.proto` (ordre alphabétique) ; chaque plan
     `BrowserTabNavigate { tab_id, oneof op { goto, back, forward, reload, stop } }`, `BrowserDownload { oneof op {
     list, save_to, cancel, remove, reveal } }`, `BrowserChanged { oneof kind { profiles, tabs, tab, downloads, … } }` ;
     `ConsentCard { id, kind, requester, subject, scope_options }`, `ConsentAnswer { card_id, choice }`, `ConsentList`,
-    `ConsentRequested { card, removed_id }` (les cartes de tous les domaines de J12 ; `ApprovalAnswer` de J10 réutilisé
+    `ConsentRequested { card, removed_id }` (les cartes de tous les domaines de J12 ; `HumanAnswer` de J10 réutilisé
     s'il convient, relevé à la tâche 1 de J12a) ;
   - J12b : `BrowserView { tab_id, width, height, scale } → BrowserViewOpened { stream_id }`, `BrowserInput { tab_id,
     oneof { mouse, wheel, key, ime, text, drop_files } }`, `BrowserPage { tab_id, oneof op { dialog_answer,
@@ -1640,3 +1640,20 @@ Aucune ne bloque : chaque plan suit la recommandation tant que la réponse n'est
 - **Q5 — Partager une page en artefact (l. 718, `[cloud]`).** Il faut un service d'hébergement (compte tiers ou
   serveur). *Recommandation* : hors v1 ; si on le veut, le faire après J11 par un lien servi par le relais auto-hébergé,
   sans tiers.
+
+## 11. Réconciliation inter-jalons (2026-12-28)
+
+Cette section vient de la relecture croisée des specs et plans J10 à J14 (`.superpowers/sdd/docs-j10-j14-cross-review.md`
+dans l'arbre de travail du coordinateur). **Elle prime sur le texte qui précède** là où elle le précise ou le contredit ;
+les plans du 2026-12-28 de ce jalon sont corrigés en conséquence. Règle générale : le premier jalon de la chaîne
+J10 → J11 → J12 → J13 → J14 qui pose un module, une capacité, une table, un message ou une grammaire le possède ; les
+suivants l'étendent (« Modify », `ALTER`, variantes neuves) et ne le recréent jamais.
+
+### 11.1 Portées (C1)
+
+L'option `(nyris.scope)` et les constantes `SCOPE_*` sont retirées : J11 est fusionné avant J12 et la règle d'une
+requête est un bras de `link::scope::rule` (J11a2), au `match` exhaustif. Chaque tâche de J12 qui ajoute une requête
+ajoute son bras au même commit (règle initiale : lecture → `Read`, carte ou geste humain → `HumanGesture`, reste →
+`LocalOnly`) ; J12m T1 ouvre ensuite `Control` et `ControlHuman` selon sa table (variante par variante dans le bras de
+la requête, sans fonction `op_scope`). La preuve est `scope_rule_exhaustive` de J11a2, et non
+`every_request_has_explicit_scope`.

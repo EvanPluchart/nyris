@@ -15,6 +15,11 @@ J8d (serveurs MCP connus, vérification), J9d (aperçu Markdown). La colonne « 
 (`2026-12-28-j12f-apercu-visionneuses.md`) ; J12b à J12e ne sont pas écrits (noms de la spec). **La tâche 1 relève les
 noms réels** (Step 0), et surtout **ce que chaque adaptateur de J7 transmet d'une MCP App** (point du §5.14).
 
+**Portées (réconciliation du 2026-12-28, spec §11.1).** Chaque tâche de ce plan qui ajoute une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J12G`) : lecture → `Read`, carte ou geste
+humain → `HumanGesture`, reste → `LocalOnly` (J12m ouvre ensuite `Control` et `ControlHuman`) ; test : la ligne de
+`scope_rule_exhaustive` (J11a2). Pas d'option `(nyris.scope)`.
+
 **Goal :** un agent montre dans le chat des visuels HTML autonomes, vérifiés hors réseau par `nyris visual check` ;
 Nyris affiche en carte les artefacts de l'outil d'artefact de Claude ; une MCP App (norme `ext-apps`) dont
 l'adaptateur transmet le HTML s'affiche sous son appel d'outil, et tout appel d'outil qu'elle demande, hors outil
@@ -132,7 +137,7 @@ Réserve du jalon, prise seulement par un amendement de la table : `Request` 339
 sans déborder ; si un plan amont a pris un numéro à sa fusion, la tâche 1 du plan qui le découvre renumérote dans son
 bloc et met à jour cette table avant tout le reste, dans la spec et dans son plan. S'y ajoutent (R1, §5.27) : section
 commentée `// J12g (chat.html.v1)` ; imports de `daemon.proto` par ordre alphabétique ; variantes d'un message créé par
-un plan au plan seul ; portée de J11a1 s'il est fusionné : `chat_html` → `SCOPE_LOCAL_ONLY`.
+un plan au plan seul ; règle de `link::scope::rule` (J11a2, bloc `// J12x` de `scope.rs`) : `chat_html` → `LocalOnly`.
 
 **Codes d'erreur** : aucun code neuf. Réutilisés : `invalid_argument` (variante réservée à l'app reçue d'une autre
 connexion), `not_found`, `too_large`, `path_invalid`, `outside_workspace` (J9a), `browser_missing`, `browser_protocol`
@@ -342,7 +347,7 @@ Aucun code GPL lu.
 - [ ] **Step 2 :** `nice -n 10 cargo test -j 3 -p nyris-protocol -p nyris-runtime -p nyris-daemon -- --test-threads=3
   chat_html j12g_ hello_ack_announces_chat_html app_ops_desktop index_bounded` → FAIL.
 - [ ] **Step 3 : implémenter.**
-- [ ] **Step 4 :** → PASS ; `every_request_has_explicit_scope` (J11a1, s'il existe) ; portes ; porte Windows du démon.
+- [ ] **Step 4 :** → PASS ; `scope_rule_exhaustive` (J11a2) ; portes ; porte Windows du démon.
 - [ ] **Step 5 : commit** « protocole : chat.html.v1 (J12g), carte des appels d'outil des MCP Apps ».
 
 ### Task 2 : visuels ` ```nyris-visual ` dans le fil, thème sans accent (voie A)

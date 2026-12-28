@@ -12,6 +12,11 @@
 - « Besoin de vous » (file, réponses, cartes `setup` du coffre), plafonds ;
 - CLI `automation`, `needs-you` ; `AppCommand.show_automation` (côté démon et CLI ; l'app l'ouvre en J13c).
 
+**Portées (réconciliation du 2026-12-28, spec §12.1).** Chaque tâche de ce plan qui branche une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J13B`), variante par variante selon la table
+du §12.1 de la spec, avec sa ligne de `scope_rule_exhaustive` et un cas de `tests/link.rs` (lien `read` : une lecture
+permise, une écriture `scope_denied`).
+
 **Goal :** une automatisation créée par la CLI, accordée par la confirmation de J8a, tourne à l'heure avec un faux
 Claude dans son espace ; ce qui sort de sa liste fermée attend dans « Besoin de vous » ; une modification l'empêche de
 repartir sans nouvel accord ; rien ne tourne sans accord, jamais en accès complet sur texte de tiers.
@@ -283,7 +288,8 @@ codex}/launch.rs` (paramètres internes `role`, `profile`) ; Test : `#[cfg(test)
 
 **Interfaces :**
 - Produces : `pub(crate) fn decide(role: Role, level: Level, req: &PermissionRequest, list: &ClosedList) -> Decision`
-  (pure) ; `impl PermissionPolicy for Broker` ; `pub(crate) fn scope_of(op: &AutomationOpKind) -> Scope` (couture J11) ;
+  (pure) ; `impl PermissionPolicy for Broker` ; `pub(crate) fn level_of(op: &AutomationOpKind) -> link::scope::Level` (J11a2 ; table de la spec §12.1), appelée par le bras
+  d'`AutomationOp` dans `link/scope.rs` ;
   refus par jeton : rôles `LookAround`, `ReplyOnly`, `Triage` + opération qui écrit → `role_read_only` ; tout rôle sans
   humain + `grant`, coffre, qui peut demander, connexion d'un service → `human_required`.
 - [ ] **Step 1 : tests rouges** : `broker_table` (table de cas : rôle × demande → décision, une ligne par case de la
@@ -338,7 +344,7 @@ codex}/launch.rs` (paramètres internes `role`, `profile`) ; Test : `#[cfg(test)
   `ChatRespond`), `grant` (→ `grant.rs`), `question` (réponse → chat), `setup` secret (`confirm_pending` →
   `commit_staged`) ; réponses humaines seulement (genre effectif app, ou CLI pour `question` quand le test humain
   passe) ; `NeedsYouChanged` regroupé 100 ms ; notification de J6c (« Scout attend votre accord », générique) ; si J10c
-  est fusionné, la liste inclut ses `needs_human` en lecture et renvoie leurs réponses à `ApprovalAnswer`.
+  est fusionné, la liste inclut ses `needs_human` en lecture et renvoie leurs réponses à `HumanAnswer`.
 - [ ] **Step 1 : tests rouges** : `permission_answer_reaches_chat` ; `answer_refused_from_agent_token` ;
   `setup_secret_confirmed_only_by_app` ; `events_coalesced` ; `notification_text_generic`.
 - [ ] **Step 2 :** → FAIL ; implémenter ; → PASS.

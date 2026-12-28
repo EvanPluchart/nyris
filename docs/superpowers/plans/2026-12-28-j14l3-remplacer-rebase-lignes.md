@@ -6,6 +6,10 @@
 J14l1 et J14l2. Numéros : table de `2026-12-28-j14a-socle.md` lue avec la spec §14.1 : `Request` 406 `text_replace`,
 407 `rebase_op`, `GitStage` 46 `lines`, `ExtrasResult` 4–9, capacité `git.rebase.v1`.
 
+**Portées (réconciliation du 2026-12-28, spec §15.1).** Chaque tâche de ce plan qui ajoute une requête (ou une variante
+d'une requête existante) ajoute au même commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc
+`// J14L3`), selon la table du §15.1 de la spec, avec sa ligne de `scope_rule_exhaustive`.
+
 **Goal :** « remplacer dans tous les fichiers avec aperçu, réordonner et réécrire ses commits sans quitter Nyris, indexer
 une ligne plutôt qu'un bloc » (spec §5.18, J9 §8, J5).
 

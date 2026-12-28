@@ -243,9 +243,12 @@ vivants), 33 `computer_helper` (état de l'aide) ; `Error` 26 `consent_id`.
 - **`skip_debug`** : tout message porteur de valeur (saisie, mot de passe, cookie, arguments, URL avec requête) a un
   `Debug` écrit à la main qui masque les valeurs ; J12a pose la liste du §3 dans `build.rs` ; chaque plan qui crée un
   message de la liste écrit son `Debug` et son test `debug_never_prints_values` ;
-- **portées de J11a1** (`(nyris.scope)`, si J11a1 est fusionné au Step 0 d'une tâche 1) : lectures (`*_list`) →
-  `SCOPE_READ` ; réponses aux cartes et gestes humains → `SCOPE_HUMAN_GESTURE` ; tout le reste de J12 →
-  `SCOPE_LOCAL_ONLY` jusqu'à J12m, qui ouvre `control` (§5.22). Sans J11a1 fusionné, J12m T1 les pose toutes.
+- **portées** (réconciliation du 2026-12-28, spec §11) : J11 est fusionné avant J12 ; la règle de chaque requête est un
+  bras de `link::scope::rule(&Method) -> Rule` (J11a2, `crates/nyris-daemon/src/link/scope.rs`, `match` exhaustif sans
+  `_`) : **chaque tâche de J12 qui ajoute une requête ajoute son bras** dans le bloc `// J12x` de `scope.rs`, au même
+  commit ; lectures (`*_list`) → `Read` ; réponses aux cartes et gestes humains → `HumanGesture` ; tout le reste de J12 →
+  `LocalOnly` jusqu'à J12m, qui ouvre `Control` et `ControlHuman` (§5.22). Il n'y a ni option `(nyris.scope)` ni
+  constantes `SCOPE_*` ; la preuve est `scope_rule_exhaustive` (J11a2), complétée des lignes de J12.
 
 **Numéros de J12a, en clair** : `Request` 320–329 et 334 aux noms ci-dessus ; `Response` 155–159 et 161 ; `Event` 55
 `browser_changed`, 56 `consent_requested` ; `ProjectSettings.browser_profile_id = 42`,
@@ -647,7 +650,7 @@ LGPL seulement en liaison dynamique et signalée). Valeurs d'Orca créditées da
       <agent | app> ») ; `ConsentList { string workspace_id = 1; }` (vide = toutes) ; `ConsentCards { repeated
       ConsentCard cards = 1; }` ; `ConsentAnswer { string card_id = 1; ConsentChoice choice = 2; }` ; `ConsentRequested
       { ConsentCard card = 1; string removed_id = 2; }` (l'un ou l'autre).
-    - `ApprovalAnswer { approval_id, allow }` de J10c (`2026-12-24-j10c-activite-execution.md`) **n'est pas réutilisé** :
+    - `HumanAnswer { card_id, choice }` de J10c (`2026-12-28-j10c-activite-execution.md`) **n'est pas réutilisé** :
       il ne porte ni « Une fois / Toujours / Refuser » ni « Continuer » ; relevé au Step 0, la décision est écrite en
       tête de la section J12a.
   - `daemon.proto` : `import "nyris/v1/browser.proto";` (ordre alphabétique) ; `Request` 320–329 et 334, `Response`
@@ -687,13 +690,13 @@ LGPL seulement en liaison dynamique et signalée). Valeurs d'Orca créditées da
   `diagnostics.rs`, `agent_sessions` et sa fin de session (J6b), `agents/token.rs::scrub_nyris_env`,
   `files::guard::{root_of,resolve,write_allowed,launchable}`, `FileRef`, `FileWritten`, `wrap_untrusted_as`, `Failure`,
   `exit_for`, `need_cap`, `consent::{human,confirm,confirm_destructive,YesArg}`, `WorkspaceArg`, `ClientKind::Mobile`,
-  `ApprovalAnswer`), `grep -rn` dans `crates/` et `proto/` → nom et chemin réels ; un nom changé est corrigé **dans ce
+  `HumanAnswer`), `grep -rn` dans `crates/` et `proto/` → nom et chemin réels ; un nom changé est corrigé **dans ce
   plan** (et signalé) ; un manque arrête la tâche. Numéros (§3) : pour chaque numéro du bloc de J12 (`Request`
   320–359, `Response` 155–169, `Event` 55–60, `AppCommand` 35–37, `ProjectSettings` 42–51, `ProjectSettingsSet`
   31–40, `Status` 32–41, `Error` 26–35), `grep -nE "= <n>;" proto/nyris/v1/*.proto` dans le message concerné →
   **aucun pris** ; au premier recoupement, la tâche s'arrête et le signale (règle de la table). Migration : `ls
-  crates/nyris-daemon/migrations/` → `0017` libre. J11a1 fusionné ? → portées posées (règles) ; sinon noté pour J12m
-  T1.
+  crates/nyris-daemon/migrations/` → `0017` libre. Bras des requêtes de J12a posés dans `link/scope.rs`
+  (J11a2), règle de la section « portées » ci-dessus.
 - [ ] **Step 1 : tests rouges** :
   - `nyris-protocol` : `browser_messages_roundtrip` (`BrowserTab` complet avec `agent`, `ConsentCard` à trois choix,
     `BrowserProfileUpsert` à variante `settings`, `BrowserAct { screenshot, stream_id: 7 }`, `StreamChunk` de 256 Kio →
@@ -717,7 +720,7 @@ LGPL seulement en liaison dynamique et signalée). Valeurs d'Orca créditées da
   --test-threads=3 browser_ j12a_ debug_never collect_stream hello_ack_announces_browser consent_id_in_json` → FAIL.
 - [ ] **Step 3 : implémenter** le proto, la constante, `build.rs` et les `Debug` à la main, les méthodes du client,
   les bras « not yet », `mutates`, `exit_for`, `emit`.
-- [ ] **Step 4 :** même commande → PASS ; `every_request_has_explicit_scope` (J11a1, s'il existe) vert ; portes ; porte
+- [ ] **Step 4 :** même commande → PASS ; `scope_rule_exhaustive` (J11a2) vert ; portes ; porte
   Windows du démon.
 - [ ] **Step 5 : commit** « protocole : browser.proto (J12a), capacité browser.v1, cartes d'accord, numéros de J12 ».
 
@@ -1682,7 +1685,7 @@ server.rs,db/browser.rs}` ; Test : `#[cfg(test)]` de `downloads.rs`, `tests/brow
 | `access::range_of` pour la garde de destination de `net::fetch` | J12i |
 | `spawn::isolated` pour l'aide hors macOS ; `ConsentKind` 30–39 ; `consent_cards.rs` pour les cartes d'app ; `Status.computer_helper` (33) | J12j, J12k |
 | `spawn::isolated` pour `idb`, `adb`, `emulator`, `scrcpy` ; `chunk` et la voie basse priorité pour les images d'émulateur (256 Kio) ; `ConsentKind` 40–49 ; `emulator_groups`, `emulator_leases`, `emulator_device_grants` | J12l |
-| Branche « mobile à preuve humaine » de `may_answer` (si absente) ; portées `(nyris.scope)` de toutes les requêtes de J12 (si J11a1 n'était pas fusionné) ; `range_of` pour le préfiltre du mode SSH (R51) ; `browser_profiles.remote_route` ; `spawn::isolated` pour `ssh -D` ; `ConsentKind` 50–59 | J12m |
+| Branche « mobile à preuve humaine » de `may_answer` (si absente) ; bras de `link::scope::rule` des requêtes de J12 qu'un plan aurait omis ; `range_of` pour le préfiltre du mode SSH (R51) ; `browser_profiles.remote_route` ; `spawn::isolated` pour `ssh -D` ; `ConsentKind` 50–59 | J12m |
 | Diffusion vers le téléphone par `Screencast::subscribe` et `StreamChunk` | J12n, J12o |
 | Lignes de report vers J14 écrites par J12a T14 ; une colonne oubliée d'une table de J12 → `<table>_extra`, jamais une migration de plus | tous |
 

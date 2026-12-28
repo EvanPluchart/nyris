@@ -7,6 +7,11 @@
 seule, entretien nocturne de la mémoire avec annulation), les salles de groupe et l'import depuis Orca et d'autres
 applications.
 
+**Portées (réconciliation du 2026-12-28, spec §12.1).** Chaque tâche de ce plan qui branche une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J13E`), variante par variante selon la table
+du §12.1 de la spec, avec sa ligne de `scope_rule_exhaustive` et un cas de `tests/link.rs` (lien `read` : une lecture
+permise, une écriture `scope_denied`).
+
 **Goal :** un tour d'horizon d'un bot lit, propose des suggestions et se voit refuser toute écriture ; un entretien
 range `MEMORY.md` et s'annule ; deux bots répondent dans une salle sans boucle ; un bot d'Orca s'importe avec ses
 automatisations en pause et sans accord.

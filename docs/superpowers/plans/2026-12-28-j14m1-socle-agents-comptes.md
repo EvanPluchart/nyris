@@ -8,6 +8,10 @@ sortie, au plus deux agents lourds sur la machine. J14m2 et J14m3 l'attendent. N
 `2026-12-28-j14a-socle.md` relue avec la spec §14.1 : `Request` 408 `agents_extra_op`, `ExtrasResult` 10–14,
 `ExtrasChanged` 10–14, variantes 1–19 d'`AgentsExtraOp` (J14m2 : 20–39, J14m3 : 40–59), capacité `agents.extra.v1`.
 
+**Portées (réconciliation du 2026-12-28, spec §15.1).** Chaque tâche de ce plan qui ajoute une requête (ou une variante
+d'une requête existante) ajoute au même commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc
+`// J14M1`), selon la table du §15.1 de la spec, avec sa ligne de `scope_rule_exhaustive`.
+
 **Goal :** « chaque usage d'Orca des autres fournisseurs est fait, avec « Usage indisponible » quand le point d'accès
 casse ; les sources de quotas déclarées par l'humain sont lues ; les CLI d'agents se mettent à jour dans un terminal
 visible par geste humain ; les sessions d'autres outils s'importent en lecture seule » (spec §5.19).

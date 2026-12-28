@@ -8,6 +8,10 @@ specs de J10 à J13 (2026-12-28) sont dans `main`. Numéros (spec §10.2, §14.1
 `Response` 188 variantes 20–29 de `MachineState`, réserve `Request` 411–419 (et 404 si J14k1 la rend), capacité
 `profile.state.v1`.
 
+**Portées (réconciliation du 2026-12-28, spec §15.1).** Chaque tâche de ce plan qui ajoute une requête (ou une variante
+d'une requête existante) ajoute au même commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc
+`// J14K3`), selon la table du §15.1 de la spec, avec sa ligne de `scope_rule_exhaustive`.
+
 **Goal :** « chaque report « → J14 » est placé et suivi jusqu'à sa case ; l'état d'un profil s'exporte, se relit et se
 restaure ; les catalogues d'entreprise s'appliquent ; Codex garde son historique d'un compte à l'autre » (spec §5.17).
 

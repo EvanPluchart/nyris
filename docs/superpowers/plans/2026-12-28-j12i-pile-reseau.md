@@ -18,6 +18,11 @@ sa version du 2026-12-24) ; **aucun plan J12 n'est fusionné** ; le plan J12a es
 (`daemon::spawn::isolated`, `access::Resolver` et la table d'accès y sont nommés ; `range_of` vient de la spec) ; J12b à
 J12e ne sont pas écrits. **La tâche 1 relève les noms réels** (Step 0) et corrige ce plan avant tout le reste.
 
+**Portées (réconciliation du 2026-12-28, spec §11.1).** Chaque tâche de ce plan qui ajoute une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J12I`) : lecture → `Read`, carte ou geste
+humain → `HumanGesture`, reste → `LocalOnly` (J12m ouvre ensuite `Control` et `ControlHuman`) ; test : la ligne de
+`scope_rule_exhaustive` (J11a2). Pas d'option `(nyris.scope)`.
+
 **Goal :** une seule fonction du démon, `net::fetch`, sort sur le réseau hors de J10 et J11 ; elle sert, à la demande de
 l'humain, les icônes de projet (avatar, favicon) et les aperçus de liens du chat, puis les schémas JSON de l'éditeur
 et les skills servies par MCP, sans jamais joindre une adresse interne ni suivre une redirection non revérifiée ;
@@ -128,8 +133,8 @@ Réserve du jalon, prise seulement par un amendement de la table : `Request` 339
 sans déborder ; si un plan amont a pris un numéro à sa fusion, la tâche 1 du plan qui le découvre renumérote dans son
 bloc et met à jour cette table avant tout le reste, dans la spec et dans son plan. S'y ajoutent (R1, §5.27) : section
 commentée `// J12i (net.v1)` ; imports de `daemon.proto` par ordre alphabétique ; variantes d'un message créé par un
-plan au plan seul ; portées de J11a1 s'il est fusionné : `net_log_list` → `SCOPE_READ`, `net_request` →
-`SCOPE_LOCAL_ONLY`.
+plan au plan seul ; règles de `link::scope::rule` (J11a2, bloc `// J12x` de `scope.rs`) : `net_log_list` → `Read`, `net_request` →
+`LocalOnly`.
 
 **Codes d'erreur de J12i** (§5.25, sortie 1) : `net_address_refused` (« adresse refusée : <raison> »),
 `net_too_large`, `net_failed`, `net_redirect_refused`. Réutilisés : `curl_missing`, `curl_too_old` (J10e),
@@ -350,7 +355,7 @@ fichiers nommés, message en français, lignes d'attribution du dispatch ; jamai
   `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 -p nyris-protocol -p nyris-runtime -p nyris-daemon -p
   nyris-cli -- --test-threads=3 net_ j12i_ guard_ http_only credentials_in all_addresses` → FAIL.
 - [ ] **Step 3 : implémenter.**
-- [ ] **Step 4 :** → PASS ; `every_request_has_explicit_scope` (J11a1, s'il existe) ; portes ; porte Windows du démon.
+- [ ] **Step 4 :** → PASS ; `scope_rule_exhaustive` (J11a2) ; portes ; porte Windows du démon.
 - [ ] **Step 5 : commit** « protocole : net.proto (J12i), capacité net.v1, garde de destination ».
 
 ### Task 2 : `net::fetch` — `curl` épinglé, redirections, bornes, cache, journal, Réglages > Réseau (seule)

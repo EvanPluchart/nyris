@@ -6,6 +6,11 @@
 après la fusion de J13b, en parallèle de J13d (un agent lourd chacun). Il donne la page Automatisations et fait
 réagir les automatisations aux événements GitHub vus par la cadence de J5d.
 
+**Portées (réconciliation du 2026-12-28, spec §12.1).** Chaque tâche de ce plan qui branche une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J13C`), variante par variante selon la table
+du §12.1 de la spec, avec sa ligne de `scope_rule_exhaustive` et un cas de `tests/link.rs` (lien `read` : une lecture
+permise, une écriture `scope_denied`).
+
 **Goal :** une PR dont la CI échoue (faux `gh`) lance l'automatisation qui l'écoute, une seule fois par clé ; la page
 liste, filtre, édite, teste un déclencheur et accorde une version au clavier, avec la différence fichier par fichier.
 

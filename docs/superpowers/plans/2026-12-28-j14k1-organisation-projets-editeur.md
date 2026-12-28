@@ -10,6 +10,10 @@ SparsePresets`), `WorkspaceCreate` 63, `Request` 404 (réserve, non prise par ce
 capacité neuve (les champs ajoutés sont lus par un démon qui les ignore sans dommage ; l'app ne les envoie qu'à un démon
 qui annonce `settings.v1`, J14a).
 
+**Portées (réconciliation du 2026-12-28, spec §15.1).** Chaque tâche de ce plan qui ajoute une requête (ou une variante
+d'une requête existante) ajoute au même commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc
+`// J14K1`), selon la table du §15.1 de la spec, avec sa ligne de `scope_rule_exhaustive`.
+
 **Goal :** « les petits reports de J3, J5 et J9 qu'aucun autre plan ne porte » : sources de worktrees et visibilité par
 défaut des externes, détecteurs de setup, emoji (`:shortcode:` et emoji en mots dans la branche), préréglages sparse,
 `.editorconfig` (`charset`, `trim_trailing_whitespace`), sélection multiple de l'explorateur (spec §5.17 B).

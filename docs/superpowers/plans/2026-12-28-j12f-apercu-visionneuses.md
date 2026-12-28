@@ -21,6 +21,11 @@ cours d'écriture (ses tâches 1 à 5 sont sur disque : `daemon::spawn::isolated
 `launch::args`, `access::Resolver` en viennent). Les plans J12b à J12e ne sont pas écrits : leurs noms sont ceux de la
 spec. **La tâche 1 relève les noms réels** (Step 0) et corrige ce plan avant tout le reste si l'un a changé.
 
+**Portées (réconciliation du 2026-12-28, spec §11.1).** Chaque tâche de ce plan qui ajoute une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J12F`) : lecture → `Read`, carte ou geste
+humain → `HumanGesture`, reste → `LocalOnly` (J12m ouvre ensuite `Control` et `ControlHuman`) ; test : la ligne de
+`scope_rule_exhaustive` (J11a2). Pas d'option `(nyris.scope)`.
+
 **Goal :** Nyris affiche sans réseau, dans une vue web isolée, les fichiers HTML, Mermaid, PDF, audio, vidéo, HEIC
 (macOS), EPUB et les carnets Jupyter d'un espace, ainsi que le côté « après » HTML d'un diff ; il exporte un HTML en
 PDF ; il peut devenir le navigateur par défaut sous macOS et Linux, un lien reçu suivant `browser.open_links` et une
@@ -170,8 +175,7 @@ Réserve du jalon, prise seulement par un amendement de la table : `Request` 339
 sans déborder ; si un plan amont a pris un numéro à sa fusion, la tâche 1 du plan qui le découvre renumérote dans son
 bloc et met à jour cette table avant tout le reste, dans la spec et dans son plan. S'y ajoutent (R1, §5.27) : chaque
 plan écrit dans sa section commentée `// J12x (<capacité>)` ; les `import` de `daemon.proto` s'ajoutent par ordre
-alphabétique ; les variantes d'un message créé par un plan sont à ce plan seul ; portées de J11a1, s'il est fusionné au
-Step 0 : `preview_open` et `preview_op` → `SCOPE_LOCAL_ONLY` (la vue d'aperçu vit dans l'app locale).
+alphabétique ; les variantes d'un message créé par un plan sont à ce plan seul ; règles de `link::scope::rule` (J11a2) : `preview_open` et `preview_op` → `LocalOnly` (la vue d'aperçu vit dans l'app locale).
 
 **Codes d'erreur** : aucun code neuf. Réutilisés : `path_invalid`, `outside_workspace`, `file_not_found`,
 `not_regular_file`, `too_large` (J9a), `invalid_argument`, `not_found`, `unsupported`, `capability_missing` (J8a),
@@ -437,7 +441,7 @@ Apache-2.0 ; `@mermaid-js/layout-elk` et `elkjs` retirés du paquet livré. Les 
   ou ne compose pas sous GPUI**, la tâche s'arrête et le signale (la spec, §3 et §5.12, en dépend ; un repli par
   sous-vue AppKit au-dessus de GPUI demanderait R35 sous macOS aussi : décision du coordinateur). Un nom changé est
   corrigé **dans ce plan** (et signalé) ; un manque arrête la tâche. `grep -nE "= (34[01]|164);"
-  proto/nyris/v1/daemon.proto` → aucun pris (sinon : règle de la table). J11a1 fusionné ? → portée `SCOPE_LOCAL_ONLY`
+  proto/nyris/v1/daemon.proto` → aucun pris (sinon : règle de la table). règle dans `link/scope.rs` (J11a2) → `LocalOnly`
   sur 340 et 341.
 - [ ] **Step 1 : tests rouges** :
   - `nyris-protocol` : `preview_messages_roundtrip` (`PreviewOpen` à racine `inline` de 3 octets, `PreviewOp {
@@ -452,7 +456,7 @@ Apache-2.0 ; `@mermaid-js/layout-elk` et `elkjs` retirés du paquet livré. Les 
 - [ ] **Step 2 :** `nice -n 10 cargo test -j 3 -p nyris-protocol -p nyris-runtime -p nyris-daemon -- --test-threads=3
   preview_ j12f_ hello_ack_announces_preview` → FAIL.
 - [ ] **Step 3 : implémenter** le proto, la constante, `build.rs`, les `Debug` réduits, les méthodes, les bras.
-- [ ] **Step 4 :** même commande → PASS ; `every_request_has_explicit_scope` (J11a1, s'il existe) vert ; portes ; porte
+- [ ] **Step 4 :** même commande → PASS ; `scope_rule_exhaustive` (J11a2) vert ; portes ; porte
   Windows du démon.
 - [ ] **Step 5 : commit** « protocole : preview.proto (J12f), capacité preview.v1 ».
 

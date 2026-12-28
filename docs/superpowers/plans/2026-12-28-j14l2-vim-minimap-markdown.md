@@ -5,6 +5,10 @@
 **Découpage :** plan de parité (spec §10.1, R33 au §14). Part de J14a, J9b et J9d fusionnés ; tourne en parallèle de
 J14l1 et J14l3. **Aucun numéro** de protocole ni de migration : tout est dans l'app (réglages par le registre de J14a).
 
+**Portées (réconciliation du 2026-12-28, spec §15.1).** Chaque tâche de ce plan qui ajoute une requête (ou une variante
+d'une requête existante) ajoute au même commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc
+`// J14L2`), selon la table du §15.1 de la spec, avec sa ligne de `scope_rule_exhaustive`.
+
 **Goal :** « un mode Vim pour qui en a l'habitude, une minimap désactivée par défaut, et un mode « Riche » qui édite le
 Markdown sur place sans changer le Markdown écrit » (spec §5.18).
 

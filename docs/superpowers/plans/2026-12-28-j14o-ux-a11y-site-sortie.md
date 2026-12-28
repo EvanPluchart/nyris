@@ -7,6 +7,10 @@ J14i sont fusionnés et que le propriétaire a donné son feu vert (spec §13 Q8
 sont fusionnés. Tâches 1 à 7 peuvent commencer dès que la chaîne (J14a à J14i) est fusionnée ; les tâches 8 et 9 ferment.
 Aucun numéro de protocole, aucune migration.
 
+**Portées (réconciliation du 2026-12-28, spec §15.1).** Chaque tâche de ce plan qui ajoute une requête (ou une variante
+d'une requête existante) ajoute au même commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc
+`// J14O`), selon la table du §15.1 de la spec, avec sa ligne de `scope_rule_exhaustive`.
+
 **Goal :** « chaque écran parcouru puis rendu accessible, les paquets essayés sur des machines neuves, un site et une
 documentation en deux langues, puis la `1.0.0` publiée par le vrai programme de mise à jour » (spec §5.21).
 

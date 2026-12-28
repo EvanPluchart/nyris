@@ -16,6 +16,11 @@ sont écrits mais aucun n'est construit (J12a, J12b et J12j relus pour leurs nom
 est cité avec son plan ; **la tâche 1 relève les noms réels** (Step 0) et corrige ce plan avant tout le reste si l'un
 a changé.
 
+**Portées (réconciliation du 2026-12-28, spec §11.1).** Chaque tâche de ce plan qui ajoute une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J12L`) : lecture → `Read`, carte ou geste
+humain → `HumanGesture`, reste → `LocalOnly` (J12m ouvre ensuite `Control` et `ControlHuman`) ; test : la ligne de
+`scope_rule_exhaustive` (J11a2). Pas d'option `(nyris.scope)`.
+
 **Goal :** un simulateur iOS (macOS) ou un émulateur Android tourne sans fenêtre, piloté par un pont qui vit dans le
 démon ; l'humain le voit et le touche dans un panneau à côté de l'agent (image, gestes, clavier, boutons, rotation
 Android, `logcat`, arbre, capture, enregistrement) ; un agent le pilote par `nyris emulator …` dans son espace, sous un

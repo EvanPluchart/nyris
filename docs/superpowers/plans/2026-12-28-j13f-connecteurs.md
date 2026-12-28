@@ -7,6 +7,11 @@
 conversations externes, liste blanche des expéditeurs, Telegram, Feishu/Lark, iMessage par une aide séparée, avatars
 des demandeurs.
 
+**Portées (réconciliation du 2026-12-28, spec §12.1).** Chaque tâche de ce plan qui branche une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J13F`), variante par variante selon la table
+du §12.1 de la spec, avec sa ligne de `scope_rule_exhaustive` et un cas de `tests/link.rs` (lien `read` : une lecture
+permise, une écriture `scope_denied`).
+
 **Goal :** contre un faux serveur Telegram, un message du propriétaire appairé ouvre un tour et reçoit une réponse
 filtrée ; un inconnu ne démarre rien et fait une carte d'accès ; une réponse qui contient un secret est retenue ; un
 redémarrage pendant la file ne perd aucun message ; l'aide iMessage est la seule à pouvoir pousser des messages

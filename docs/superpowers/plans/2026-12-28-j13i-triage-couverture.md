@@ -7,6 +7,11 @@ plans de J13. Il livre le triage (un agent enquête sur un bug de Nyris et rédi
 le test qui garantit que toute méthode du protocole a un verbe de CLI, puis clôt le jalon : cases de
 `docs/features.md`, notices, ancienne spec marquée remplacée, bout en bout du jalon.
 
+**Portées (réconciliation du 2026-12-28, spec §12.1).** Chaque tâche de ce plan qui branche une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J13I`), variante par variante selon la table
+du §12.1 de la spec, avec sa ligne de `scope_rule_exhaustive` et un cas de `tests/link.rs` (lien `read` : une lecture
+permise, une écriture `scope_denied`).
+
 **Goal :** « Signaler un problème de Nyris… » rend un brouillon d'issue filtré, déposé seulement après le clic de
 l'humain ; `nyris capabilities --json` liste chaque méthode avec son verbe ; le test de couverture échoue pour une
 méthode sans verbe ni exception datée.

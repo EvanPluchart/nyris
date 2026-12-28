@@ -6,6 +6,10 @@
 J14e, J14g. J14c (mises à jour) et J14h (cycle de vie) l'attendent. Numéros : table de
 `2026-12-28-j14a-socle.md` (`Request` 394, `Response` 183, capacité `install.v1`).
 
+**Portées (réconciliation du 2026-12-28, spec §15.1).** Chaque tâche de ce plan qui ajoute une requête (ou une variante
+d'une requête existante) ajoute au même commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc
+`// J14B`), selon la table du §15.1 de la spec, avec sa ligne de `scope_rule_exhaustive`.
+
 **Goal :** « des paquets pour les trois OS dont l'origine se vérifie, un manifeste signé par une clé de rôle, des flux de
 publication où aucun secret ne fuit, et un démon qui sait comment il a été installé » (spec §4.1, §5.3, §5.4, §5.5).
 

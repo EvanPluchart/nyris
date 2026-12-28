@@ -19,6 +19,11 @@ note_human_gesture, note_agent_action}`, `TabSession`, entrée `metrics.panel` d
 J9b, `AppCommand` et `app_command.rs` de J8a, `peer::effective_kind` de J8a). **La tâche 1 relève leurs noms réels**
 (Step 0) et corrige ce plan avant tout le reste si l'un a changé.
 
+**Portées (réconciliation du 2026-12-28, spec §11.1).** Chaque tâche de ce plan qui ajoute une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J12B`) : lecture → `Read`, carte ou geste
+humain → `HumanGesture`, reste → `LocalOnly` (J12m ouvre ensuite `Control` et `ControlHuman`) ; test : la ligne de
+`scope_rule_exhaustive` (J11a2). Pas d'option `(nyris.scope)`.
+
 **Goal :** l'humain voit et pilote dans un panneau de Nyris la page que le démon pilote : image fluide, saisie complète
 (AZERTY, IME, presse-papiers par Nyris), barre, nouvel onglet, menus et dialogues natifs, outils, émulation, étagère de
 téléchargements, fenêtre détachée, autorisations de site ; les liens de Nyris sont routés (`browser_route::open_url`) ;
@@ -463,7 +468,7 @@ Aucun code GPL lu.
   localhost_hostnames` → FAIL.
 - [ ] **Step 3 : implémenter** le proto, la constante, `build.rs`, les `Debug` réduits, les méthodes du client, les
   bras « not yet », `require_desktop`, `mutates`, le réglage de projet.
-- [ ] **Step 4 :** même commande → PASS ; `every_request_has_explicit_scope` (J11a1, s'il existe) vert ; portes ; porte
+- [ ] **Step 4 :** même commande → PASS ; `scope_rule_exhaustive` (J11a2) vert ; portes ; porte
   Windows du démon.
 - [ ] **Step 5 : commit** « protocole : browser.view.v1 (vue, saisie, page, événements), AppCommand.browser_open,
   noms d'hôte par espace ».

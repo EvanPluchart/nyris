@@ -1968,3 +1968,34 @@ J14l2 et J14l3 de J14a ; J14m2, J14m3 de J14m1 ; J14m4 de J14a et J14d.
 défaut après la `1.0.0` (R1). 46. Ruling: `bin/` dans `data_local_dir`, partagé (R2). 47. Ruling: garde contre le
 rejeu dans `trust.json` (R6). 48. Ruling: pluriels par une table CLDR maison (R20). 49. Ruling: sherpa-onnx construit
 hors ligne (R21). Les autres réponses corrigent des faits ou précisent une forme, sans décision nouvelle.
+
+## 15. Réconciliation inter-jalons (2026-12-28)
+
+Cette section vient de la relecture croisée des specs et plans J10 à J14 (`.superpowers/sdd/docs-j10-j14-cross-review.md`
+dans l'arbre de travail du coordinateur). **Elle prime sur le texte qui précède** là où elle le précise ou le contredit ;
+les plans du 2026-12-28 de ce jalon sont corrigés en conséquence. Règle générale : le premier jalon de la chaîne
+J10 → J11 → J12 → J13 → J14 qui pose un module, une capacité, une table, un message ou une grammaire le possède ; les
+suivants l'étendent (« Modify », `ALTER`, variantes neuves) et ne le recréent jamais.
+
+### 15.1 Portées (C1)
+
+J14 ajoute le bras de chaque requête qu'il crée dans `link::scope::rule` (J11a2), dans la tâche qui la crée. Pairs :
+`Denied`. Une opération absente de la table est `LocalOnly`.
+
+| Requête | `Read` | `Control` | `ControlHuman` | `LocalOnly` |
+|---|---|---|---|---|
+| 390 `settings_get`, 392 `settings_registry_get`, 393 `policy_get`, 394 `install_info_get` | (toute) | — | — | — |
+| 391 `settings_patch`, 396 `daemon_restart`, 399 `import_conductor`, 403 `profile_state_op` | — | — | — | (toute) |
+| 395 `update_op` | `status` | `check` | — | `download`, `apply`, `rollback`, `set_channel`, `mark_ok`, `install_local` |
+| 362 `SecretOp` (variantes de J14d) | — | `test`, `request` | — | `answer` |
+| 398 `theme_catalog_op` | `search` | — | — | `import`, `export_plugin` |
+| 400 `diag_op` | — | — | — | (toute : diagnostics locaux, comme `diagnostics_get` de J8a) |
+| 401 `lifecycle_op` | `cli_path_status`, `open_in_apps`, `power_status` | — | — | `cli_path_install`, `uninstall_plan`, `uninstall_apply`, `open_in_set` |
+| `wsl_host_action { register_cli }` (J11g, variante de J14j) | — | — | — | (toute) |
+| 405 `lsp_op` | `open`, `close`, `hover`, `complete`, `definition`, `references` | `rename`, `format` | — | — |
+| 406 `text_replace` | — | (toute) | — | — |
+| 407 `rebase_op` | `plan` | `run`, `abort`, `continue` | — | — |
+| 408 `agents_extra_op` | lectures et listes | lancements et réglages d'un agent | — | installations, comptes et jetons (J14m1 classe chaque variante, J14m2 et J14m3 les leurs) |
+| 409 `speech_op` | `models` | — | `transcribe_online` | `model_install`, `model_remove` |
+| 410 `forge_account_op` | `list` | `test`, `choose` | — | `add`, `remove` |
+| 411–419 (reports) | classées par l'amendement qui les prend | | | |

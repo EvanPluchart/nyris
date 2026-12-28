@@ -6,6 +6,10 @@
 chaînes sont stables) ; J14a à J14d aussi. Après lui, chaque plan de parité écrit ses textes directement au catalogue
 (`no_literal_ui_strings`). **Aucun numéro de protocole, aucune migration.**
 
+**Portées (réconciliation du 2026-12-28, spec §15.1).** Chaque tâche de ce plan qui ajoute une requête (ou une variante
+d'une requête existante) ajoute au même commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc
+`// J14I`), selon la table du §15.1 de la spec, avec sa ligne de `scope_rule_exhaustive`.
+
 **Goal :** « toute l'interface de l'app et les messages humains de la CLI viennent d'un catalogue dont le français est la
 source ; l'anglais et les neuf autres langues d'Orca sont livrés ; un plugin peut ajouter une langue ; le correcteur du
 système souligne le composer, les messages de commit et l'éditeur Markdown » (spec §5.15, R20).

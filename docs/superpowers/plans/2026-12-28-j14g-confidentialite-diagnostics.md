@@ -7,6 +7,10 @@
 table de `2026-12-28-j14a-socle.md` (`Request` 400 `diag_op`, `Response` 187 `diag_result`, `Event` 67 `diag_changed`,
 capacité `diag.v1`).
 
+**Portées (réconciliation du 2026-12-28, spec §15.1).** Chaque tâche de ce plan qui ajoute une requête (ou une variante
+d'une requête existante) ajoute au même commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc
+`// J14G`), selon la table du §15.1 de la spec, avec sa ligne de `scope_rule_exhaustive`.
+
 **Goal :** « aucune télémétrie ; des journaux bornés, des rapports de plantage et de gel locaux, nettoyés, que l'humain
 envoie lui-même ; un mode sans échec ; un paquet de diagnostic local ; des traces lisibles et exportables par fichier ;
 des budgets de charge utile tenus par la CI » (spec §1, §5.13).

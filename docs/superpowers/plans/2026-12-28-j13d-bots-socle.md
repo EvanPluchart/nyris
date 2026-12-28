@@ -7,6 +7,11 @@
 l'app : son dossier, son caractère, son accueil, ses éléments, ses ouvriers ; sans connecteur (J13f) ni routine
 (J13e).
 
+**Portées (réconciliation du 2026-12-28, spec §12.1).** Chaque tâche de ce plan qui branche une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J13D`), variante par variante selon la table
+du §12.1 de la spec, avec sa ligne de `scope_rule_exhaustive` et un cas de `tests/link.rs` (lien `read` : une lecture
+permise, une écriture `scope_denied`).
+
 **Goal :** un bot créé dans l'app répond dans son chat d'accueil avec son préambule, tient ses éléments (états,
 commentaires, réassignation), délègue un ouvrier dans un espace rangé sous lui, propose une nouvelle version de son
 caractère que l'humain applique ; il ne passe jamais en accès complet et n'écrit jamais ses propres fichiers de

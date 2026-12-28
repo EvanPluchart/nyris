@@ -1021,7 +1021,7 @@ sert suit le nouveau nom sans changer de comportement.
 | `WorkerStart` (J10b) | `BotItemOp.delegate` l'appelle en Rust | J13d crée lui-même l'espace et le chat `worker` (§5.11) |
 | `activity_feed::record(state, kind, ids, title)` et sa file `needs_human` (J10c) | genres neufs `automation_run`, `bot_item`, `grant` ; « Besoin de vous » montre **une seule file** : les cartes de J13 et celles de `needs_human` de J10, chacune répondue par sa requête | « Besoin de vous » et notifications de J6c seulement |
 | Adresse de courrier `bot:<poignée>` (J10) | `bots::deliver_mail(handle, kind, text, depth)` | courrier entre bots par J13 seul (§5.11) |
-| Preuve humaine (J11a1 : `HumanProof human` sur `Request`, hors du `oneof`) et `Scope { Read, Control, ControlHumanKind, HumanGesture, LocalOnly }` | `automations::scope_of(op)` et `bots::scope_of(op)` rendent ce `Scope` ; aucun champ de preuve dans les messages de J13 | `HumanGesture` exigé = app locale seulement |
+| Preuve humaine (J11 : champ `human_proof` 319 de `Request`) et `link::scope::rule` (J11a2 : `Rule`, `Level { Read, Control, ControlHuman, HumanGesture, LocalOnly }`) | `automations::level_of(op)` et `bots::level_of(op)` rendent un `Level`, appelés par le bras de leur requête dans `link/scope.rs` (§12.1) ; aucun champ de preuve dans les messages de J13 | exigée : J11 est fusionné avant J13 |
 | Navigateur (J12) | aucune : l'assistant Google ouvre le navigateur du système | — |
 | Coffre élargi, repli scellé sous Linux, paquet et signature de l'aide iMessage (J14) | `vault::Store`, crate `nyris-imessage` | §10, Q5, Q8, Q9 |
 
@@ -1458,3 +1458,52 @@ intégrés :
 | 18 | capacités et numérotation interne | §5.27 : capacité par opération, `capabilities.v1`, règle de numérotation |
 | 19 | crates mal décrits | §3 : `keyring` 3.6 et ses fonctions, dépendances déjà directes |
 | 20 | couverture de `docs/features.md` | §2 : lignes partielles cochées avec report |
+
+## 12. Réconciliation inter-jalons (2026-12-28)
+
+Cette section vient de la relecture croisée des specs et plans J10 à J14 (`.superpowers/sdd/docs-j10-j14-cross-review.md`
+dans l'arbre de travail du coordinateur). **Elle prime sur le texte qui précède** là où elle le précise ou le contredit ;
+les plans du 2026-12-28 de ce jalon sont corrigés en conséquence. Règle générale : le premier jalon de la chaîne
+J10 → J11 → J12 → J13 → J14 qui pose un module, une capacité, une table, un message ou une grammaire le possède ; les
+suivants l'étendent (« Modify », `ALTER`, variantes neuves) et ne le recréent jamais.
+
+### 12.1 Portées (C1)
+
+J11 est fusionné avant J13. La couture « `Scope` » du §5.26 se lit : `automations::level_of(op)` et
+`bots::level_of(op)` rendent un `link::scope::Level` (J11a2 : `Read`, `Control`, `ControlHuman`, `HumanGesture`,
+`LocalOnly`), appelés par le bras de leur requête dans `link::scope::rule` ; la preuve humaine est le champ
+`human_proof` de `Request` (J11, 319). Pairs (`PeerAccess`) : `Denied` pour toute requête de J13. Table (variante par
+variante ; une opération absente de la table est `LocalOnly`) :
+
+| Requête | `Read` | `Control` | `HumanGesture` | `LocalOnly` |
+|---|---|---|---|---|
+| 362 `SecretOp` | `list` | `test`, `request` (J14d) | — | `set`, `remove`, `confirm_pending`, `answer` (J14d) |
+| 360 `AutomationOp` | `list`, `get` | `save`, `remove`, `pause`, `resume`, `run_now`, `watch_pr` | `grant` | — |
+| 361 `RunOp` | `list`, `get` | `cancel` | — | — |
+| 363 `NeedsYouOp` | `list` | `dismiss` | `answer` (preuve humaine sur un lien) | — |
+| 364 `LimitsOp` | `get` | — | — | `set` |
+| 365 `TriggerOp` | `events`, `kinds` | `test` | — | — |
+| 366 `BotOp` | `list`, `get`, `avatar_get` | `create`, `update`, `propose`, `remove`, `pause`, `resume`, `avatar_set`, `avatar_generate`, `switch` | `grant` | — |
+| 367 `BotItemOp` | `list`, `show` | les autres | — | — |
+| 368 `BotAccessOp` | `members`, `requests` | — | `add`, `remove`, `answer` | — |
+| 369 `BotRoutineOp` | `suggestions`, `memory_history` | les autres | — | — |
+| 370 `BotGroupOp` | `list` | les autres | — | — |
+| 371 `BotImportOp` | `sources`, `read`, `plan` | `apply`, `done` | — | — |
+| 372 `ConnectorOp` | `list` | `pause`, `resume`, `check` | — | `add`, `remove`, `pair_code`, `imessage_feed`, `imessage_outbox` |
+| 373 `ConversationOp` | `list`, `get` | `reply_as_bot`, `retry`, `leave` | — | — |
+| 374 `GoogleAccountOp` | `status` | `default`, `bot_set` | — | `client_import`, `client_export`, `connect`, `disconnect`, `setup` |
+| 375 `GmailOp` | `search`, `read` | `draft`, `send` (gardé par « Besoin de vous »), `archive`, `label`, `mark_read` | — | — |
+| 376 `CalendarOp` | `list`, `get`, `suggest_time` | les autres | — | — |
+| 377 `FilesOp` | verbes de lecture du §5.23 | verbes d'écriture | — | — |
+| 378 `ContactsOp` | `find` | — | — | — |
+| 379 `ToolsOp` | `tools_list`, `composio_apps` | `relay` | — | `composio_setup`, `composio_connect`, `tools_add`, `tools_remove` |
+| 380 `WorkflowOp` | `list`, `get`, `validate` | — | — | — |
+| 381 `WorkflowRunOp` | `list`, `get` | `cancel`, `retry_step` | — | — |
+| 382 `TriageOp` | `show`, `list` | `start`, `discard` | `file` | — |
+| 383 `CapabilityList` | (toute) | — | — | — |
+
+Chaque plan de J13 qui branche une requête ajoute son bras dans le bloc `// J13x` de
+`crates/nyris-daemon/src/link/scope.rs`, au même commit que le bras de `dispatch`, avec une ligne de
+`scope_rule_exhaustive` et un cas de `tests/link.rs` (lien `read` : une lecture permise, une écriture `scope_denied`).
+Les opérations dont les écrans mobiles ont besoin (§12, I3) sont toutes en `Read`, `Control` ou `HumanGesture` à
+preuve humaine.

@@ -6,6 +6,10 @@
 J14g. J14f, J14i et J14k l'attendent. Numéros : table de `2026-12-28-j14a-socle.md` (`Request` 398, `Response` 186,
 `AppCommand` 41, capacité `themes.catalog.v1`).
 
+**Portées (réconciliation du 2026-12-28, spec §15.1).** Chaque tâche de ce plan qui ajoute une requête (ou une variante
+d'une requête existante) ajoute au même commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc
+`// J14E`), selon la table du §15.1 de la spec, avec sa ligne de `scope_rule_exhaustive`.
+
 **Goal :** « une fenêtre Réglages avec recherche sur toutes les pages, l'apparence que le propriétaire avait dans Orca,
 les thèmes VS Code d'OpenVSX et la publication d'un thème » (spec §5.9, §5.10, §5.12).
 

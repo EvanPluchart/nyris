@@ -23,6 +23,11 @@ J12c les verbes `network`, `capture`, `intercept`, `cookie`, `extension list`, `
 `peer::effective_kind`, `exit_for` ; de J9a `FileRef`, `FileWritten`, `files::guard::write_allowed`. **La tâche 1
 relève leurs noms réels** (Step 0) et corrige ce plan avant tout le reste si l'un a changé.
 
+**Portées (réconciliation du 2026-12-28, spec §11.1).** Chaque tâche de ce plan qui ajoute une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J12E`) : lecture → `Read`, carte ou geste
+humain → `HumanGesture`, reste → `LocalOnly` (J12m ouvre ensuite `Control` et `ControlHuman`) ; test : la ligne de
+`scope_rule_exhaustive` (J11a2). Pas d'option `(nyris.scope)`.
+
 **Goal :** par un geste humain seulement (R29), l'humain importe dans un profil de Nyris `ask` ou `deny` (R2) les
 cookies, l'historique, la liste des extensions et les mots de passe de Chrome, Edge, Vivaldi, Brave ou Chromium, sur
 les trois OS (DPAPI sous Windows) ; un gestionnaire de mots de passe intégré propose d'enregistrer, remplit à la

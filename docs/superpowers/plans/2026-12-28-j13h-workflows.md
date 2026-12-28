@@ -6,6 +6,11 @@
 fusion de J13c, en parallèle de J13g. Il livre les workflows en TOML : un graphe d'étapes `command`, `agent`, `wait`,
 `approval`, accordé et exécuté comme une automatisation, avec reprise après redémarrage et rechargement à chaud.
 
+**Portées (réconciliation du 2026-12-28, spec §12.1).** Chaque tâche de ce plan qui branche une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J13H`), variante par variante selon la table
+du §12.1 de la spec, avec sa ligne de `scope_rule_exhaustive` et un cas de `tests/link.rs` (lien `read` : une lecture
+permise, une écriture `scope_denied`).
+
 **Goal :** un workflow à trois étapes (commande, agent, validation) accordé dans l'app survit à un arrêt du démon au
 milieu et reprend là où il en était ; modifié sur le disque, il redemande l'accord ; un fichier du dépôt n'est jamais
 lancé sans accord.

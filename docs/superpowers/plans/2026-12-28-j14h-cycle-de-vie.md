@@ -8,6 +8,10 @@ Tourne en parallèle de J14c et J14f. J14i l'attend. Numéros : table de `2026-1
 `lifecycle_op`, `Response` 188 `machine_state` variantes **1–9**, `AppCommand` 40 `open_target`, capacité
 `lifecycle.v1`).
 
+**Portées (réconciliation du 2026-12-28, spec §15.1).** Chaque tâche de ce plan qui ajoute une requête (ou une variante
+d'une requête existante) ajoute au même commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc
+`// J14H`), selon la table du §15.1 de la spec, avec sa ligne de `scope_rule_exhaustive`.
+
 **Goal :** « `nyris` dans le `PATH`, une instance par profil, ouvrir depuis l'OS et par `nyris://`, « Ouvrir dans »
 réglable, une désinstallation qui ne laisse rien et ne touche rien d'autrui, un accueil sans surimpression, « À
 propos », le proxy et les autorités, la politique appliquée, les profils d'activité et la veille, le service

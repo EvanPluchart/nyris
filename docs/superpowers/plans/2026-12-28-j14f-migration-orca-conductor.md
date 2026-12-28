@@ -6,6 +6,10 @@
 J14h. Numéros : table de `2026-12-28-j14a-socle.md` (`Request` 399, `ImportOrca` 44, `OrcaImportReport` 45, capacité
 `import.orca.v2` ; réponse de `ImportConductor` : `OrcaImportReport`, `Response` 15 existante).
 
+**Portées (réconciliation du 2026-12-28, spec §15.1).** Chaque tâche de ce plan qui ajoute une requête (ou une variante
+d'une requête existante) ajoute au même commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc
+`// J14F`), selon la table du §15.1 de la spec, avec sa ligne de `scope_rule_exhaustive`.
+
 **Goal :** « quitter Orca en un geste : réglages, raccourcis, commandes rapides, thèmes, en plus des projets de J3 ; un
 aperçu, puis l'import ; Orca reste intact ; adopter les worktrees de Conductor » (spec §1, §5.11).
 

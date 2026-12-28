@@ -18,6 +18,11 @@ avant J12h par l'ordre de R55.
 isolated`, `IsolatedSpec`, `StdioMode`, `base_env` y sont posés) ; J12f et J12i sont écrits ; J12b à J12e ne le sont
 pas (noms de la spec). **La tâche 1 relève les noms réels** (Step 0) et corrige ce plan avant tout le reste.
 
+**Portées (réconciliation du 2026-12-28, spec §11.1).** Chaque tâche de ce plan qui ajoute une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J12H`) : lecture → `Read`, carte ou geste
+humain → `HumanGesture`, reste → `LocalOnly` (J12m ouvre ensuite `Control` et `ControlHuman`) ; test : la ligne de
+`scope_rule_exhaustive` (J11a2). Pas d'option `(nyris.scope)`.
+
 **Goal :** un plugin au profil `process` tourne dans un worker que le démon lance par `daemon::spawn::isolated` (aucune
 variable `NYRIS_*`, aucun descripteur hérité), parle JSON-RPC sur stdio, n'agit sur Nyris que par une API d'hôte fermée
 et revue à l'installation (« Ce plugin s'exécute avec vos droits, sans bac à sable. »), et contribue événements,
@@ -145,7 +150,7 @@ Réserve du jalon, prise seulement par un amendement de la table : `Request` 339
 sans déborder ; si un plan amont a pris un numéro à sa fusion, la tâche 1 du plan qui le découvre renumérote dans son
 bloc et met à jour cette table avant tout le reste, dans la spec et dans son plan. S'y ajoutent (R1, §5.27) : section
 commentée `// J12h (plugin.process.v1)` ; imports de `daemon.proto` par ordre alphabétique ; variantes d'un message
-créé par un plan au plan seul ; portée de J11a1 s'il est fusionné : `plugin_worker` → `SCOPE_LOCAL_ONLY`.
+créé par un plan au plan seul ; règle de `link::scope::rule` (J11a2, bloc `// J12x` de `scope.rs`) : `plugin_worker` → `LocalOnly`.
 
 **Codes d'erreur de J12h** (§5.25, sortie 1) : `plugin_caller_refused` (« Un plugin passe par son API d'hôte »),
 `plugin_hook_refused` (« <plugin> : <message> »). Réutilisés : `plugin_invalid`, `plugin_profile_unsupported`
@@ -397,7 +402,7 @@ plugin_manifest.rs,lib.rs}`, `crates/nyris-daemon/src/server.rs`, `crates/nyris-
   --test-threads=3 worker_ j12h_ api_lists net_permission process_manifest main_must main_windows unknown_permission
   process_keys syntaxes_allowed contributions_carry plugin_process_needs plugin_exit_codes` → FAIL.
 - [ ] **Step 3 : implémenter.**
-- [ ] **Step 4 :** → PASS ; `every_request_has_explicit_scope` (J11a1, s'il existe) ; portes ; porte Windows du démon.
+- [ ] **Step 4 :** → PASS ; `scope_rule_exhaustive` (J11a2) ; portes ; porte Windows du démon.
 - [ ] **Step 5 : commit** « protocole : worker.proto (J12h), profil process du manifeste, API d'hôte fermée ».
 
 ### Task 2 : hôte des workers — lancement isolé, JSON-RPC sur stdio, arrêt, plantages, journal (seule)

@@ -19,6 +19,11 @@ contexte `Browser` de J12b ; verbes et CLI `nyris browser` de J12c), ceux de J7d
 `files::guard::write_allowed`) et J2c1 (`terminal/clipboard.rs` : `save_pasted_image`, `quote_paths`). **La tâche 1
 relève leurs noms réels** (Step 0) et corrige ce plan avant tout le reste si l'un a changé.
 
+**Portées (réconciliation du 2026-12-28, spec §11.1).** Chaque tâche de ce plan qui ajoute une requête ajoute au même
+commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J12D`) : lecture → `Read`, carte ou geste
+humain → `HumanGesture`, reste → `LocalOnly` (J12m ouvre ensuite `Control` et `ControlHuman`) ; test : la ligne de
+`scope_rule_exhaustive` (J11a2). Pas d'option `(nyris.scope)`.
+
 **Goal :** l'humain désigne un élément de la page (Design Mode), l'annote, dessine sur une capture et envoie le tout,
 HTML, CSS et image compris, au chat actif de l'espace ou au terminal d'agent voisin ; un agent de l'espace relit les
 notes par `nyris browser tab annotations` ; l'humain enregistre une session de page, la relit dans Nyris et l'exporte

@@ -6,6 +6,10 @@
 de J14f et J14h. Dès sa fusion, chaque fusion sur `main` produit une Nightly que le programme de mise à jour pose.
 Numéros : table de `2026-12-28-j14a-socle.md` (`Request` 395–396, `Response` 184, `Event` 66, capacité `update.v1`).
 
+**Portées (réconciliation du 2026-12-28, spec §15.1).** Chaque tâche de ce plan qui ajoute une requête (ou une variante
+d'une requête existante) ajoute au même commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc
+`// J14C`), selon la table du §15.1 de la spec, avec sa ligne de `scope_rule_exhaustive`.
+
 **Goal :** « Nyris vérifie chaque mise à jour avant de la poser, garde la version précédente, y revient seul si la
 nouvelle ne démarre pas, et ne ferme aucun terminal sans accord » (spec §1, §5.6, §5.7).
 
