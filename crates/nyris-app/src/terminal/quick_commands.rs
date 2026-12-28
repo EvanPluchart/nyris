@@ -5,6 +5,13 @@
 //!
 //! Par projet (spec §5.11) : une entrée qui porte `"project": "<id>"` ne sert qu'aux panneaux des
 //! espaces de ce projet, et les `commands` du fichier du dépôt s'y ajoutent une fois approuvées.
+//!
+//! Commande rapide d'invite (J6b, spec §5.6) : une entrée avec `"agent"` et `"prompt"` à la place de
+//! `"command"` ouvre un onglet d'agent avec cette invite dans l'espace du panneau (Orca, MIT,
+//! « Copyright (c) 2026 Lovecast Inc. », commit `aa011193` : `action: 'agent-prompt'` de
+//! `src/shared/terminal/quick-commands/terminal-quick-command-types.ts`, forme seulement, code écrit
+//! pour Nyris). Invite bornée et nettoyée comme dans le dialogue « Nouvel agent… »
+//! (`launch_dialog::clean_prompt`) ; montrée seulement si le démon a `agent.v1`.
 
 use gpui::{App, Global};
 use nyris_protocol::v1;
@@ -19,6 +26,7 @@ const MAX_COMMAND: usize = 4000;
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuickCommand {
     pub label: String,
+    /// Vide pour une commande d'invite (`agent`).
     pub command: String,
     pub append_enter: bool,
     /// Projet de l'entrée (`"project"`) ; `None` : globale.
@@ -26,6 +34,20 @@ pub struct QuickCommand {
     /// Commande du fichier du dépôt : envoyée telle qu'approuvée, fins de ligne en Entrée (voir
     /// `input_bytes`).
     pub verbatim: bool,
+    /// Commande d'invite : l'agent lancé (`"agent"`), et son invite nettoyée (`"prompt"`).
+    pub agent: Option<String>,
+    pub prompt: Option<String>,
+}
+
+impl QuickCommand {
+    /// Lancement d'une commande d'invite (permission « Défaut ») ; `None` pour une commande du shell.
+    pub fn agent_launch(&self) -> Option<v1::AgentLaunch> {
+        Some(v1::AgentLaunch {
+            agent: self.agent.clone()?,
+            prompt: self.prompt.clone().unwrap_or_default(),
+            ..Default::default()
+        })
+    }
 }
 
 /// Commandes du fichier du dépôt pas encore approuvées : l'invite de confiance qui les montre.
@@ -51,6 +73,10 @@ pub fn quick_commands(settings: &Settings) -> (Vec<QuickCommand>, Vec<String>) {
     };
     let mut out = Vec::new();
     for (i, item) in items.iter().enumerate() {
+        if item.get("command").is_some() && item.get("prompt").is_some() {
+            warnings.push("quick_commands : command et prompt à la fois, entrée ignorée".into());
+            continue;
+        }
         match parse(item) {
             Ok(cmd) => out.push(cmd),
             Err(why) => warnings.push(format!("quick_commands[{i}] : {why}, ignorée")),
@@ -91,12 +117,16 @@ pub fn menu_commands(workspace_id: &str, cx: &mut App) -> (Vec<QuickCommand>, Op
         Some((id, s)) => (Some(id), s.unwrap_or_default()),
         None => (None, v1::ProjectSettings::default()),
     };
-    let list = for_workspace(
+    let mut list = for_workspace(
         &settings,
         project_id.as_deref(),
         &s.commands,
         s.commands_trusted,
     );
+    // Sans `agent.v1` : aucune commande d'invite (elle n'aurait aucun effet).
+    if !crate::agents::supported(cx) {
+        list.retain(|c| c.agent.is_none());
+    }
     let review = project_id
         .filter(|_| !s.commands.is_empty() && !s.commands_trusted)
         .map(|project_id| Review {
@@ -159,12 +189,22 @@ fn configured_settings(cx: &mut App) -> Settings {
 fn parse(item: &Value) -> Result<QuickCommand, &'static str> {
     let text = |key| item.get(key).and_then(Value::as_str);
     let label = text("label").ok_or("libellé manquant")?;
+    if item.get("prompt").is_some() || item.get("agent").is_some() {
+        let agent = text("agent").ok_or("agent manquant")?;
+        let prompt = text("prompt").ok_or("invite manquante")?;
+        return agent_prompt(label, agent, prompt, parse_project(item)?);
+    }
     let command = text("command").ok_or("commande manquante")?;
     let append_enter = match item.get("append_enter") {
         None => true,
         Some(v) => v.as_bool().ok_or("append_enter doit être vrai ou faux")?,
     };
-    let project = match item.get("project") {
+    checked(label, command, append_enter, parse_project(item)?)
+}
+
+/// Projet de l'entrée (`"project"`) ; absent ou `null` : globale.
+fn parse_project(item: &Value) -> Result<Option<String>, &'static str> {
+    Ok(match item.get("project") {
         None | Some(Value::Null) => None,
         Some(v) => Some(
             v.as_str()
@@ -172,8 +212,42 @@ fn parse(item: &Value) -> Result<QuickCommand, &'static str> {
                 .ok_or("project doit être l'identifiant d'un projet")?
                 .to_owned(),
         ),
-    };
-    checked(label, command, append_enter, project)
+    })
+}
+
+/// Commande d'invite bornée : libellé comme les autres, agent non vide sans contrôle, invite non vide
+/// qui passe la règle du dialogue (4 000 caractères, ni tabulation, ni `\`, ni contrôle autre que
+/// `\n`).
+fn agent_prompt(
+    label: &str,
+    agent: &str,
+    prompt: &str,
+    project: Option<String>,
+) -> Result<QuickCommand, &'static str> {
+    let label = nyris_protocol::term::sanitize_title(label);
+    if label.is_empty() {
+        return Err("libellé vide");
+    }
+    if label.chars().count() > MAX_LABEL {
+        return Err("libellé de plus de 80 caractères");
+    }
+    let agent = agent.trim();
+    if agent.is_empty() || agent.chars().any(char::is_control) {
+        return Err("agent invalide");
+    }
+    let prompt = crate::agents::launch_dialog::clean_prompt(prompt)?;
+    if prompt.is_empty() {
+        return Err("invite vide");
+    }
+    Ok(QuickCommand {
+        label,
+        command: String::new(),
+        append_enter: false,
+        project,
+        verbatim: false,
+        agent: Some(agent.to_owned()),
+        prompt: Some(prompt),
+    })
 }
 
 /// Commande du dépôt `n` (son numéro dans le contenu approuvé, `# commands[n]`), telle qu'approuvée : ni
@@ -199,6 +273,8 @@ fn from_file(n: usize, c: &v1::FileCommand, project: Option<String>) -> Option<Q
         append_enter: true,
         project,
         verbatim: true,
+        agent: None,
+        prompt: None,
     })
 }
 
@@ -226,6 +302,8 @@ fn checked(
         append_enter,
         project,
         verbatim: false,
+        agent: None,
+        prompt: None,
     })
 }
 
@@ -281,6 +359,8 @@ pub(crate) mod tests {
             append_enter,
             project: None,
             verbatim: false,
+            agent: None,
+            prompt: None,
         }
     }
 
@@ -420,6 +500,100 @@ pub(crate) mod tests {
         let (list, warnings) = of(r#"{"quick_commands":[{"label":"L","command":"ls"}]}"#);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(list[0].append_enter, "absent : vrai (Orca)");
+    }
+
+    /// Entrée d'invite : `"agent"` et `"prompt"` sans `"command"`, invite nettoyée comme dans le
+    /// dialogue ; bornes de J2c1 (libellé 80, invite 4 000) et règle de l'invite du dialogue. Montrée
+    /// au menu avec `agent.v1` seulement ; lancée, un `TerminalCreate.agent` dans la zone du panneau.
+    #[gpui::test]
+    fn agent_prompt_entry(cx: &mut gpui::TestAppContext) {
+        let json = serde_json::json!({ "quick_commands": [
+            {"label": "Revue", "agent": "claude", "prompt": "  Relis la PR\r\npuis résume  "},
+            {"label": "L", "agent": "codex", "prompt": "x".repeat(4000)},
+            {"label": "L", "agent": "codex", "prompt": "x".repeat(4001)},
+            {"label": "é".repeat(81), "agent": "claude", "prompt": "p"},
+            {"label": "L", "agent": "claude", "prompt": "a\tb"},
+            {"label": "L", "agent": "claude", "prompt": "C:\\tmp"},
+            {"label": "L", "agent": "claude", "prompt": "  "},
+            {"label": "L", "agent": "", "prompt": "p"},
+            {"label": "L", "prompt": "p"},
+            {"label": "L", "agent": "claude"},
+        ]});
+        let (list, warnings) = of(&json.to_string());
+        assert_eq!(list.len(), 2, "{list:?}");
+        let revue = &list[0];
+        assert_eq!(revue.agent.as_deref(), Some("claude"));
+        assert_eq!(revue.prompt.as_deref(), Some("Relis la PR\npuis résume"));
+        assert!(revue.command.is_empty());
+        assert_eq!(list[1].prompt.as_ref().map(String::len), Some(4000));
+        assert_eq!(warnings.len(), 8, "{warnings:?}");
+        assert!(warnings[0].starts_with("quick_commands[2] : 4 000 caractères"));
+        assert!(warnings[1].starts_with("quick_commands[3] : libellé de plus"));
+        assert_eq!(
+            revue.agent_launch(),
+            Some(v1::AgentLaunch {
+                agent: "claude".into(),
+                prompt: "Relis la PR\npuis résume".into(),
+                ..Default::default()
+            })
+        );
+        assert_eq!(cmd("ls", true).agent_launch(), None);
+
+        // Au menu du panneau : avec `agent.v1` seulement ; lancée, un onglet d'agent.
+        use crate::view_slot::daemon_tests::fake_with;
+        const ONE: &str = r#"{"v":2,"tabs":[{"id":"A","tree":{"terminal":"a","active":true}}],
+            "active":"A","mru":["A"]}"#;
+        let caps = [
+            "mux.v1",
+            nyris_protocol::CAP_LAYOUT_TABS,
+            nyris_protocol::CAP_AGENT,
+        ];
+        let mut f = fake_with(cx, ONE, &["a"], &caps);
+        f.wait("panneau", |f| {
+            f.area.read_with(f.cx, |a, _| a.views.contains_key("a"))
+        });
+        let entries = settings(&json.to_string());
+        f.cx.update(|_, cx| cx.global_mut::<AppSettings>().settings = entries);
+        let labels_now = |f: &mut crate::view_slot::daemon_tests::Fake| {
+            f.cx.update(|_, cx| menu_commands("", cx))
+                .0
+                .into_iter()
+                .map(|c| c.label)
+                .collect::<Vec<_>>()
+        };
+        let link =
+            f.cx.update(|_, cx| crate::daemon_link::Link::global(cx).unwrap());
+        link.update(f.cx, |l, _| l.drop_connection());
+        assert!(labels_now(&mut f).is_empty(), "sans démon à `agent.v1`");
+        let fake_conn = f.conn.clone();
+        link.update(f.cx, |l, _| l.set_connection(fake_conn));
+        let shown = f.cx.update(|_, cx| menu_commands("", cx)).0;
+        assert_eq!(labels(&shown), ["Revue", "L"]);
+        let view = f.area.read_with(f.cx, |a, _| a.views["a"].clone());
+        view.update_in(f.cx, |v, window, cx| {
+            v.run_quick_command(&shown[0], window, cx)
+        });
+        f.wait("onglet d'agent demandé", |f| {
+            f.created().iter().any(|c| c.agent.is_some())
+        });
+        let launch = f.created().into_iter().find_map(|c| c.agent).unwrap();
+        assert_eq!(launch.agent, "claude");
+        assert_eq!(launch.prompt, "Relis la PR\npuis résume");
+        assert!(f.inputs().is_empty(), "rien tapé dans le shell");
+    }
+
+    /// `"command"` et `"prompt"` ensemble : entrée ignorée, avec l'avertissement du plan.
+    #[test]
+    fn command_and_prompt_rejected() {
+        let (list, warnings) = of(r#"{"quick_commands":[
+            {"label":"A","command":"ls","agent":"claude","prompt":"p"},
+            {"label":"B","command":"pwd"}
+        ]}"#);
+        assert_eq!(labels(&list), ["B"]);
+        assert_eq!(
+            warnings,
+            ["quick_commands : command et prompt à la fois, entrée ignorée"]
+        );
     }
 
     #[test]

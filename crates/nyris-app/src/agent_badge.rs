@@ -1,6 +1,6 @@
 //! Pastille d'état des agents sur les onglets (J6a) : couleur, icône du motif et libellé lu d'un
-//! `AgentState`, et le modèle `AgentStates` qui tient l'état de chaque terminal, relu par
-//! `AgentStatesGet` à la connexion et à chaque `AgentChanged`.
+//! `AgentState`, et le modèle `AgentStates` qui tient l'état de chaque terminal, son bandeau et son
+//! lancement en attente (J6b), relus par `TerminalList` à la connexion et à chaque `AgentChanged`.
 //!
 //! Ordre d'urgence des états d'un onglet à plusieurs panneaux repris d'Orca (MIT, « Copyright (c)
 //! 2026 Lovecast Inc. », commit `aa011193`) : `AGENT_LIST_STATUS_RANK` de
@@ -9,6 +9,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+
+use crate::terminal::model::sanitize_title;
 
 use gpui::{App, AppContext as _, Context, Entity, Global, Hsla, SharedString, Task};
 use gpui_kit::assets::IconName;
@@ -92,12 +94,24 @@ fn rank(state: &v1::AgentState) -> u8 {
     }
 }
 
+/// Bandeau et lancement en attente d'un terminal (J6b, `TerminalInfo.banner`, `.pending_launch`).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Extra {
+    banner: Option<v1::AgentBanner>,
+    pending_launch: bool,
+}
+
 /// États des agents de l'app, par terminal ; vide si le démon n'annonce pas `agent.v1` ou hors
-/// ligne. Une relecture en vol à la fois : un `AgentChanged` reçu pendant ce temps en demande une
-/// seule autre, à la fin de celle-ci.
+/// ligne. Une seule requête relit tout (`TerminalList` porte état, bandeau et attente : le démon
+/// publie `AgentChanged` à chaque changement de bandeau). Une relecture en vol à la fois : un
+/// `AgentChanged` reçu pendant ce temps en demande une seule autre, à la fin de celle-ci.
 pub(crate) struct AgentStates {
     conn: Option<Arc<Connection>>,
     states: HashMap<String, v1::AgentState>,
+    /// Terminaux qui ont un bandeau ou un lancement en attente.
+    extras: HashMap<String, Extra>,
+    /// Titre de session de chaque agent qui en a un, nettoyé (titre d'onglet, `tab_title`).
+    titles: Arc<HashMap<String, String>>,
     reading: Option<Task<()>>,
     again: bool,
 }
@@ -115,6 +129,8 @@ impl AgentStates {
         let states = cx.new(|_| AgentStates {
             conn: None,
             states: HashMap::new(),
+            extras: HashMap::new(),
+            titles: Arc::default(),
             reading: None,
             again: false,
         });
@@ -128,9 +144,23 @@ impl AgentStates {
     }
 
     /// État de l'agent du terminal `id`.
-    #[cfg(test)]
     pub(crate) fn get(&self, id: &str) -> Option<&v1::AgentState> {
         self.states.get(id)
+    }
+
+    /// Bandeau posé par le démon sur le terminal `id`.
+    pub(crate) fn banner(&self, id: &str) -> Option<&v1::AgentBanner> {
+        self.extras.get(id)?.banner.as_ref()
+    }
+
+    /// Une commande d'agent attend l'invite ou le setup dans le terminal `id`.
+    pub(crate) fn pending_launch(&self, id: &str) -> bool {
+        self.extras.get(id).is_some_and(|e| e.pending_launch)
+    }
+
+    /// Titres de session des agents, par terminal (partagés : copiés sans frais par les documents).
+    pub(crate) fn titles(&self) -> Arc<HashMap<String, String>> {
+        self.titles.clone()
     }
 
     /// État le plus urgent parmi les terminaux `ids` (les panneaux d'un onglet) qui ont un agent.
@@ -159,8 +189,10 @@ impl AgentStates {
         self.conn = None;
         self.reading = None;
         self.again = false;
-        if !self.states.is_empty() {
+        if !self.states.is_empty() || !self.extras.is_empty() {
             self.states.clear();
+            self.extras.clear();
+            self.titles = Arc::default();
             cx.notify();
         }
     }
@@ -172,7 +204,7 @@ impl AgentStates {
         }
     }
 
-    /// Relecture de tous les états (`AgentStatesGet`).
+    /// Relecture de tous les états, bandeaux et attentes (`TerminalList`).
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(conn) = self.conn.clone() else {
             return;
@@ -183,7 +215,7 @@ impl AgentStates {
         }
         let read = {
             let conn = conn.clone();
-            Tokio::spawn(cx, async move { conn.agent_states().await })
+            Tokio::spawn(cx, async move { conn.terminal_list().await })
         };
         self.reading = Some(cx.spawn(async move |this, cx| {
             let read = read.await;
@@ -194,16 +226,7 @@ impl AgentStates {
                 }
                 me.reading = None;
                 match read {
-                    Ok(Ok(items)) => {
-                        let states: HashMap<_, _> = items
-                            .into_iter()
-                            .filter_map(|t| Some((t.terminal_id, t.state?)))
-                            .collect();
-                        if states != me.states {
-                            me.states = states;
-                            cx.notify();
-                        }
-                    }
+                    Ok(Ok(items)) => me.read(items, cx),
                     Ok(Err(e)) => tracing::warn!("états des agents : {e}"),
                     Err(e) => tracing::warn!("états des agents : {e}"),
                 }
@@ -215,10 +238,69 @@ impl AgentStates {
         }));
     }
 
+    /// Terminaux relus : rendu seulement si états, bandeaux ou attentes ont changé.
+    fn read(&mut self, items: Vec<v1::TerminalInfo>, cx: &mut Context<Self>) {
+        let mut states = HashMap::new();
+        let mut extras = HashMap::new();
+        for t in items {
+            let extra = Extra {
+                banner: t.banner,
+                pending_launch: t.pending_launch,
+            };
+            if extra != Extra::default() {
+                extras.insert(t.terminal_id.clone(), extra);
+            }
+            if let Some(state) = t.agent {
+                states.insert(t.terminal_id, state);
+            }
+        }
+        if states != self.states || extras != self.extras {
+            self.states = states;
+            self.extras = extras;
+            self.retitle();
+            cx.notify();
+        }
+    }
+
+    /// Titres de session recalculés depuis les états (nouvel `Arc` seulement s'ils changent).
+    fn retitle(&mut self) {
+        let titles: HashMap<String, String> = self
+            .states
+            .iter()
+            .filter(|(_, s)| !s.agent.is_empty())
+            .map(|(id, s)| (id.clone(), sanitize_title(&s.title)))
+            .filter(|(_, t)| !t.trim().is_empty())
+            .collect();
+        if *self.titles != titles {
+            self.titles = Arc::new(titles);
+        }
+    }
+
     /// États posés sans démon (tests).
     #[cfg(test)]
     pub(crate) fn set(&mut self, id: &str, state: v1::AgentState, cx: &mut Context<Self>) {
         self.states.insert(id.to_owned(), state);
+        self.retitle();
+        cx.notify();
+    }
+
+    /// Bandeau et attente posés sans démon (tests).
+    #[cfg(test)]
+    pub(crate) fn set_extra(
+        &mut self,
+        id: &str,
+        banner: Option<v1::AgentBanner>,
+        pending_launch: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let extra = Extra {
+            banner,
+            pending_launch,
+        };
+        match extra == Extra::default() {
+            true => self.extras.remove(id),
+            false => self.extras.insert(id.to_owned(), extra),
+        };
         cx.notify();
     }
 }

@@ -354,6 +354,8 @@ pub(crate) struct SpaceDoc {
     /// demandée avant eux ne les a pas, ils n'en sont pas retirés (deux chargements croisés).
     born: Vec<(String, u64)>,
     pub(crate) loaded: Loaded,
+    /// Titres de session des agents (J6b), par terminal : copiés d'`AgentStates` par la liaison.
+    agent_titles: Arc<HashMap<String, String>>,
 }
 
 impl SpaceDoc {
@@ -410,6 +412,19 @@ impl SpaceDoc {
             list_from: None,
             born: Vec::new(),
             loaded: Loaded::default(),
+            agent_titles: Arc::default(),
+        }
+    }
+
+    /// Titres de session des agents relus (`AgentStates::titles`) ; rendu s'ils ont changé.
+    pub(crate) fn set_agent_titles(
+        &mut self,
+        titles: Arc<HashMap<String, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if !Arc::ptr_eq(&self.agent_titles, &titles) {
+            self.agent_titles = titles;
+            cx.notify();
         }
     }
 
@@ -846,23 +861,32 @@ impl SpaceDoc {
         let Some(doc) = &self.doc else {
             return Vec::new();
         };
-        let names: Vec<Option<String>> = doc
+        let panes: Vec<Option<String>> = doc
             .tabs
             .iter()
-            .map(|t| self.pane_name(t.tree.active()?))
+            .map(|t| t.tree.pane_title(t.tree.active()?))
             .collect();
         let inputs: Vec<TitleInput> = doc
             .tabs
             .iter()
-            .zip(&names)
-            .map(|(t, name)| TitleInput {
+            .zip(&panes)
+            .map(|(t, pane)| TitleInput {
                 title: t.title.as_deref(),
                 label: t.label.as_deref(),
                 view: t.tree.active_leaf().and_then(|l| t.tree.view_kind(l)),
                 view_title: t.tree.active_leaf().and_then(|l| {
                     crate::view_slot::view_title(t.tree.view_kind(l)?, t.tree.view_extra(l)?)
                 }),
-                osc: name.as_deref(),
+                pane: pane.as_deref(),
+                agent: t
+                    .tree
+                    .active()
+                    .and_then(|p| self.agent_titles.get(p))
+                    .map(String::as_str),
+                osc: t
+                    .tree
+                    .active()
+                    .and_then(|p| self.infos.get(p)?.title.as_deref()),
                 cwd: t
                     .tree
                     .active()

@@ -55,6 +55,16 @@ pub(crate) fn launch_error_text(e: &ClientError) -> String {
     }
 }
 
+/// Refus d'un bouton du bandeau d'agent (« Réessayer », « Lancer quand même », « Fermer ») : un
+/// terminal inconnu se dit comme tel (`not_found` vise sinon un dossier) ; `busy` et `resume_invalid`
+/// passent par `error_text`.
+pub(crate) fn banner_error_text(e: &ClientError) -> String {
+    match e {
+        ClientError::Daemon(d) if d.code == "not_found" => "Terminal introuvable".into(),
+        e => crate::sidebar::error_text(e),
+    }
+}
+
 /// Catalogue des agents de l'app, relu à la connexion (démon avec `agent.v1`) et à chaque ouverture
 /// du menu ▾ ; vide hors ligne ou sans `agent.v1`. Une relecture à la fois.
 pub(crate) struct Catalog {
@@ -200,6 +210,18 @@ pub(crate) mod tests {
         assert_eq!(
             launch_error_text(&refused("agent_not_installed", "claude")),
             "Cet agent n'est pas installé"
+        );
+        assert_eq!(
+            banner_error_text(&refused("not_found", "terminal t inconnu")),
+            "Terminal introuvable"
+        );
+        assert_eq!(
+            banner_error_text(&refused("busy", "reprise déjà en cours")),
+            "Terminal occupé : réessayez"
+        );
+        assert_eq!(
+            banner_error_text(&refused("resume_invalid", "x")),
+            "Session non reprise : identifiant ou dossier invalide"
         );
     }
 }

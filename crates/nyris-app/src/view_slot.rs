@@ -297,6 +297,8 @@ mod tests {
             label: None,
             view: Some("review"),
             view_title: view_title("review", &gh),
+            pane: None,
+            agent: None,
             osc: None,
             cwd: None,
         };
@@ -351,7 +353,8 @@ pub(crate) mod daemon_tests {
         {"id":"B","tree":{"view":"chat","id":"v-2","active":true}}
     ],"active":"A","mru":["B","A"]}"#;
 
-    /// Requêtes notées : `set <json>` (disposition écrite), `kill <terminal>`, `create`.
+    /// Requêtes notées : `set <json>` (disposition écrite), `kill <terminal>`, `create`, et les
+    /// boutons du bandeau d'agent : `resume <terminal>`, `launch-now <terminal>`, `dismiss <terminal>`.
     type Noted = Arc<Mutex<Vec<String>>>;
 
     pub(crate) struct Fake<'a> {
@@ -363,9 +366,8 @@ pub(crate) mod daemon_tests {
         pub(crate) cx: &'a mut VisualTestContext,
         /// Connexion au faux démon.
         pub(crate) conn: Arc<nyris_runtime::client::Connection>,
-        /// États rendus par `AgentStatesGet`, et le nombre de ces requêtes reçues.
+        /// États d'agents rendus dans `TerminalList` (`TerminalInfo.agent`).
         pub(crate) agents: Arc<Mutex<Vec<v1::TerminalAgent>>>,
-        pub(crate) agent_reads: Arc<std::sync::atomic::AtomicUsize>,
         /// Nombre d'`AgentCatalogGet` reçus.
         pub(crate) catalog_reads: Arc<std::sync::atomic::AtomicUsize>,
         /// Chaque `TerminalCreate` reçu, entier (`agent` compris).
@@ -411,8 +413,7 @@ pub(crate) mod daemon_tests {
         let inputs = Noted::default();
         let typed = inputs.clone();
         let agents: Arc<Mutex<Vec<v1::TerminalAgent>>> = Arc::default();
-        let agent_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (states, reads) = (agents.clone(), agent_reads.clone());
+        let states = agents.clone();
         let catalog_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let catalogs = catalog_reads.clone();
         let created: Arc<Mutex<Vec<v1::TerminalCreate>>> = Arc::default();
@@ -438,16 +439,41 @@ pub(crate) mod daemon_tests {
                                 layout("", 1 + log.len() as u64)
                             }
                             Some(Method::TerminalList(_)) => {
+                                let states = states.lock().unwrap();
+                                let agent = |id: &str| {
+                                    states
+                                        .iter()
+                                        .find(|t| t.terminal_id == id)
+                                        .and_then(|t| t.state.clone())
+                                };
                                 response::Result::Terminals(v1::Terminals {
                                     items: terminals
                                         .iter()
                                         .map(|id| v1::TerminalInfo {
                                             terminal_id: (*id).into(),
                                             pid: 1,
+                                            agent: agent(id),
                                             ..Default::default()
                                         })
                                         .collect(),
                                 })
+                            }
+                            Some(Method::AgentResume(r)) => {
+                                log.lock()
+                                    .unwrap()
+                                    .push(format!("resume {}", r.terminal_id));
+                                response::Result::Ok(v1::Empty {})
+                            }
+                            Some(Method::AgentLaunchNow(r)) => {
+                                let id = &r.terminal_id;
+                                log.lock().unwrap().push(format!("launch-now {id}"));
+                                response::Result::Ok(v1::Empty {})
+                            }
+                            Some(Method::AgentBannerDismiss(r)) => {
+                                log.lock()
+                                    .unwrap()
+                                    .push(format!("dismiss {}", r.terminal_id));
+                                response::Result::Ok(v1::Empty {})
                             }
                             Some(Method::TerminalAttach(a)) => {
                                 response::Result::TerminalAttached(v1::TerminalAttached {
@@ -476,15 +502,6 @@ pub(crate) mod daemon_tests {
                                     )),
                                 })
                             }
-                            Some(Method::AgentStatesGet(_)) => {
-                                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                let items = states.lock().unwrap().clone();
-                                response::Result::AgentReply(v1::AgentReply {
-                                    kind: Some(v1::agent_reply::Kind::States(v1::AgentStates {
-                                        items,
-                                    })),
-                                })
-                            }
                             _ => response::Result::Ok(v1::Empty {}),
                         }
                     },
@@ -506,7 +523,6 @@ pub(crate) mod daemon_tests {
             cx,
             conn,
             agents,
-            agent_reads,
             catalog_reads,
             created,
             _dir: dir,

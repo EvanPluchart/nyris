@@ -42,7 +42,7 @@ use crate::tab_bar::{self, BarState};
 use crate::tab_drag::{DragState, DraggedPane, DropHint, Pressed, drop_target};
 use crate::terminal::clipboard::{ContextSource, context_text};
 use crate::terminal::close_guard;
-use crate::terminal::header::HEADER_HEIGHT;
+use crate::terminal::header::{BannerAction, HEADER_HEIGHT};
 use crate::terminal::link::{Link, Started, spawn_link, started};
 use crate::terminal::model::sanitize_title;
 use crate::terminal::view::{TerminalEvent, TerminalView, offline_hint};
@@ -1897,6 +1897,8 @@ impl TabArea {
                 self.doc.update(cx, |doc, cx| doc.remove_pane(id, cx));
             }
             TerminalEvent::Renamed(title) => self.set_title(id, title.clone(), cx),
+            TerminalEvent::LaunchAgent(launch) => self.new_agent_tab(launch.clone(), cx),
+            TerminalEvent::Banner(action) => self.banner_action(id, *action, cx),
             TerminalEvent::Hovered => {
                 // Le focus est dans un autre terminal, pas dans un champ de texte (recherche,
                 // renommage, dialogue, palette) : il suit la souris.
@@ -1909,6 +1911,38 @@ impl TabArea {
                 }
             }
         }
+    }
+
+    /// Bouton du bandeau d'agent du terminal `id` : sa requête au démon (`agent.v1`) ; un refus en
+    /// toast (`banner_error_text`), le bandeau suit le démon (`AgentChanged`).
+    fn banner_action(&mut self, id: &str, action: BannerAction, cx: &mut Context<Self>) {
+        let Some(conn) = self.connection(cx) else {
+            offline_hint(cx);
+            return;
+        };
+        if !conn.supports(nyris_protocol::CAP_AGENT) {
+            return;
+        }
+        let id = id.to_owned();
+        let sent = crate::sidebar::call(cx, async move {
+            match action {
+                BannerAction::Retry => conn.agent_resume(&id).await,
+                BannerAction::LaunchNow => conn.agent_launch_now(&id).await,
+                BannerAction::Dismiss => conn.agent_banner_dismiss(&id).await,
+            }
+        });
+        let title = match action {
+            BannerAction::Retry => "Reprise non relancée",
+            BannerAction::LaunchNow => "Agent non lancé",
+            BannerAction::Dismiss => "Bandeau non fermé",
+        };
+        cx.spawn(async move |_, cx| {
+            if let Err(e) = sent.await {
+                let text = crate::agents::banner_error_text(&e);
+                cx.update(|cx| show_toast(Notification::error(text).title(title), cx));
+            }
+        })
+        .detach();
     }
 
     /// Shell d'un panneau pas encore lancé (lancement refusé, différé par le pty-host, restauration

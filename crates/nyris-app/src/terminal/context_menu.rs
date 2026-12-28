@@ -130,13 +130,18 @@ impl TerminalView {
     }
 
     /// Envoi brut par la file d'entrée (sans mode collage), puis focus au terminal ; refusé en mode
-    /// sélection, comme un collage.
+    /// sélection, comme un collage. Commande d'invite : rien n'est tapé, la zone ouvre un onglet
+    /// d'agent (`TerminalEvent::LaunchAgent`).
     pub fn run_quick_command(
         &mut self,
         cmd: &QuickCommand,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(launch) = cmd.agent_launch() {
+            cx.emit(super::view::TerminalEvent::LaunchAgent(launch));
+            return;
+        }
         if self.refused_in_mark_mode("Commande rapide ignorée (mode sélection)", cx) {
             return;
         }
