@@ -24,7 +24,9 @@ méthode sans verbe ni exception datée.
 - **CLI** : `crates/nyris-cli/src/{triage.rs,capabilities.rs}`.
 - **App** : `triage/{mod.rs,draft.rs}` ; entrée de palette et menu Aide.
 
-**Tech Stack :** Rust 1.100.1, tokio, prost, gpui. Aucun crate neuf. La liste des variantes du `oneof method` est
+**Tech Stack :** Rust 1.100.1, tokio, prost, gpui. Aucun crate neuf. Tâches 8 et 9 : dépôts `nyris-android` (Kotlin,
+Jetpack Compose, Wire, versions de `gradle/libs.versions.toml` de J11k2) et `nyris-ios` (Swift, SwiftUI, projet XcodeGen de
+J11l), sans bibliothèque neuve. La liste des variantes du `oneof method` est
 générée par `build.rs` de `nyris-protocol` depuis le descripteur de `protox` (T3), jamais écrite à la main.
 
 **Spec :** §5.29 en entier ; §5.30 en entier ; §5.4 (rôle `triage`) ; §5.16 (brouillon filtré) ; §5.27 (382, 383, 178,
