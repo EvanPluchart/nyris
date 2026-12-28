@@ -317,7 +317,7 @@ impl Db {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 impl Db {
     /// Toutes les sessions du terminal `terminal_id`, par ordre d'ouverture.
     pub(crate) fn sessions_of(&self, terminal_id: &str) -> rusqlite::Result<Vec<SessionRow>> {
