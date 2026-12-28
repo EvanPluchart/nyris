@@ -1,6 +1,7 @@
-//! Fenêtre Réglages : sections « Apparence » et « Raccourcis », navigation à gauche. Une seule
-//! fenêtre à la fois ; ⌘, la ramène au premier plan.
+//! Fenêtre Réglages : sections « Apparence », « Raccourcis » et « Agents », navigation à gauche. Une
+//! seule fenêtre à la fois ; ⌘, la ramène au premier plan.
 
+mod agents;
 mod appearance;
 mod keybindings;
 
@@ -17,12 +18,14 @@ use crate::keymap::KeymapPath;
 use crate::keymap::edit::ensure_file;
 use crate::menus::{AppSettings, show_toast};
 use crate::settings::SettingsPath;
+use agents::AgentsPage;
 use keybindings::KeybindingsEditor;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Appearance,
     Keybindings,
+    Agents,
 }
 
 /// La fenêtre ouverte, ou en cours d'ouverture (`open_window` rend la main avant de la créer :
@@ -37,6 +40,15 @@ impl Global for SettingsWindow {}
 
 /// Ouvre la fenêtre Réglages sur `section`, ou la ramène au premier plan si elle l'est déjà.
 pub fn open_settings(section: Section, cx: &mut App) {
+    open(section, false, cx);
+}
+
+/// « Agents : redétecter » : la section « Agents », détection forcée (le résultat s'y lit).
+pub fn open_agents_redetecting(cx: &mut App) {
+    open(Section::Agents, true, cx);
+}
+
+fn open(section: Section, redetect: bool, cx: &mut App) {
     // Différé : appelé par une action, pendant la mise à jour d'une fenêtre (peut-être Réglages).
     cx.defer(move |cx| {
         let state = cx.default_global::<SettingsWindow>();
@@ -47,7 +59,12 @@ pub fn open_settings(section: Section, cx: &mut App) {
             && let Some(view) = view.upgrade()
             && window
                 .update(cx, |_, window, cx| {
-                    view.update(cx, |view, cx| view.select(section, window, cx));
+                    view.update(cx, |view, cx| {
+                        view.select(section, window, cx);
+                        if redetect {
+                            view.agents.update(cx, |p, cx| p.redetect(cx));
+                        }
+                    });
                     window.activate_window();
                 })
                 .is_ok()
@@ -58,6 +75,10 @@ pub fn open_settings(section: Section, cx: &mut App) {
         let opened = gpui_kit::open_window(window_options(cx), cx, move |window, cx| {
             nyris_ui::follow_system_appearance(window, cx);
             let view = cx.new(|cx| SettingsView::new(section, window, cx));
+            if redetect {
+                let agents = view.read(cx).agents.clone();
+                agents.update(cx, |p, cx| p.redetect(cx));
+            }
             cx.set_global(SettingsWindow {
                 opening: false,
                 open: Some((window.window_handle(), view.downgrade())),
@@ -125,6 +146,7 @@ pub struct SettingsView {
     section: Section,
     focus_handle: FocusHandle,
     keybindings: Entity<KeybindingsEditor>,
+    agents: Entity<AgentsPage>,
     _settings: Subscription,
 }
 
@@ -136,6 +158,7 @@ impl SettingsView {
             section,
             focus_handle,
             keybindings: cx.new(|cx| KeybindingsEditor::new(window, cx)),
+            agents: cx.new(AgentsPage::new),
             // Thème changé ailleurs (menu, palette) : le bouton radio suit.
             _settings: cx.observe_global::<AppSettings>(|_, cx| cx.notify()),
         };
@@ -143,9 +166,12 @@ impl SettingsView {
         view
     }
 
-    /// Affiche `section` ; « Raccourcis » met le focus dans la recherche.
+    /// Affiche `section` ; « Raccourcis » met le focus dans la recherche, « Agents » se relit.
     fn select(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         self.section = section;
+        if section == Section::Agents {
+            self.agents.update(cx, |p, cx| p.reload(cx));
+        }
         self.keybindings.update(cx, |editor, cx| {
             if section == Section::Keybindings {
                 editor.focus_search(window, cx);
@@ -176,6 +202,7 @@ impl Render for SettingsView {
         let content = match self.section {
             Section::Appearance => appearance::render(cx).into_any_element(),
             Section::Keybindings => self.keybindings.clone().into_any_element(),
+            Section::Agents => self.agents.clone().into_any_element(),
         };
         v_flex()
             .size_full()
@@ -200,7 +227,8 @@ impl Render for SettingsView {
                             .border_r_1()
                             .border_color(cx.theme().border)
                             .child(self.nav_button(Section::Appearance, "Apparence", cx))
-                            .child(self.nav_button(Section::Keybindings, "Raccourcis", cx)),
+                            .child(self.nav_button(Section::Keybindings, "Raccourcis", cx))
+                            .child(self.nav_button(Section::Agents, "Agents", cx)),
                     )
                     .child(div().flex_1().min_w_0().h_full().child(content)),
             )

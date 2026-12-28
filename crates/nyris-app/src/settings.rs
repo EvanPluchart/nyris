@@ -110,28 +110,60 @@ impl Settings {
     /// Dernière permission choisie au lancement de l'agent `agent` (`agents.<id>.lastPermission`,
     /// J6b), telle qu'écrite ; absente ou pas une chaîne : `None`.
     pub fn last_permission(&self, agent: &str) -> Option<&str> {
-        self.rest
-            .get("agents")?
-            .get(agent)?
-            .get("lastPermission")?
-            .as_str()
+        self.agent_value(Some(agent), "lastPermission")?.as_str()
     }
 
     /// Écrit `agents.<id>.lastPermission` ; les autres clés d'`agents` (lues par le démon) restent.
-    /// `agents` ou `agents.<id>` qui n'est pas un objet (fichier écrit à la main) : rien n'est écrit.
     pub fn set_last_permission(&mut self, agent: &str, value: &str) {
-        let agents = self
+        self.set_agent_value(Some(agent), "lastPermission", Some(Value::from(value)));
+    }
+
+    /// `agents.<key>` (`agent` absent) ou `agents.<agent>.<key>`, tel qu'écrit.
+    pub fn agent_value(&self, agent: Option<&str>, key: &str) -> Option<&Value> {
+        let agents = self.rest.get("agents")?;
+        match agent {
+            Some(id) => agents.get(id)?.get(key),
+            None => agents.get(key),
+        }
+    }
+
+    /// Écrit (`Some`) ou retire (`None`) `agents.<key>` ou `agents.<agent>.<key>` ; les autres clés
+    /// d'`agents` (lues par le démon) restent, et un `agents.<agent>` vidé par le retrait part avec.
+    /// `agents` ou `agents.<agent>` qui n'est pas un objet (fichier écrit à la main) : rien n'est écrit.
+    pub fn set_agent_value(&mut self, agent: Option<&str>, key: &str, value: Option<Value>) {
+        if value.is_none() && self.agent_value(agent, key).is_none() {
+            return;
+        }
+        let Value::Object(agents) = self
             .rest
             .entry("agents")
-            .or_insert_with(|| Value::Object(Map::new()));
-        let Value::Object(agents) = agents else {
+            .or_insert_with(|| Value::Object(Map::new()))
+        else {
             return;
         };
-        let per = agents
-            .entry(agent)
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Value::Object(per) = per {
-            per.insert("lastPermission".into(), Value::from(value));
+        let Some(id) = agent else {
+            match value {
+                Some(v) => agents.insert(key.into(), v),
+                None => agents.remove(key),
+            };
+            return;
+        };
+        let Value::Object(per) = agents
+            .entry(id)
+            .or_insert_with(|| Value::Object(Map::new()))
+        else {
+            return;
+        };
+        match value {
+            Some(v) => {
+                per.insert(key.into(), v);
+            }
+            None => {
+                per.remove(key);
+                if per.is_empty() {
+                    agents.remove(id);
+                }
+            }
         }
     }
 

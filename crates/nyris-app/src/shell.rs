@@ -2638,9 +2638,10 @@ pub(crate) mod tests {
         })
     }
 
-    /// Démon sans `agent.v1` : « Nouvel onglet d'agent » et « Nouvel agent… » absents de la palette
-    /// (les autres y restent), ⌘⌥T et le dialogue sans effet : aucun `TerminalCreate`, aucun
-    /// catalogue demandé.
+    /// Démon sans `agent.v1` : les quatre commandes d'agents (« Nouvel onglet d'agent », « Nouvel
+    /// agent… », « Agents : intégrations », « Agents : redétecter ») absentes de la palette (les autres
+    /// y restent), ⌘⌥T, le dialogue et les réglages des agents sans effet : aucun `TerminalCreate`,
+    /// aucun catalogue demandé, aucune fenêtre.
     #[gpui::test]
     fn hidden_without_agent_cap(cx: &mut TestAppContext) {
         use crate::commands::{NewAgentDialog, NewAgentTab};
@@ -2649,9 +2650,14 @@ pub(crate) mod tests {
         assert!(!names.contains(&"nyris::NewAgentTab"), "{names:?}");
         assert!(!names.contains(&"nyris::NewAgentDialog"), "{names:?}");
         assert!(names.contains(&"nyris::NewTerminal"));
-        assert_eq!(names.len() + 2, commands().len());
+        assert!(!names.contains(&"nyris::OpenAgentSettings"), "{names:?}");
+        assert!(!names.contains(&"nyris::RedetectAgents"), "{names:?}");
+        assert_eq!(names.len() + 4, commands().len());
+        let windows = f.cx.update(|_, cx| cx.windows().len());
         f.cx.dispatch_action(NewAgentTab);
         f.cx.dispatch_action(NewAgentDialog);
+        f.cx.dispatch_action(crate::commands::OpenAgentSettings);
+        f.cx.dispatch_action(crate::commands::RedetectAgents);
         for _ in 0..5 {
             f.frame();
         }
@@ -2662,6 +2668,11 @@ pub(crate) mod tests {
         );
         let reads = f.catalog_reads.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(reads, 0, "catalogue demandé");
+        assert_eq!(
+            f.cx.update(|_, cx| cx.windows().len()),
+            windows,
+            "aucune fenêtre"
+        );
     }
 
     /// Démon avec `agent.v1` : les deux commandes dans la palette ; ⌘⌥T (`NewAgentTab`) demande un
@@ -2679,6 +2690,9 @@ pub(crate) mod tests {
         let mut f = agent_fake(cx, &caps);
         let names = palette_names(&mut f);
         assert!(names.contains(&"nyris::NewAgentTab") && names.contains(&"nyris::NewAgentDialog"));
+        assert!(
+            names.contains(&"nyris::OpenAgentSettings") && names.contains(&"nyris::RedetectAgents")
+        );
         f.cx.dispatch_action(NewAgentTab);
         f.wait("terminal demandé", |f| !f.created().is_empty());
         let created = f.created();

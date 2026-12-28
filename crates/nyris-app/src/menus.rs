@@ -16,13 +16,14 @@ use nyris_ui::ThemeChoice;
 
 use crate::commands::{
     BringAllToFront, CloseTab, CloseWindow, GitCommit, GitFetch, GitPull, GitPush, MinimizeWindow,
-    MoveSpaceToNewWindow, MoveTabToNewWindow, NewTerminal, NewWindow, OpenDiskSpace, OpenGitGraph,
-    OpenJumpPalette, OpenKeybindings, OpenKeybindingsFile, OpenSettings, Quit,
-    ReturnTabToMainWindow, ShowSourceControl, ThemeDark, ThemeLight, ThemeSystem, ToggleFullScreen,
-    TogglePortsPanel, ToggleRightSidebar, ToggleStatusBar, ZoomIn, ZoomOut, ZoomReset, ZoomWindow,
+    MoveSpaceToNewWindow, MoveTabToNewWindow, NewTerminal, NewWindow, OpenAgentSettings,
+    OpenDiskSpace, OpenGitGraph, OpenJumpPalette, OpenKeybindings, OpenKeybindingsFile,
+    OpenSettings, Quit, RedetectAgents, ReturnTabToMainWindow, ShowSourceControl, ThemeDark,
+    ThemeLight, ThemeSystem, ToggleFullScreen, TogglePortsPanel, ToggleRightSidebar,
+    ToggleStatusBar, ZoomIn, ZoomOut, ZoomReset, ZoomWindow,
 };
 use crate::settings::{self, Loaded, Settings};
-use crate::settings_window::{Section, open_keymap_file, open_settings};
+use crate::settings_window::{Section, open_agents_redetecting, open_keymap_file, open_settings};
 use crate::windows::FocusWindow;
 
 /// Réglages en mémoire. `path` vaut `None` quand le fichier était invalide : on ne l'écrase pas.
@@ -62,6 +63,17 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &OpenSettings, cx| open_settings(Section::Appearance, cx));
     cx.on_action(|_: &OpenKeybindings, cx| open_settings(Section::Keybindings, cx));
     cx.on_action(|_: &OpenKeybindingsFile, cx| open_keymap_file(cx));
+    // Agents (J6b) : sans `agent.v1`, aucun effet (commandes aussi masquées de la palette).
+    cx.on_action(|_: &OpenAgentSettings, cx| {
+        if crate::agents::supported(cx) {
+            open_settings(Section::Agents, cx)
+        }
+    });
+    cx.on_action(|_: &RedetectAgents, cx| {
+        if crate::agents::supported(cx) {
+            open_agents_redetecting(cx)
+        }
+    });
     cx.on_action(|_: &ThemeSystem, cx| choose_theme(ThemeChoice::System, cx));
     cx.on_action(|_: &ThemeLight, cx| choose_theme(ThemeChoice::Light, cx));
     cx.on_action(|_: &ThemeDark, cx| choose_theme(ThemeChoice::Dark, cx));

@@ -164,7 +164,9 @@ actions!(
         OpenDiskSpace,
         OpenCleanupPreview,
         NewAgentTab,
-        NewAgentDialog
+        NewAgentDialog,
+        OpenAgentSettings,
+        RedetectAgents
     ]
 );
 
@@ -869,6 +871,16 @@ fn agent_commands() -> Vec<CommandInfo> {
             "Nouvel agent…",
             &["agent", "claude", "codex", "invite", "modèle", "lancer"],
         ),
+        command(
+            Box::new(OpenAgentSettings),
+            "Agents : intégrations",
+            &["réglages", "hooks", "claude", "codex", "activer", "défaut"],
+        ),
+        command(
+            Box::new(RedetectAgents),
+            "Agents : redétecter",
+            &["détection", "installés", "path", "réglages"],
+        ),
     ]
 }
 
@@ -1553,9 +1565,9 @@ mod tests {
         // nettoyage ».
         let espaces = list.iter().filter(|c| c.category == "Espaces").count();
         assert_eq!(espaces, 3);
-        // J6b : nouvel onglet d'agent, nouvel agent….
+        // J6b : nouvel onglet d'agent, nouvel agent…, intégrations, redétecter.
         let agents = list.iter().filter(|c| c.category == "Agents").count();
-        assert_eq!(agents, 2);
+        assert_eq!(agents, 4);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {
