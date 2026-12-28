@@ -114,6 +114,32 @@ pub(crate) struct GroupItem {
     pub(crate) parent: String,
 }
 
+/// Terminal d'agent qui a besoin de vous (J6c) : `blocked`, ou `done` non vu.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NeedItem {
+    pub(crate) space: String,
+    pub(crate) space_label: String,
+    pub(crate) project_id: String,
+    pub(crate) tab: String,
+    pub(crate) terminal: String,
+    /// Libellé de la pastille : « Claude attend votre permission ».
+    pub(crate) label: String,
+    /// Titre de la session de l'agent ; vide : aucun.
+    pub(crate) title: String,
+    pub(crate) rank: u8,
+    pub(crate) since_ms: i64,
+}
+
+/// Les terminaux qui ont besoin de vous, triés par rang puis du plus récent au plus ancien.
+pub(crate) fn sort_needs(needs: &mut [NeedItem]) {
+    needs.sort_by(|a, b| {
+        a.rank
+            .cmp(&b.rank)
+            .then(b.since_ms.cmp(&a.since_ms))
+            .then(a.terminal.cmp(&b.terminal))
+    });
+}
+
 /// Ce que la palette montre, figé à son ouverture.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Candidates {
@@ -126,6 +152,8 @@ pub(crate) struct Candidates {
     /// Espace affiché : projet de la ligne « Créer », cible de « Supprimer l'espace ».
     pub(crate) current_space: String,
     pub(crate) current_review: Option<CurrentReview>,
+    /// Terminaux qui ont besoin de vous (J6c), triés (`sort_needs`).
+    pub(crate) needs: Vec<NeedItem>,
 }
 
 /// Espace proposé : « Hors projet », ou présent dans `snap`, ni disparu, ni d'un projet masqué.
@@ -320,6 +348,7 @@ pub(crate) fn candidates(
         current_tab,
         current_space: current_space.to_owned(),
         current_review,
+        needs: Vec::new(),
     }
 }
 
@@ -425,6 +454,8 @@ pub(crate) enum Mode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Kind {
+    /// J6c : toujours la première section.
+    NeedsYou,
     RecentTabs,
     RecentSpaces,
     Create,
@@ -438,6 +469,7 @@ pub(crate) enum Kind {
 impl Kind {
     pub(crate) fn heading(self) -> &'static str {
         match self {
+            Self::NeedsYou => "A besoin de vous",
             Self::RecentTabs => "Onglets récents",
             Self::RecentSpaces => "Espaces récents",
             Self::Create => "",
@@ -510,6 +542,25 @@ pub(crate) fn sections(
             out.push(Section { kind, rows });
         }
     };
+    // J6c : les terminaux qui ont besoin de vous, en tête ; l'onglet courant n'est pas omis.
+    if jump {
+        let needs: Vec<&NeedItem> = c.needs.iter().filter(|n| keep(&n.project_id)).collect();
+        let needs: Vec<&NeedItem> = if query.is_empty() {
+            needs
+        } else {
+            rank_by(
+                query,
+                &needs,
+                |n| n.label.clone(),
+                |n| vec![n.space_label.clone(), n.title.clone()],
+            )
+            .into_iter()
+            .copied()
+            .collect()
+        };
+        let rows = needs.into_iter().map(need_row).collect();
+        push(Kind::NeedsYou, cap(Kind::NeedsYou, rows, shown));
+    }
     if query.is_empty() {
         let tabs = c
             .tabs
@@ -695,6 +746,23 @@ fn space_row(s: &SpaceItem) -> Row {
 }
 
 /// Onglet : son titre, « <espace> · <dossier> ».
+/// Ligne d'un terminal qui a besoin de vous : libellé de la pastille, « <espace> · <titre> ».
+fn need_row(n: &NeedItem) -> Row {
+    let detail = if n.title.is_empty() {
+        n.space_label.clone()
+    } else {
+        format!("{} · {}", n.space_label, n.title)
+    };
+    Row {
+        label: n.label.clone(),
+        detail,
+        target: Target::Tab {
+            space: n.space.clone(),
+            tab: n.tab.clone(),
+        },
+    }
+}
+
 fn tab_row(t: &TabItem) -> Row {
     let detail = if t.dir.is_empty() {
         t.space_label.clone()
@@ -767,6 +835,76 @@ pub(crate) mod tests {
             entry("feat-a", doc(&["b1", "b2"], "b2", &["b1", "b2"])),
         ];
         candidates(&fixture(), &docs, &["feat-a".to_owned()], "w2")
+    }
+
+    fn need(terminal: &str, space: &str, label: &str, rank: u8, since_ms: i64) -> NeedItem {
+        NeedItem {
+            space: space.into(),
+            space_label: space.into(),
+            project_id: String::new(),
+            tab: format!("t-{terminal}"),
+            terminal: terminal.into(),
+            label: label.into(),
+            title: String::new(),
+            rank,
+            since_ms,
+        }
+    }
+
+    /// J6c : « A besoin de vous » avant « Onglets récents » ; deux `blocked` et un `done` non vu triés
+    /// par rang puis récence.
+    #[test]
+    fn needs_you_section_first() {
+        let mut c = three_spaces();
+        c.needs = vec![
+            need("d", "w2", "Claude a fini", 3, 50),
+            need("x", "w2", "Claude attend votre permission", 0, 10),
+            need("y", "feat-a", "Codex attend votre réponse", 0, 20),
+        ];
+        sort_needs(&mut c.needs);
+        let s = sections(&c, "", &Filter::All, &none(), Mode::Jump).unwrap();
+        assert_eq!(
+            kinds(&s),
+            [Kind::NeedsYou, Kind::RecentTabs, Kind::RecentSpaces]
+        );
+        assert_eq!(Kind::NeedsYou.heading(), "A besoin de vous");
+        assert_eq!(
+            labels(&s[0]),
+            [
+                "Codex attend votre réponse",
+                "Claude attend votre permission",
+                "Claude a fini"
+            ]
+        );
+        assert_eq!(s[0].rows[0].detail, "feat-a");
+        assert_eq!(
+            s[0].rows[0].target,
+            Target::Tab {
+                space: "feat-a".into(),
+                tab: "t-y".into()
+            }
+        );
+    }
+
+    #[test]
+    fn needs_you_filtered_by_query() {
+        let mut c = three_spaces();
+        let mut titled = need("x", "w2", "Claude attend votre permission", 0, 10);
+        titled.title = "Corriger le login".into();
+        c.needs = vec![titled, need("y", "feat-a", "Codex a fini", 3, 20)];
+        let s = sections(&c, "login", &Filter::All, &none(), Mode::Jump).unwrap();
+        assert_eq!(s[0].kind, Kind::NeedsYou);
+        assert_eq!(labels(&s[0]), ["Claude attend votre permission"]);
+        assert_eq!(s[0].rows[0].detail, "w2 · Corriger le login");
+    }
+
+    #[test]
+    fn no_section_without_needs() {
+        let c = three_spaces();
+        for q in ["", "a"] {
+            let s = sections(&c, q, &Filter::All, &none(), Mode::Jump).unwrap();
+            assert!(!kinds(&s).contains(&Kind::NeedsYou));
+        }
     }
 
     #[test]

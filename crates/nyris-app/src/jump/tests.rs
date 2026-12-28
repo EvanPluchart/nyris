@@ -632,3 +632,42 @@ fn escape_resets_new_window_mode(cx: &mut TestAppContext) {
         assert_eq!(kinds.first(), Some(&Kind::RecentTabs), "{kinds:?}");
     });
 }
+
+/// J6c : un terminal de `w10` qui a besoin de vous en tête ; Entrée affiche `w10` sur son onglet.
+#[gpui::test]
+fn enter_on_need_row_reveals_tab(cx: &mut TestAppContext) {
+    let terminals = vec![in_space("x", "w10"), in_space("y", "w10")];
+    let (shell, _asked, _dir, cx) = shell_on(cx, "w2", &[("ws:w10", W10)], terminals);
+    let agents = cx.update(|_, cx| crate::agent_badge::AgentStates::install(cx));
+    agents.update(cx, |m, cx| {
+        m.set_space("y", "w10");
+        m.set(
+            "y",
+            nyris_protocol::v1::AgentState {
+                agent: "claude".into(),
+                status: nyris_protocol::v1::AgentStatus::Blocked as i32,
+                ..Default::default()
+            },
+            cx,
+        );
+    });
+    let view = open_loaded(cx);
+    frame(cx);
+    assert_eq!(
+        target(&view, cx),
+        Target::Tab {
+            space: "w10".into(),
+            tab: "t-y".into()
+        }
+    );
+    cx.simulate_keystrokes("enter");
+    frame(cx);
+    assert_eq!(space(&shell, cx), "w10");
+    spaces::wait_for(cx, "onglet du terminal actif", |cx| {
+        cx.update(|_, cx| {
+            let ws = shell.read(cx).workspace.clone().unwrap();
+            let doc = ws.read(cx).doc.read(cx);
+            doc.doc.as_ref().and_then(|d| d.active.clone()).as_deref() == Some("t-y")
+        })
+    });
+}

@@ -171,8 +171,46 @@ impl JumpPalette {
             .unwrap_or_default();
         let mut c = model::candidates(&snap, &docs, &history, &current);
         c.current_tab = shown_here.map(|t| (current.clone(), t));
+        c.needs = Self::needs(&c, &docs, cx);
         self.candidates = Some(c);
         cx.notify();
+    }
+
+    /// Terminaux qui ont besoin de vous (J6c), à leur onglet ; un terminal sans onglet connu est omis.
+    fn needs(
+        c: &Candidates,
+        docs: &[(String, nyris_runtime::tabs::Doc, Vec<String>, Vec<String>)],
+        cx: &gpui::App,
+    ) -> Vec<model::NeedItem> {
+        let Some(agents) = crate::agent_badge::AgentStates::global(cx) else {
+            return Vec::new();
+        };
+        let agents = agents.read(cx);
+        let tokens = nyris_ui::tokens(cx);
+        let mut out: Vec<model::NeedItem> = agents
+            .states()
+            .iter()
+            .filter(|(_, s)| crate::attention::model::needs_you(s))
+            .filter_map(|(terminal, s)| {
+                let space = agents.space_of(terminal)?;
+                let (_, doc, ..) = docs.iter().find(|(id, ..)| id == space)?;
+                let tab = doc.tab_of(terminal)?.to_owned();
+                let item = c.spaces.iter().find(|i| i.id == space)?;
+                Some(model::NeedItem {
+                    space: space.to_owned(),
+                    space_label: item.label.clone(),
+                    project_id: item.project_id.clone(),
+                    tab,
+                    terminal: terminal.clone(),
+                    label: crate::agent_badge::badge(s, tokens)?.label.to_string(),
+                    title: s.title.clone(),
+                    rank: crate::attention::model::rank(s),
+                    since_ms: s.since_ms,
+                })
+            })
+            .collect();
+        model::sort_needs(&mut out);
+        out
     }
 
     /// Texte montré sans ligne.

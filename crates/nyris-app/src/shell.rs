@@ -655,11 +655,24 @@ impl Shell {
                         && crate::jump::model::live(snap, &w.id)
                 })
             });
+        // Agents des terminaux des onglets que montre la fenêtre (J6c).
+        let agents = crate::agent_badge::AgentStates::global(cx).map(|m| m.read(cx));
+        let states: Vec<&nyris_protocol::v1::AgentState> = match (area, agents) {
+            (Some(a), Some(m)) => a
+                .doc
+                .read(cx)
+                .tabs_in(&a.scope)
+                .iter()
+                .flat_map(|t| t.tree.leaf_ids())
+                .filter_map(|id| m.state(id))
+                .collect(),
+            _ => Vec::new(),
+        };
         window_title(
             self.kind,
             name.as_deref(),
             tab.as_deref(),
-            tab_unread || space_unread,
+            crate::windows::title::marker(tab_unread || space_unread, &states),
         )
     }
 

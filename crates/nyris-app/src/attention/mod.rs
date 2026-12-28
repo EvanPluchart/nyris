@@ -166,6 +166,30 @@ mod tests {
         f.wait("second vu", |f| seen(f) == ["seen a", "seen a"]);
     }
 
+    /// Agent `working` dans l'onglet caché : « ◌ » en tête du titre ; passé `blocked` : « ● » ; parti : rien.
+    #[gpui::test]
+    fn working_agent_marks_title(cx: &mut TestAppContext) {
+        let mut f = harness(cx, vec![agent("c", v1::AgentStatus::Working, 0)]);
+        connect(&mut f);
+        let title = |f: &mut Fake<'_>| f.shell.read_with(f.cx, |s, _| s.window_title.clone());
+        f.wait("◌", |f| title(f).starts_with("◌ "));
+        let states = f.cx.update(|_, cx| AgentStates::global(cx).unwrap());
+        let changed = v1::Event {
+            kind: Some(v1::event::Kind::AgentChanged(v1::AgentChanged {
+                terminal_ids: vec!["c".into()],
+            })),
+        };
+        *f.agents.lock().unwrap() = vec![agent("c", v1::AgentStatus::Blocked, 0)];
+        states.update(f.cx, |s, cx| s.on_event(&changed, cx));
+        f.wait("●", |f| title(f).starts_with("● "));
+        f.agents.lock().unwrap().clear();
+        states.update(f.cx, |s, cx| s.on_event(&changed, cx));
+        f.wait("sans marque", |f| {
+            let t = title(f);
+            !t.starts_with("● ") && !t.starts_with("◌ ")
+        });
+    }
+
     /// Onglet caché `done` : rien.
     #[gpui::test]
     fn hidden_tab_not_seen(cx: &mut TestAppContext) {

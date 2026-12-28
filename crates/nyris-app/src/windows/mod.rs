@@ -3350,7 +3350,7 @@ pub(crate) mod tests {
             let lab = snap.workspaces.iter().find(|w| w.id == "lab").unwrap();
             crate::sidebar::plan::label(lab)
         });
-        title::window_title(WinKind::Tabs, Some(&space), Some(&tab), false)
+        title::window_title(WinKind::Tabs, Some(&space), Some(&tab), title::Marker::None)
     }
 
     /// Sonnerie sur le terminal `id`.
