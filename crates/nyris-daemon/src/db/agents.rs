@@ -327,7 +327,10 @@ impl Db {
         let rows = stmt.query_map([terminal_id], session_row)?;
         rows.collect()
     }
+}
 
+#[cfg(all(test, unix))]
+impl Db {
     /// Lignes d'agent de l'espace `ws` : (chemin, nombre d'empreintes), par chemin.
     pub(crate) fn agent_lines_of(&self, ws: &str) -> rusqlite::Result<Vec<(String, i64)>> {
         let mut stmt = self.conn.prepare(
