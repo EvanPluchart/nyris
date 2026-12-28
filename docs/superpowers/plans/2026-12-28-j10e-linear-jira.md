@@ -147,7 +147,7 @@ Citations de la spec qui concernent J10e.
 **Sécurité** (règles détaillées en tâches 2, 3, 8)
 - « Jamais dans la base, `daemon_settings`, un journal, une trace, `argv`, l'environnement d'un enfant, un rapport de
   plantage ni le dépôt. » ; « Toute copie du jeton (`format!` de l'en-tête) est en `Zeroizing`. »
-- Trousseau : service `Nyris`, compte `tracker/<id>`, `spawn_blocking` 10 s, un appel en vol, cache de 60 s, aucun
+- Trousseau : service `dev.nyris.app`, compte `<espace de noms>/tracker/<id>` (spec §16), `spawn_blocking` 10 s, un appel en vol, cache de 60 s, aucun
   appel au démarrage ; repli `<NYRIS_HOME>/secrets/tracker-<id>` (0600, dossier 0700), échec non gardé, jamais
   l'environnement.
 - `curl` : « Aucune URL ni en-tête dans `argv` », corps « refusé s'il commence par `@` », « **Aucune redirection
@@ -276,7 +276,8 @@ Citations de la spec qui concernent J10e.
 
 ### Task 2 : trousseau — `vault/store.rs`, magasin injecté, un appel en vol, cache de 60 s, repli `file`
 
-**Files :** Create `crates/nyris-daemon/src/vault/{mod.rs,store.rs}` ; Modify `crates/nyris-daemon/{Cargo.toml,
+**Files :** Create `crates/nyris-daemon/src/vault/{mod.rs,store.rs}`, `crates/nyris-daemon/src/db/vault.rs` ; Modify
+`crates/nyris-protocol/src/lib.rs` (`CAP_VAULT`), `crates/nyris-daemon/{Cargo.toml,
 src/lib.rs,src/server.rs}`, `Cargo.toml` (dépendances du workspace) ; Test : `#[cfg(test)]` de `store.rs`,
 `crates/nyris-daemon/tests/trackers.rs` (créé ici).
 
@@ -284,8 +285,16 @@ src/lib.rs,src/server.rs}`, `Cargo.toml` (dépendances du workspace) ; Test : `#
 - Consumes : `private::{dir, open, tighten}` (0700, 0600) ; `Paths.data_dir` (`NYRIS_HOME`) ;
   `keyring_core::{Entry, Error, CredentialStore, mock}` ; `zeroize::Zeroizing`.
 - Produces (`store.rs`) :
-  - `pub(crate) const SERVICE: &str = "Nyris";` ; `pub(crate) fn account(source_id: &str) -> String`
-    (`"tracker/<id>"`) ;
+  - `pub(crate) const SERVICE: &str = "dev.nyris.app";` ; `pub(crate) fn tracker_name(source_id: &str) -> String`
+    (`"tracker/<id>"`) ; `pub(crate) fn account(namespace: &str, name: &str) -> String` (`"<namespace>/<name>"`) ;
+    `pub(crate) fn namespace(db: &Db) -> String` (16 caractères `[a-z0-9]` tirés une fois, gardés dans `meta`, clé
+    `vault.namespace` ; repris par J11a1) — service et compte communs à tout le coffre de Nyris (spec §16) ;
+  - `db/vault.rs` (neuf) : `pub struct VaultRow { name, kind, label, owner, created_at, used_at }` ; `vault_insert`,
+    `vault_list`, `vault_remove`, `vault_touch` sur `vault_entries` (J10a) ; `put` d'un jeton de source écrit la ligne
+    `{ name: tracker/<id>, kind: token, label: <libellé de la source>, owner: tracker:<id> }` (repli `file` compris),
+    `delete` la retire ; J13a et J14d reprennent ces fonctions ;
+  - `nyris-protocol/src/lib.rs` : `pub const CAP_VAULT: &str = "vault.v1";` (constante seule ; **pas** dans
+    `CAPABILITIES` : J13a l'y met avec `SecretOp`) ;
   - `pub(crate) type StoreFactory = Arc<dyn Fn() -> keyring_core::Result<Arc<CredentialStore>> + Send + Sync>` ;
   - `pub(crate) struct Vault { factory: StoreFactory, store: Mutex<Option<Arc<CredentialStore>>>, in_flight:
     AtomicBool, cache: Mutex<HashMap<String, (Instant, Zeroizing<String>)>>, secrets_dir: PathBuf }` ;
@@ -322,7 +331,8 @@ src/lib.rs,src/server.rs}`, `Cargo.toml` (dépendances du workspace) ; Test : `#
     de plus du démon, qui ne choisit que le repli documenté, jamais un endroit moins sûr que lui.
 - [ ] **Step 1 : tests rouges** :
   - `store.rs` (horloge suspendue, `Vault::with_factory`) :
-    - `vault_roundtrip_mock` (`put` puis `get` → la valeur ; compte `tracker/s1`, service `Nyris`) ;
+    - `vault_roundtrip_mock` (`put` puis `get` → la valeur ; compte `<espace de noms>/tracker/s1`, service `dev.nyris.app` ; ligne
+      `vault_entries` écrite puis retirée par `delete`) ;
     - `vault_locked_timeout` (magasin écrit dans le test (`CredentialStoreApi`) dont la lecture attend un canal :
       `get` → `vault_locked` à 10 s ; pendant ce temps un second `get` → `vault_locked` sans attendre ; après
       libération du fil, un troisième `get` réussit) ;
@@ -810,7 +820,7 @@ puis « Tester » → message `vault_locked`, l'app reste fluide ; VoiceOver sur
 |---|---|
 | `--item linear:` / `jira:` de `worker-start` si J10b n'est pas fusionné avant J10e | le second fusionné de J10b et J10e |
 | OAuth de Linear ; mot de passe de Jira Server ; envoi de pièces jointes | J14 (§13 Q2, §11) |
-| `vault/store.rs`, `vault/curl_stdin.rs` étendus (références `vault:<nom>`, page Secrets), `tracker_sources.secret` repris tel quel | J14i (§14) |
+| `vault/store.rs`, `vault/curl_stdin.rs`, `db/vault.rs`, `CAP_VAULT` étendus (`SecretOp` en J13a ; références `vault:<nom>`, page Secrets, cartes de secret en J14d), `tracker_sources.secret` repris tel quel ; clés de J11a1 et clé maîtresse de J12e rangées par `Vault` | J11a1, J12e, J13a, J14d (§14, §16) |
 | `net/curl.rs` et `net/mod.rs` étendus, jamais recréés | J11d, J12i, J13a, J14a (§14, §16) |
 | Signature des builds : fin des invites du trousseau macOS | J14a (§13 Q1) |
 | Écran Tâches mobile | J11 |

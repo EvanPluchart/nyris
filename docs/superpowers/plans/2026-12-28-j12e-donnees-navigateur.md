@@ -42,7 +42,7 @@ d'accès USB vivent dans la fenêtre détachée du profil (spec §7, « Livré p
     `extensions.rs`, `logins.rs` (`Login Data`) ;
   - `secrets/` (neuf, `daemon::secrets`, repris par J14 selon R6) : `mod.rs`, `seal.rs` (AES-256-GCM, données
     associées), `vault.rs` (`daemon::secrets::vault` : fichier, index, entrées, plusieurs coffres), `keystore.rs` (clé
-    maîtresse : Trousseau, DPAPI, Secret Service) ;
+    maîtresse rangée par `vault::Vault` de J10e, nom `browser/<vault_id>` : réconciliation du 2026-12-28) ;
   - `browser/passwords/` (neuf) : `mod.rs` (bras `vault_*`), `detect.rs` (scripts du monde isolé et liaisons),
     `offers.rs` (offres en mémoire, 60 s), `fill.rs` (remplissage), `csv.rs` (CSV au format de Chrome),
     `webauthn.rs` (§5.11) ; le masquage des corps (R32) est celui de J12c (`browser/agent/mask.rs`), que J12e
@@ -899,19 +899,25 @@ Test : `#[cfg(test)]` des deux, `tests/browser_import.rs`.
 
 ### Task 9 : clé maîtresse dans le magasin du système — Trousseau, DPAPI, Secret Service ; rotation ; Mise en place (voie V)
 
+**Réconciliation (2026-12-28, spec §11).** La clé maîtresse ne va plus au magasin par `security-framework`, DPAPI ou
+`oo7` : `MasterKeyStore` a **une** implémentation système, `VaultKeyStore`, qui appelle `vault::Vault` de J10e
+(`keyring-core`, service `dev.nyris.app`, nom `browser/<vault_id>` puis `browser/<vault_id>.next`, clé encodée en
+base64, ligne `vault_entries` `{ kind: key, owner: browser }`) sans repli fichier (`Fallback::Refuse`, ajouté à
+`Vault` par cette tâche si J13a ne l'a pas encore). Les blocs « macOS `Keychain` », « Windows `Dpapi` » et « Linux
+`SecretService` » ci-dessous se lisent comme les trois magasins de `keyring-core` derrière `Vault` ; il n'y a pas de
+fichier `.key.dpapi`. `security-framework`, `oo7` et `windows` restent pour `keys.rs` (clés des navigateurs sources).
+
 **Files :** Create `crates/nyris-daemon/src/secrets/keystore.rs` ; Modify `crates/nyris-daemon/{Cargo.toml,
-src/secrets/{mod.rs,vault.rs}}`, `crates/nyris-app/src/setup_guide.rs` (une source enregistrée) ; Test : `#[cfg(test)]`
+src/secrets/{mod.rs,vault.rs},src/vault/store.rs}`, `crates/nyris-app/src/setup_guide.rs` (une source enregistrée) ; Test : `#[cfg(test)]`
 de `keystore.rs`, `tests/browser_vault.rs`, CI par OS (`live-engines`).
 
 **Interfaces :**
-- Consumes : `MasterKey`, `Vault`, `Vaults` (tâche 8), `security-framework` 3.7.0 (`passwords::{set_generic_password,
-  get_generic_password, delete_generic_password}`), `windows` 0.62.2 (`CryptProtectData`, `CryptUnprotectData`),
-  `oo7` 0.7.3 (API D-Bus, collection par défaut), `getrandom`, `SetupSource`, `register` (J12b T14).
+- Consumes : `MasterKey`, `Vault`, `Vaults` (tâche 8), `vault::Vault`, `db::vault` (J10e T2), `getrandom`, `SetupSource`, `register` (J12b T14).
 - Produces (`keystore.rs`) :
   - `pub(crate) trait MasterKeyStore: Send + Sync { fn name(&self) -> &'static str; fn available(&self) -> Result<(),
     String>; fn load(&self, vault_id: &str) -> Result<Option<MasterKey>, StoreError>; fn store(&self, vault_id: &str,
     key: &MasterKey) -> Result<(), StoreError>; fn delete(&self, vault_id: &str) -> Result<(), StoreError>; }` ;
-  - macOS `Keychain` : élément générique de service `Nyris — coffre`, compte `<vault_id>`, 32 octets bruts, dans le
+  - macOS `Keychain` (magasin de `keyring-core` par `Vault`) : service `dev.nyris.app`, nom `browser/<vault_id>`, 32 octets bruts, dans le
     trousseau de connexion (une invite par version du démon, R6, §10 Q1) ;
   - Windows `Dpapi` : `CryptProtectData` lié à l'utilisateur (sans `CRYPTPROTECT_LOCAL_MACHINE`), entropie
     `b"nyris-vault-v1:" ‖ vault_id`, `CRYPTPROTECT_UI_FORBIDDEN`, blob écrit dans
@@ -937,8 +943,8 @@ de `keystore.rs`, `tests/browser_vault.rs`, CI par OS (`live-engines`).
   `rotation_reseals_all` ; `rotation_resumes_after_crash` (plantage simulé après l'écriture du fichier → ouverture par
   `.next`, puis compte normal) ; `key_loaded_once` (compteur du double : une lecture pour dix opérations) ;
   `setup_vault_line` (app : trois états, texte exact) ; CI par OS (`live-engines`) : `keychain_store_ci` (macOS,
-  trousseau de test dans `$TMPDIR`), `dpapi_store_ci` (Windows : blob écrit, entropie liée au coffre : renommé en un
-  autre `vault_id` → refus), `secret_service_store_ci` (Linux, service de test de la CI).
+  trousseau de test dans `$TMPDIR`), `dpapi_store_ci` (Windows : Gestionnaire d'identifiants par `Vault`, élément lié au
+  `vault_id` : un autre `vault_id` → refus), `secret_service_store_ci` (Linux, service de test de la CI).
 - [ ] **Step 2 :** `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 -p nyris-daemon -p nyris-app --
   --test-threads=3 missing_store no_store_no_key wrong_key_vault rotation_ key_loaded_once setup_vault_line` → FAIL.
 - [ ] **Step 3 : implémenter.**

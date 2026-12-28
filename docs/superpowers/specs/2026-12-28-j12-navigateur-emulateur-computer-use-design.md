@@ -733,11 +733,12 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
 
 ### 5.10 Gestionnaire de mots de passe (l. 711)
 
-- **Coffre** (`daemon::secrets::vault`) : un fichier par coffre (format ci-dessous), index (sites,
+- **Coffre** (`daemon::secrets::vault`, coffre de mots de passe du navigateur, **distinct** du coffre de secrets
+  `vault/` de J10e) : un fichier par coffre (format ci-dessous), index (sites,
   identifiants, dates) scellé par AES-256-GCM, chaque mot de passe et chaque note scellés à part (R6). Clé maîtresse de
-  256 bits tirée par `getrandom`, gardée dans le magasin du système : élément de trousseau `Nyris — coffre` (macOS,
-  `security-framework`), blob `CryptProtectData` lié à l'utilisateur (Windows), élément Secret Service
-  (`oo7`, collection par défaut) sous Linux. Pas de magasin (Linux sans Secret Service) : le coffre est désactivé
+  256 bits tirée par `getrandom`, gardée dans le magasin du système **par le `vault::Vault` de J10e** (réconciliation du
+  2026-12-28, §11) : service `dev.nyris.app`, nom `browser/<vault_id>`, ligne `vault_entries` `{ kind: key, owner:
+  browser }` ; `security-framework`, `oo7` et DPAPI ne servent qu'à lire les clés des navigateurs sources (§5.9). Pas de magasin (Linux sans Secret Service) : le coffre est désactivé
   avec une ligne du guide ; **jamais de clé dans un fichier en clair**.
 - **Plusieurs coffres** (« vaults » d'Orca) : un coffre par profil de Nyris qui en a l'usage, plus le coffre « Commun » ;
   chaque profil `ask` ou `deny` choisit le sien. **Format** : un fichier par coffre,
@@ -747,8 +748,7 @@ app pour toujours (garde de J7 §5.9 et J8 §5.4) — si faux : une seconde de p
   le fichier échangerait les scellés de deux sites ; Orca lie de même type, identifiant et origine, que le
   plan J12e encode à longueur préfixée) ; écriture atomique (temporaire,
   `fsync`, `rename`) ; une clé maîtresse par coffre ; « Changer la clé » descelle tout, rescelle, puis remplace
-  l'élément du magasin. Sous Windows, la clé est un blob `CryptProtectData` dans
-  `secrets/vaults/<vault_id>.key.dpapi` ; sous Linux, un élément Secret Service par `oo7`.
+  l'élément du magasin (`Vault`, nom `browser/<vault_id>`, sur les trois OS).
 - Ruling R32: **le gestionnaire ne marche que dans les profils `ask` et `deny` ; dans un profil `allow`, ni
   proposition d'enregistrement ni remplissage (le bandeau R18 explique) ; quand un mot de passe est rempli dans un
   profil `ask`, et dès le premier focus humain d'un champ mot de passe d'un tel profil, les accords d'agents en cours

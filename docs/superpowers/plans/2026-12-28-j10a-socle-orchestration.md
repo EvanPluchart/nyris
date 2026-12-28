@@ -323,6 +323,9 @@ cli}.proto`, `crates/nyris-protocol/{build.rs,src/lib.rs}`, `crates/nyris-runtim
   - `tracker_sources (id PK, kind CHECK IN ('linear','jira_cloud','jira_dc'), label, base_url, email, cloud_id, secret
     NOT NULL CHECK IN ('keychain','file'), link_key NOT NULL, account_label, hidden DEFAULT 0, status_sync DEFAULT
     '{}', created_at)` — **ni jeton ni `token_env`** ;
+  - `vault_entries (name PK, kind NOT NULL, label NOT NULL DEFAULT '', owner NOT NULL DEFAULT '', created_at NOT NULL,
+    used_at)` — coffre de tout Nyris, rempli par J10e et étendu par les jalons suivants sans changer le schéma
+    (réconciliation du 2026-12-28, spec §16) ;
   - `ALTER TABLE chats ADD COLUMN agent_token_hash BLOB` ; `ALTER TABLE workspaces ADD COLUMN created_by_dispatch
     TEXT` ; `ALTER TABLE terminals ADD COLUMN team_id TEXT`.
 - [ ] **Step 1 : tests rouges** (`tests/db.rs`) : `migration_j10_tables` (`PRAGMA table_info` → colonnes exactement

@@ -826,8 +826,12 @@ réglable.
   - Jira Server et Data Center : URL et jeton d'accès personnel (Bearer).
   - « Tester » appelle `viewer` (Linear) ou `myself` (Jira) et montre le compte.
 - **Trousseau.**
-  - Module `crates/nyris-daemon/src/vault/` (`store.rs` sur `keyring` 4.2 : service `Nyris`, compte
-    `tracker/<id de source>` ; `curl_stdin.rs`).
+  - Module `crates/nyris-daemon/src/vault/` (`store.rs` sur `keyring-core` 1.1 et les trois magasins du §3 ;
+    `curl_stdin.rs`). **J10e possède le coffre de tout Nyris** (réconciliation du 2026-12-28, §16) : service
+    `dev.nyris.app`, compte `<espace de noms>/<nom>` (espace de noms de 16 caractères `[a-z0-9]` tiré une fois et
+    gardé dans `meta`, clé `vault.namespace`, forme de J11a1) ; le jeton d'une source a le nom `tracker/<id de
+    source>` ; chaque entrée a sa ligne dans `vault_entries` (§5.21) ; la constante `CAP_VAULT = "vault.v1"` est
+    posée ici, annoncée par J13a avec la première requête du coffre.
   - Chaque appel au trousseau passe par `spawn_blocking`, 10 s au plus, sinon `vault_locked` (« Le trousseau ne répond
     pas : déverrouillez-le »).
   - Aucun appel au trousseau au démarrage du démon : la liste des sources se lit en base.
@@ -1028,6 +1032,7 @@ L'option `--current` de `linear` et de `jira` désigne l'élément lié à l'esp
 | `orch_requests` | `request_id`, `caller`, `command`, `state`, `result` (JSON), `created_at` (purge à 24 h) |
 | `activity_events` | `id`, `kind`, `workspace_id?`, `terminal_id?`, `chat_id?`, `run_id?`, `dispatch_id?`, `title`, `needs_human`, `created_at`, `read_at?`, `cleared_at?` |
 | `tracker_sources` | `id`, `kind` (`linear`, `jira_cloud`, `jira_dc`), `label`, `base_url?`, `email?`, `cloud_id?`, `secret` (`keychain` ou `file`, `CHECK`), `link_key` (§15, Q15), `account_label?`, `hidden`, `status_sync` (JSON), `created_at` |
+| `vault_entries` (coffre de tout Nyris, §16) | `name` (clé), `kind` (`token`, `oauth`, `password`, `api_key`, `env`, `key`), `label` (défaut `''`), `owner` (défaut `''` ; ici `tracker:<id>`), `created_at`, `used_at?` — noms seulement, jamais une valeur ; J11, J12e, J13a et J14d y ajoutent leurs lignes sans changer le schéma |
 | `chats` (J7a) | `+ agent_token_hash BLOB` |
 | `workspaces` | `+ created_by_dispatch TEXT` |
 | `terminals` | `+ team_id TEXT` |
@@ -1445,8 +1450,10 @@ Aucune ne bloque la construction : chaque recommandation est appliquée par déf
 - **J12i** (pile réseau) : `crates/nyris-daemon/src/net/{mod.rs,curl.rs}` sont créés par J10e ; J12i les étend
   (`net::fetch` au-dessus des briques de `net::curl`) au lieu de les créer. J11d, J13a et J14a les étendent aussi
   (réconciliation du 2026-12-28, §16).
-- **J14i** (coffre) : `vault/store.rs` (`keyring` 4.2 feature `v1`) et `vault/curl_stdin.rs` sont créés par J10e.
-  J14i les étend (références `vault:<nom>`, page Secrets, clé matérielle) et reprend `tracker_sources.secret` tel quel :
+- **J13a et J14d** (coffre) : `vault/store.rs` (`keyring-core` 1.1 et les trois magasins, `keyring` n'est pas pris :
+  §3) et `vault/curl_stdin.rs` sont créés par J10e, avec la table `vault_entries` (posée par J10a dans `0015`) et la
+  constante `CAP_VAULT`. J11a1 et J12e y rangent leurs clés ; J13a ajoute `SecretOp` (et annonce `vault.v1`) ; J14d
+  l'étend (références `vault:<nom>`, page Secrets, cartes de secret) et reprend `tracker_sources.secret` tel quel :
   aucune colonne `vault_ref` n'est à ajouter.
 - **J11** : le jeton des chats et `Caller` servent au relais. Une requête relayée arrive `external`, sauf preuve de
   J11.

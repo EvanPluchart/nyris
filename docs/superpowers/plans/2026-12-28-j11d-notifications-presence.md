@@ -245,7 +245,7 @@ Reprises de la spec, mot pour mot entre « », pour ce qui touche J11d.
 d'accroche (`trait SpeechEngine`), J14 le moteur ; test conditionnel. » « l'audio ne sort jamais du lien chiffré ».
 
 **Sécurité**
-- « Tout secret de J11 vit dans le trousseau du système par le crate `keyring` […] ; jamais en base, dans un journal,
+- « Tout secret de J11 vit dans le trousseau du système par `keyring-core` (J10e) […] ; jamais en base, dans un journal,
   un argument ou une variable d'environnement » ; accès par le magasin de `nyris_link::secrets` (J11a1, trousseau du
   système, repli fichier dit). R17 : « `notify_auth` et le point UnifiedPush complet vont dans le magasin de secrets
   (`notify/<device_id>/auth`, `notify/<device_id>/endpoint`) ; la base ne garde que l'hôte du point ».

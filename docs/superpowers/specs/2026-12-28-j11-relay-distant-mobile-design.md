@@ -214,7 +214,8 @@ n'est pas MIT, Apache-2.0, BSD ou ISC) :
 - `snow` **≥ 0.9.5** (« Apache-2.0 OR MIT » ; RUSTSEC-2024-0011 corrigé en 0.9.5) — poignée de main et chiffrement ;
 - `tokio-tungstenite` (MIT) avec `rustls` (déjà au lock) — WebSocket du lien et du relais ;
 - `ring` (déjà au lock par `rustls`) en dépendance directe — signatures ECDSA P-256, aléa ;
-- `keyring` (« MIT OR Apache-2.0 ») — trousseau du système (§5.2) ;
+- ~~`keyring`~~ : *(réconciliation du 2026-12-28, §17)* aucun crate neuf pour le trousseau : `keyring-core` 1.1 et les
+  trois magasins posés par J10e (workspace), service `dev.nyris.app` ;
 - `qrcode` (« MIT OR Apache-2.0 ») — QR dans l'app et le terminal ;
 - `hkdf` (au lock) en dépendance directe — dérivations (routes, sujets, code à 6 chiffres) ; le chiffrement des
   notifications (RFC 8291 : ECDH P-256 éphémère, HKDF, AES-128-GCM) se fait entièrement par `ring` ;
@@ -374,14 +375,15 @@ du système) et architecture §7 ; un fichier 0600 se copie avec une sauvegarde 
 trousseau non — coût si faux : un démon lancé hors session (service sans trousseau déverrouillé) ne lit plus ses clés,
 d'où le repli ci-dessous.
 
-- **Éléments** : service `nyris` ; compte `<empreinte de NYRIS_HOME>/<nom>`, où l'empreinte est les 16 premiers
+- **Éléments** : service `dev.nyris.app` (commun à tout le coffre, posé par J10e) ; compte `<empreinte de NYRIS_HOME>/<nom>`, où l'empreinte est les 16 premiers
   caractères hexadécimaux de SHA-256 du chemin canonique de `NYRIS_HOME` (deux profils ou deux tests n'ont jamais le
   même élément). Noms : `link/host-static` (clé statique X25519 de l'hôte, 32 octets), `link/host-secret` (32 octets,
   racine des dérivations : routes du relais, clés et sujets de notification), `link/machine-key` (clé P-256 de ce démon
   quand il est appareil d'un autre hôte, PKCS#8), `relay/admission` (secret d'admission auprès du relais),
   `relay/server` (clé du relais, dans `nyris-relay` seulement).
 - **Module** : `crates/nyris-link/src/secrets.rs` (partagé par le démon et `nyris-relay`), trait `SecretStore { get, set, delete }`, deux
-  implémentations : `Keychain` (`keyring`) et `FileStore` (repli). Tout accès passe par lui ; les valeurs sont des
+  implémentations : `Keychain` (`keyring-core` et les magasins de J10e ; dans le démon, il délègue au `vault::Vault` de J10e, qui
+  écrit aussi la ligne de `vault_entries`) et `FileStore` (repli ; `nyris-relay` seulement côté serveur sans démon). Tout accès passe par lui ; les valeurs sont des
   `Zeroizing<Vec<u8>>`.
 - **Repli.** Ruling: **si le trousseau n'est pas joignable au démarrage (Linux sans Secret Service, serveur sans session
   graphique, Windows en service), le démon passe au fichier `<NYRIS_HOME>/link/secrets` (0600, dossier 0700) et le dit :
@@ -1922,8 +1924,9 @@ bascule.
 
 **R13 — J10.** Fait au §10.
 
-**R14 — `keyring`.** Ruling: **fonctions `apple-native`, `windows-native`, `async-secret-service` et `crypto-rust`
-(zbus, sans `libdbus`), jamais `linux-native` (keyutils, perdu au redémarrage) ; chaque appel dans `spawn_blocking`
+**R14 — `keyring`.** *(Réconciliation du 2026-12-28 : pas de `keyring` ; les trois magasins de `keyring-core` posés par
+J10e, `zbus-secret-service-keyring-store` avec `crypto-rust`.)* Ruling: **magasins natifs macOS et Windows et Secret
+Service par `zbus` (sans `libdbus`), jamais `linux-native` (keyutils, perdu au redémarrage) ; chaque appel dans `spawn_blocking`
 sous un délai de 2 s ; trousseau choisi puis indisponible plus tard (verrouillé, invite non validée) → le lien seul est
 désactivé (`secret_store_unavailable`, Réglages : « Déverrouillez le trousseau, puis Réessayer »), le reste du démon
 tourne ; sous macOS sans signature Developer ID, une mise à jour du binaire redemande l'accès : l'app le dit à la

@@ -38,7 +38,7 @@ pair (sortie 3) ; `nyris --host <machine> …` passe par un tunnel du démon loc
   « Nouvel appareil appairé », exécuteur d'`AppCommand.show_devices`.
 
 **Tech Stack :** Rust 1.100.1, tokio 1.54, prost 0.14.6, protox 0.10, rusqlite 0.44, gpui `=0.3.0`, gpui-kit `1.0.0`.
-Posés par J11a1 : `snow` (≥ 0.9.5), `tokio-tungstenite`, `ring` 0.17.14, `hkdf` 0.13.0, `keyring`. **Crate neuf de ce
+Posés par J11a1 : `snow` (≥ 0.9.5), `tokio-tungstenite`, `ring` 0.17.14, `hkdf` 0.13.0, `keyring-core` (J10e). **Crate neuf de ce
 plan : `qrcode`** (« MIT OR Apache-2.0 », spec §3), sans la feature `image` (matrice seule) — version et licence
 vérifiées par la tâche 2 qui l'ajoute (`cargo tree -p nyris-runtime -e normal --prefix none --format '{p} {l}'`) ; refus
 si la licence n'est pas MIT, Apache-2.0, BSD ou ISC. `base64` 0.22.1 (déjà au lock, déjà dépendance de l'app) pour le

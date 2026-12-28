@@ -310,7 +310,7 @@ version installée, dernière, « Mettre à jour » (ouvre le terminal) ou comma
 `crates/nyris-daemon/tests/agents_extra_e2e.rs`.
 
 **Interfaces :** `nyris agent cli-updates [--apply <agent>]` (`--apply` : humain) ; `nyris usage sources
-list|add|rm|probe` (`add` : le jeton passe par `nyris vault set`, jamais par la ligne de commande) ; `nyris sessions import
+list|add|rm|probe` (`add` : le jeton passe par `nyris secret set`, jamais par la ligne de commande) ; `nyris sessions import
 <source> [--dry-run]`.
 - [ ] **Step 1 : tests rouges** : `cli_cli_updates_json`, `cli_apply_from_agent_exit_3`, `cli_usage_sources_add_no_token_arg`,
   `cli_sessions_import_dry_run`.

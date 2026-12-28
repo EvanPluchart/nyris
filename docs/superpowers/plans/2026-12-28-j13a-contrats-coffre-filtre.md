@@ -7,7 +7,7 @@ J13i** (spec §7). J13a (10 tâches) part de `main` **après la fusion de J12** 
 les autres partagent et rien de visible pour l'humain hors d'une fiche de réglages :
 - les deux fichiers de contrat (`automations.proto`, `bots.proto`) avec leurs sections et leurs réserves commentées, la
   table des numéros de tout J13 (ci-dessous), la migration `0018_bots.sql` de tout J13 ;
-- le coffre dans le trousseau du système (`vault.rs`, `SecretOp`, capacité `vault.v1`) ;
+- l'extension du coffre `vault/` de J10e (`SecretOp`, annonce de la capacité `vault.v1` dont J10e pose la constante) ;
 - l'extension du lanceur `curl` à configuration sur l'entrée standard (`net/curl.rs`, posé par J10e, étendu par J11d) ;
 - le filtre de sortie (`outbound/filter.rs`) ;
 - les coutures de test (`Seams` de J8a étendues) et les faux services HTTP en boucle locale.
@@ -18,18 +18,17 @@ le contient, sous n'importe laquelle de ses formes encodées, est retenu.
 
 **Architecture :**
 - **Protocole** : `proto/nyris/v1/{automations,bots}.proto` neufs, importés par `daemon.proto` ; `SecretOp` (362),
-  `SecretReply` (171) ; constantes `CAP_VAULT` … `CAP_CAPABILITIES` dans `nyris-protocol/src/lib.rs` (toutes, pour
+  `SecretReply` (171) ; constantes `CAP_AUTOMATIONS` … `CAP_CAPABILITIES` dans `nyris-protocol/src/lib.rs` (`CAP_VAULT` existe : J10e) (toutes, pour
   que les plans suivants n'aient qu'à les annoncer) ; module de plafonds `nyris_protocol::bots`.
-- **Démon** : `vault.rs` (trait `Store`, `KeyringStore`, `MemStore`), `net/curl.rs` (Modify, J10e), `outbound/{mod.rs,
-  filter.rs,patterns.rs}`, `db/bots.rs` (lignes de `vault_entries`), bras de `dispatch` et `mutates_op` de `SecretOp`.
+- **Démon** : `vault/{mod.rs,store.rs}` (Modify, J10e) et `vault/secret_op.rs` (neuf), `net/curl.rs` (Modify, J10e), `outbound/{mod.rs,
+  filter.rs,patterns.rs}`, `db/vault.rs` (J10e, lignes de `vault_entries`), bras de `dispatch` et `mutates_op` de `SecretOp`.
 - **Runtime** : rien.
 - **CLI** : `nyris secret list|rm` (`crates/nyris-cli/src/secret.rs`).
 - **App** : fiche Réglages ▸ « Secrets » (liste des libellés, « Retirer », champ masqué de saisie réutilisable par les
   plans suivants : `secret_field.rs`).
 
-**Tech Stack :** Rust 1.100.1, tokio 1.54, prost / protox, rusqlite 0.44, gpui `=0.3.0`, gpui-kit `1.0.0`. Crate neuf :
-`keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native",
-"async-secret-service", "tokio", "crypto-rust"] }` (« MIT OR Apache-2.0 »). Dépendances directes ajoutées au démon, à
+**Tech Stack :** Rust 1.100.1, tokio 1.54, prost / protox, rusqlite 0.44, gpui `=0.3.0`, gpui-kit `1.0.0`. Aucun crate neuf pour
+le coffre : `keyring-core` 1.1 et ses trois magasins sont posés par J10e (réconciliation du 2026-12-28, spec §12). Dépendances directes ajoutées au démon, à
 la version du lock : `aho-corasick` 1.1.5, `zeroize` 1.9.2, `base64` 0.22.1, `httparse` 1.10.1 (faux services de test).
 
 **Spec :** `docs/superpowers/specs/2026-12-28-j13-bots-automatisations-design.md`. Sections : §3 (numéros, crates,
@@ -48,7 +47,7 @@ bot-tool-redaction.ts`. Crédit en tâche 10.
 | Phase | Voie | Tâches | Fichiers touchés |
 |---|---|---|---|
 | 1 | seule | 1, 2 | `proto/nyris/v1/*`, `nyris-protocol/{build.rs,src/lib.rs}`, `migrations/0018_bots.sql`, `nyris-daemon/src/{db.rs,db/bots.rs}` |
-| 2 | **D** (démon) | 3, 4, 5, 6, 7 | `nyris-daemon/src/{vault.rs,net/*,outbound/*,seams.rs,server.rs,lib.rs}`, `nyris-daemon/tests/{vault.rs,curl.rs,common/fake_http.rs}` |
+| 2 | **D** (démon) | 3, 4, 5, 6, 7 | `nyris-daemon/src/{vault/*,net/curl.rs,outbound/*,seams.rs,server.rs,lib.rs}`, `nyris-daemon/tests/{vault.rs,curl.rs,common/fake_http.rs}` |
 | 2 | **C** (CLI, app) | 8, 9 | `nyris-cli/src/{secret.rs,main.rs}`, `nyris-app/src/settings_window/{secrets.rs,mod.rs}`, `nyris-app/src/secret_field.rs` |
 | 3 | seule | 10 | bout en bout, notices |
 
@@ -154,7 +153,7 @@ et à la ligne de dépôt ; tailles par `zoom::scaled`.
     numéros de la table.
   - `project.proto` `Workspace` : `string bot_id = 84; string automation_id = 85; string workflow_run_id = 86;` ;
     `chat.proto` `Chat` : `string role = 90; string bot_id = 91; string run_id = 92; string conversation_id = 93;`.
-  - `lib.rs` : `CAP_VAULT = "vault.v1"`, `CAP_AUTOMATIONS`, `CAP_AUTOMATIONS_TRIGGERS`, `CAP_BOTS`,
+  - `lib.rs` : (`CAP_VAULT` déjà posé par J10e) `CAP_AUTOMATIONS`, `CAP_AUTOMATIONS_TRIGGERS`, `CAP_BOTS`,
     `CAP_BOTS_ROUTINES`, `CAP_CONNECTORS`, `CAP_GOOGLE`, `CAP_BOTS_TOOLS`, `CAP_WORKFLOWS`, `CAP_TRIAGE`,
     `CAP_CAPABILITIES` ; `pub mod bots { AUTOMATIONS_MAX = 500; RUNS_PAGE_MAX = 100; ITEMS_PAGE_MAX = 200;
     ITEMS_PAGE_DEFAULT = 50; TITLE_MAX = 200; TEXT_MAX = 4096; }` ; `impl Debug for v1::SecretSet` sans `value`.
@@ -179,17 +178,24 @@ et à la ligne de dépôt ; tailles par `zoom::scaled`.
   `ALTER TABLE chats ADD COLUMN …` (quatre ; nom de la table de J7a vérifié par `grep -n "CREATE TABLE"
   crates/nyris-daemon/migrations/0012*`) ; index `automation_runs(automation_id, number)`, `needs_you(answered_at)`,
   `bot_items(bot_id, status)`, `trigger_events(at)`, `conversation_queue(conversation_id)`.
-- `db/bots.rs` : `pub struct VaultRow { name, kind, label, created_at, used_at, owner_ref }` ; `vault_insert`,
-  `vault_list`, `vault_remove`, `vault_touch`.
+- `vault_entries` n'est pas créée ici (J10a, `0015`) ; `db/vault.rs` (J10e) fournit déjà `VaultRow { name, kind, label,
+  owner, created_at, used_at }`, `vault_insert`, `vault_list`, `vault_remove`, `vault_touch` (`owner_ref` → `owner`).
 - [ ] **Step 1 : tests rouges** : `migration_0018_applies_on_j12_db` (base de J12 → `0018` → toutes les tables
-  présentes : liste des noms comparée) ; `workspaces_bot_columns_null_by_default` ; `vault_rows_roundtrip`.
+  présentes : liste des noms comparée, `vault_entries` déjà là) ; `workspaces_bot_columns_null_by_default`.
 - [ ] **Step 2 :** → FAIL ; implémenter ; → PASS ; portes.
 - [ ] **Step 3 :** commit « J13a : migration 0018 de tout J13 ».
 
-### Task 3 : coffre `vault.rs` et `SecretOp`
+### Task 3 : coffre `vault/` (J10e) étendu, `SecretOp`
 
-**Files :** Create `crates/nyris-daemon/src/vault.rs` ; Modify `crates/nyris-daemon/src/{server.rs,lib.rs}`,
-`crates/nyris-daemon/Cargo.toml` ; Test : `#[cfg(test)]` de `vault.rs`, `crates/nyris-daemon/tests/vault.rs`.
+**Files :** Create `crates/nyris-daemon/src/vault/secret_op.rs` ; Modify `crates/nyris-daemon/src/vault/{mod.rs,store.rs}`
+(J10e), `crates/nyris-daemon/src/{server.rs,lib.rs}` ; Test : `#[cfg(test)]` de `vault/secret_op.rs`,
+`crates/nyris-daemon/tests/vault.rs`.
+
+**Réconciliation (2026-12-28, spec §12).** Pas de `vault.rs` (il entrerait en conflit avec `vault/mod.rs`, E0761) ni de
+`keyring` : le trait `Store` ci-dessous est le `StoreFactory` de J10e, `KeyringStore` est `Vault::system`, `MemStore`
+est `Vault::with_factory` avec le magasin `mock` de `keyring-core` ; le compte est `<espace de noms>/<nom>` (J10e) et
+non `<host_id>/<name>`. `Vault` gagne `Fallback::{File, Refuse}` : J13a appelle toujours `Refuse` (pas de repli fichier
+pour ses secrets), les sources de tickets de J10e gardent `File`.
 
 **Interfaces :**
 - Consumes : `effective_kind` (J8a `peer.rs`), `WriteGate`, `db::bots`.
@@ -205,7 +211,7 @@ et à la ligne de dépôt ; tailles par `zoom::scaled`.
   - `dispatch` : `SecretOp.list` (toute connexion), `set` (genre effectif app seulement, sinon `human_required`),
     `remove` (app, ou CLI quand le test humain de J8 passe), `confirm_pending` (app seulement) ; `mutates_op` : `set`,
     `remove`, `confirm_pending`.
-  - `CAPABILITIES` gagne `CAP_VAULT` ; `ClientCaps` rien (aucun événement).
+  - `CAPABILITIES` gagne `CAP_VAULT` (constante de J10e, annoncée ici pour la première fois) ; `ClientCaps` rien (aucun événement).
   - Erreurs : `vault_unavailable` (erreur du trousseau, message sans valeur), `secret_name_invalid`, `not_found`.
 - [ ] **Step 1 : tests rouges** : `secret_debug_hides_value` ; `valid_name_rules` (`telegram.<uuid>` oui ;
   `google.client.123-abc.apps` non) ; au démon avec `MemStore` : `secret_set_from_app_lists_label_not_value` ;
@@ -343,7 +349,7 @@ Modify `crates/nyris-app/src/settings_window/mod.rs`, `crates/nyris-app/src/daem
 ### Task 10 : bout en bout, notices (seule)
 
 **Files :** Modify `THIRD_PARTY_NOTICES.md` (section « J13 » : Orca `bot-text-scan.ts`, `bot-tool-redaction.ts` ;
-`keyring`), `LICENSES/` si la liste des licences de crates y vit ; Test : `crates/nyris-daemon/tests/vault.rs`.
+`keyring-core` déjà crédité par J10e), `LICENSES/` si la liste des licences de crates y vit ; Test : `crates/nyris-daemon/tests/vault.rs`.
 - [ ] **Step 1 : test** `e2e_secret_never_leaks` : démon avec `vault=mem` ; l'app (client de test au genre effectif
   app) pose un secret ; un appel `curl` au faux serveur le porte ; le faux serveur répond une erreur qui le cite ;
   assertions : réponse du démon, journal du démon, `argv` et environnement du `curl` (faux `curl` enregistreur),

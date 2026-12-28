@@ -177,7 +177,7 @@ Départs retenus (vérifiés dans `proto/` de `main` et les tables des plans J6a
   numéros internes d'un message neuf sont libres, ceux du `oneof` de `daemon.proto` ne le sont pas — coût si faux : un
   `match` imbriqué de plus dans `server.rs`, aucun coût de fil.
 - Capacités (une par sous-plan qui touche le démon) : `settings.v1` (J14a), `install.v1` (J14b), `update.v1` (J14c),
-  `vault.v1` (J14d), `themes.catalog.v1` (J14e), `import.orca.v2` (J14f), `diag.v1` (J14g), `lifecycle.v1` (J14h),
+  `vault.v1` (constante de J10e, annoncée par J13a, étendue par J14d), `themes.catalog.v1` (J14e), `import.orca.v2` (J14f), `diag.v1` (J14g), `lifecycle.v1` (J14h),
   `wsl.v1` et `terminal.shell_kind.v1` (J14j), `profile.state.v1` (J14k), `lsp.v1` et `git.rebase.v1` (J14l),
   `agents.extra.v1` et `speech.v1` (J14m), `forges.extra.v1` (J14n). Sans elle côté démon, l'app masque la page ou le
   geste et la CLI refuse avec la phrase de J8a (« le démon ne sait pas encore faire ça ; mettez Nyris à jour »). Sans
@@ -208,7 +208,7 @@ Départs retenus (vérifiés dans `proto/` de `main` et les tables des plans J6a
 ### 3.4 Crates et outils
 
 Neufs, nommés ; licence et version vérifiées par la tâche qui les ajoute, aucune autre entrée :
-- `keyring` (« MIT OR Apache-2.0 ») — coffre (J14d), Secret Service par `zbus` (déjà au lock, 5.19.0) ;
+- (coffre : aucun crate neuf ; `keyring-core` 1.1 et ses trois magasins posés par J10e, réconciliation du 2026-12-28) ;
 - `zip` (MIT) — lecture des `.vsix` (J14e), écriture du paquet de diagnostic (J14g), export d'un profil (J14k) ;
 - `spellbook` (MPL-2.0, non modifié) — correcteur sous Linux (J14i) ;
 - `sherpa-onnx` en **version ≥ 2.0.0 seulement** (Apache-2.0 ; les 1.x liaient espeak-ng, GPL-3.0) et `cpal`
@@ -308,7 +308,7 @@ l'écriture par l'app, une tâche.
 
 ### 4.5 Où vivent les secrets
 
-Ruling: **le trousseau du système, tenu par le démon par `keyring` ; aucune requête ne rend une valeur ; une valeur ne
+Ruling: **le trousseau du système, tenu par le démon par le `vault/` de J10e (`keyring-core`) ; aucune requête ne rend une valeur ; une valeur ne
 sort du démon que vers l'environnement d'un enfant désigné ou l'entrée standard de `curl`** — pourquoi : le démon possède
 l'état et lance les enfants qui en ont besoin ; un coffre dans l'app manquerait quand l'app est fermée ; des fichiers
 chiffrés exigeraient une clé… dans un fichier (architecture §7) — coût si faux : sous Linux sans Secret Service, pas de
@@ -667,19 +667,22 @@ Reprise de la spec du 2026-12-24 §5.6, avec ses errata :
 
 ### 5.8 Coffre de secrets (J14d ; l. 815–817)
 
-- **Stockage** : `keyring` 4.x, service `dev.nyris.app`, compte `<nom>` ; macOS : trousseau de session (ACL de
+- **Stockage** *(réconciliation du 2026-12-28, §15)* : `vault/` de J10e (`keyring-core` 1.1 et ses trois magasins), service
+  `dev.nyris.app`, compte `<espace de noms>/<nom>` ; macOS : trousseau de session (ACL de
   l'exigence désignée du démon : stable au chemin A, redemandée après chaque mise à jour au chemin B) ; Windows :
   Gestionnaire d'identifiants (DPAPI ; 2 560 octets au plus par valeur, au-delà refus avec la raison) ; Linux : Secret
   Service (GNOME Keyring, KWallet) par `zbus` (l. 816). Sans Secret Service (serveur sans session), `vault.v1` s'annonce
   avec l'état `unavailable`, `VaultSet` est refusé et chaque page qui voudrait un secret dit « Aucun trousseau sur cette
   machine : posez la variable dans le profil de votre shell » ; jamais de fichier en clair. « Electron safeStorage »
   (l. 815) : **sans objet**.
-- **Table `vault_entries`** (noms seulement) : `name`, `kind` (`token`, `oauth`, `password`, `api_key`, `env`),
-  `owner` (`project:<id>`, `agent:<id>`, `chat:<id>`, `forge:<id>`, `usage:<id>`, `speech`, `proxy`), `created_at_ms`,
-  `last_used_at_ms`. Noms : `[a-z0-9][a-z0-9._/-]{0,127}` ; les noms écrits par Nyris lui-même (préfixes `nyris.`,
-  `forge/`, `proxy/`, `speech/`) ne se résolvent jamais par une référence `vault:` d'un réglage (réponse
+- **Table `vault_entries`** (posée par J10a dans `0015`, reprise sans changement ; noms seulement) : `name`, `kind`
+  (`token`, `oauth`, `password`, `api_key`, `env`, `key`), `label`, `owner` (`project:<id>`, `agent:<id>`, `chat:<id>`, `forge:<id>`, `usage:<id>`, `speech`, `proxy`), `created_at`,
+  `used_at`. Noms : `[a-z0-9][a-z0-9._/-]{0,127}` ; les noms écrits par Nyris lui-même (préfixes `nyris.`,
+  `forge/`, `proxy/`, `speech/`, et ceux des jalons précédents : `tracker/`, `link/`, `relay/`, `notify/`, `browser/`, et les
+  noms `<usage>.<uuid>` de J13a) ne se résolvent jamais par une référence `vault:` d'un réglage (réponse
   `vault_not_found`) : une source de quotas pointe vers une URL arbitraire.
-- **Protocole** (`VaultOp`, Request 397 → `VaultState`, Response 185) : `Set { name, value, kind, owner }` (app locale,
+- **Protocole** *(réconciliation du 2026-12-28 : pas de `VaultOp` ; Request 397 et Response 185 sont `reserved` ; J14d
+  ajoute ses opérations au `SecretOp` 362 → `SecretReply` 171 de J13a, ci-dessous sous leurs anciens noms)* : `Set { name, value, kind, owner }` (app locale,
   geste humain ; refusé depuis la CLI et depuis tout autre genre ; la valeur est mise à zéro par `zeroize` après
   l'écriture, et le message n'implémente pas `Debug` avec la valeur), `Delete { name }`, `List {}` (noms, genres,
   propriétaires, dates, état du coffre), `Test { name }` (le propriétaire du secret fait un appel d'essai) ; **jamais de
@@ -713,7 +716,7 @@ Reprise de la spec du 2026-12-24 §5.6, avec ses errata :
   l'utilisateur, à `SYSTEM` et aux administrateurs ; sinon bandeau « Droits trop larges sur … — Réparer » (ACL remise par
   `SetNamedSecurityInfoW`) ; sous Unix, `NYRIS_HOME/daemon` est déjà vérifié 0700 (règle 4 de l'architecture §5).
 - **Page** Réglages > Secrets : noms, propriétaire, dernière utilisation, « Remplacer… », « Supprimer… », « Tester » ;
-  jamais la valeur, pas même masquée. CLI : `nyris vault list|rm|test` ; `nyris vault set <nom>` ouvre la saisie masquée
+  jamais la valeur, pas même masquée. CLI : `nyris secret list|rm|test` (commande de J13a, étendue) ; `nyris secret set <nom>` ouvre la saisie masquée
   dans l'app (AppCommand 41 `settings_open`, page `secrets`, action `set:<nom>`), geste humain.
 
 ### 5.9 Fenêtre Réglages et recherche (J14e ; l. 793)
@@ -1274,7 +1277,7 @@ Formes de J8 (objets nus en `--json`, codes 0, 1, 2, 3, 124 ; « geste humain »
   `nyris policy show` (J14a) ;
 - `nyris update status|check` (libres) ; `nyris update install [--local <app>]`, `nyris update rollback`, `nyris update
   channel <stable|rc|nightly>` (humain) ; `nyris daemon restart [--pty-host]` (`--pty-host` humain) (J14c) ;
-- `nyris vault list|rm|test`, `nyris vault set <nom>` (ouvre la saisie dans l'app), `nyris secret request <NOM> --reason
+- `nyris secret list|rm|test`, `nyris secret set <nom>` (commande de J13a étendue ; ouvre la saisie dans l'app), `nyris secret request <NOM> --reason
   <t>` (agents) (J14d) ;
 - `nyris import orca [--dry-run] [--only <domaines>]`, `nyris import conductor [--dry-run] [--root <dossier>]` (humain
   hors `--dry-run`) (J14f) ;
@@ -1313,10 +1316,7 @@ CREATE TABLE update_downloads (
   size INTEGER NOT NULL, sha256 TEXT NOT NULL,
   state TEXT NOT NULL,               -- 'downloading' | 'verified' | 'prepared' | 'failed'
   bytes_done INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
--- J14d : coffre (noms seulement).
-CREATE TABLE vault_entries (
-  name TEXT PRIMARY KEY, kind TEXT NOT NULL, owner TEXT NOT NULL,
-  created_at INTEGER NOT NULL, last_used_at INTEGER);
+-- J14d : coffre (noms seulement) : table de J10a (0015), rien à créer ni à modifier.
 -- J14g : index des rapports (le texte reste en fichier).
 CREATE TABLE crash_reports (
   id TEXT PRIMARY KEY, process TEXT NOT NULL,
@@ -1354,7 +1354,7 @@ exige une migration `0020` hors bloc (interdit) : le plan s'arrête et le signal
 | Request 394 | `install_info_get` | `InstallInfoGet {}` (`update.proto`) | J14b |
 | Request 395 | `update_op` | `UpdateOp { oneof op { Status, Check, Download, Apply, Rollback, SetChannel, MarkOk, InstallLocal } }` | J14c |
 | Request 396 | `daemon_restart` | `DaemonRestart { bool pty_host = 1; }` | J14c |
-| Request 397 | `vault_op` | `VaultOp { oneof op { Set, Delete, List, Test } }` (`vault.proto`) | J14d |
+| Request 397 | `reserved` (réconciliation du 2026-12-28) | les opérations de J14d sont des variantes de `SecretOp` 362 (J13a) | — |
 | Request 398 | `theme_catalog_op` | `ThemeCatalogOp { oneof op { Search, Import, ExportPlugin } }` | J14e |
 | Request 399 | `import_conductor` | `ImportConductor { bool dry_run = 1; string root = 2; }` | J14f |
 | Request 400 | `diag_op` | `DiagOp { oneof op { CrashList, CrashGet, CrashDismiss, TraceList, TraceGet, BundlePreview, BundleWrite } }` | J14g |
@@ -1374,7 +1374,7 @@ exige une migration `0020` hors bloc (interdit) : le plan s'arrête et le signal
 | Response 182 | `policy` | `Policy` | J14a |
 | Response 183 | `install_info` | `InstallInfo` | J14b |
 | Response 184 | `update_state` | `UpdateState` | J14c |
-| Response 185 | `vault_state` | `VaultState` | J14d |
+| Response 185 | `reserved` (réconciliation du 2026-12-28) | état du coffre : variante de `SecretReply` 171 (J13a) | — |
 | Response 186 | `theme_catalog` | `ThemeCatalog` | J14e |
 | Response 187 | `diag_result` | `DiagResult { oneof … }` | J14g |
 | Response 188 | `machine_state` | `MachineState { oneof { cli_path, uninstall_plan, open_in, power, wsl, profile } }` | J14h, J14j, J14k |
@@ -1461,7 +1461,7 @@ Chaque plan nomme ses tests avec leurs assertions. Tests transverses que la spec
 - `settings_patch_*` : clé inconnue gardée ; clé verrouillée refusée ; conflit de révision ; fichier illisible jamais
   écrasé ; écriture à la main diffusée.
 - `scrub_*` : un cas par règle du §5.2.
-- `vault_never_returns_value` : aucune réponse de `VaultOp` n'a de champ valeur (test sur le descripteur protobuf) ;
+- `vault_never_returns_value` : aucune réponse de `SecretOp` n'a de champ valeur (test sur le descripteur protobuf) ;
   `no_secret_in_logs`.
 - `deep_link_parse_*`, `settings_search_*` (paliers d'Orca), `orca_settings_map_golden`, `vscode_theme_convert_golden`,
   `vsix_rejects_traversal`, `catalogs_have_same_keys`, `no_literal_ui_strings`, `quote_for_shell_*`,
@@ -1826,7 +1826,7 @@ fichiers passent par l'AppCommand 23 `open_file` de J9 ; `OpenTarget` (40) ne se
 dossiers. « Ouvrir dans » étend `external_editor_list` / `external_editor_open` de J9a (`LifecycleOp` perd `OpenInApps`
 et `OpenInSet` ; la liste réglable est un réglage `open_in.apps`).
 
-**R17. Cartes de secret.** `VaultOp` gagne `Request { var_name, reason, owner }` et `Answer { request_id, value |
+**R17. Cartes de secret.** `SecretOp` (J13a ; `VaultOp` avant la réconciliation du 2026-12-28) gagne `Request { var_name, reason, owner }` et `Answer { request_id, value |
 op_ref | refused }` ; la carte arrive par la carte de chat de J7 ou la notification de J6c ; `nyris secret request`
 attend 10 min au plus (`--wait`), sort 0 avec le nom posé, 1 refusé, 124 délai (plan J14d).
 
@@ -1852,8 +1852,9 @@ par gpui-kit, sans usage par Nyris. `sherpa-onnx-sys` télécharge au build : Ru
 `lipo`) — pourquoi : un build qui télécharge sans somme est une entrée de chaîne d'approvisionnement — coût si faux : une
 étape de CI de plus.
 
-**R22. `keyring`.** Fonctions : `apple-native`, `windows-native`, `zbus-secret-service` (zbus ^5.14) ; `db-keystore` et
-`keyutils` désactivés ; test `keyring_features_locked` qui lit `Cargo.lock` et la sortie de `cargo tree -e features`.
+**R22. `keyring`.** *(Corrigé par la réconciliation du 2026-12-28.)* Pas de `keyring` : `keyring-core` 1.1 et les trois
+magasins de J10e ; test `keyring_features_locked` qui lit `Cargo.lock` : `keyring` absent, `keyring-core` seul,
+`zbus-secret-service-keyring-store` avec `crypto-rust`, aucun magasin `keyutils` ni `db-keystore`.
 
 **R23. `curl`.** Chemin absolu fixe (`/usr/bin/curl` ; macOS `/usr/bin/curl` ; Windows `%SystemRoot%\System32\curl.exe`),
 jamais par le `PATH` ; `curl --version` au démarrage, **minimum 7.76** (pour `--fail-with-body`), sinon `net_unavailable`

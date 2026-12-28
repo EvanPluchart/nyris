@@ -46,7 +46,7 @@ un démon trop ancien se dit ; l'identité du lien se réinitialise et se restau
 
 **Tech Stack :** Rust 1.100.1, tokio 1.54, prost 0.14.6, protox 0.10, rusqlite 0.44, gpui `=0.3.0`, gpui-kit `1.0.0`.
 Posés par J11a1 : `snow` (≥ 0.9.5), `tokio-tungstenite` (feature `handshake` seule : ni `native-tls` ni racines web,
-R36), `ring` 0.17.14, `hkdf` 0.13.0, `keyring` (fonctions de R14). Dépendances directes neuves de ce plan, **toutes déjà
+R36), `ring` 0.17.14, `hkdf` 0.13.0, `keyring-core` et les magasins de J10e (R14). Dépendances directes neuves de ce plan, **toutes déjà
 au lock** : `rustls` 0.23.49 (nommé au §3 : « `tokio-tungstenite` (MIT) avec `rustls` (déjà au lock) », fournisseur
 `ring`, types `rustls::pki_types`), `tokio-rustls` 0.26.6 (Écart 1 ; TLS sous `ws::connect` et `ws::accept` de J11a1,
 qui prennent tout flux), `clap` (workspace) pour `nyris-relay` ; noms de l'API de clés brutes de `rustls` relus sur la
@@ -918,7 +918,7 @@ Mac puis redémarrage : le démon revient, le partage aussi .
   §5.15 `serve` → T3, service → T2 (R7), supervision → T3, Tailscale → T5, versions décalées → T9 ; §5.2 repli et
   `secrets migrate` → T4 (R29) ; §5.3 copies d'image, `identity reset|restore` → T4 ; §5.7 et R19 (sources relayées)
   → T7 ; §5.4 TLS vers le relais, `Origin` → 403 et 404 dans le relais → T6 ; §5.29 `serve`, `nyris-relay` → T2, T3,
-  T4, T6 ; R4 (`nyris.relay.v1`, préfixe `Relay`) → T1 ; R14 (fonctions de `keyring` héritées de J11a1, délais) → T4 ;
+  T4, T6 ; R4 (`nyris.relay.v1`, préfixe `Relay`) → T1 ; R14 (magasins de `keyring-core` posés par J10e, délais) → T4 ;
   R33 → T2, T3 ; R36 → T6.
 - **Tests du §9 de J11c** : `relay_admission` (T6), et côté relais `origin_header_403`, `plain_http_404` de J11a1
   (`relay_origin_403`, `relay_plain_404`, T6) ;

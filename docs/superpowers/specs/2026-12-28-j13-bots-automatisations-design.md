@@ -157,10 +157,9 @@ l. 741 (tour d'horizon sans Slack ni Linear, `[cloud]`), l. 764 (workflows sans 
 - **Réseau** : toute requête HTTP sortante passe par `curl` (comme `gh` et `glab` en J5d : « jamais un client
   HTTP ») ; deux exceptions nommées et bornées (§4) : le WebSocket sortant de Lark et l'écoute OAuth de Google sur
   `127.0.0.1`.
-- **Crates** : deux crates neufs. `keyring` (« MIT OR Apache-2.0 ») **3.6.x** (dernière 3.x ; la 4.x découpe son API
-  en `keyring-core` et n'est pas prise en J13), fonctions `apple-native`, `windows-native`, `async-secret-service`,
-  `tokio`, `crypto-rust` (Secret Service par `zbus`, sans libdbus en C) ; version et fonctions vérifiées en J13a
-  tâche 1 contre crates.io. `tokio-tungstenite` (MIT) pour le WebSocket de Lark, fonction `rustls-tls-native-roots`
+- **Crates** : aucun crate neuf. *(Réconciliation du 2026-12-28, §12 : pas de `keyring` ; le coffre est le `vault/` de
+  J10e, sur `keyring-core` 1.1 et ses trois magasins, déjà au workspace.)* `tokio-tungstenite` (MIT, posé par J11a1 ; J13
+  lui ajoute la fonction ci-dessous) pour le WebSocket de Lark, fonction `rustls-tls-native-roots`
   (TLS par `rustls` déjà au lock). Déjà des dépendances directes du démon : `jiff`, `notify`, `toml` 1.2.3. Passent
   en dépendance directe, à une version déjà au lock : `aho-corasick` (filtre), `zeroize`, `roxmltree` (SVG
   d'avatar), `httparse` (écoute OAuth), `base64`, `rustls-native-certs` ; `sha2` (empreintes) l'est déjà.
@@ -291,13 +290,14 @@ quarantaine, `google` une trentaine).
 
 ### 5.2 Coffre : trousseau du système et transport des secrets (règle 5)
 
-- **Module** `crates/nyris-daemon/src/vault.rs`, crate `keyring` 3.6 (§3). Service `dev.nyris.app`, compte
-  `<hôte>/<nom>`. Noms canoniques `<usage>.<uuid interne>` (motif `[a-z][a-z0-9-]{0,15}\.[0-9a-f-]{36}`, jamais un
+- **Module** `crates/nyris-daemon/src/vault/` posé par J10e (`keyring-core`, §3), étendu par J13a. Service
+  `dev.nyris.app`, compte `<espace de noms>/<nom>` (règle de J10e). Noms canoniques `<usage>.<uuid interne>` (motif `[a-z][a-z0-9-]{0,15}\.[0-9a-f-]{36}`, jamais un
   identifiant tiers) : `telegram.<connector_id>`, `lark.<connector_id>`, `google-client.<client_row_id>`,
   `google-refresh.<account_row_id>`, `composio.<uuid fixe de l'installation>`, `tool-header.<grant_id>`. Les cartes
   les montrent par leur libellé (« jeton Telegram de Scout »), jamais par le nom brut.
-- **Index sans valeur** : table `vault_entries(name, kind, created_at, used_at, owner_ref)` ; la valeur n'est qu'au
-  trousseau.
+- **Index sans valeur** : table `vault_entries(name, kind, label, owner, created_at, used_at)` posée par J10a (`0015`) ;
+  `owner_ref` se lit `owner` ; la valeur n'est qu'au trousseau. Pas de repli fichier pour les secrets de J13
+  (`Fallback::Refuse` de `Vault`) ; le repli `file` de J10e reste propre aux sources de tickets.
 - Ruling: une valeur n'entre au coffre que par deux voies : `SecretOp.set` d'une connexion dont le genre **effectif**
   est l'app (`effective_kind` de J8a, tiré du chemin de l'exécutable du pair, jamais du genre déclaré), après une
   saisie dans une modale (champ masqué) ; ou une carte `setup` de « Besoin de vous » confirmée dans l'app, quand la
@@ -1111,7 +1111,7 @@ Tables (colonnes principales ; aucun secret ; texte de tiers seulement dans `con
 livrer) :
 - `ALTER TABLE workspaces ADD COLUMN bot_id TEXT, automation_id TEXT, workflow_run_id TEXT` (trois `ALTER`) ;
   `ALTER TABLE chats ADD COLUMN role TEXT, bot_id TEXT, run_id TEXT, conversation_id TEXT` (table de J7a) ;
-- `vault_entries(name PK, kind, label, created_at, used_at, owner_ref)` ;
+- (`vault_entries` : table de J10a, `0015`, réutilisée ; aucune création ici) ;
 - `automations(id PK, name, spec BLOB, kind 'prompt'|'workflow', bot_id, enabled, next_run_at, last_run_at,
   grant_digest, grant_level, granted_at, granted_by, created_by, created_at, updated_at, extra_json)` ;
 - `automation_runs(id PK, automation_id, number, trigger, status, error_code, error_params, scheduled_for, started_at,
