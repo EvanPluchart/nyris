@@ -26,7 +26,7 @@ des budgets de charge utile tenus par la CI » (spec §1, §5.13).
   Autorisations, Diagnostics par `register_block` de J14a) ; `main.rs` (crochet, marqueur, plafond du journal).
 - **pty-host** : `crates/nyris-pty-host/src/main.rs` (crochet de panique, plafond du journal).
 - **CLI** : `crates/nyris-cli/src/{diag.rs,doctor.rs}` : `nyris logs`, `nyris trace list|show|export`, `nyris diagnostics
-  bundle|symbolize`, `nyris doctor` (**créé ici**, R38).
+  bundle|symbolize` ; `nyris doctor` **existe** (J11i) : J14g y ajoute ses lignes (réconciliation du 2026-12-28).
 - **CI** : `proto/budgets.toml`, test `budgets_within_limits`.
 
 **Tech Stack :** Rust 1.100.1, gpui `=0.3.0`, gpui-kit `1.0.0`, tokio 1.54, `tracing` / `tracing-subscriber` /
@@ -132,8 +132,8 @@ injectées, jamais de `sleep` fixe ; aucun réseau.
 - Consumes : section vide `// J14g (diag.v1)` de `settings.proto` (J14a), `OperationStarted`, `OperationDone`.
 - Produces (`settings.proto`, section J14g) :
   - `DiagOp { oneof op { CrashList crash_list = 1; CrashGet crash_get = 2; CrashDismiss crash_dismiss = 3; TraceList
-    trace_list = 4; TraceGet trace_get = 5; BundlePreview bundle_preview = 6; BundleWrite bundle_write = 7; DoctorRun
-    doctor = 8; HangReport hang_report = 9; } }` ;
+    trace_list = 4; TraceGet trace_get = 5; BundlePreview bundle_preview = 6; BundleWrite bundle_write = 7; reserved 8;
+    HangReport hang_report = 9; } }` (le docteur est la requête 307 `doctor` de J11i) ;
   - `CrashList { bool include_dismissed = 1; }` ; `CrashGet { string id = 1; }` ; `CrashDismiss { string id = 1; }` ;
     `TraceList { int64 since_ms = 1; uint32 limit = 2; }` ; `TraceGet { string trace_id = 1; }` ; `BundlePreview {
     uint32 hours = 1; }` (défaut 24) ; `BundleWrite { string path = 1; repeated string excluded = 2; }` (opération
@@ -143,11 +143,11 @@ injectées, jamais de `sleep` fixe ; aucun réseau.
     bool dismissed = 7; string summary = 8; }` ; `CrashText { string id = 1; string text = 2; }` (déjà nettoyé) ;
     `TraceEntry { string trace_id = 1; string name = 2; int64 start_ms = 3; uint32 duration_ms = 4; bool over_budget = 5;
     }` ; `TraceDetail { string trace_id = 1; string spans_json = 2; }` ; `BundleFile { string name = 1; uint64 bytes = 2;
-    string preview = 3; }` ; `DoctorCheck { string id = 1; string state = 2; /* ok | warn | fail */ string detail = 3; }`
-    ; `DoctorReport { string versions_json = 1; string install_json = 2; string path_cli = 3; string vault = 4; string
-    update = 5; string policy = 6; string curl = 7; repeated DoctorCheck checks = 8; }` ;
+    string preview = 3; }` ; ni `DoctorCheck` ni `DoctorReport` (réconciliation du 2026-12-28 :
+    ce sont `DoctorLine` et `DoctorReport` de J11i, réponse 147 ; les contrôles de J14g y sont des `DoctorLine` de clés
+    `install`, `path_cli`, `vault`, `update`, `policy`, `bin_current`, `disk`) ;
   - `DiagResult { oneof result { CrashEntries crashes = 1; CrashText crash = 2; TraceEntries traces = 3; TraceDetail
-    trace = 4; BundleFiles bundle = 5; DoctorReport doctor = 6; } }` (enveloppes `repeated`) ;
+    trace = 4; BundleFiles bundle = 5; reserved 6; } }` (enveloppes `repeated`) ;
   - `DiagChanged { string crash_id = 1; string kind = 2; }` ;
   - `daemon.proto` : `Request` 400 `diag_op`, `Response` 187 `diag_result`, `Event` 67 `diag_changed` ; `CAP_DIAG =
     "diag.v1"` ;
@@ -290,7 +290,8 @@ src/server.rs}` ; Test : `#[cfg(test)]`, `tests/diag.rs`.
     passé par `scrub`** avant l'aperçu ; `preview` limité à 4 Kio par fichier ;
   - `bundle::write(path, excluded)` : relit, renettoie, écrit l'archive `zip` (`deflate`) par fichier temporaire puis
     `rename` ; opération longue (`OperationStarted`, `OperationDone`) ; refuse un chemin dans `NYRIS_HOME` ;
-  - `doctor::run() -> DoctorReport` : contrôles `daemon`, `pty_host`, `install` (paquet, signature), `path_cli` (le
+  - `doctor.rs` étend le docteur de J11i (`DoctorLine` ajoutées au `DoctorReport` de la requête 307, rien de neuf au
+    protocole) : contrôles `daemon`, `pty_host`, `install` (paquet, signature), `path_cli` (le
     `nyris` du `PATH` est-il celui de l'installation : résolution par `which` maison, comparaison canonique), `vault`
     (`store_state`), `update` (phase, dernière vérification), `policy` (source, ignorées), `curl` (chemin absolu,
     version ≥ 7.76), `disk` (espace libre de `NYRIS_HOME`), `bin_current` (copie stable à jour, J14c) ; un contrôle dont
@@ -367,8 +368,8 @@ fenêtre « À propos » de J4 et reprise par J14h) ; Test : `#[cfg(test)]`.
 
 ### Task 9 : CLI `nyris logs`, `trace`, `diagnostics`, `doctor`
 
-**Files :** Create `crates/nyris-cli/src/{diag.rs,doctor.rs}`, guides `crates/nyris-cli/guides/nyris-cli/{logs,trace,
-diagnostics,doctor}.md` ; Modify `crates/nyris-cli/src/main.rs` ; Test : `crates/nyris-cli/tests/diag.rs`.
+**Files :** Create `crates/nyris-cli/src/diag.rs`, guides `crates/nyris-cli/guides/nyris-cli/{logs,trace,
+diagnostics}.md` ; Modify la commande `nyris doctor` de J11i (lignes de J14g dans la sortie et le guide) ; Modify `crates/nyris-cli/src/main.rs` ; Test : `crates/nyris-cli/tests/diag.rs`.
 
 **Interfaces :** `nyris logs [--follow] [--process daemon|app|pty-host] [--since 1h]` (lit les fichiers de `logs_dir`
 directement, sans démon) ; `nyris trace list [--since 1h] [--json]`, `nyris trace show <id>`, `nyris trace export

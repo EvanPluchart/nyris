@@ -141,9 +141,10 @@ lecture d'un vrai dossier d'agent (`HOME` temporaire dans chaque test) ; aucun c
     bool loopback = 6; bool private_ok = 7; }` ; `UsageSourceSet { UsageSource source = 1; }` ; `UsageSourceRemove {
     string id = 1; }` ; `UsageProbe { string id = 1; }` ;
   - `ProviderUsageGet { string provider = 1; }` ; `ProviderUsage { string provider = 1; string account = 2; repeated
-    UsageWindow windows = 3; string state = 4; /* ok | unavailable | needs_consent | no_credentials */ string detail =
-    5; int64 read_at = 6; }` ; `UsageWindow { string name = 1; double used_ratio = 2; int64 resets_at = 3; string unit =
-    4; }` ; `ProviderConsent { string provider = 1; bool granted = 2; }` ;
+    UsageWindow windows = 3 /* message de J6d, réutilisé */; string state = 4; /* ok | unavailable | needs_consent | no_credentials */ string detail =
+    5; int64 read_at = 6; }` ; `UsageWindow` **n'est pas redéfini** (réconciliation du 2026-12-28) : c'est celui de J6d (`name = 1`,
+    `used_percent = 2`, `resets_at_ms = 3`, `window_minutes = 4`), auquel J14m1 ajoute `string unit = 5` ; un ratio lu
+    d'une source se range en `used_percent` (× 100) ; `ProviderConsent { string provider = 1; bool granted = 2; }` ;
   - `ForeignImport { string source = 1; bool dry_run = 2; }` ; `ForeignReport { string source = 1; uint32 sessions = 2;
     uint32 imported = 3; uint32 skipped = 4; repeated string warnings = 5; }` ;
   - `UsageCardData { int64 from = 1; int64 to = 2; }` ; `UsageCard { int64 from = 1; int64 to = 2; double cost = 3;

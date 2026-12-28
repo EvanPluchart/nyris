@@ -90,7 +90,7 @@ TidyNow tidy_now = 6; MemoryHistory memory_history = 7; MemoryUndo memory_undo =
 ; `Suggestion { id, bot_id, title, why, ask, state, created_at }` ; `MemoryChange { id, at, by, added, removed, undoable
 }` ; `BotGroup { id, name, members, mode, folder }` ; `BotGroupOp { list, create, update, remove, post, stop }` ;
 `GroupPost { id, group_id, author, text, at, parent_id, depth }` ; `BotImportOp { sources, read, plan, apply, done }` ;
-`ImportSource { app, path, bots }`, `ImportPlan { digest, comes, changes, stays }` ; `BotReply.result` 30–49 ;
+`BotImportSource { app, path, bots }` (préfixé : `ImportSource` est le message de J12e, réconciliation du 2026-12-28), `ImportPlan { digest, comes, changes, stays }` ; `BotReply.result` 30–49 ;
 `daemon.proto` 369, 370, 371.
 - [ ] **Step 1 :** `numbers.rs` → FAIL ; implémenter ; → PASS. Commit « J13e : messages des routines ».
 

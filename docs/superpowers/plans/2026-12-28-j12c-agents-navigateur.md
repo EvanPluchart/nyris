@@ -392,7 +392,7 @@ log.rs}`, `crates/nyris-cli/src/browser_agent/mod.rs` ; Test : `#[cfg(test)]` de
   - `browser.proto`, dans `oneof verb` de `BrowserAct` (message de J12a), sous `// J12c (browser.agent.v1) 10–119` :
     `AgentGet get = 10; AgentIs is = 11; AgentFind find = 12; AgentWait wait = 13; AgentPointer click = 20;
     AgentPointer dblclick = 21; AgentPointer hover = 22; AgentTarget focus = 23; AgentFill fill = 24; AgentType type =
-    25; AgentText inserttext = 26; AgentTarget clear = 27; AgentSelect select = 28; AgentTarget check = 29;
+    25; BrowserAgentText inserttext = 26; AgentTarget clear = 27; AgentSelect select = 28; AgentTarget check = 29;
     AgentTarget uncheck = 30; AgentDrag drag = 31; AgentUpload upload = 32; AgentScroll scroll = 33; AgentTarget
     scrollintoview = 34; AgentKeypress keypress = 35; AgentMouse mouse = 36; bool select_all = 37; AgentExec exec = 38;
     AgentDialog dialog = 45; string open_url = 46; AgentDownload download = 47; AgentTarget highlight = 48;
@@ -418,7 +418,7 @@ log.rs}`, `crates/nyris-cli/src/browser_agent/mod.rs` ; Test : `#[cfg(test)]` de
       timeout_ms = 6; }` ;
     - `AgentPointer { AgentTarget target = 1; uint32 button = 2; uint32 modifiers = 3; }` ; `AgentFill { AgentTarget
       target = 1; string value = 2; }` ; `AgentType { AgentTarget target = 1; string text = 2; uint32 delay_ms = 3; }` ;
-      `AgentText { string text = 1; }` ; `AgentSelect { AgentTarget target = 1; repeated string values = 2; }` ;
+      `BrowserAgentText { string text = 1; }` (préfixé : `AgentText` est le message de J7a, réconciliation du 2026-12-28) ; `AgentSelect { AgentTarget target = 1; repeated string values = 2; }` ;
       `AgentDrag { AgentTarget from = 1; AgentTarget to = 2; }` ; `AgentUpload { AgentTarget target = 1; repeated string
       paths = 2; }` ; `AgentScroll { AgentTarget target = 1; int32 dx = 2; int32 dy = 3; }` ; `AgentKeypress { string
       chord = 1; uint32 repeat = 2; }` ; `AgentMouse { string action = 1; double x = 2; double y = 3; uint32 button = 4;

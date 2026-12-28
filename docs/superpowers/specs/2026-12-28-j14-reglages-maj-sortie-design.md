@@ -1924,8 +1924,8 @@ premier import comme aux suivants (l'aperçu la montre « gardée ») ; la prove
 `nyris-launcher`) et un test vérifie qu'aucun binaire de `nyris-fake-forge` n'entre dans un paquet ; J14b épingle aussi
 les actions de `ci.yml` par SHA.
 
-**R38. Faits corrigés.** `nyris doctor` n'existe pas : **J14g le crée** (`{ versions, install, path_cli, vault, update,
-policy, curl, checks[] }` en `--json`) ; branches : seule `j6a` poussée ; `daemon_settings` vient de `0009_git.sql` ;
+**R38. Faits corrigés.** *(Corrigé par la réconciliation du 2026-12-28.)* `nyris doctor` existe depuis J11i (`Doctor` 307,
+`DoctorReport` 147) : **J14g y ajoute ses lignes** (`install`, `path_cli`, `vault`, `update`, `policy`, `bin_current`) ; branches : seule `j6a` poussée ; `daemon_settings` vient de `0009_git.sql` ;
 `quote::for_shell` n'existe pas : J14j l'ajoute à côté de `quote_word(word, windows)` ; pour `pwsh`, les apostrophes
 typographiques U+2018 à U+201B sont doublées comme `'`.
 
