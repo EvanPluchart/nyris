@@ -235,7 +235,8 @@ est public : aucun chemin, compte, site, appareil ni réglage du propriétaire n
     `windows-sys` 0.61 suffit pour elle et pour `CreateProcessW`), `Security_Credentials_UI` du crate `windows`
     **0.62.2** (celui de gpui, au lock) pris en dépendance directe (le workspace n'a que `windows-sys`, qui n'a ni COM ni
     WinRT) ; `atspi`, `zbus`, `x11rb` (feature `xtest`), `ashpd` (MIT, portails GlobalShortcuts et capture) et `oo7`
-    (MIT, Secret Service), déjà au lock ;
+    (MIT, Secret Service), déjà au lock ;  - `objc2-foundation` 0.3.2 et `block2` 0.6.2, au lock, en dépendance directe de l'app (signatures
+    d'`objc2-web-kit`) ;
   - `objc2-core-media` (Zlib OR Apache-2.0 OR MIT ; `CMVideoFormatDescription`, `CMSampleBuffer` pour VideoToolbox) ;
   - `syntect` (MIT, `default-features = false`, features `parsing`, `regex-fancy`, `yaml-load`, `plist-load` ; pas
     d'oniguruma) pour les grammaires de plugin : **gpui-component n'en a pas**, il n'a que tree-sitter.
@@ -878,8 +879,11 @@ file open` (J9) quand l'extension la désigne (`preview::route_by_mime`, un seul
   carte ; HTML et SVG dans une vue d'aperçu, Markdown par J9d. La forme de l'artefact dans le flux de l'adaptateur est
   relevée au plan ; sans artefact reconnu, pas de carte.
 - **MCP Apps** (l. 375, 412 ; norme `ext-apps`) : un résultat d'outil qui désigne une ressource `ui://` est rendu sous
-  l'appel d'outil. Dans la norme, c'est l'hôte qui lit la ressource (`resources/read`) ; Nyris n'a ce HTML que si
-  l'adaptateur de J7 le transmet inclus dans le résultat d'outil (`EmbeddedResource`). La tâche 1 de J12g le relève
+  l'appel d'outil. Dans la norme, c'est l'hôte qui lit la ressource (`resources/read`) ; Nyris obtient ce HTML de deux façons
+  seulement, sans jamais se connecter lui-même au serveur MCP : inclus dans le résultat d'outil
+  (`EmbeddedResource`), ou lu **par l'adaptateur de l'agent** sur son canal de contrôle (`mcp_read_resource_v1`
+  de la CLI Claude, `mcpServer/resource/read` du serveur d'app de Codex, forme d'Orca) ; l'appel d'outil demandé par
+  l'app passe par le même canal. La tâche 1 de J12g le relève
   pour chaque adaptateur ; sans HTML transmis, pas de rendu, et les lignes l. 375 et 412 passent à `[~]` avec « MCP
   Apps : HTML non transmis par l'adaptateur <X> ». Jamais de connexion de Nyris au serveur MCP sans J8d et un geste
   humain. Canal limité à la liste de la
@@ -914,14 +918,14 @@ file open` (J9) quand l'extension la désigne (`preview::route_by_mime`, un seul
   l'action passe ; `commands` exécutables (palette) ; `statusBarItems` ; `settings` (schéma JSON, table
   `plugin_settings`) ; `panels` (HTML dans une vue d'aperçu, canal vers le worker) ; `customEditors` (un panneau qui
   édite un type de fichier par `files:read|write`, sous le contrôle de base de J9) ; `syntaxes` neuves (`.sublime-syntax`,
-  `.tmLanguage` par le moteur `syntect` de gpui-component, jamais de grammaire tree-sitter compilée).
+  `.tmLanguage` par `syntect`, crate neuf de l'app (§3 ; `.tmLanguage` converti si `syntect` ne le charge pas), jamais de grammaire tree-sitter compilée).
 - **Outils de développement** (l. 437, 459) : `nyris plugin types|test|shot|dev watch|dev emit|dev hook|dev
   request|logs|restart`.
 
 ### 5.16 Pile réseau (l. 155, 376, 431, 506)
 
 - **`net::fetch`** (`daemon::net`), seule fonction du démon qui sort sur le réseau hors de J10 et J11 : l'appel
-  `curl` gardé de J10 (`-q` en premier, `--proto =https` — `=http` pour la seule exception locale, hôte
+  `curl` gardé de J10 (`-q` en premier, `--noproxy '*'` (sinon `--resolve` n'épingle plus rien), `--proto =https` — `=http` pour la seule exception locale, hôte
   `127.0.0.1` ou `localhost` —, `-N` pour une réponse SSE, aucune redirection par `curl`, environnement réduit),
   **sans jeton**, plus une **garde de destination** : le démon résout le nom et refuse boucle, privé, lien local,
   métadonnées, multidiffusion, non routable (`net_address_refused`), puis `curl --resolve <hôte>:<port>:<adresse>`
@@ -1013,7 +1017,8 @@ file open` (J9) quand l'extension la désigne (`preview::route_by_mime`, un seul
 - **Aide** : `Nyris Computer Use.app` (identifiant propre, `LSUIElement`), dans `Nyris.app/Contents/Helpers/`, binaire
   Rust `nyris-computer` (crate neuf `crates/nyris-computer`), version et empreinte à part ; macOS 14 au moins
   (`SCScreenshotManager`).
-- **Paquet de développement.** Aucun `Nyris.app` n'existe avant J14a (empaquetage). Ruling R57: **J12j pose, à sa
+- **Paquet de développement.** Aucun `Nyris.app` publiable n'existe avant J14a (empaquetage) ; J6c ne promet qu'un script
+  `scripts/macos-dev-app.sh`, que l'assembleur remplace (le script devient `exec cargo xtask dev-bundle`). Ruling R57: **J12j pose, à sa
   tâche 1, un assembleur de paquet de développement (`cargo xtask dev-bundle`, crate `xtask` du workspace) qui produit
   `target/<profil>/Nyris.app/Contents/{MacOS/nyris-daemon, MacOS/nyris-app, Helpers/Nyris Computer Use.app,
   Info.plist}` ; J14a le reprend pour la version publiée ; J12f s'en sert pour déclarer `http`, `https` et
@@ -1627,8 +1632,10 @@ Aucune ne bloque : chaque plan suit la recommandation tant que la réponse n'est
 - **Q6 — Artefacts binaires de tiers.** `scrcpy-server` (fichier, SHA-256, NOTICE) et une courte vidéo H.264 de
   test doivent entrer dans le dépôt, et les agents de construction ne font aucune commande réseau. *Recommandation* :
   le propriétaire (ou la CI, à l'étape de build, version et empreinte épinglées) les récupère une fois depuis la
-  publication officielle de scrcpy 2.4 ; jamais à l'exécution. Les crates neufs du §3 se téléchargent normalement par
-  `cargo` au build.
+  publication officielle de scrcpy 2.4 ; jamais à l'exécution. Il en va de même pour la vente unique de `mermaid`,
+  `epub.js` et `JSZip` (script npm lancé une fois par le propriétaire, fichiers et SHA-256 commités) et pour la
+  fixture d'un artefact de Claude enregistrée sur une vraie session (contenu factice). Les crates neufs du §3 se
+  téléchargent normalement par `cargo` au build.
 - **Q5 — Partager une page en artefact (l. 718, `[cloud]`).** Il faut un service d'hébergement (compte tiers ou
   serveur). *Recommandation* : hors v1 ; si on le veut, le faire après J11 par un lien servi par le relais auto-hébergé,
   sans tiers.
