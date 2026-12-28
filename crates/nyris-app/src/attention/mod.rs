@@ -30,6 +30,11 @@ fn wants_seen(s: &v1::AgentState) -> bool {
     model::is_agent(s) && ((s.status() == v1::AgentStatus::Done && !s.seen) || s.resumed_at != 0)
 }
 
+/// Un état veut être annoncé « vu » : sans lui, rien à chercher au rendu.
+pub(crate) fn any_wants_seen(cx: &App) -> bool {
+    AgentStates::global(cx).is_some_and(|m| m.read(cx).states().values().any(wants_seen))
+}
+
 /// `visible` : terminaux montrés par une fenêtre au premier plan (onglet affiché, flottant montré).
 /// Ceux dont l'état veut être vu sont annoncés par `AgentSeen` (spec §5.4 « Vu »), une fois par état
 /// (`(terminal, since_ms)`) : une erreur, démon J6a sans la requête 100 compris, est tue et le couple
@@ -140,6 +145,25 @@ mod tests {
             f.frame();
         }
         assert_eq!(seen(&f), ["seen a"]);
+    }
+
+    /// Un nouveau `done` (autre `since_ms`) du même terminal est annoncé de nouveau.
+    #[gpui::test]
+    fn new_done_is_seen_again(cx: &mut TestAppContext) {
+        let mut f = harness(cx, vec![agent("a", v1::AgentStatus::Done, 0)]);
+        connect(&mut f);
+        f.wait("premier vu", |f| seen(f) == ["seen a"]);
+        let mut again = agent("a", v1::AgentStatus::Done, 0);
+        again.state.as_mut().unwrap().since_ms = 8;
+        *f.agents.lock().unwrap() = vec![again];
+        let states = f.cx.update(|_, cx| AgentStates::global(cx).unwrap());
+        let changed = v1::Event {
+            kind: Some(v1::event::Kind::AgentChanged(v1::AgentChanged {
+                terminal_ids: vec!["a".into()],
+            })),
+        };
+        states.update(f.cx, |s, cx| s.on_event(&changed, cx));
+        f.wait("second vu", |f| seen(f) == ["seen a", "seen a"]);
     }
 
     /// Onglet caché `done` : rien.

@@ -333,8 +333,9 @@ impl AgentStates {
             let conn = conn.clone();
             Tokio::spawn(cx, async move {
                 let items = conn.agent_states().await?;
+                // Un échec garde la table précédente : les états, eux, passent.
                 let list = if items.iter().any(|t| !known.contains(&t.terminal_id)) {
-                    Some(conn.terminal_list().await?)
+                    conn.terminal_list().await.ok()
                 } else {
                     None
                 };

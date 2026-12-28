@@ -1714,7 +1714,7 @@ impl Render for Shell {
         let hints = self.hints(window, cx);
         // Une seule chaîne : titre système (VoiceOver, menu « Fenêtre ») et barre intérieure.
         // Terminaux montrés par une fenêtre au premier plan : « vus » (J6c).
-        if window.is_window_active() {
+        if window.is_window_active() && crate::attention::any_wants_seen(cx) {
             let shown = self.shown_terminals(cx);
             crate::attention::sync_seen(&shown, cx);
         }

@@ -1465,8 +1465,12 @@ impl SidebarView {
             .into_iter()
             .map(|(rank, n)| {
                 let key = format!("card-agent-{rank}-ws:{}", ws.id);
+                // L'infobulle dit l'état en mots : la couleur ne le porte jamais seule.
+                let tip: SharedString = crate::attention::model::rank_label(rank, n).into();
                 div()
+                    .id(SharedString::from(key.clone()))
                     .debug_selector(move || key)
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .flex_shrink_0()
                     .text_xs()
                     .text_color(card::agent_dot_color(rank, tokens))

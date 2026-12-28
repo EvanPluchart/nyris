@@ -22,7 +22,6 @@ pub(crate) fn rank(s: &v1::AgentState) -> u8 {
 }
 
 /// « A besoin de vous » : `BLOCKED`, ou `DONE` non vu (spec §5.1).
-#[allow(dead_code)] // Appelée par le titre et ⌘J (tâche 4).
 pub(crate) fn needs_you(s: &v1::AgentState) -> bool {
     is_agent(s)
         && match s.status() {
@@ -57,24 +56,30 @@ pub(crate) fn counts<'a>(it: impl Iterator<Item = &'a v1::AgentState>) -> Counts
     c
 }
 
+/// « 2 agents ont besoin de vous » : le nombre `n` d'agents du rang `rank`.
+pub(crate) fn rank_label(rank: u8, n: u32) -> String {
+    let (one, many) = FORMS[usize::from(rank).min(RANKS - 1)];
+    match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {many}"),
+    }
+}
+
+const FORMS: [(&str, &str); RANKS] = [
+    ("agent a besoin de vous", "agents ont besoin de vous"),
+    ("agent en échec", "agents en échec"),
+    ("agent travaille", "agents travaillent"),
+    ("agent a fini", "agents ont fini"),
+    ("agent au repos", "agents au repos"),
+];
+
 /// « 2 agents ont besoin de vous, 1 agent a fini » ; `None` sans agent.
 pub(crate) fn counts_label(c: &Counts) -> Option<String> {
-    const FORMS: [(&str, &str); RANKS] = [
-        ("agent a besoin de vous", "agents ont besoin de vous"),
-        ("agent en échec", "agents en échec"),
-        ("agent travaille", "agents travaillent"),
-        ("agent a fini", "agents ont fini"),
-        ("agent au repos", "agents au repos"),
-    ];
-    let parts: Vec<String> =
-        c.0.iter()
-            .zip(FORMS)
-            .filter(|(n, _)| **n > 0)
-            .map(|(n, (one, many))| match n {
-                1 => format!("1 {one}"),
-                n => format!("{n} {many}"),
-            })
-            .collect();
+    let parts: Vec<String> = (0u8..)
+        .zip(c.0)
+        .filter(|(_, n)| *n > 0)
+        .map(|(rank, n)| rank_label(rank, n))
+        .collect();
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
