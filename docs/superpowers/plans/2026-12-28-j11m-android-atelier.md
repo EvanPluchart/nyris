@@ -222,7 +222,7 @@ J11m et J11n vivent dans deux dépôts : aucun fichier de code commun. Partagés
 
 | Fichier | J11m ajoute | J11n ajoute |
 |---|---|---|
-| `crates/nyris-daemon/tests/mobile_goldens.rs` et `crates/nyris-link/goldens/mobile/*.json` (J11k1 T5), branche `j11mn-goldens` | **toute la branche** (tâche 1) : scénarios fichiers, git, revue, forge, tâches, sessions, comptes, MCP (ceux de `hosts.v1` et `ssh.v1` viennent de J11e T13 et J11f T12) | rien ; la consomme à l'étiquette (si J11n démarre le premier, il la fait, J11m la consomme) |
+| `crates/nyris-daemon/tests/mobile_goldens.rs` et `proto/goldens/mobile/*.json` (J11k1 T5), branche `j11mn-goldens` | **toute la branche** (tâche 1) : scénarios fichiers, git, revue, forge, tâches, sessions, comptes, MCP (ceux de `hosts.v1` et `ssh.v1` viennent de J11e T13 et J11f T12) | rien ; la consomme à l'étiquette (si J11n démarre le premier, il la fait, J11m la consomme) |
 | `docs/features.md` | `[~]` « Android (J11m) ; iOS : J11n » ou `[x]` si J11n est déjà fusionné | symétrique ; plus l. 654, 679 |
 | table « Écrans et textes de l'atelier » | source (ce plan) | reprise telle quelle ; tout écart passe par un amendement de ce plan |
 
@@ -341,7 +341,7 @@ Repris de la spec, mot pour mot entre « » pour ce qui touche J11m.
 ### Task 1 : fichiers (arbre, recherche, aperçu système, édition gardée, envoi, téléchargement) ; goldens de l'atelier
 
 **Files :** dépôt principal, branche `j11mn-goldens` : Modify `crates/nyris-daemon/tests/mobile_goldens.rs` (J11k1 T5 :
-scénarios ajoutés au test `record_mobile_goldens`), Create `crates/nyris-link/goldens/mobile/<scénario>.json` ;
+scénarios ajoutés au test `record_mobile_goldens`), Create `proto/goldens/mobile/<scénario>.json` ;
 `nyris-android` : Modify `core.lock` (J11k2 T1 : étiquette et sommes SHA-256 des artefacts) à l'étiquette `link-v*` qui
 porte ces goldens, `app/src/main/AndroidManifest.xml` (`FileProvider`), l'accueil d'un espace de J11k2 T5 (entrée
 « Fichiers ») ; Create `atelier/files/{FilesScreen.kt,FileEditorScreen.kt,FileSearchSheet.kt,

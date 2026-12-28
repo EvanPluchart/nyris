@@ -155,7 +155,7 @@ une machine, un espace, un agent ou une action » ; raccourcis (titres montrés 
 
 | Fichier | J11n ajoute | J11m ajoute |
 |---|---|---|
-| `crates/nyris-daemon/tests/mobile_goldens.rs` et `crates/nyris-link/goldens/mobile/*.json` (J11k1 T5), branche `j11mn-goldens` | rien (consomme) ; la fait si J11n démarre le premier | toute la branche |
+| `crates/nyris-daemon/tests/mobile_goldens.rs` et `proto/goldens/mobile/*.json` (J11k1 T5), branche `j11mn-goldens` | rien (consomme) ; la fait si J11n démarre le premier | toute la branche |
 | `docs/features.md` (dépôt principal) | lignes partagées (symétrique de J11m), l. 654, 679 | lignes partagées |
 | `prompt_links.json` (source : `crates/nyris-runtime/tests/prompt_links.json`, J11e T12) | copie identique dans `NyrisTests/Resources/` | copie identique dans `app/src/test/resources/` |
 | `triage_vectors.json` | copie identique | source (J11m T5) |
@@ -376,7 +376,7 @@ Test : `TasksModelTests.swift`, `TriageTests.swift`, `TasksContractTests.swift`,
 ### Task 7 : commandes rapides (lanceur, ajout, édition, suppression, portée)
 
 **Files :** Create `Nyris/Atelier/Quick/{QuickCommandsSheet.swift,QuickCommandEditor.swift}`,
-`Nyris/Atelier/Quick/QuickCommandsModel.swift` ; Modify `Nyris/Terminal/` (J11l T8) et `Nyris/Chat/ComposerView.swift`
+`Nyris/Atelier/Quick/QuickCommandsModel.swift` ; Modify `Nyris/Terminal/` (J11l T9) et `Nyris/Chat/ComposerView.swift`
 (J11l T9) (bouton « Commandes rapides ») ; Test : `QuickCommandsModelTests.swift`, `QuickContractTests.swift`.
 
 **Interfaces :**
