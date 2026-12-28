@@ -9,6 +9,7 @@ pub(crate) mod foreground;
 pub(crate) mod hooks;
 pub(crate) mod integrations;
 pub(crate) mod json_file;
+pub(crate) mod resume;
 pub(crate) mod sessions;
 pub(crate) mod settings;
 pub(crate) mod spool;
@@ -85,6 +86,8 @@ pub(crate) struct Agents {
     opened: Mutex<HashSet<String>>,
     /// Session vue vivre dans le shell actuel de chaque terminal (J6b).
     sessions: Mutex<HashMap<String, sessions::Live>>,
+    /// Bandeau de chaque terminal qui en a un (`TerminalInfo.banner`, J6b).
+    banners: Mutex<HashMap<String, v1::AgentBanner>>,
     /// Barrière d'écriture du démon : les fins de session venues des terminaux (invite, fermeture)
     /// écrivent sous elle.
     writes: WriteGate,
@@ -119,6 +122,7 @@ impl Agents {
             integrations_write: tokio::sync::Mutex::default(),
             opened: Mutex::default(),
             sessions: Mutex::default(),
+            banners: Mutex::default(),
             writes,
         })
     }
@@ -261,7 +265,7 @@ impl Agents {
             let tracker = trackers.entry(id.to_owned()).or_default();
             before(tracker);
             let changed = tracker.step(input, now_ms);
-            if tracker.state().is_none() {
+            if tracker.idle() {
                 trackers.remove(id);
             }
             changed
@@ -455,6 +459,15 @@ impl Agents {
             AgentSignal::Notify(id, title, body) => {
                 self.step(&id, state::Input::Notify(title, body), now);
             }
+            // Shell neuf : rien de l'ancien processus ne vaut plus ; après la perte du PTY, la session
+            // restée ouverte est reprise.
+            AgentSignal::Reborn(id, lost) => {
+                self.forget_terminal(&id);
+                if lost {
+                    let agents = self.clone();
+                    tokio::spawn(async move { agents.resume_restored(&id).await });
+                }
+            }
         }
     }
 
@@ -482,6 +495,8 @@ impl Agents {
                 v1::CommandPhase::Prompt => {
                     self.foreground.forget(&c.terminal_id);
                     let (agents, id) = (self.clone(), c.terminal_id);
+                    // Session courante à l'arrivée du repère : seule elle peut être close par lui.
+                    let row = self.current_row(&id);
                     tokio::spawn(async move {
                         let shell = matches!(
                             agents.foreground_lookup(&id, Duration::ZERO).await,
@@ -491,7 +506,7 @@ impl Agents {
                             && matches!(agents.terminals.probe(&id).await, Ok(v1::ProbeState::Idle))
                         {
                             agents.step(&id, state::Input::Prompt, now);
-                            agents.prompt_returned(&id).await;
+                            agents.prompt_returned(&id, row).await;
                         }
                     });
                 }
@@ -503,15 +518,15 @@ impl Agents {
     }
 
     /// Terminaux sortis ou oubliés dont un état reste (sortie manquée) : effacés, tout ce qui les
-    /// concerne oublié.
+    /// concerne oublié. Un terminal restauré avec un shell neuf vit : son état et la session vue vivre
+    /// en lui sont gardés (l'ancien processus a été oublié au lancement du shell neuf, signal `Reborn`).
     fn sweep(&self) {
         let ids: Vec<String> = {
             let trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
             trackers.keys().cloned().collect()
         };
         for id in ids {
-            // `ended` : `Some` une fois sorti, ou terminal oublié.
-            if self.terminals.ended(&id).is_some() {
+            if self.terminals.gone(&id) {
                 self.forget_terminal(&id);
             }
         }

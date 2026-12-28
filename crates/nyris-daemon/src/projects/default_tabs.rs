@@ -87,24 +87,24 @@ fn typed(command: &str) -> String {
     format!("{}\r", command.replace('\n', "\r"))
 }
 
-/// Rend à la première invite (OSC 133 A) du terminal `id`, ou à l'échéance.
+/// Rend à la première invite (OSC 133 A) du terminal `id` (vrai), ou à l'échéance (faux).
 pub(crate) async fn wait_ready(
     mut events: broadcast::Receiver<v1::Event>,
     id: &str,
     timeout: Duration,
-) {
+) -> bool {
     let prompt = async {
         loop {
             match events.recv().await {
                 Ok(v1::Event {
                     kind: Some(v1::event::Kind::TerminalCommand(c)),
-                }) if c.terminal_id == id && c.phase() == v1::CommandPhase::Prompt => return,
+                }) if c.terminal_id == id && c.phase() == v1::CommandPhase::Prompt => return true,
                 Ok(_) | Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => return,
+                Err(RecvError::Closed) => return false,
             }
         }
     };
-    let _ = tokio::time::timeout(timeout, prompt).await;
+    tokio::time::timeout(timeout, prompt).await.unwrap_or(false)
 }
 
 #[cfg(test)]

@@ -150,6 +150,16 @@ impl Agents {
         if self.is_nested(&id, ev.agent_pid) {
             return Ok(Accepted::NotForeground);
         }
+        // Un `StatusLine` qui changerait la session courante (seconde source) passe le même contrôle :
+        // l'agent qu'il nomme doit être au premier plan (inconnu : accepté). Son pid est celui du script
+        // du `statusLine`, jamais l'agent : ni comparé ni marqué imbriqué.
+        if ev.event == "StatusLine" && self.statusline_switches(&id, &ev) {
+            let foreground = self.foreground_lookup(&id, SESSION_FOREGROUND_AGE).await;
+            let ours = foreground.is_none_or(|(_, def)| def.is_some_and(|d| d.id == ev.agent));
+            if !ours {
+                return Ok(Accepted::NotForeground);
+            }
+        }
         if session_change && ev.agent_pid != 0 {
             let foreground = self.foreground_lookup(&id, SESSION_FOREGROUND_AGE).await;
             // Premier plan inconnu (pty-host sans inspection, Windows) : rien à comparer, accepté. Un
@@ -221,6 +231,21 @@ impl Agents {
         Ok(Accepted::Applied)
     }
 
+    /// `ev` (`StatusLine`) nomme une autre session que la courante de `id` : il en ouvrirait une.
+    fn statusline_switches(&self, id: &str, ev: &v1::AgentHookEvent) -> bool {
+        if ev.session_id.is_empty() {
+            return false;
+        }
+        let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        match db.session_current(id) {
+            Ok(current) => current.is_none_or(|c| c.session_id != ev.session_id),
+            Err(e) => {
+                tracing::warn!(error = %e, terminal = id, "base : session d'agent");
+                true
+            }
+        }
+    }
+
     fn is_nested(&self, id: &str, pid: u32) -> bool {
         let reception = self.reception.lock().unwrap_or_else(|e| e.into_inner());
         pid != 0 && reception.get(id).is_some_and(|r| r.nested.contains(&pid))
@@ -256,7 +281,8 @@ impl Agents {
         }
     }
 
-    /// Oublie tout d'un terminal sorti : état (publié s'il y en avait un), réception, premier plan.
+    /// Oublie tout d'un terminal sorti (ou de son processus perdu) : état et bandeau (publiés s'il y en
+    /// avait), réception, premier plan.
     pub(crate) fn forget_terminal(&self, id: &str) {
         self.reception
             .lock()
@@ -264,13 +290,19 @@ impl Agents {
             .remove(id);
         self.foreground.drop_terminal(id);
         self.forget_live_session(id);
-        let had = self
+        let banner = self
+            .banners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+            .is_some();
+        let tracked = self
             .trackers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id)
             .is_some();
-        if had {
+        if banner || tracked {
             self.mark_changed(id);
         }
     }
@@ -374,6 +406,71 @@ mod tests {
             Accepted::NotForeground
         );
         assert_eq!(last(&agents).as_deref(), Some("SessionStart"));
+    }
+
+    /// `StatusLine` d'une autre session pendant qu'un autre programme (`node`, hors catalogue) est au
+    /// premier plan : refusé, la session courante inchangée ; avec `claude` au premier plan : la nouvelle
+    /// session s'ouvre. Celui de la session courante passe toujours.
+    #[tokio::test]
+    async fn statusline_switch_needs_foreground() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = agents(dir.path());
+        let current = |agents: &Agents| {
+            let db = agents.db.lock().unwrap();
+            db.session_current(T).unwrap().map(|c| c.session_id)
+        };
+        let fg = |_: String| async { Some((100, "claude".to_owned())) };
+        agents.foreground.refresh(fg, T).await;
+        let mut start = ev("SessionStart", NOW);
+        start.agent_pid = 100;
+        start.session_id = "a".into();
+        assert_eq!(agents.accept(start, NOW).await.unwrap(), Accepted::Applied);
+        let fg = |_: String| async { Some((300, "node".to_owned())) };
+        agents.foreground.refresh(fg, T).await;
+        let mut other = ev("StatusLine", NOW + 1);
+        other.session_id = "b".into();
+        assert_eq!(
+            agents.accept(other.clone(), NOW).await.unwrap(),
+            Accepted::NotForeground
+        );
+        assert_eq!(current(&agents).as_deref(), Some("a"));
+        let mut same = ev("StatusLine", NOW + 2);
+        same.session_id = "a".into();
+        assert_eq!(agents.accept(same, NOW).await.unwrap(), Accepted::Applied);
+        let fg = |_: String| async { Some((100, "claude".to_owned())) };
+        agents.foreground.refresh(fg, T).await;
+        assert_eq!(agents.accept(other, NOW).await.unwrap(), Accepted::Applied);
+        assert_eq!(current(&agents).as_deref(), Some("b"));
+    }
+
+    /// Un `SessionStart` ou un `SessionEnd` refusé (`NotForeground`) ne touche pas la session courante.
+    #[tokio::test]
+    async fn not_foreground_leaves_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = agents(dir.path());
+        let fg = |_: String| async { Some((100, "claude".to_owned())) };
+        agents.foreground.refresh(fg, T).await;
+        let mut start = ev("SessionStart", NOW);
+        start.agent_pid = 100;
+        start.session_id = "a".into();
+        agents.accept(start, NOW).await.unwrap();
+        let before = agents.db.lock().unwrap().session_current(T).unwrap();
+        let mut nested = ev("SessionStart", NOW + 1);
+        nested.agent_pid = 200;
+        nested.session_id = "enfant".into();
+        let mut end = ev("SessionEnd", NOW + 2);
+        end.agent_pid = 200;
+        end.session_id = "a".into();
+        end.reason = "logout".into();
+        for e in [nested, end] {
+            assert_eq!(
+                agents.accept(e, NOW).await.unwrap(),
+                Accepted::NotForeground
+            );
+        }
+        let after = agents.db.lock().unwrap().session_current(T).unwrap();
+        assert_eq!(after, before);
+        assert!(after.is_some());
     }
 
     /// Agent enfant direct du premier plan (ici : le test, enfant de son parent) : accepté sous un

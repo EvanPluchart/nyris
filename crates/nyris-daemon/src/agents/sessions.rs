@@ -106,9 +106,13 @@ impl Agents {
         if !HOOKED.contains(&ev.agent.as_str()) || ev.session_id.is_empty() {
             return None;
         }
+        // Ordre des verrous : terminaux (carte, métadonnées) avant la base, jamais l'inverse
+        // (`Terminals::forget` et `note_exit` prennent la base sous les leurs). Tout ce qui vient des
+        // terminaux est lu avant `self.db`.
         let pid = self.terminals.shell_of(terminal).map_or(0, |(pid, _)| pid);
+        let workspace = self.terminals.workspace_of(terminal);
         let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
-        match self.session_step(&db, terminal, ev, now_ms, pid) {
+        match self.session_step(&db, terminal, ev, now_ms, (pid, workspace)) {
             Ok(current) => Some(
                 current
                     .map(|c| (c.session_id, c.title.unwrap_or_default()))
@@ -127,7 +131,7 @@ impl Agents {
         terminal: &str,
         ev: &v1::AgentHookEvent,
         now_ms: i64,
-        pid: u32,
+        (pid, workspace): (u32, Option<String>),
     ) -> rusqlite::Result<Option<SessionRow>> {
         let line = ev.event == "StatusLine";
         let current = db.session_current(terminal)?;
@@ -155,17 +159,14 @@ impl Agents {
             if !opens || (line && db.session_was_closed(terminal, &ev.session_id)?) {
                 return Ok(current);
             }
-            if let Some(old) = &current {
-                let reason = match some(&ev.source) {
-                    Some(source) if !line => source,
-                    _ => REPLACED,
-                };
-                db.session_close(&old.id, now_ms, reason)?;
-            }
+            let reason = match some(&ev.source) {
+                Some(source) if !line => source,
+                _ => REPLACED,
+            };
             let row = SessionRow {
                 id: uuid::Uuid::now_v7().to_string(),
                 terminal_id: terminal.to_owned(),
-                workspace_id: self.terminals.workspace_of(terminal),
+                workspace_id: workspace,
                 agent: ev.agent.clone(),
                 session_id: ev.session_id.clone(),
                 transcript_path: some(&ev.transcript_path).map(str::to_owned),
@@ -178,7 +179,7 @@ impl Agents {
                 last_event_at: now_ms,
                 ..Default::default()
             };
-            db.session_open(&row)?;
+            db.session_replace(current.as_ref().map(|old| (old.id.as_str(), reason)), &row)?;
             live.insert(
                 terminal.to_owned(),
                 Live {
@@ -223,42 +224,59 @@ impl Agents {
         db.session_current(terminal)
     }
 
-    /// L'invite du shell de `id` est revenue (OSC 133 A, sonde `IDLE`) : sa session courante close
-    /// (`prompt`). Un shell neuf (terminal restauré après la perte de son PTY) ne clôt que la session vue
-    /// vivre en lui : celle d'avant attend sa reprise (tâche 7).
-    pub(crate) async fn prompt_returned(&self, id: &str) {
+    /// Ligne de la session courante de `id` (sonde de l'invite : seule celle-là pourra être close).
+    pub(crate) fn current_row(&self, id: &str) -> Option<String> {
+        let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        db.session_current(id)
+            .inspect_err(|e| tracing::warn!(error = %e, terminal = id, "base : session d'agent"))
+            .ok()
+            .flatten()
+            .map(|c| c.id)
+    }
+
+    /// L'invite du shell de `id` est revenue (OSC 133 A, sonde `IDLE`) : la session `row`, courante au
+    /// moment de la sonde, close (`prompt`) si elle l'est encore (une session ouverte entre-temps ne l'est
+    /// pas). Un shell neuf (terminal restauré après la perte de son PTY) ne clôt que la session vue vivre
+    /// en lui : celle d'avant attend sa reprise (tâche 7).
+    pub(crate) async fn prompt_returned(&self, id: &str, row: Option<String>) {
+        let Some(row) = row else {
+            return;
+        };
         let Some((pid, reborn)) = self.terminals.shell_of(id) else {
             return;
         };
         let seen_here = {
             let live = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            live.get(id).is_some_and(|l| l.pid == pid)
+            live.get(id).is_some_and(|l| l.pid == pid && l.row == row)
         };
         if reborn && !seen_here {
             return;
         }
-        self.close_current(id, EndReason::Prompt).await;
+        self.close_current(id, EndReason::Prompt, Some(&row)).await;
     }
 
     /// Le terminal `id` a été fermé par un client : sa session courante close (`terminal_closed`).
     pub(crate) async fn terminal_closed(&self, id: &str) {
-        self.close_current(id, EndReason::TerminalClosed).await;
+        self.close_current(id, EndReason::TerminalClosed, None)
+            .await;
     }
 
-    /// Clôt la session courante de `id` sous la barrière d'écriture ; arrêt commencé : rien (la session
-    /// reste reprenable).
-    async fn close_current(&self, id: &str, reason: EndReason) {
+    /// Clôt la session courante de `id` sous la barrière d'écriture, seulement si c'est la ligne `only`
+    /// quand elle est donnée ; arrêt commencé : rien (la session reste reprenable).
+    async fn close_current(&self, id: &str, reason: EndReason, only: Option<&str>) {
         let Ok(_entered) = self.writes.enter().await else {
             return;
         };
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
         let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let closed = db.session_current(id).and_then(|current| match current {
-            Some(c) => db.session_close(&c.id, crate::db::now_ms(), reason.as_str()),
-            None => Ok(false),
+            Some(c) if only.is_none_or(|row| row == c.id) => {
+                let mut live = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                if live.get(id).is_some_and(|l| l.row == c.id) {
+                    live.remove(id);
+                }
+                db.session_close(&c.id, crate::db::now_ms(), reason.as_str())
+            }
+            _ => Ok(false),
         });
         if let Err(e) = closed {
             tracing::warn!(error = %e, terminal = id, "base : fin de session d'agent");
@@ -516,7 +534,7 @@ mod tests {
         let agents = agents(dir.path());
         let why = |agents: &Agents, sid: &str| row(agents, sid).end_reason;
         send(&agents, ev("SessionStart", "a", NOW)).await;
-        agents.prompt_returned(T).await;
+        agents.prompt_returned(T, agents.current_row(T)).await;
         assert_eq!(why(&agents, "a").as_deref(), Some("prompt"));
         send(&agents, ev("SessionStart", "b", NOW + 1)).await;
         agents.terminal_closed(T).await;
@@ -524,15 +542,55 @@ mod tests {
         // Session d'un shell perdu, terminal restauré avec un shell neuf.
         send(&agents, ev("SessionStart", "c", NOW + 2)).await;
         crate::terminals::tests::set_shell(&agents.terminals, T, 42, true);
-        agents.prompt_returned(T).await;
+        agents.prompt_returned(T, agents.current_row(T)).await;
         assert_eq!(
             current(&agents).unwrap().session_id,
             "c",
             "attend sa reprise"
         );
         send(&agents, ev("UserPromptSubmit", "c", NOW + 3)).await;
-        agents.prompt_returned(T).await;
+        agents.prompt_returned(T, agents.current_row(T)).await;
         assert_eq!(why(&agents, "c").as_deref(), Some("prompt"));
+    }
+
+    /// Une session ouverte entre le repère de l'invite et la fin de sa sonde n'est pas close par lui :
+    /// seule la ligne courante à l'arrivée du repère l'est.
+    #[tokio::test]
+    async fn prompt_closes_only_row_seen_at_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = agents(dir.path());
+        send(&agents, ev("SessionStart", "a", NOW)).await;
+        let seen = agents.current_row(T);
+        let mut end = ev("SessionEnd", "a", NOW + 1);
+        end.reason = "prompt_input_exit".into();
+        send(&agents, end).await;
+        send(&agents, ev("SessionStart", "b", NOW + 2)).await;
+        agents.prompt_returned(T, seen).await;
+        assert_eq!(current(&agents).unwrap().session_id, "b");
+        assert_eq!(
+            row(&agents, "a").end_reason.as_deref(),
+            Some("prompt_input_exit")
+        );
+    }
+
+    /// Terminal restauré avec un shell neuf, session reprise qui y parle : le balayage des 10 s garde
+    /// son état et la session vue vivre, et un retour à l'invite sans `SessionEnd` choisi la clôt ; une
+    /// fois sorti, le balayage l'oublie.
+    #[tokio::test]
+    async fn sweep_keeps_reborn_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = agents(dir.path());
+        crate::terminals::tests::set_shell(&agents.terminals, T, 42, true);
+        send(&agents, ev("SessionStart", "c", NOW)).await;
+        assert!(agents.state_of(T).is_some());
+        agents.sweep();
+        assert!(agents.state_of(T).is_some(), "état gardé");
+        agents.prompt_returned(T, agents.current_row(T)).await;
+        assert_eq!(row(&agents, "c").end_reason.as_deref(), Some("prompt"));
+        send(&agents, ev("SessionStart", "d", NOW + 1)).await;
+        crate::terminals::tests::set_exit(&agents.terminals, T, 0);
+        agents.sweep();
+        assert!(agents.state_of(T).is_none(), "sorti : oublié");
     }
 
     /// Barrière fermée (arrêt du démon) : une invite ne clôt rien.
@@ -542,7 +600,7 @@ mod tests {
         let agents = agents(dir.path());
         send(&agents, ev("SessionStart", "a", NOW)).await;
         agents.writes.close().await;
-        agents.prompt_returned(T).await;
+        agents.prompt_returned(T, agents.current_row(T)).await;
         assert!(current(&agents).is_some());
     }
 }

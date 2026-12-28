@@ -478,6 +478,20 @@ impl Terminals {
         if meta.reborn { Some(None) } else { meta.exit }
     }
 
+    /// Le terminal `id` est sorti ou oublié. Un shell neuf (`reborn`) qui vit ne l'est pas, à la
+    /// différence de `ended`.
+    pub(crate) fn gone(&self, id: &str) -> bool {
+        self.get(id).is_none_or(|term| term.meta().exit.is_some())
+    }
+
+    /// Le shell du terminal `id` a affiché son invite (premier OSC 133 A), et son dossier courant ;
+    /// `None` : terminal inconnu.
+    pub(crate) fn readiness(&self, id: &str) -> Option<(bool, String)> {
+        let term = self.get(id)?;
+        let meta = term.meta();
+        Some((meta.shell_ready, meta.cwd.clone()))
+    }
+
     /// Les `n` dernières lignes de texte du terminal `id`, historique puis écran : lignes repliées
     /// rejointes, blancs de fin ôtés. `None` : terminal inconnu ou fermé.
     pub(crate) async fn tail(&self, id: &str, n: usize) -> Option<Vec<String>> {
@@ -867,6 +881,9 @@ impl Terminals {
         let command = self.command(Vec::new(), Vec::new(), workspace_id, identity);
         let host = self.host.clone();
         let reap = self.out.reap.clone();
+        // Annoncé aux agents une fois le shell lancé : sans `exit_ack`, le PTY a disparu (restauration).
+        let agent = self.out.agent.clone();
+        let lost = exit_ack.is_none();
         tokio::spawn(async move {
             // Le nouveau PTY porte le même identifiant : avant lui, l'accusé de l'ancien flux est remis
             // à zéro, et celui qui était peut-être en route est parti. Thread arrêté : terminal fermé
@@ -938,8 +955,12 @@ impl Terminals {
                         meta.kill_requested
                     };
                     // `kill` arrivé pendant `Spawn` : il a laissé le signal à cette tâche.
-                    if killed && let Err(e) = client.kill(&term.id, 0).await {
-                        tracing::warn!(pty_id = term.id, error = %e, "shell relancé non tué");
+                    if killed {
+                        if let Err(e) = client.kill(&term.id, 0).await {
+                            tracing::warn!(pty_id = term.id, error = %e, "shell relancé non tué");
+                        }
+                    } else {
+                        let _ = agent.send(AgentSignal::Reborn(term.id.clone(), lost));
                     }
                 }
                 // Jamais « sorti » : la base et l'historique seraient effacés au démarrage suivant.

@@ -63,6 +63,9 @@ pub(crate) struct Tracker {
     last: Option<v1::AgentState>,
     /// Un `done` non vu gardé à l'invite : le prochain agent au premier plan repart de rien.
     kept_done: bool,
+    /// Agent relancé par la reprise d'une session (ms) ; 0 : non. Gardé jusqu'à ce que l'agent se
+    /// montre puis s'en aille (invite revenue).
+    resumed_at: i64,
 }
 
 /// État d'un événement de hook (spec §5.4) ; `None` : l'événement ne change pas l'état.
@@ -209,8 +212,27 @@ impl Tracker {
         self.session_title = title;
     }
 
+    /// Reprise écrite au shell à `at` (ms) ; 0 : reprise échouée, la marque s'efface. Vrai si l'état
+    /// rendu a changé.
+    pub(crate) fn set_resumed(&mut self, at: i64, now_ms: i64) -> bool {
+        self.resumed_at = at;
+        self.refresh(now_ms)
+    }
+
+    /// Un suivi sans état rendu reste gardé tant qu'il porte une reprise en attente de son agent.
+    pub(crate) fn idle(&self) -> bool {
+        self.last.is_none() && self.resumed_at == 0
+    }
+
     /// Fin de l'état (invite revenue, agent parti) : tout s'efface, sauf un `done` non vu si `keep_done`.
+    /// Une reprise dont l'agent ne s'est pas encore montré reste marquée : l'invite qui précède sa
+    /// commande ne l'efface pas.
     fn clear(&mut self, keep_done: bool) {
+        let resumed_at = if self.agent.is_none() {
+            self.resumed_at
+        } else {
+            0
+        };
         let done = self
             .last
             .as_ref()
@@ -226,6 +248,7 @@ impl Tracker {
         *self = Tracker {
             notice,
             last,
+            resumed_at,
             ..Tracker::default()
         };
         if keep_done && done {
@@ -305,7 +328,7 @@ impl Tracker {
             line: self.line.clone(),
             session_id: self.session_id.clone(),
             title: self.session_title.clone(),
-            resumed_at: 0,
+            resumed_at: self.resumed_at,
             seen: self.seen,
             source: source as i32,
             subagents: self.subagents,

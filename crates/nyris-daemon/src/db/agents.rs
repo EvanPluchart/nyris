@@ -120,6 +120,30 @@ impl Db {
         Ok(())
     }
 
+    /// Clôt `old` (identifiant de ligne, motif) s'il est donné et range `row`, dans une seule transaction :
+    /// jamais une ancienne session close sans la nouvelle, ni deux sessions ouvertes.
+    pub(crate) fn session_replace(
+        &self,
+        old: Option<(&str, &str)>,
+        row: &SessionRow,
+    ) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some((id, reason)) = old {
+            self.session_close(id, row.started_at, reason)?;
+        }
+        self.session_open(row)?;
+        tx.commit()
+    }
+
+    /// Session `id` reprise à `at` : `resumed_at` posé, `resume_count` + 1.
+    pub(crate) fn session_resumed(&self, id: &str, at: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE agent_sessions SET resumed_at = ?2, resume_count = resume_count + 1 WHERE id = ?1",
+            params![id, at],
+        )?;
+        Ok(())
+    }
+
     /// Applique `touch` à la session `id` si elle est ouverte ; vrai si elle l'était.
     pub(crate) fn session_touch(
         &self,

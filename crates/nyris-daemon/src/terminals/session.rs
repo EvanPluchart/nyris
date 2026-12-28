@@ -242,6 +242,10 @@ pub(crate) enum AgentSignal {
     StatusQuery(String, u64),
     Status(String, osc::StatusReport),
     Notify(String, Option<String>, String),
+    /// Un shell neuf vient d'être lancé sous cet identifiant (`reborn`), à la place d'un processus perdu ;
+    /// vrai : son PTY avait disparu (redémarrage de la machine ou du pty-host), faux : terminal sorti
+    /// relancé à la demande.
+    Reborn(String, bool),
 }
 
 /// Réponses retenues derrière une sonde 7501 (spec §5.4 c) : la réponse à la sonde passe avant celles qui

@@ -872,6 +872,7 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             let mut items = terminals.list().await;
             for t in &mut items {
                 t.agent = state.agents.state_of(&t.terminal_id);
+                t.banner = state.agents.banner_of(&t.terminal_id);
             }
             response::Result::Terminals(v1::Terminals { items })
         }
@@ -1275,10 +1276,13 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
                 Err(e) => Error(projects::err("io", e.to_string())),
             }
         }
-        // J6b : bras remplacés aux tâches 7 (reprise, bandeaux) et 8 (lancement).
-        Some(
-            Method::AgentLaunchNow(_) | Method::AgentResume(_) | Method::AgentBannerDismiss(_),
-        ) => Error(projects::err("unsupported", "not implemented yet")),
+        // Reprise et bandeaux (J6b, tâche 7), sous la barrière d'écriture (`mutates`).
+        Some(Method::AgentResume(r)) => ok(state.agents.resume_request(&r.terminal_id).await),
+        Some(Method::AgentBannerDismiss(r)) => ok(state.agents.dismiss_banner(&r.terminal_id)),
+        // J6b : bras remplacé à la tâche 8 (lancement).
+        Some(Method::AgentLaunchNow(_)) => {
+            Error(projects::err("unsupported", "not implemented yet"))
+        }
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -2418,7 +2422,8 @@ mod tests {
     }
 
     /// Requêtes 89 à 93 (J6b) routées : 90 à 93 passent par la barrière d'écriture, 89 non ; 89 et 90
-    /// servies (tâche 3), 91 à 93 `unsupported` tant que leur tâche ne les sert pas.
+    /// servies (tâche 3), 92 et 93 (tâche 7 : `not_found` pour un terminal inconnu), 91 `unsupported`
+    /// tant que la tâche 8 ne le sert pas.
     #[tokio::test]
     async fn j6b_requests_routed() {
         let dir = tempfile::tempdir().unwrap();
@@ -2441,20 +2446,16 @@ mod tests {
             "invalid_argument"
         );
         let writes = [
-            Method::AgentLaunchNow(Default::default()),
-            Method::AgentResume(Default::default()),
-            Method::AgentBannerDismiss(Default::default()),
+            (Method::AgentLaunchNow(Default::default()), "unsupported"),
+            (Method::AgentResume(Default::default()), "not_found"),
+            (Method::AgentBannerDismiss(Default::default()), "not_found"),
         ];
-        for method in writes {
+        for (method, code) in writes {
             let name = format!("{method:?}");
             assert!(mutates(Some(&method)), "{name}");
             let (request, mut rx) = request_of(&state, method).await;
             request.await;
-            assert_eq!(
-                error_code(reply(rx.recv().await.unwrap())),
-                "unsupported",
-                "{name}"
-            );
+            assert_eq!(error_code(reply(rx.recv().await.unwrap())), code, "{name}");
         }
     }
 
