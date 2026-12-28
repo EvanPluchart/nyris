@@ -1002,9 +1002,14 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             ok(close_workspaces(terminals, removed).await)
         }
         Some(Method::WorkspaceActivate(a)) => {
-            ok(state
+            let done = state
                 .projects
-                .activate(conn.id, &a.workspace_id, || !conn.tx.is_closed()))
+                .activate(conn.id, &a.workspace_id, || !conn.tx.is_closed());
+            // Première ouverture d'un projet `pre-trust` : confiance de Codex, dans sa propre tâche.
+            if done.is_ok() && !a.workspace_id.is_empty() {
+                create::trust_on_open(&state.op_ctx(), &a.workspace_id);
+            }
+            ok(done)
         }
         Some(Method::ProjectRefresh(r)) => ok(refresh(&state.projects, &r.project_id).await),
         Some(Method::ImportOrca(req)) => import_orca(&state, req)
@@ -1233,7 +1238,8 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
                 Err(e) => Error(e),
             }
         }
-        // Intégrations (J6b) : lectures et écritures de fichiers, hors du runtime ; `Set` sous la barrière.
+        // Intégrations (J6b) : lectures de fichiers hors du runtime ; `Set` sous la barrière, mené à son terme
+        // dans sa propre tâche (serveur d'app de Codex compris) même si le client part.
         Some(Method::AgentIntegrationGet(_)) => {
             let agents = state.agents.clone();
             match tokio::task::spawn_blocking(move || agents.integrations()).await {
@@ -1243,8 +1249,10 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         }
         Some(Method::AgentIntegrationSet(r)) => {
             let agents = state.agents.clone();
-            match tokio::task::spawn_blocking(move || {
-                agents.set_integration(&r.agent, &r.account_id, r.enabled)
+            match tokio::spawn(async move {
+                agents
+                    .set_integration(&r.agent, &r.account_id, r.enabled)
+                    .await
             })
             .await
             {
@@ -1269,16 +1277,16 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
     }
 }
 
-/// Vérifie les intégrations des agents sous la barrière d'écriture, hors du runtime ; arrêt commencé : rien.
+/// Vérifie les intégrations des agents sous la barrière d'écriture ; arrêt commencé : rien.
 async fn verify_integrations(state: Arc<State>) {
     let Ok(entered) = state.writes.enter().await else {
         return;
     };
     let agents = state.agents.clone();
     // La garde vit avec l'écriture : une requête abandonnée (client parti) ne la rend pas avant la fin.
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = tokio::spawn(async move {
         let _entered = entered;
-        agents.verify_integrations();
+        agents.verify_integrations().await;
     })
     .await;
 }
@@ -1627,6 +1635,7 @@ impl State {
             terminals: self.terminals.clone(),
             writes: self.writes.clone(),
             settings: self.terminals.settings_path().to_path_buf(),
+            agents: Some(self.agents.clone()),
         }
     }
 }
@@ -2407,8 +2416,8 @@ mod tests {
         let response::Result::AgentIntegrations(list) = reply(rx.recv().await.unwrap()) else {
             panic!("AgentIntegrations attendu")
         };
-        assert_eq!(list.items.len(), 1);
-        assert_eq!(list.items[0].agent, "claude");
+        let agents: Vec<&str> = list.items.iter().map(|i| i.agent.as_str()).collect();
+        assert_eq!(agents, ["claude", "codex"]);
         let set = Method::AgentIntegrationSet(Default::default());
         assert!(mutates(Some(&set)));
         let (request, mut rx) = request_of(&state, set).await;

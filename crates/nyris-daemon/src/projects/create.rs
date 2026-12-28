@@ -317,12 +317,82 @@ pub(crate) async fn start(
     // Hors de la requête, qui tient la barrière d'écriture : la tâche la prend elle-même.
     tokio::spawn(async move {
         let outcome = create(&ctx, &op, &req).await;
-        if let Err(e) = &outcome {
-            tracing::warn!(op = %op.op_id, code = %e.code, "création d'espace : {}", e.message);
+        match &outcome {
+            Ok(_) => trust_for_codex(&ctx, &req.project_id),
+            Err(e) => {
+                tracing::warn!(op = %op.op_id, code = %e.code, "création d'espace : {}", e.message)
+            }
         }
         op.done(outcome);
     });
     Ok(v1::response::Result::OperationStarted(started))
+}
+
+/// Projet `pre-trust` (importé d'Orca) : Codex fait confiance à la racine de son checkout principal, jamais à
+/// un worktree (Codex résout la confiance d'un worktree sur elle ; J6b, spec §5.5). Dans sa propre tâche,
+/// sous la barrière d'écriture ; jamais bloquant, un échec est journalisé. Sans effet si l'intégration de
+/// Codex est coupée, Codex absent ou `NYRIS_AGENT_INTEGRATIONS=0`.
+pub(crate) fn trust_for_codex(ctx: &OpCtx, project_id: &str) {
+    let Some(agents) = ctx.agents.clone() else {
+        return;
+    };
+    let root = {
+        let db = ctx.projects.db();
+        let pre_trust = db.projects().is_ok_and(|ps| {
+            ps.iter()
+                .any(|p| p.id == project_id && p.agent_trust.as_deref() == Some("pre-trust"))
+        });
+        if !pre_trust {
+            return;
+        }
+        match checkout_kind(&db, project_id) {
+            Ok((checkout, _)) => PathBuf::from(checkout.path),
+            Err(_) => return,
+        }
+    };
+    let writes = ctx.writes.clone();
+    tokio::spawn(async move {
+        let Ok(_entered) = writes.enter().await else {
+            return;
+        };
+        match agents.trust_codex_project(root.clone()).await {
+            Ok(true) => tracing::info!(root = %root.display(), "dossier approuvé dans Codex"),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
+                root = %root.display(),
+                code = e.code,
+                "confiance de Codex non posée : {}",
+                e.message
+            ),
+        }
+    });
+}
+
+/// `WorkspaceActivate` : à la première ouverture d'un projet depuis le démarrage du démon,
+/// `trust_for_codex`.
+pub(crate) fn trust_on_open(ctx: &OpCtx, workspace_id: &str) {
+    let Some(agents) = &ctx.agents else {
+        return;
+    };
+    let project_id = {
+        let db = ctx.projects.db();
+        let Ok(Some(ws)) = db.workspace(workspace_id) else {
+            return;
+        };
+        let Some(checkout_id) = ws.checkout_id else {
+            return;
+        };
+        let Ok(checkouts) = db.checkouts() else {
+            return;
+        };
+        match checkouts.into_iter().find(|c| c.id == checkout_id) {
+            Some(c) => c.project_id,
+            None => return,
+        }
+    };
+    if agents.first_open(&project_id) {
+        trust_for_codex(ctx, &project_id);
+    }
 }
 
 /// Script du dépôt pas encore approuvé, ou politique `ask`, sans que la demande ait tranché.
@@ -1624,6 +1694,7 @@ pub(crate) mod tests {
             terminals: Arc::new(crate::terminals::tests::bare().0),
             writes: Default::default(),
             settings: dir.join("settings.json"),
+            agents: None,
         }
     }
 

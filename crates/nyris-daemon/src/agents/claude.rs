@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::json_file::{hook_command, is_ours};
+use super::json_file::{self, is_our_group};
 
 /// Version de Claude (`x.y.z`).
 pub(crate) type Version = (u32, u32, u32);
@@ -45,12 +45,6 @@ const EVENTS: [(&str, Version); 17] = [
 
 /// Première version qui connaît `statusLine` ; aussi la version supposée quand elle est inconnue (Orca).
 const STATUSLINE_FIRST: Version = (1, 0, 64);
-
-/// Événements dont le hook est `async` (spec) : Claude ne l'attend pas.
-const ASYNC_EVENTS: [&str; 3] = ["UserPromptSubmit", "PreToolUse", "PostToolUse"];
-
-/// Délai des hooks, en secondes (figé : Codex le hache).
-const HOOK_TIMEOUT_S: u64 = 5;
 
 /// Nom du script du `statusLine` sous `$NYRIS_HOME/agents` (distinct du `claude-statusline.sh` d'Orca).
 pub(crate) const STATUSLINE_FILE: &str = "nyris-claude-statusline.sh";
@@ -146,98 +140,15 @@ pub(crate) fn knows_statusline(version: Option<Version>) -> bool {
     version.is_none_or(|v| v >= STATUSLINE_FIRST)
 }
 
-/// Groupe de Nyris pour `event`.
-fn our_group(event: &str) -> Value {
-    let mut hook = json!({
-        "type": "command",
-        "command": hook_command("claude"),
-        "timeout": HOOK_TIMEOUT_S,
-    });
-    if ASYNC_EVENTS.contains(&event) {
-        hook["async"] = Value::Bool(true);
-    }
-    json!({ "hooks": [hook] })
-}
-
-/// Groupe dont chaque commande porte la marque de Nyris (jamais un groupe mêlé ni vide).
-fn is_our_group(group: &Value) -> bool {
-    group["hooks"].as_array().is_some_and(|hooks| {
-        !hooks.is_empty()
-            && hooks
-                .iter()
-                .all(|h| h["command"].as_str().is_some_and(is_ours))
-    })
-}
-
 /// Pose (`enable`) les groupes de Nyris des `events` en fin de tableau, ou les retire ; retire aussi les
-/// groupes de Nyris des autres événements. Un groupe sans la marque n'est jamais touché ; un tableau vidé
-/// par le retrait est retiré, l'objet `hooks` aussi. Rend `true` si `settings` a changé. Racine ou `hooks`
-/// d'une autre forme qu'un objet : rien.
+/// groupes de Nyris des autres événements (`json_file::apply_groups`). Rend `true` si `settings` a changé.
 pub(crate) fn apply_hooks(settings: &mut Value, events: &[&str], enable: bool) -> bool {
-    let Some(root) = settings.as_object_mut() else {
-        return false;
-    };
-    if !root.contains_key("hooks") {
-        if !enable || events.is_empty() {
-            return false;
-        }
-        root.insert("hooks".into(), Value::Object(Default::default()));
-    }
-    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
-        return false;
-    };
-    let mut changed = false;
-    let mut emptied = Vec::new();
-    for (event, groups) in hooks.iter_mut() {
-        let Some(groups) = groups.as_array_mut() else {
-            continue;
-        };
-        let wanted = enable && events.contains(&event.as_str());
-        let desired = our_group(event);
-        let mut kept_ours = false;
-        let before = groups.len();
-        groups.retain(|g| {
-            if !is_our_group(g) {
-                return true;
-            }
-            // Le premier groupe de Nyris identique reste à sa place ; les autres partent.
-            let keep = wanted && !kept_ours && *g == desired;
-            kept_ours |= keep;
-            keep
-        });
-        changed |= groups.len() != before;
-        if wanted && !kept_ours {
-            groups.push(desired);
-            changed = true;
-        }
-        if groups.is_empty() && before > 0 {
-            emptied.push(event.clone());
-        }
-    }
-    for event in emptied {
-        hooks.shift_remove(&event);
-    }
-    if enable {
-        for event in events {
-            if !hooks.contains_key(*event) {
-                hooks.insert((*event).to_owned(), Value::Array(vec![our_group(event)]));
-                changed = true;
-            }
-        }
-    }
-    if hooks.is_empty() && changed {
-        root.shift_remove("hooks");
-    }
-    changed
+    json_file::apply_groups(settings, "claude", events, enable)
 }
 
 /// Les groupes de Nyris de chaque événement de `events` sont posés.
 pub(crate) fn hooks_posed(settings: &Value, events: &[&str]) -> bool {
-    events.iter().all(|event| {
-        settings["hooks"][*event]
-            .as_array()
-            .is_some_and(|groups| groups.contains(&our_group(event)))
-    })
+    json_file::groups_posed(settings, "claude", events)
 }
 
 /// Mot cité pour `sh`, toujours entre apostrophes (une apostrophe devient `'\''`).
@@ -520,11 +431,11 @@ mod tests {
         apply_hooks(&mut s, &events, true);
         for event in &events {
             let hook = &s["hooks"][*event][0]["hooks"][0];
-            assert_eq!(hook["command"], hook_command("claude"));
+            assert_eq!(hook["command"], json_file::hook_command("claude"));
             assert_eq!(hook["timeout"], 5);
             assert!(s["hooks"][*event][0].get("matcher").is_none());
             let async_ = hook.get("async") == Some(&Value::Bool(true));
-            assert_eq!(async_, ASYNC_EVENTS.contains(event), "{event}");
+            assert_eq!(async_, json_file::ASYNC_EVENTS.contains(event), "{event}");
         }
     }
 
@@ -545,7 +456,10 @@ mod tests {
         let mut s = original.clone();
         assert!(apply_hooks(&mut s, &events, true));
         assert_eq!(s["hooks"]["Stop"][0], orca);
-        assert_eq!(s["hooks"]["Stop"][1], our_group("Stop"));
+        assert_eq!(
+            s["hooks"]["Stop"][1],
+            json_file::our_group("claude", "Stop")
+        );
         assert_eq!(s["hooks"]["PreToolUse"][0], user);
         assert!(apply_hooks(&mut s, &events, false));
         assert_eq!(s, original);

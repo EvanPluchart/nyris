@@ -2,10 +2,15 @@
 //! retrait des entrées de Nyris dans les réglages de l'agent, état rendu à l'app.
 //!
 //! Réglage rangé dans `daemon_settings`, clé `agents.integrations` :
-//! `{ "<agent>": { "<compte>": { "enabled": bool, "statusline": "<settings.json>" } } }` ; compte vide :
-//! celui du système (J6d ajoute les autres). `enabled` absent : actif si l'agent est installé, sauf si
-//! l'import d'Orca dit `agentStatusHooksEnabled: false`. `statusline` : fichier où Nyris a enchaîné le
-//! `statusLine` ; s'il ne l'est plus, l'utilisateur l'a changé et Nyris n'y touche plus.
+//! `{ "<agent>": { "<compte>": { "enabled": bool, "statusline": "<settings.json>", "trusted": [clé] } } }` ;
+//! compte vide : celui du système (J6d ajoute les autres). `enabled` absent : actif si l'agent est installé,
+//! sauf si l'import d'Orca dit `agentStatusHooksEnabled: false`. `statusline` (Claude) : fichier où Nyris a
+//! enchaîné le `statusLine` ; s'il ne l'est plus, l'utilisateur l'a changé et Nyris n'y touche plus.
+//! `trusted` (Codex) : clés d'approbation des hooks de Nyris approuvés par le serveur d'app de Codex ; des
+//! hooks posés à d'autres clés sont « à approuver », et la vérification suivante les approuve.
+//!
+//! Écritures sérialisées par `Agents::integrations_write` ; tout ce qui lance `codex` est `async`, le reste
+//! (détection, fichiers, base) hors du runtime.
 //!
 //! Garde-fou : avec `NYRIS_AGENT_INTEGRATIONS=0` (tous les processus lancés par cargo,
 //! `.cargo/config.toml`), rien n'est jamais écrit chez un agent : l'état se lit seulement.
@@ -13,12 +18,15 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use nyris_protocol::v1;
 use serde::{Deserialize, Serialize};
 
 use super::claude::{self, Slot};
-use super::detect::Detection;
+use super::codex::{self, APPROVE_DETAIL};
+use super::codex_rpc::CodexRpc;
+use super::detect::{self, Detection};
 use super::json_file;
 use super::{Agents, ORCA_SETTINGS_KEY};
 use crate::projects;
@@ -27,7 +35,7 @@ use crate::projects;
 pub(crate) const INTEGRATIONS_KEY: &str = "agents.integrations";
 /// Détail sous Windows.
 const WINDOWS_DETAIL: &str = "Hooks sous Windows : J14";
-/// Agents qui ont une intégration (Codex : tâche 4).
+/// Agents qui ont une intégration.
 const AGENTS: [&str; 2] = ["claude", "codex"];
 
 /// Dossiers des agents, résolus une fois dans l'environnement du démon (les tests construisent les leurs).
@@ -35,6 +43,8 @@ const AGENTS: [&str; 2] = ["claude", "codex"];
 pub(crate) struct AgentHomes {
     /// `$CLAUDE_CONFIG_DIR`, sinon `$HOME/.claude` ; `None` sans l'un ni l'autre.
     pub claude: Option<PathBuf>,
+    /// `$CODEX_HOME`, sinon `$HOME/.codex` ; `None` sans l'un ni l'autre.
+    pub codex: Option<PathBuf>,
     /// `NYRIS_AGENT_INTEGRATIONS` ne vaut pas `0` : le démon peut écrire chez les agents.
     pub write: bool,
 }
@@ -57,15 +67,20 @@ impl AgentHomes {
         if var("NYRIS_AGENT_INTEGRATIONS").is_some_and(|v| v == "0") {
             return AgentHomes {
                 claude: None,
+                codex: None,
                 write: false,
             };
         }
-        let home = var(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+        let home = var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
         let claude = var("CLAUDE_CONFIG_DIR")
             .map(PathBuf::from)
-            .or_else(|| home.map(|h| PathBuf::from(h).join(".claude")));
+            .or_else(|| home.as_ref().map(|h| h.join(".claude")));
+        let codex = var("CODEX_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".codex")));
         AgentHomes {
             claude,
+            codex,
             write: true,
         }
     }
@@ -78,6 +93,8 @@ struct Record {
     enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     statusline: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trusted: Vec<String>,
 }
 
 /// Agent → compte → interrupteur.
@@ -87,6 +104,52 @@ type Records = BTreeMap<String, BTreeMap<String, Record>>;
 struct ClaudeSeen {
     installed: bool,
     version: Option<claude::Version>,
+}
+
+/// Approbation à demander au serveur d'app de Codex après l'écriture de `hooks.json`.
+struct CodexJob {
+    binary: PathBuf,
+    home: PathBuf,
+    file: PathBuf,
+    /// Approbations tierces décalées : (ancienne clé, nouvelle clé).
+    moves: Vec<(String, String)>,
+    /// Clés des hooks de Nyris après l'écriture (`Record::trusted` une fois approuvés).
+    keys: Vec<String>,
+}
+
+/// Ce qu'une écriture laisse à faire hors du runtime bloquant : l'approbation de Codex, puis la
+/// publication de l'état.
+struct Pending {
+    detection: Detection,
+    records: Records,
+    result: Result<(), v1::Error>,
+    codex: Option<CodexJob>,
+}
+
+/// `f` hors du runtime.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, v1::Error> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| projects::err("io", e.to_string()))
+}
+
+/// Interrupteur du compte du système de `agent`, créé au besoin.
+fn record_mut<'a>(records: &'a mut Records, agent: &str) -> &'a mut Record {
+    records
+        .entry(agent.to_owned())
+        .or_default()
+        .entry(String::new())
+        .or_default()
+}
+
+/// Rien de rangé pour un interrupteur jamais touché.
+fn prune(records: &mut Records) {
+    records.retain(|_, accounts| {
+        accounts.retain(|_, r| *r != Record::default());
+        !accounts.is_empty()
+    });
 }
 
 impl Agents {
@@ -286,14 +349,163 @@ impl Agents {
         item
     }
 
+    /// Binaire de Codex : la surcharge de commande (`agents.commands.codex`, cherchée dans le `PATH`), sinon
+    /// celui de la détection. Jamais lancé ici.
+    fn codex_binary(&self, detection: &Detection) -> Option<PathBuf> {
+        match self
+            .settings()
+            .commands
+            .get("codex")
+            .and_then(|c| c.first())
+        {
+            Some(command) => {
+                let path = self.terminals.login_path_now().unwrap_or_default();
+                detect::which(command, &path)
+            }
+            None => detection.found.get("codex").cloned(),
+        }
+    }
+
+    /// Pose (`enable`) ou retire les groupes de Nyris dans le `hooks.json` de `home` ; rend l'approbation à
+    /// demander à `binary` : approbations tierces décalées par l'écriture, ou hooks de Nyris posés à des clés
+    /// pas encore approuvées. Fichier illisible : `integration_unreadable`, rien d'écrit.
+    fn codex_converge(
+        &self,
+        home: &Path,
+        binary: Option<&Path>,
+        enable: bool,
+        record: &mut Record,
+    ) -> Result<Option<CodexJob>, v1::Error> {
+        let path = codex::hooks_path(home);
+        let mut not_object = false;
+        let mut seen = None;
+        let written = json_file::update(&path, |v| {
+            if !v.is_object() {
+                not_object = true;
+                return false;
+            }
+            let before = v.clone();
+            let changed = codex::apply_hooks(v, enable);
+            seen = Some((before, v.clone()));
+            changed
+        })?;
+        if not_object {
+            return Err(projects::err(
+                "integration_unreadable",
+                format!(
+                    "hooks illisibles, non modifiés : {} (racine JSON autre qu'un objet)",
+                    path.display()
+                ),
+            ));
+        }
+        let Some((before, after)) = seen else {
+            return Ok(None);
+        };
+        // Codex nomme le fichier par son chemin écrit ou résolu : les deux sont déplacés.
+        let moves: Vec<(String, String)> = if written {
+            codex::source_paths(&path)
+                .iter()
+                .flat_map(|p| codex::shifted(&before, &after, p))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let keys = codex::our_keys(&after, &path);
+        if !enable {
+            record.trusted.clear();
+        }
+        let wanted = !moves.is_empty() || (!keys.is_empty() && keys != record.trusted);
+        Ok(match binary {
+            Some(binary) if wanted => Some(CodexJob {
+                binary: binary.to_path_buf(),
+                home: home.to_path_buf(),
+                file: path,
+                moves,
+                keys,
+            }),
+            _ => None,
+        })
+    }
+
+    /// État de l'intégration de Codex (compte du système), lu sans rien écrire ni lancer.
+    fn codex_state(&self, installed: bool, record: Option<&Record>) -> v1::AgentIntegration {
+        use v1::IntegrationState as S;
+        let mut item = v1::AgentIntegration {
+            agent: "codex".into(),
+            account_id: String::new(),
+            enabled: self.enabled(record, installed),
+            hooks: S::Absent.into(),
+            statusline: S::Unspecified.into(),
+            // Fonction `codex` du shell : J6b tâche 5.
+            shell_function: S::Unspecified.into(),
+            path: String::new(),
+            detail: String::new(),
+        };
+        if cfg!(windows) {
+            item.hooks = S::Unsupported.into();
+            item.detail = WINDOWS_DETAIL.into();
+            return item;
+        }
+        if !self.homes.write {
+            item.detail = "Intégrations coupées dans cet environnement, réglages de Codex non lus \
+                           (NYRIS_AGENT_INTEGRATIONS=0)"
+                .into();
+            return item;
+        }
+        let Some(dir) = &self.homes.codex else {
+            item.detail = "Dossier de Codex inconnu : ni CODEX_HOME ni HOME".into();
+            return item;
+        };
+        let path = codex::hooks_path(dir);
+        item.path = path.to_string_lossy().into_owned();
+        let mut details = Vec::new();
+        if !installed {
+            details.push("Codex n'est pas installé".to_owned());
+        }
+        let unreadable = |why: &str| {
+            format!(
+                "Hooks illisibles, jamais réécrits : {} ({why})",
+                path.display()
+            )
+        };
+        match json_file::read(&path) {
+            json_file::Read::Missing => {}
+            json_file::Read::Unreadable(why) => {
+                item.hooks = S::Unreadable.into();
+                details.insert(0, unreadable(&why));
+            }
+            json_file::Read::Json { value, .. } if !value.is_object() => {
+                item.hooks = S::Unreadable.into();
+                details.insert(0, unreadable("racine JSON autre qu'un objet"));
+            }
+            json_file::Read::Json { value, .. } => {
+                if codex::hooks_posed(&value) {
+                    let trusted = record.map(|r| r.trusted.as_slice()).unwrap_or_default();
+                    if codex::our_keys(&value, &path) == trusted {
+                        item.hooks = S::Posed.into();
+                    } else {
+                        item.hooks = S::NeedsApproval.into();
+                        details.push(APPROVE_DETAIL.into());
+                    }
+                }
+            }
+        }
+        item.detail = details.join(" ; ");
+        item
+    }
+
     fn integrations_of(
         &self,
         detection: &Detection,
         records: &Records,
     ) -> Vec<v1::AgentIntegration> {
         let seen = self.claude_seen(detection);
-        let record = records.get("claude").and_then(|a| a.get(""));
-        vec![self.claude_state(&seen, record)]
+        let record = |agent: &str| records.get(agent).and_then(|a| a.get(""));
+        let codex_installed = self.codex_binary(detection).is_some();
+        vec![
+            self.claude_state(&seen, record("claude")),
+            self.codex_state(codex_installed, record("codex")),
+        ]
     }
 
     /// État des intégrations (`AgentIntegrationGet`). Bloquant (détection, lectures) : hors du runtime.
@@ -326,10 +538,62 @@ impl Agents {
         items
     }
 
+    /// Approuve au serveur d'app de Codex (`job`) puis range les clés approuvées et publie l'état.
+    async fn finish(
+        self: &Arc<Self>,
+        pending: Pending,
+    ) -> (Result<(), v1::Error>, Vec<v1::AgentIntegration>) {
+        let Pending {
+            detection,
+            mut records,
+            mut result,
+            codex,
+        } = pending;
+        let mut approved_now = false;
+        if let Some(job) = codex {
+            let approved = async {
+                let mut rpc = CodexRpc::spawn(&job.binary, &job.home).await?;
+                codex::approve(&mut rpc, &job.file, &job.moves).await
+            }
+            .await;
+            match approved {
+                Ok(()) => {
+                    record_mut(&mut records, "codex").trusted = job.keys;
+                    approved_now = true;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        code = e.code,
+                        error = e.message,
+                        "hooks de Codex non approuvés"
+                    );
+                    result = result.and(Err(e));
+                }
+            }
+        }
+        let this = self.clone();
+        let items = blocking(move || {
+            if approved_now && let Err(e) = this.put_records(&records) {
+                tracing::warn!(error = e.message, "base : réglage des intégrations");
+            }
+            let mut last = this
+                .integrations_last
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            this.refresh(&mut last, &detection, &records)
+        })
+        .await;
+        match items {
+            Ok(items) => (result, items),
+            Err(e) => (result.and(Err(e)), Vec::new()),
+        }
+    }
+
     /// Active ou coupe l'intégration de `agent` (`AgentIntegrationSet`) : rangé, puis posé ou retiré tout de
-    /// suite. Bloquant : hors du runtime, sous la barrière d'écriture.
-    pub(crate) fn set_integration(
-        &self,
+    /// suite ; pour Codex, approuvé par son serveur d'app (`integration_needs_approval` si Codex est trop
+    /// ancien). À appeler sous la barrière d'écriture.
+    pub(crate) async fn set_integration(
+        self: &Arc<Self>,
         agent: &str,
         account_id: &str,
         enabled: bool,
@@ -346,22 +610,24 @@ impl Agents {
                 format!("compte inconnu : {account_id}"),
             ));
         }
+        let _serial = self.integrations_write.lock().await;
+        let (this, agent) = (self.clone(), agent.to_owned());
+        let pending = blocking(move || this.set_now(&agent, enabled)).await?;
+        let (result, items) = self.finish(pending).await;
+        result.map(|()| items)
+    }
+
+    /// Partie de `set_integration` hors du runtime : interrupteur rangé, fichier écrit.
+    fn set_now(&self, agent: &str, enabled: bool) -> Pending {
         let detection = self.detection(false);
-        let mut last = self
-            .integrations_last
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let mut records = self.records();
-        let record = records
-            .entry(agent.to_owned())
-            .or_default()
-            .entry(account_id.to_owned())
-            .or_default();
+        let record = record_mut(&mut records, agent);
         record.enabled = Some(enabled);
+        let writable = self.homes.write && !cfg!(windows);
         let mut result = Ok(());
+        let mut codex = None;
         if agent == "claude"
-            && self.homes.write
-            && !cfg!(windows)
+            && writable
             && let Some(dir) = &self.homes.claude
         {
             let seen = self.claude_seen(&detection);
@@ -375,33 +641,55 @@ impl Agents {
                 );
             }
         }
-        self.put_records(&records)?;
-        let items = self.refresh(&mut last, &detection, &records);
-        result.map(|()| items)
+        if agent == "codex"
+            && writable
+            && let Some(dir) = &self.homes.codex
+        {
+            let binary = self.codex_binary(&detection);
+            // Codex absent : rien à approuver, les déplacements sont perdus (son retrait seul est écrit).
+            if !enabled || binary.is_some() {
+                match self.codex_converge(dir, binary.as_deref(), enabled, record) {
+                    Ok(job) => codex = job,
+                    Err(e) => result = Err(e),
+                }
+            }
+        }
+        if let Err(e) = self.put_records(&records) {
+            result = result.and(Err(e));
+        }
+        Pending {
+            detection,
+            records,
+            result,
+            codex,
+        }
     }
 
     /// Vérifie les intégrations (démarrage du démon, chaque `AgentDetect`) : un agent installé a ses
-    /// entrées posées si l'interrupteur est actif (une entrée retirée par l'utilisateur est remise),
-    /// retirées sinon ; `AgentIntegrationsChanged` si un état change. Bloquant : hors du runtime.
-    pub(crate) fn verify_integrations(&self) {
+    /// entrées posées si l'interrupteur est actif (une entrée retirée par l'utilisateur est remise, des hooks
+    /// de Codex pas encore approuvés le sont), retirées sinon ; `AgentIntegrationsChanged` si un état change.
+    /// Échecs journalisés. À appeler sous la barrière d'écriture.
+    pub(crate) async fn verify_integrations(self: &Arc<Self>) {
+        let _serial = self.integrations_write.lock().await;
+        let this = self.clone();
+        let Ok(pending) = blocking(move || this.verify_now()).await else {
+            return;
+        };
+        let _ = self.finish(pending).await;
+    }
+
+    /// Partie de `verify_integrations` hors du runtime.
+    fn verify_now(&self) -> Pending {
         let detection = self.detection(false);
-        let mut last = self
-            .integrations_last
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let mut records = self.records();
+        let before = records.clone();
+        let writable = self.homes.write && !cfg!(windows);
         let seen = self.claude_seen(&detection);
-        if self.homes.write
-            && !cfg!(windows)
+        if writable
             && seen.installed
             && let Some(dir) = &self.homes.claude
         {
-            let before = records.clone();
-            let record = records
-                .entry("claude".into())
-                .or_default()
-                .entry(String::new())
-                .or_default();
+            let record = record_mut(&mut records, "claude");
             let enabled = self.enabled(Some(record), true);
             let path = claude::settings_path(dir);
             if let Err(e) = self.claude_converge(&path, seen.version, enabled, record) {
@@ -411,22 +699,74 @@ impl Agents {
                     "intégration de Claude non vérifiée"
                 );
             }
-            // Rien d'ajouté pour un interrupteur jamais touché.
-            if let Some(accounts) = records.get_mut("claude") {
-                if accounts.get("") == Some(&Record::default()) {
-                    accounts.remove("");
-                }
-                if accounts.is_empty() {
-                    records.remove("claude");
-                }
-            }
-            if records != before
-                && let Err(e) = self.put_records(&records)
-            {
-                tracing::warn!(error = e.message, "base : réglage des intégrations");
+        }
+        let mut codex = None;
+        if writable
+            && let Some(binary) = self.codex_binary(&detection)
+            && let Some(dir) = &self.homes.codex
+        {
+            let record = record_mut(&mut records, "codex");
+            let enabled = self.enabled(Some(record), true);
+            match self.codex_converge(dir, Some(&binary), enabled, record) {
+                Ok(job) => codex = job,
+                Err(e) => tracing::warn!(
+                    code = e.code,
+                    error = e.message,
+                    "intégration de Codex non vérifiée"
+                ),
             }
         }
-        self.refresh(&mut last, &detection, &records);
+        prune(&mut records);
+        let result = if records == before {
+            Ok(())
+        } else {
+            self.put_records(&records)
+        };
+        if let Err(e) = &result {
+            tracing::warn!(error = e.message, "base : réglage des intégrations");
+        }
+        Pending {
+            detection,
+            records,
+            result: Ok(()),
+            codex,
+        }
+    }
+
+    /// Codex fait confiance à `root` (racine du checkout principal d'un projet `pre-trust`), si son
+    /// intégration est active, Codex installé et les intégrations permises dans cet environnement ; rend
+    /// `false` sans rien lancer sinon. Jamais bloquant pour l'appelant qui le lance dans sa propre tâche.
+    pub(crate) async fn trust_codex_project(
+        self: &Arc<Self>,
+        root: PathBuf,
+    ) -> Result<bool, v1::Error> {
+        if !self.homes.write || cfg!(windows) {
+            return Ok(false);
+        }
+        let _serial = self.integrations_write.lock().await;
+        let this = self.clone();
+        let target = blocking(move || {
+            let dir = this.homes.codex.clone()?;
+            let binary = this.codex_binary(&this.detection(false))?;
+            let records = this.records();
+            let record = records.get("codex").and_then(|a| a.get(""));
+            this.enabled(record, true).then_some((binary, dir))
+        })
+        .await?;
+        let Some((binary, dir)) = target else {
+            return Ok(false);
+        };
+        let mut rpc = CodexRpc::spawn(&binary, &dir).await?;
+        codex::trust_project(&mut rpc, &root).await?;
+        Ok(true)
+    }
+
+    /// Premier appel pour `project_id` depuis le démarrage du démon (première ouverture du projet).
+    pub(crate) fn first_open(&self, project_id: &str) -> bool {
+        self.opened
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(project_id.to_owned())
     }
 }
 
@@ -442,6 +782,7 @@ mod tests {
     fn agents(dir: &Path, write: bool) -> std::sync::Arc<Agents> {
         let homes = AgentHomes {
             claude: Some(dir.join("claude-config")),
+            codex: Some(dir.join("codex-home")),
             write,
         };
         let agents = super::super::tests::bare_with(dir, homes);
@@ -466,10 +807,16 @@ mod tests {
     async fn default_on_when_installed() {
         let dir = tempfile::tempdir().unwrap();
         let agents = agents(dir.path(), true);
-        agents.verify_integrations();
+        agents.verify_integrations().await;
         let items = agents.integrations();
-        assert_eq!(items.len(), 1);
+        assert_eq!(items.len(), 2);
         assert!(items[0].enabled);
+        // Codex absent : coupé, rien d'écrit.
+        assert_eq!(items[1].agent, "codex");
+        assert!(!items[1].enabled);
+        assert_eq!(items[1].hooks(), v1::IntegrationState::Absent);
+        assert_eq!(items[1].detail, "Codex n'est pas installé");
+        assert!(!dir.path().join("codex-home").exists());
         assert_eq!(items[0].hooks(), v1::IntegrationState::Posed);
         assert_eq!(items[0].statusline(), v1::IntegrationState::Posed);
         assert_eq!(items[0].shell_function(), v1::IntegrationState::Unspecified);
@@ -491,7 +838,7 @@ mod tests {
             .unwrap()
             .setting_put(ORCA_SETTINGS_KEY, &json!({ "hooks_enabled": false }))
             .unwrap();
-        agents.verify_integrations();
+        agents.verify_integrations().await;
         assert!(!settings(dir.path()).exists());
         assert!(!agents.integrations()[0].enabled);
     }
@@ -501,8 +848,8 @@ mod tests {
     async fn read_only_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let agents = agents(dir.path(), false);
-        agents.verify_integrations();
-        let items = agents.set_integration("claude", "", true).unwrap();
+        agents.verify_integrations().await;
+        let items = agents.set_integration("claude", "", true).await.unwrap();
         assert!(!settings(dir.path()).exists());
         assert!(!dir.path().join("claude-config").exists());
         assert_eq!(items[0].hooks(), v1::IntegrationState::Absent);
@@ -547,19 +894,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let agents = agents(dir.path(), true);
         for (agent, account) in [("aider", ""), ("", ""), ("claude", "x")] {
-            let e = agents.set_integration(agent, account, true).unwrap_err();
+            let e = agents
+                .set_integration(agent, account, true)
+                .await
+                .unwrap_err();
             assert_eq!(e.code, "invalid_argument", "{agent}");
         }
         std::fs::create_dir_all(dir.path().join("claude-config")).unwrap();
         std::fs::write(settings(dir.path()), "{").unwrap();
-        let e = agents.set_integration("claude", "", true).unwrap_err();
+        let e = agents
+            .set_integration("claude", "", true)
+            .await
+            .unwrap_err();
         assert_eq!(e.code, "integration_unreadable");
         assert_eq!(std::fs::read(settings(dir.path())).unwrap(), b"{");
         let item = &agents.integrations()[0];
         assert_eq!(item.hooks(), v1::IntegrationState::Unreadable);
         assert!(item.detail.contains("settings.json"), "{}", item.detail);
         std::fs::write(settings(dir.path()), "[]").unwrap();
-        let e = agents.set_integration("claude", "", false).unwrap_err();
+        let e = agents
+            .set_integration("claude", "", false)
+            .await
+            .unwrap_err();
         assert_eq!(e.code, "integration_unreadable");
     }
 
@@ -569,21 +925,21 @@ mod tests {
     async fn changed_statusline_not_rechained() {
         let dir = tempfile::tempdir().unwrap();
         let agents = agents(dir.path(), true);
-        agents.set_integration("claude", "", true).unwrap();
+        agents.set_integration("claude", "", true).await.unwrap();
         let path = settings(dir.path());
         let mut v: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         v["statusLine"]["command"] = "mine".into();
         std::fs::write(&path, v.to_string()).unwrap();
-        agents.verify_integrations();
+        agents.verify_integrations().await;
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(v["statusLine"]["command"], "mine");
         let item = &agents.integrations()[0];
         assert_eq!(item.statusline(), v1::IntegrationState::Absent);
         assert_eq!(item.hooks(), v1::IntegrationState::Posed);
         assert!(item.detail.contains("changé à la main"), "{}", item.detail);
-        agents.set_integration("claude", "", false).unwrap();
-        let items = agents.set_integration("claude", "", true).unwrap();
+        agents.set_integration("claude", "", false).await.unwrap();
+        let items = agents.set_integration("claude", "", true).await.unwrap();
         assert_eq!(items[0].statusline(), v1::IntegrationState::Posed);
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let command = v["statusLine"]["command"].as_str().unwrap();
@@ -598,11 +954,11 @@ mod tests {
     async fn change_published() {
         let dir = tempfile::tempdir().unwrap();
         let agents = agents(dir.path(), true);
-        agents.verify_integrations();
+        agents.verify_integrations().await;
         let mut events = agents.terminals.events();
-        agents.verify_integrations();
+        agents.verify_integrations().await;
         assert!(events.try_recv().is_err(), "rien de changé");
-        agents.set_integration("claude", "", false).unwrap();
+        agents.set_integration("claude", "", false).await.unwrap();
         let ev = events.try_recv().unwrap();
         assert!(matches!(
             ev.kind,

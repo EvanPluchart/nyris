@@ -2,6 +2,8 @@
 //! `nyris_runtime::agents`.
 
 pub(crate) mod claude;
+pub(crate) mod codex;
+pub(crate) mod codex_rpc;
 pub(crate) mod detect;
 pub(crate) mod foreground;
 pub(crate) mod hooks;
@@ -73,8 +75,12 @@ pub(crate) struct Agents {
     statusline_script: PathBuf,
     /// `version` du dernier `statusLine` de Claude reçu.
     claude_statusline_version: Mutex<Option<String>>,
-    /// Dernier état des intégrations publié ; son verrou sérialise aussi leurs écritures.
+    /// Dernier état des intégrations publié.
     integrations_last: Mutex<Option<Vec<v1::AgentIntegration>>>,
+    /// Sérialise les écritures des intégrations, serveur d'app de Codex compris.
+    integrations_write: tokio::sync::Mutex<()>,
+    /// Projets déjà ouverts depuis le démarrage (confiance de Codex à la première ouverture).
+    opened: Mutex<HashSet<String>>,
 }
 
 impl Agents {
@@ -102,6 +108,8 @@ impl Agents {
             statusline_script: data_dir.join("agents").join(claude::STATUSLINE_FILE),
             claude_statusline_version: Mutex::default(),
             integrations_last: Mutex::default(),
+            integrations_write: tokio::sync::Mutex::default(),
+            opened: Mutex::default(),
         })
     }
 

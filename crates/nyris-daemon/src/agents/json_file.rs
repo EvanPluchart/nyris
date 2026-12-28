@@ -8,12 +8,11 @@
 //! Attention : avec `preserve_order`, `Map::remove` est un `swap_remove` (la dernière clé prend la place de
 //! la clé retirée). Pour retirer une clé, les appelants utilisent `shift_remove`, qui garde l'ordre.
 //!
+//! Groupes de hooks de Nyris, communs à Claude et à Codex : même forme, même commande figée, ajoutés en fin
+//! de tableau, retirés en place ; un groupe sans la marque n'est jamais touché.
+//!
 //! Règle reprise d'Orca (MIT, « Copyright (c) 2026 Lovecast Inc. », commit `aa011193`) :
-//! `managed-hook-command-ownership.ts` (une entrée d'Orca se reconnaît au chemin `~/.orca/agent-hooks/` de sa
-//! commande).
-
-// Consommé par les tâches 3 et 4 de J6b (intégrations Claude et Codex).
-#![cfg_attr(not(test), allow(dead_code))]
+//! `src/main/claude/hooks/hook-settings.ts` (groupe ajouté en fin de tableau, tableau vide retiré).
 
 use std::fs;
 use std::io::{self, Write as _};
@@ -36,9 +35,114 @@ pub(crate) fn is_ours(command: &str) -> bool {
     command.trim_end().ends_with(MARK)
 }
 
-/// Commande posée par Orca (script de `~/.orca/agent-hooks/`).
-pub(crate) fn is_orca(command: &str) -> bool {
-    command.contains("/.orca/agent-hooks/")
+/// Événements dont le hook est `async` (spec) : l'agent ne l'attend pas.
+pub(crate) const ASYNC_EVENTS: [&str; 3] = ["UserPromptSubmit", "PreToolUse", "PostToolUse"];
+
+/// Délai des hooks, en secondes (figé : Codex le hache).
+const HOOK_TIMEOUT_S: u64 = 5;
+
+/// Groupe de Nyris pour `event` (`agent` : `claude` ou `codex`) : un seul hook, sans matcher ni
+/// `statusMessage`, `async` sur `ASYNC_EVENTS` seulement.
+pub(crate) fn our_group(agent: &str, event: &str) -> serde_json::Value {
+    let mut hook = serde_json::json!({
+        "type": "command",
+        "command": hook_command(agent),
+        "timeout": HOOK_TIMEOUT_S,
+    });
+    if ASYNC_EVENTS.contains(&event) {
+        hook["async"] = serde_json::Value::Bool(true);
+    }
+    serde_json::json!({ "hooks": [hook] })
+}
+
+/// Groupe dont chaque commande porte la marque de Nyris (jamais un groupe mêlé ni vide).
+pub(crate) fn is_our_group(group: &serde_json::Value) -> bool {
+    group["hooks"].as_array().is_some_and(|hooks| {
+        !hooks.is_empty()
+            && hooks
+                .iter()
+                .all(|h| h["command"].as_str().is_some_and(is_ours))
+    })
+}
+
+/// Pose (`enable`) les groupes de Nyris de `agent` pour `events` en fin de tableau, ou les retire ; retire
+/// aussi les groupes de Nyris des autres événements. Un groupe de Nyris identique déjà posé reste à sa
+/// place. Un tableau vidé par le retrait est retiré, l'objet `hooks` aussi. Rend `true` si `settings` a
+/// changé. Racine ou `hooks` d'une autre forme qu'un objet : rien.
+pub(crate) fn apply_groups(
+    settings: &mut serde_json::Value,
+    agent: &str,
+    events: &[&str],
+    enable: bool,
+) -> bool {
+    use serde_json::Value;
+    let Some(root) = settings.as_object_mut() else {
+        return false;
+    };
+    if !root.contains_key("hooks") {
+        if !enable || events.is_empty() {
+            return false;
+        }
+        root.insert("hooks".into(), Value::Object(Default::default()));
+    }
+    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    let mut emptied = Vec::new();
+    for (event, groups) in hooks.iter_mut() {
+        let Some(groups) = groups.as_array_mut() else {
+            continue;
+        };
+        let wanted = enable && events.contains(&event.as_str());
+        let desired = our_group(agent, event);
+        let mut kept_ours = false;
+        let before = groups.len();
+        groups.retain(|g| {
+            if !is_our_group(g) {
+                return true;
+            }
+            // Le premier groupe de Nyris identique reste à sa place ; les autres partent.
+            let keep = wanted && !kept_ours && *g == desired;
+            kept_ours |= keep;
+            keep
+        });
+        changed |= groups.len() != before;
+        if wanted && !kept_ours {
+            groups.push(desired);
+            changed = true;
+        }
+        if groups.is_empty() && before > 0 {
+            emptied.push(event.clone());
+        }
+    }
+    for event in emptied {
+        hooks.shift_remove(&event);
+    }
+    if enable {
+        for event in events {
+            if !hooks.contains_key(*event) {
+                hooks.insert(
+                    (*event).to_owned(),
+                    Value::Array(vec![our_group(agent, event)]),
+                );
+                changed = true;
+            }
+        }
+    }
+    if hooks.is_empty() && changed {
+        root.shift_remove("hooks");
+    }
+    changed
+}
+
+/// Les groupes de Nyris de `agent` sont posés pour chaque événement de `events`.
+pub(crate) fn groups_posed(settings: &serde_json::Value, agent: &str, events: &[&str]) -> bool {
+    events.iter().all(|event| {
+        settings["hooks"][*event]
+            .as_array()
+            .is_some_and(|groups| groups.contains(&our_group(agent, event)))
+    })
 }
 
 /// Fichier de réglages lu.
@@ -303,8 +407,6 @@ mod tests {
         );
         assert!(is_ours(&hook_command("claude")));
         assert!(!is_ours("echo hi"));
-        assert!(is_orca("/home/u/.orca/agent-hooks/claude.sh"));
-        assert!(!is_orca(&hook_command("codex")));
     }
 
     #[cfg(unix)]
