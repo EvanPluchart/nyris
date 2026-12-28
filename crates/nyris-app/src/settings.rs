@@ -144,7 +144,7 @@ impl Settings {
         let Some(id) = agent else {
             match value {
                 Some(v) => agents.insert(key.into(), v),
-                None => agents.remove(key),
+                None => agents.shift_remove(key),
             };
             return;
         };
@@ -159,9 +159,10 @@ impl Settings {
                 per.insert(key.into(), v);
             }
             None => {
-                per.remove(key);
+                // `remove` déplacerait la dernière clé à la place de celle retirée (`preserve_order`).
+                per.shift_remove(key);
                 if per.is_empty() {
-                    agents.remove(id);
+                    agents.shift_remove(id);
                 }
             }
         }
@@ -769,6 +770,32 @@ mod tests {
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["editor"]["x"], 1);
         assert_eq!(saved["theme"], "dark");
+    }
+
+    /// Retirer une clé d'`agents.codex` (ou un agent vidé d'`agents`) garde l'ordre des autres.
+    #[test]
+    fn agent_value_removal_keeps_key_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(
+            dir.path(),
+            r#"{"agents":{"codex":{"command":"c","args":"a","lastPermission":"default","x":1},"claude":{"args":"z"},"default":"codex","setupStartup":"wait-for-setup"}}"#,
+        );
+        let Loaded::Ok(mut settings) = load(&path) else {
+            panic!("réglages attendus");
+        };
+        settings.set_agent_value(Some("codex"), "command", None);
+        settings.set_agent_value(Some("claude"), "args", None);
+        let keys = |v: Option<&Value>| -> Vec<String> {
+            v.and_then(Value::as_object)
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default()
+        };
+        let agents = settings.root_value("agents");
+        assert_eq!(
+            keys(agents.and_then(|a| a.get("codex"))),
+            ["args", "lastPermission", "x"]
+        );
+        assert_eq!(keys(agents), ["codex", "default", "setupStartup"]);
     }
 
     #[test]

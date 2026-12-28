@@ -148,6 +148,8 @@ pub struct SettingsView {
     keybindings: Entity<KeybindingsEditor>,
     agents: Entity<AgentsPage>,
     _settings: Subscription,
+    /// Connexion faite ou perdue : « Agents » quitté si le démon ne sait plus les agents.
+    _link: Option<Subscription>,
 }
 
 impl SettingsView {
@@ -161,13 +163,30 @@ impl SettingsView {
             agents: cx.new(AgentsPage::new),
             // Thème changé ailleurs (menu, palette) : le bouton radio suit.
             _settings: cx.observe_global::<AppSettings>(|_, cx| cx.notify()),
+            _link: crate::daemon_link::Link::global(cx).map(|link| {
+                cx.subscribe_in(&link, window, |view, _, e, window, cx| {
+                    use crate::daemon_link::LinkEvent;
+                    if matches!(e, LinkEvent::Connected { .. } | LinkEvent::Disconnected) {
+                        if view.section == Section::Agents {
+                            view.select(Section::Agents, window, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                })
+            }),
         };
         view.select(section, window, cx);
         view
     }
 
     /// Affiche `section` ; « Raccourcis » met le focus dans la recherche, « Agents » se relit.
+    /// « Agents » sans démon qui sait les agents (`agent.v1`) : « Apparence ».
     fn select(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        let section = match section {
+            Section::Agents if !crate::agents::supported(cx) => Section::Appearance,
+            s => s,
+        };
         self.section = section;
         if section == Section::Agents {
             self.agents.update(cx, |p, cx| p.reload(cx));
@@ -228,7 +247,9 @@ impl Render for SettingsView {
                             .border_color(cx.theme().border)
                             .child(self.nav_button(Section::Appearance, "Apparence", cx))
                             .child(self.nav_button(Section::Keybindings, "Raccourcis", cx))
-                            .child(self.nav_button(Section::Agents, "Agents", cx)),
+                            .when(crate::agents::supported(cx), |nav| {
+                                nav.child(self.nav_button(Section::Agents, "Agents", cx))
+                            }),
                     )
                     .child(div().flex_1().min_w_0().h_full().child(content)),
             )
@@ -286,5 +307,14 @@ mod tests {
         assert_eq!(cx.update(|cx| cx.windows().len()), 1);
         let (_, view) = open_view(cx).unwrap();
         assert_eq!(cx.update(|cx| view.read(cx).section), Section::Appearance);
+
+        // Aucun démon qui sait les agents (ni entrée « Agents » dans la navigation) : « Agents »
+        // ramène à « Apparence ».
+        cx.update(|cx| open_settings(Section::Keybindings, cx));
+        cx.run_until_parked();
+        cx.update(|cx| open_settings(Section::Agents, cx));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| view.read(cx).section), Section::Appearance);
+        assert!(!cx.update(|cx| crate::agents::supported(cx)));
     }
 }

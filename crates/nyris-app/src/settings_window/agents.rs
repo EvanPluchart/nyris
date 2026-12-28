@@ -109,6 +109,8 @@ pub(crate) struct AgentsPage {
     catalog: Option<v1::AgentCatalog>,
     integrations: Vec<v1::AgentIntegration>,
     detecting: bool,
+    /// Relecture demandée pendant une détection forcée : faite à sa fin (un réglage écrit entre-temps).
+    reread: bool,
     /// Dernier refus du démon ou échec d'écriture, en français ; effacé au succès suivant.
     error: Option<String>,
     editing: Option<Overrides>,
@@ -139,6 +141,7 @@ impl AgentsPage {
             catalog: None,
             integrations: Vec::new(),
             detecting: false,
+            reread: false,
             error: None,
             editing: None,
             catalog_read: Task::ready(()),
@@ -155,6 +158,7 @@ impl AgentsPage {
         self.integrations.clear();
         self.sets.clear();
         self.detecting = false;
+        self.reread = false;
         self.error = None;
         self.reload(cx);
     }
@@ -187,6 +191,12 @@ impl AgentsPage {
     }
 
     fn read_catalog(&mut self, force: bool, cx: &mut Context<Self>) {
+        // Une détection forcée en vol rend déjà le catalogue à jour : une simple relecture ne la
+        // remplace pas (elle l'annulerait).
+        if !force && self.detecting {
+            self.reread = true;
+            return;
+        }
         let Some(conn) = self.usable() else {
             return;
         };
@@ -201,6 +211,14 @@ impl AgentsPage {
             let got = read.await;
             this.update(cx, |page, cx| {
                 page.detecting = false;
+                if std::mem::take(&mut page.reread) {
+                    // Hors de cette tâche-ci, que la relecture remplace.
+                    cx.spawn(async move |this, cx| {
+                        this.update(cx, |page, cx| page.read_catalog(false, cx))
+                            .ok();
+                    })
+                    .detach();
+                }
                 match got {
                     Ok(catalog) => {
                         page.catalog = Some(catalog);
@@ -362,8 +380,12 @@ impl AgentsPage {
         };
         let command_text = written("command", cx);
         let args_text = written("args", cx);
-        let launch = nyris_runtime::agents::find(id)
-            .map(|d| d.launch.join(" "))
+        // Texte grisé : la commande effective que le démon lancerait (surcharges comprises).
+        let launch = self
+            .catalog
+            .as_ref()
+            .and_then(|c| c.agents.iter().find(|a| a.id == id))
+            .map(|a| a.command.clone())
             .unwrap_or_default();
         let command = cx.new(|cx| {
             InputState::new(window, cx)
@@ -516,7 +538,7 @@ impl AgentsPage {
                 .editing
                 .as_ref()
                 .filter(|e| e.agent == a.id)
-                .map(|e| overrides_el(&e.command, &e.args, muted));
+                .map(|e| overrides_el(&e.command, &e.args, &a.name, muted));
             v_flex()
                 .id(SharedString::from(format!("agent-row-{id}")))
                 .role(Role::ListItem)
@@ -595,11 +617,13 @@ impl AgentsPage {
     }
 
     fn setup_startup_el(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let wait = cx
+        // Absent de `settings.json` : aucun choix coché (l'import d'Orca, lu par le démon, peut valoir
+        // l'un ou l'autre).
+        let chosen = cx
             .try_global::<AppSettings>()
             .and_then(|s| s.settings.agent_value(None, "setupStartup"))
             .and_then(Value::as_str)
-            == Some("wait-for-setup");
+            .and_then(|v| SETUP_STARTUP.iter().position(|(key, _)| *key == v));
         let this = cx.entity().downgrade();
         v_flex()
             .gap_2()
@@ -615,7 +639,7 @@ impl AgentsPage {
                             .label(label)
                             .accessibility_label(format!("Agent d'un nouvel espace : {label}"))
                     }))
-                    .selected_index(Some(usize::from(wait)))
+                    .selected_index(chosen)
                     .on_click(move |ix, _, cx| {
                         this.update(cx, |page, cx| {
                             page.set_setup_startup(SETUP_STARTUP[*ix].0, cx)
@@ -630,6 +654,7 @@ impl AgentsPage {
 fn overrides_el(
     command: &Entity<InputState>,
     args: &Entity<InputState>,
+    name: &str,
     muted: gpui::Hsla,
 ) -> impl IntoElement {
     let label = |text: &'static str| div().text_sm().text_color(muted).child(text);
@@ -638,14 +663,14 @@ fn overrides_el(
         .pl_4()
         .gap_1()
         .child(label("Commande"))
-        .child(Input::new(command).aria_label("Commande"))
+        .child(Input::new(command).aria_label(format!("Commande de {name}")))
         .child(label("Arguments"))
-        .child(Input::new(args).aria_label("Arguments"))
+        .child(Input::new(args).aria_label(format!("Arguments de {name}")))
         .child(
             div()
                 .text_xs()
                 .text_color(muted)
-                .child("Mots séparés par des espaces ; vide : celle du catalogue. Entrée ou sortie du champ : enregistré."),
+                .child("Mots séparés par des espaces ; vide : commande par défaut. Entrée ou sortie du champ : enregistré."),
         )
 }
 
@@ -740,6 +765,11 @@ mod tests {
         cx: &'a mut VisualTestContext,
         page: Entity<AgentsPage>,
         sets: Arc<Mutex<Vec<v1::AgentIntegrationSet>>>,
+        /// Requêtes d'agents reçues par le faux démon, dans l'ordre : `catalog`, `detect`,
+        /// `integrations`, `set`.
+        requests: Arc<Mutex<Vec<&'static str>>>,
+        /// Intégrations que rend le faux démon, modifiables en cours de test.
+        items: Arc<Mutex<Vec<v1::AgentIntegration>>>,
         _dir: tempfile::TempDir,
     }
 
@@ -792,28 +822,46 @@ mod tests {
         let paths = Paths::from_home(dir.path().join("home")).unwrap();
         let sets = Arc::new(Mutex::new(Vec::new()));
         let seen = sets.clone();
-        let answer = move |method: Option<&Method>| match method {
-            Some(Method::AgentCatalogGet(_) | Method::AgentDetect(_)) => {
-                response::Result::AgentReply(v1::AgentReply {
-                    kind: Some(v1::agent_reply::Kind::Catalog(
-                        crate::agents::tests::catalog(),
-                    )),
-                })
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        let items = Arc::new(Mutex::new(items));
+        let served = items.clone();
+        let answer = move |method: Option<&Method>| {
+            let name = match method {
+                Some(Method::AgentCatalogGet(_)) => "catalog",
+                Some(Method::AgentDetect(d)) if d.force => "detect",
+                Some(Method::AgentDetect(_)) => "detect(sans force)",
+                Some(Method::AgentIntegrationGet(_)) => "integrations",
+                Some(Method::AgentIntegrationSet(_)) => "set",
+                _ => "",
+            };
+            if !name.is_empty() {
+                log.lock().unwrap().push(name);
             }
-            Some(Method::AgentIntegrationGet(_)) => {
-                response::Result::AgentIntegrations(v1::AgentIntegrations {
-                    items: items.clone(),
-                })
-            }
-            Some(Method::AgentIntegrationSet(set)) => {
-                seen.lock().unwrap().push(set.clone());
-                let mut items = items.clone();
-                for i in items.iter_mut().filter(|i| i.agent == set.agent) {
-                    i.enabled = set.enabled;
+            let items = served.lock().unwrap().clone();
+            match method {
+                Some(Method::AgentCatalogGet(_) | Method::AgentDetect(_)) => {
+                    response::Result::AgentReply(v1::AgentReply {
+                        kind: Some(v1::agent_reply::Kind::Catalog(
+                            crate::agents::tests::catalog(),
+                        )),
+                    })
                 }
-                response::Result::AgentIntegrations(v1::AgentIntegrations { items })
+                Some(Method::AgentIntegrationGet(_)) => {
+                    response::Result::AgentIntegrations(v1::AgentIntegrations {
+                        items: items.clone(),
+                    })
+                }
+                Some(Method::AgentIntegrationSet(set)) => {
+                    seen.lock().unwrap().push(set.clone());
+                    let mut items = items.clone();
+                    for i in items.iter_mut().filter(|i| i.agent == set.agent) {
+                        i.enabled = set.enabled;
+                    }
+                    response::Result::AgentIntegrations(v1::AgentIntegrations { items })
+                }
+                _ => response::Result::Ok(v1::Empty {}),
             }
-            _ => response::Result::Ok(v1::Empty {}),
         };
         let conn = cx
             .update(|cx| crate::gpui_tokio::Tokio::handle(cx))
@@ -831,6 +879,8 @@ mod tests {
             cx: vcx,
             page,
             sets,
+            requests,
+            items,
             _dir: dir,
         }
     }
@@ -1052,11 +1102,63 @@ mod tests {
         assert_eq!(saved["autre"], true);
     }
 
+    /// `AgentIntegrationsChanged` (par `on_event`) : les intégrations sont relues et montrées.
+    #[gpui::test]
+    fn integrations_reread_on_event(cx: &mut TestAppContext) {
+        use v1::IntegrationState as S;
+        let mut f = setup(cx, &CAPS, both_posed(), None);
+        f.wait("intégrations montrées", |f| {
+            f.page.read_with(f.cx, |p, _| p.integrations.len() == 2)
+        });
+        let before = f.requests.lock().unwrap().len();
+        f.items.lock().unwrap()[0].set_hooks(S::Absent);
+        let event = v1::Event {
+            kind: Some(v1::event::Kind::AgentIntegrationsChanged(
+                v1::AgentIntegrationsChanged {},
+            )),
+        };
+        f.page.update(f.cx, |p, cx| p.on_event(&event, cx));
+        f.wait("intégrations relues", |f| {
+            f.page
+                .read_with(f.cx, |p, _| p.integrations[0].hooks() == S::Absent)
+        });
+        assert_eq!(f.requests.lock().unwrap()[before..], ["integrations"]);
+    }
+
+    /// « Redétecter » : `AgentDetect { force: true }`, puis les intégrations relues ; une écriture
+    /// pendant la détection ne l'annule pas (relecture du catalogue faite ensuite).
+    #[gpui::test]
+    fn redetect_detects_then_rereads_integrations(cx: &mut TestAppContext) {
+        let mut f = setup(cx, &CAPS, both_posed(), Some("{}"));
+        f.wait("catalogue montré", |f| {
+            f.cx.debug_bounds("agents-catalog").is_some()
+        });
+        f.requests.lock().unwrap().clear();
+        // Dans la même mise à jour : la réponse ne peut pas arriver entre les deux.
+        f.page.update(f.cx, |p, cx| {
+            p.redetect(cx);
+            assert!(p.detecting);
+            p.set_setup_startup("wait-for-setup", cx);
+            p.set_default("codex", cx);
+            assert!(p.detecting, "détection gardée");
+        });
+        f.wait("détection et relectures", |f| {
+            f.requests.lock().unwrap().len() >= 3
+        });
+        f.frame();
+        // Les deux relectures partent ensemble après la détection, dans un ordre quelconque.
+        let mut got = f.requests.lock().unwrap().clone();
+        got[1..].sort();
+        assert_eq!(got, ["detect", "catalog", "integrations"]);
+        assert!(!f.page.read_with(f.cx, |p, _| p.detecting));
+    }
+
     /// Démon sans `agent.v1` : « Démon trop ancien », rien d'autre ni aucune requête d'agents.
     #[gpui::test]
     fn old_daemon_shows_text_only(cx: &mut TestAppContext) {
         let mut f = setup(cx, &["mux.v1"], both_posed(), None);
         f.frame();
+        assert!(f.requests.lock().unwrap().is_empty(), "requêtes d'agents");
         assert!(f.cx.debug_bounds("agents-old-daemon").is_some());
         assert!(f.cx.debug_bounds("agents-catalog").is_none());
         assert!(f.cx.debug_bounds("agents-integration-claude").is_none());
