@@ -1393,6 +1393,38 @@ impl Home {
     }
 }
 
+/// `typed_marker`, puis attend que le shell ait fini la commande du repère et redessiné son invite
+/// (OSC 133 C, puis B) : la frappe du repère ne compte plus comme saisie en cours, et une frappe
+/// suivante arrive bien après l'invite (le démon oublie la saisie à chaque repère A ou B). Sans cette
+/// attente, sous un shell lent (zsh de macOS), l'invite du repère pouvait suivre la frappe et l'effacer,
+/// ou la frappe du repère retenir le lancement.
+async fn marker_then_prompt(conn: &Connection, id: &str) {
+    let mut events = conn.events();
+    typed_marker(conn, id).await;
+    let back = async {
+        let mut ran = false;
+        loop {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(e) => panic!("événements : {e}"),
+            };
+            if let Some(v1::event::Kind::TerminalCommand(c)) = event.kind
+                && c.terminal_id == id
+            {
+                match c.phase() {
+                    v1::CommandPhase::Running => ran = true,
+                    v1::CommandPhase::Input if ran => return,
+                    _ => {}
+                }
+            }
+        }
+    };
+    timeout(WAIT, back)
+        .await
+        .expect("invite jamais revenue après le repère");
+}
+
 /// Fichier `path` une fois écrit, `WAIT` au plus.
 async fn written(path: &Path) -> String {
     let deadline = Instant::now() + WAIT;
@@ -1460,7 +1492,7 @@ async fn wait_for_setup_holds_agent_and_tabs() {
     let ws = result.workspace_id;
     let agent = pending_agent(&f.conn, &ws).await;
     // Shell prêt et entrée lue : une commande écrite serait passée avant le repère.
-    typed_marker(&f.conn, &agent).await;
+    marker_then_prompt(&f.conn, &agent).await;
     assert!(!launched.exists() && !tab.exists());
     assert!(f.terminal(&agent).await.unwrap().pending_launch);
     std::fs::write(&go, "").unwrap();
@@ -1525,13 +1557,14 @@ async fn typing_holds_launch() {
     let f = home.with_worktree("wt", &waiting_yaml(&script, &tab)).await;
     let result = created(&f.conn, with_agent(&f, f.hash().await, "go")).await;
     let agent = pending_agent(&f.conn, &result.workspace_id).await;
-    typed_marker(&f.conn, &agent).await;
+    marker_then_prompt(&f.conn, &agent).await;
     // Une ligne commencée, sans Entrée.
     f.conn
         .terminal_input(&agent, b"echo commenc")
         .await
         .unwrap();
-    showing(&f.conn, &agent, "echo commenc").await;
+    // Rien de l'écran n'est attendu : zsh (macOS) peut ne redessiner la ligne que plus tard. La frappe
+    // acceptée par le démon après l'invite (OSC 133 B) suffit à la compter comme saisie en cours.
     std::fs::write(&go, "").unwrap();
     let held = async || {
         let t = f.terminal(&agent).await?;
