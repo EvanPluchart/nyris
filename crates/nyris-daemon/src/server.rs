@@ -208,7 +208,16 @@ pub(crate) async fn run_with(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
     let (shutdown, mut shutdown_requests) = mpsc::channel(1);
-    let agents = crate::agents::Agents::new(terminals.clone(), db.clone(), &paths.data_dir);
+    let agents = crate::agents::Agents::new(
+        terminals.clone(),
+        db.clone(),
+        &paths.data_dir,
+        crate::agents::AgentHomes::from_env(),
+    );
+    // Script du `statusLine` de Claude, réécrit à chaque démarrage (J6b).
+    if let Err(e) = crate::agents::claude::write_script(&paths.data_dir) {
+        tracing::warn!(error = %e, "script du statusLine de Claude non écrit");
+    }
     // Dossier d'attente des hooks : vidé maintenant, puis toutes les 5 s tant qu'il n'est pas vide.
     let spool = tokio::spawn(agents.clone().spool_loop());
     // États des agents : repères des terminaux, titres, phases du shell ; `AgentChanged` regroupé.
@@ -226,6 +235,8 @@ pub(crate) async fn run_with(
         writes: WriteGate::default(),
         next_conn_id: AtomicU64::new(1),
     });
+    // Intégrations des agents vérifiées au démarrage (J6b), hors du runtime, sous la barrière.
+    let integrations = tokio::spawn(verify_integrations(state.clone()));
     let ctx = state.op_ctx();
     let setups = runner::watch_setups(ctx.clone());
     let forge_poll = crate::forge::cadence::spawn(
@@ -299,6 +310,7 @@ pub(crate) async fn run_with(
         ports,
         space,
         cleanup,
+        integrations,
     ] {
         task.abort();
         let _ = task.await;
@@ -1197,7 +1209,12 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             }),
         // Agents (J6a). Le catalogue lit le disque (détection, réglages) : hors du runtime.
         Some(Method::AgentCatalogGet(_)) => agent_catalog(&state, false).await,
-        Some(Method::AgentDetect(r)) => agent_catalog(&state, r.force).await,
+        // Chaque détection vérifie aussi les intégrations (une entrée retirée est remise).
+        Some(Method::AgentDetect(r)) => {
+            let catalog = agent_catalog(&state, r.force).await;
+            verify_integrations(state.clone()).await;
+            catalog
+        }
         Some(Method::AgentStatesGet(_)) => response::Result::AgentReply(v1::AgentReply {
             kind: Some(v1::agent_reply::Kind::States(v1::AgentStates {
                 items: state.agents.states(),
@@ -1216,13 +1233,31 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
                 Err(e) => Error(e),
             }
         }
-        // J6b : bras remplacés aux tâches 3 (intégrations), 7 (reprise, bandeaux) et 8 (lancement).
+        // Intégrations (J6b) : lectures et écritures de fichiers, hors du runtime ; `Set` sous la barrière.
+        Some(Method::AgentIntegrationGet(_)) => {
+            let agents = state.agents.clone();
+            match tokio::task::spawn_blocking(move || agents.integrations()).await {
+                Ok(items) => response::Result::AgentIntegrations(v1::AgentIntegrations { items }),
+                Err(e) => Error(projects::err("io", e.to_string())),
+            }
+        }
+        Some(Method::AgentIntegrationSet(r)) => {
+            let agents = state.agents.clone();
+            match tokio::task::spawn_blocking(move || {
+                agents.set_integration(&r.agent, &r.account_id, r.enabled)
+            })
+            .await
+            {
+                Ok(Ok(items)) => {
+                    response::Result::AgentIntegrations(v1::AgentIntegrations { items })
+                }
+                Ok(Err(e)) => Error(e),
+                Err(e) => Error(projects::err("io", e.to_string())),
+            }
+        }
+        // J6b : bras remplacés aux tâches 7 (reprise, bandeaux) et 8 (lancement).
         Some(
-            Method::AgentIntegrationGet(_)
-            | Method::AgentIntegrationSet(_)
-            | Method::AgentLaunchNow(_)
-            | Method::AgentResume(_)
-            | Method::AgentBannerDismiss(_),
+            Method::AgentLaunchNow(_) | Method::AgentResume(_) | Method::AgentBannerDismiss(_),
         ) => Error(projects::err("unsupported", "not implemented yet")),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
@@ -1232,6 +1267,15 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             })
         }
     }
+}
+
+/// Vérifie les intégrations des agents sous la barrière d'écriture, hors du runtime ; arrêt commencé : rien.
+async fn verify_integrations(state: Arc<State>) {
+    let Ok(_entered) = state.writes.enter().await else {
+        return;
+    };
+    let agents = state.agents.clone();
+    let _ = tokio::task::spawn_blocking(move || agents.verify_integrations()).await;
 }
 
 /// Catalogue des agents (`AgentReply::Catalog`), détection refaite si `force` ou trop vieille.
@@ -1767,7 +1811,12 @@ mod tests {
         let db = Arc::new(Mutex::new(db::open(&dir.join("nyris.db")).unwrap()));
         let terminals = Arc::new(crate::terminals::tests::bare().0);
         let projects = Projects::new(db.clone(), terminals.event_sender());
-        let agents = crate::agents::Agents::new(terminals.clone(), db.clone(), dir);
+        let agents = crate::agents::Agents::new(
+            terminals.clone(),
+            db.clone(),
+            dir,
+            crate::agents::AgentHomes::default(),
+        );
         Arc::new(State {
             token: [0; 32],
             host_id: "h".into(),
@@ -2340,25 +2389,37 @@ mod tests {
         );
     }
 
-    /// Requêtes 89 à 93 (J6b) routées : `unsupported` tant que leur tâche ne les sert pas ; 90 à 93 passent
-    /// par la barrière d'écriture, 89 non.
+    /// Requêtes 89 à 93 (J6b) routées : 90 à 93 passent par la barrière d'écriture, 89 non ; 89 et 90
+    /// servies (tâche 3), 91 à 93 `unsupported` tant que leur tâche ne les sert pas.
     #[tokio::test]
-    async fn j6b_requests_routed_but_unsupported() {
+    async fn j6b_requests_routed() {
         let dir = tempfile::tempdir().unwrap();
         let state = bare_state(dir.path());
         let get = Method::AgentIntegrationGet(Default::default());
         assert!(!mutates(Some(&get)));
+        let (request, mut rx) = request_of(&state, get).await;
+        request.await;
+        let response::Result::AgentIntegrations(list) = reply(rx.recv().await.unwrap()) else {
+            panic!("AgentIntegrations attendu")
+        };
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].agent, "claude");
+        let set = Method::AgentIntegrationSet(Default::default());
+        assert!(mutates(Some(&set)));
+        let (request, mut rx) = request_of(&state, set).await;
+        request.await;
+        assert_eq!(
+            error_code(reply(rx.recv().await.unwrap())),
+            "invalid_argument"
+        );
         let writes = [
-            Method::AgentIntegrationSet(Default::default()),
             Method::AgentLaunchNow(Default::default()),
             Method::AgentResume(Default::default()),
             Method::AgentBannerDismiss(Default::default()),
         ];
-        for method in std::iter::once(get).chain(writes) {
+        for method in writes {
             let name = format!("{method:?}");
-            if !matches!(method, Method::AgentIntegrationGet(_)) {
-                assert!(mutates(Some(&method)), "{name}");
-            }
+            assert!(mutates(Some(&method)), "{name}");
             let (request, mut rx) = request_of(&state, method).await;
             request.await;
             assert_eq!(

@@ -211,6 +211,9 @@ impl Agents {
                 }
             }
         }
+        if ev.event == "StatusLine" && ev.agent == "claude" {
+            self.note_claude_version(&ev.version);
+        }
         self.apply(ev, now_ms);
         drop(reception);
         Ok(Accepted::Applied)

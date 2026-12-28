@@ -1,9 +1,11 @@
 //! Agents (J6a) : catalogue effectif et détection. Le catalogue lui-même vit dans
 //! `nyris_runtime::agents`.
 
+pub(crate) mod claude;
 pub(crate) mod detect;
 pub(crate) mod foreground;
 pub(crate) mod hooks;
+pub(crate) mod integrations;
 pub(crate) mod json_file;
 pub(crate) mod settings;
 pub(crate) mod spool;
@@ -24,6 +26,7 @@ use tokio::time::Instant;
 use crate::db::Db;
 use crate::terminals::{AgentSignal, Terminals};
 use detect::Detection;
+pub(crate) use integrations::AgentHomes;
 
 /// Âge au-delà duquel une détection est refaite (spec §5.2).
 const DETECT_MAX_AGE: Duration = Duration::from_secs(5 * 60);
@@ -64,6 +67,14 @@ pub(crate) struct Agents {
     /// établi : une détection faite avant (`PATH` du démon, minimal pour une app lancée du Finder) est
     /// refaite à la lecture suivante.
     detection: Mutex<Option<(Instant, Detection, bool)>>,
+    /// Dossiers des agents et droit d'y écrire (intégrations, J6b).
+    homes: AgentHomes,
+    /// `$NYRIS_HOME/agents/nyris-claude-statusline.sh`.
+    statusline_script: PathBuf,
+    /// `version` du dernier `statusLine` de Claude reçu.
+    claude_statusline_version: Mutex<Option<String>>,
+    /// Dernier état des intégrations publié ; son verrou sérialise aussi leurs écritures.
+    integrations_last: Mutex<Option<Vec<v1::AgentIntegration>>>,
 }
 
 impl Agents {
@@ -71,6 +82,7 @@ impl Agents {
         terminals: Arc<Terminals>,
         db: Arc<Mutex<Db>>,
         data_dir: &std::path::Path,
+        homes: AgentHomes,
     ) -> Arc<Agents> {
         Arc::new(Agents {
             terminals,
@@ -86,6 +98,10 @@ impl Agents {
             spool_notify: Notify::new(),
             foreground: foreground::ForegroundCache::default(),
             detection: Mutex::new(None),
+            homes,
+            statusline_script: data_dir.join("agents").join(claude::STATUSLINE_FILE),
+            claude_statusline_version: Mutex::default(),
+            integrations_last: Mutex::default(),
         })
     }
 
@@ -513,11 +529,16 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// Agents sur des terminaux nus et une base sous `dir`.
+    /// Agents sur des terminaux nus et une base sous `dir` ; aucun dossier d'agent, rien d'écrit chez eux.
     pub(crate) fn bare(dir: &std::path::Path) -> Arc<Agents> {
+        bare_with(dir, AgentHomes::default())
+    }
+
+    /// `bare`, avec les dossiers d'agents `homes`.
+    pub(crate) fn bare_with(dir: &std::path::Path, homes: AgentHomes) -> Arc<Agents> {
         let db = Arc::new(Mutex::new(crate::db::open(&dir.join("nyris.db")).unwrap()));
         let terminals = crate::terminals::tests::bare_with_settings(dir.join("settings.json"));
-        Agents::new(Arc::new(terminals), db, dir)
+        Agents::new(Arc::new(terminals), db, dir, homes)
     }
 
     /// Défaut : `agents.default` installé et activé, sinon `claude`, sinon le premier installé.

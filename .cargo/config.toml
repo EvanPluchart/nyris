@@ -5,3 +5,7 @@
 NYRIS_LOGIN_ENV = "0"
 # Même raison sous Windows : le PowerShell des terminaux ne charge pas le vrai `$PROFILE`.
 NYRIS_SHELL_NO_PROFILE = "1"
+# Même raison pour les agents : le démon ne pose, ne vérifie ni ne retire jamais ses entrées dans les vrais
+# réglages de Claude ou de Codex (`~/.claude`, `~/.codex`) ; il les lit seulement. Les tests des intégrations
+# le rétablissent, avec `HOME` et `CLAUDE_CONFIG_DIR` temporaires.
+NYRIS_AGENT_INTEGRATIONS = "0"
