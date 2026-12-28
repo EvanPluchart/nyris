@@ -1254,7 +1254,9 @@ faux : un démon par distribution utilisée (mémoire ≈ celle d'un démon Linu
   clavier matériel : palette ⌘K, ⌘1 à ⌘9 pour les machines, ⌘N nouvel agent, ⌘↩ envoyer, ⌘. interrompre, liste des
   raccourcis à ⌘ maintenu.
 - **Hors des apps mobiles de J11** : navigateur et aperçus par tunnel (l. 646, 668), simulateur diffusé (l. 667) → J12 ;
-  automatisations, bots, discussions de groupe, flux, tâches planifiées (l. 642, 644, 645, 672, 673) → J13.
+  automatisations, bots, discussions de groupe, flux, tâches planifiées (l. 642, 644, 645, 672, 673) → J13 : leurs
+  requêtes n'existent qu'à J13, qui passe après J11 ; **J13i (tâches 8 et 9) construit ces écrans dans `nyris-android` et
+  `nyris-ios`** en étendant l'atelier de J11m et J11n (réconciliation du 2026-12-28, §17).
 
 ### 5.29 CLI
 
@@ -1665,7 +1667,7 @@ Lignes de `main` (`788e0d1`). « Remplacé » : ligne `[cloud]` servie par un é
 | 633–637 fichiers, git, revue, nouvel espace, Tâches | J11m, J11n |
 | 638 lancer un agent, confier un espace | J11k2, J11l (lancer), J11m, J11n (confier) |
 | 639, 640, 641, 643 historique, commandes rapides, comptes, MCP | J11m, J11n |
-| 642, 644, 645 automatisations, bots, groupes | J13 |
+| 642, 644, 645 automatisations, bots, groupes | J13i T8 (Android), T9 (iOS), sur l'atelier de J11m, J11n |
 | 646 navigateur sur le téléphone | J12 |
 | 647, 648 dictée, audio | J11d (hôte), J11m, J11n |
 | 649 `[cloud]` notifications | remplacé : J11d, J11k2, J11l (UnifiedPush, ntfy) ; APNs : §14, Q2 |
@@ -1679,7 +1681,7 @@ Lignes de `main` (`788e0d1`). « Remplacé » : ligne `[cloud]` servie par un é
 | 662, 663, 664, 665, 666 Live Activities, widgets, lecture, partage, raccourcis | J11m, J11n |
 | 667, 668 simulateur diffusé, aperçu par tunnel | J12 |
 | 669, 670, 671 revue native, PR, tickets | J11m, J11n |
-| 672, 673 flux, tâches planifiées | J13 |
+| 672, 673 flux, tâches planifiées | J13i T8 (Android), T9 (iOS), sur l'atelier de J11m, J11n |
 | 674 usage et alertes | J11m, J11n |
 | 675 file hors ligne, classer et reporter | J11d (démon), J11k2, J11l |
 | 676, 678 glisser, sous-agents | J11k2, J11l |

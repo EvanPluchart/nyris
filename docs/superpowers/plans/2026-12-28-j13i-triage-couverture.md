@@ -2,9 +2,10 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Découpage :** dernier des neuf plans de J13. J13i (7 tâches) part de `main` après la fusion de **tous** les autres
-plans de J13. Il livre le triage (un agent enquête sur un bug de Nyris et rédige l'issue), la liste des capacités et
-le test qui garantit que toute méthode du protocole a un verbe de CLI, puis clôt le jalon : cases de
+**Découpage :** dernier des neuf plans de J13. J13i (9 tâches ; ordre 1, 2, 3, 8, 9, 4, 5, 6, 7) part de `main` après la fusion de **tous** les
+autres plans de J13, et des plans J11m et J11n (dépôts `nyris-android` et `nyris-ios`). Il livre le triage (un agent enquête sur un bug de Nyris et rédige l'issue), la liste des capacités et
+le test qui garantit que toute méthode du protocole a un verbe de CLI, construit les écrans mobiles des automatisations, des bots, des groupes, des flux et des tâches planifiées
+(l. 642, 644, 645, 672, 673 ; réconciliation du 2026-12-28, spec §12), puis clôt le jalon : cases de
 `docs/features.md`, notices, ancienne spec marquée remplacée, bout en bout du jalon.
 
 **Portées (réconciliation du 2026-12-28, spec §12.1).** Chaque tâche de ce plan qui branche une requête ajoute au même
@@ -100,19 +101,19 @@ table ; `nyris capabilities [--json]`.
 **Files :** Modify `docs/features.md` (section J13 et lignes de CLI l. 461, 463–467, 469–472, l. 305).
 - [ ] **Step 1 :** cocher chaque ligne livrée ; lignes partielles cochées avec leur report (l. 741, 747, 764, spec §2) ;
   lignes `[cloud]` laissées non cochées avec « hors v1 (règle `[cloud]`) » ; ajouter sous « J14 » les reports du §8 de
-  la spec (événements GitHub non lus, Lark par QR s'il est reporté, paquet de l'aide iMessage, repli scellé du coffre).
+  la spec (événements GitHub non lus, Lark par QR s'il est reporté, paquet de l'aide iMessage, repli scellé du coffre) ;
+  cocher l. 642, 644, 645, 672, 673 après les tâches 8 et 9 (« Android et iOS (J13i) »).
 - [ ] **Step 2 :** commit « J13i : cases de features.md ».
 
 ### Task 5 : ancienne spec marquée remplacée
 
-**Files :** Modify `docs/superpowers/specs/2026-12-24-j13-bots-automatisations-design.md` et les dix plans
-`docs/superpowers/plans/2026-12-24-j13*.md` (une ligne en tête : « Remplacé par … 2026-12-28 … », rien d'autre).
-- [ ] **Step 1 :** commit « J13i : ancienne spec J13 marquée remplacée ».
+*(Faite par la réconciliation du 2026-12-28 : l'ancienne spec et les dix plans du 2026-12-24 portent déjà l'encart
+« Remplacé ».)* Step unique : vérifier que l'encart est présent dans les onze fichiers ; sinon l'ajouter, rien d'autre.
 
 ### Task 6 : notices
 
 **Files :** Modify `THIRD_PARTY_NOTICES.md` : relire la section « J13 » remplie par J13a à J13h, compléter (Orca :
-liste des fichiers repris, mention « Copyright (c) 2026 Lovecast Inc. », licence MIT ; `keyring`, `tokio-tungstenite`).
+liste des fichiers repris, mention « Copyright (c) 2026 Lovecast Inc. », licence MIT ; rien pour le coffre : `keyring-core` est crédité par J10e ; `tokio-tungstenite` par J11a1).
 - [ ] **Step 1 :** commit « J13i : notices de J13 ».
 
 ### Task 7 : bout en bout du jalon (seule)
@@ -126,6 +127,52 @@ liste des fichiers repris, mention « Copyright (c) 2026 Lovecast Inc. », licen
 - [ ] **Step 3 :** vérification manuelle listée pour le propriétaire (non faite par l'agent) : vraie connexion Telegram,
   vraie connexion Google, iMessage avec l'aide et l'Accès complet au disque, trousseau macOS.
 - [ ] **Step 4 :** commit « J13i : bout en bout de J13 ».
+
+
+### Task 8 : écrans mobiles Android — automatisations, bots, groupes, flux, tâches planifiées (dépôt `nyris-android`)
+
+**Files :** dépôt `nyris-android` (paquet `io.nyris.android` de J11k2, atelier de J11m) : Create
+`atelier/automations/{AutomationsScreen.kt,AutomationsViewModel.kt,ScheduleEditor.kt}`,
+`atelier/bots/{BotsScreen.kt,BotItemsScreen.kt,BotsViewModel.kt}`, `atelier/groups/{GroupScreen.kt,GroupViewModel.kt}`,
+`atelier/workflows/{WorkflowRunScreen.kt,WorkflowRunViewModel.kt}`, `atelier/needsyou/NeedsYouSheet.kt` ; Modify la
+navigation de l'atelier (J11m) et `GoldenContractTest.kt` (J11k2 T11) ; dépôt principal, branche `j13-mobile-goldens` :
+`proto/goldens/mobile/j13_*.json` et `crates/nyris-daemon/tests/mobile_goldens.rs` (J11k1 T5) ; Test :
+`AutomationsViewModelTest.kt`, `BotsViewModelTest.kt`, `GroupViewModelTest.kt`, `WorkflowRunViewModelTest.kt`,
+`ScheduleEditorTest.kt`, `J13ContractTest.kt`.
+
+**Interfaces :**
+- Consumes : `HostSession.request` (J11k2 T1), `HumanGesture.run` (J11k2 T8 : preuve humaine), masquage par capacité
+  (J11m T12) ; requêtes de J13 : `AutomationOp { list, get, save, pause, resume, run_now }`, `RunOp { list, get,
+  cancel }`, `NeedsYouOp { list, answer, dismiss }` (l. 642, 673) ; `BotOp { list, get }`, `BotItemOp { list, show,
+  add, done, comment }` (l. 644) ; `BotGroupOp { list, post, stop }` (l. 645) ; `WorkflowOp { list, get }`,
+  `WorkflowRunOp { list, get, cancel, retry_step }` (l. 672) ; capacités `automations.v1`, `bots.v1`,
+  `bots.routines.v1`, `workflows.v1` (écran masqué sans elles). Portées : spec §12.1 (toutes `Read`, `Control`, ou
+  `HumanGesture` à preuve humaine pour `NeedsYouOp.answer`).
+- Produces : écran Automatisations (liste, prochaine exécution, pause, « Exécuter maintenant », exécutions) ; éditeur de
+  tâche planifiée (`AutomationOp.save` : prompt, cadence, agent ; le serveur valide) ; écran Bots et éléments de bot ;
+  discussion de groupe (fil, envoi, « Arrêter ») ; chronologie d'une exécution de flux avec ses étapes et l'accord
+  d'étape (« Besoin de vous » : `NeedsYouOp.answer` par `HumanGesture.run`).
+- [ ] **Step 1 : goldens** (dépôt principal) : un scénario par requête lue ci-dessus contre le démon de test ;
+  `mobile_goldens_j13` vert.
+- [ ] **Step 2 : tests rouges** : `automations_list_pause_resume` ; `run_now_shows_run` ; `schedule_editor_saves_cadence` ;
+  `schedule_editor_server_error_shown` ; `bots_items_add_done` ; `group_post_and_stop` ;
+  `workflow_timeline_steps_in_order` ; `step_approval_needs_human_proof` (sans preuve → `human_required` affiché) ;
+  `screens_hidden_without_capability` ; contrat `j13_against_test_host`.
+- [ ] **Step 3 :** implémenter. **Step 4 :** → PASS ; portes de J11m ; CI verte.
+- [ ] **Step 5 :** commit « android : automatisations, bots, groupes, flux, tâches planifiées ».
+
+### Task 9 : écrans mobiles iOS — mêmes écrans (dépôt `nyris-ios`)
+
+**Files :** dépôt `nyris-ios` (projet de J11l, atelier de J11n) : Create `Nyris/Atelier/{Automations,Bots,Groups,
+Workflows,NeedsYou}/` (vue et modèle `@Observable` par sujet, `ScheduleEditor.swift`) ; Modify la navigation de
+l'atelier (J11n ; iPad : colonne de session) et le test de contrat des goldens (J11l) ; Test : `NyrisTests/J13/*`.
+
+**Interfaces :** comme la tâche 8 (mêmes requêtes, mêmes goldens `j13_*`, preuve humaine par Face ID de J11l) ; écrans
+masqués sans capacité.
+- [ ] **Step 1 : tests rouges** : mêmes noms que la tâche 8 (`automations_list_pause_resume`, …,
+  `step_approval_needs_human_proof`, `screens_hidden_without_capability`) ; XCUITest `j13_screens_voiceover_labels`.
+- [ ] **Step 2 :** implémenter. **Step 3 :** → PASS ; portes de J11n ; CI verte.
+- [ ] **Step 4 :** commit « ios : automatisations, bots, groupes, flux, tâches planifiées ».
 
 ## Self-review
 

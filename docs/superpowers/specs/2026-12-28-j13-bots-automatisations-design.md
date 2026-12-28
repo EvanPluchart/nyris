@@ -113,8 +113,10 @@ l. 741 (tour d'horizon sans Slack ni Linear, `[cloud]`), l. 764 (workflows sans 
   (l. 750), webhooks (l. 759), artefacts publics (l. 760), et leurs CLI (`slack`, `webhooks`, `artifacts`, l. 455,
   462, 468). Règle du propriétaire : hors v1. Le trait `Connector` (§5.14) est fait pour les recevoir sans toucher au
   protocole (§10, Q6).
-- **Écrans mobiles** des automatisations et des bots : à J11, qui lit les mêmes requêtes. J13 donne au mobile tout ce
-  qu'il faut (portées, `HumanProof` réservée dans `NeedsYouAnswer`), pas d'écran.
+- **Écrans mobiles** des automatisations et des bots (l. 642, 644, 645, 672, 673) : *(réconciliation du 2026-12-28,
+  §12)* **J13i, tâches 8 (Android) et 9 (iOS)**, dans les dépôts `nyris-android` et `nyris-ios` dont J11m et J11n ont
+  posé l'atelier : J11 passe avant J13 et ne peut pas lire des requêtes qui n'existent pas encore. J13 donne aussi les
+  portées (§12.1) et la preuve humaine de `NeedsYouOp.answer`.
 - **Membres distants d'un groupe**, partage de bots entre machines : Orca les fait par son nuage d'équipe ; à J11 s'il
   le veut (appairage), sinon `[cloud]`.
 - **Gestionnaires externes** d'Orca (tâches cron d'OpenClaw listées comme automatisations) : aucune ligne de
