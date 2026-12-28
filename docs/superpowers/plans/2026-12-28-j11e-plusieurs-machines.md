@@ -834,7 +834,9 @@ lancement, à relire avec J11b qui déclare déjà `nyris://pair`) ; Test : `#[c
 - Produces :
   - `runtime/prompt_link.rs` (pur ; vecteurs `crates/nyris-runtime/tests/prompt_links.json` rejoués par J11m et J11n) :
     `pub const TEXT_MAX: usize = 16 * 1024;` ; `pub struct PromptLink { pub text: String, pub repo: Option<String>, pub
-    agent: Option<String>, pub model: Option<String>, pub pr: Option<String>, pub host: Option<String> }` ; `pub fn
+    agent: Option<String>, pub model: Option<String>, pub pr: Option<String>, pub host: Option<String>, pub workspace:
+    Option<String> }` (`workspace` : nom ou identifiant d'espace, ajouté pour J14h ; réconciliation du 2026-12-28 : **seule
+    grammaire de `nyris://prompt`**, J14h la réutilise) ; `pub fn
     parse(url: &str) -> Result<PromptLink, PromptLinkError>` (schéma `nyris` et chemin `prompt` seuls ; `%XX` décodés à
     la main ; texte ≤ 16 Kio après décodage ; caractères de contrôle retirés sauf `\n` et `\t` ; paramètres inconnus
     ignorés).

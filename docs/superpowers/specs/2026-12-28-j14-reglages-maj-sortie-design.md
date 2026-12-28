@@ -931,7 +931,8 @@ navigation au clavier et les tests listent les pages — coût si faux : aucun.
   (`objc2-app-kit`), Windows et Linux par `argv`.
 - **Liens `nyris://`** (l. 819) : grammaire fermée, fonction pure `deep_link::parse(&str) -> Result<DeepLink,
   LinkError>` dans `nyris-runtime` : `nyris://open?project=…&workspace=…&file=…&line=…`, `nyris://settings?page=…&q=…`,
-  `nyris://prompt?workspace=…&text=…` (brouillon prérempli, jamais envoyé). Les formes de J11 et J13 (`pair`,
+  `nyris://prompt?…` (brouillon prérempli, jamais envoyé ; *grammaire et limites de J11e, `prompt_link::parse`, réutilisées
+  telles quelles : `DeepLink::Prompt(PromptLink)` ; réconciliation du 2026-12-28*). Les formes de J11 et J13 (`pair`,
   `connect`, `bot`) s'ajoutent par leur jalon ou par J14k. Ruling: **un lien ne fait que naviguer ou préremplir ; toute
   action reste un clic de l'humain dans l'app** — pourquoi : un lien vient d'une page web ou d'un message, texte non
   fiable — coût si faux : aucun. Paramètre inconnu ignoré ; chemin hors des projets connus refusé (« Ce lien vise un

@@ -843,7 +843,8 @@ téléphone.
   deux machines = une ligne) ; les vues enregistrées sont propres à chaque appareil.
 - **Fenêtres par projet** (l. 580) : « Ouvrir dans une nouvelle fenêtre » sur un projet ou une machine (fenêtres de
   J4c) ; un espace créé ailleurs pour ce projet s'ouvre dans sa fenêtre (« créé dans une autre fenêtre »).
-- **Liens d'invite** (l. 609, 685) : `nyris://prompt?text=…&repo=…&agent=…&model=…&pr=…` ouvre le composer prérempli,
+- **Liens d'invite** (l. 609, 685) : `nyris://prompt?text=…&repo=…&agent=…&model=…&pr=…&host=…&workspace=…` (seule
+  grammaire de `nyris://prompt`, `nyris_runtime::prompt_link::parse` de J11e ; J14h la réutilise, §17) ouvre le composer prérempli,
   **jamais envoyé seul** ; `nyris prompt-link <url>` (CLI) passe par `AppCommand.prompt_draft` (31) ; schéma déclaré
   par le paquet `Nyris.app` sous macOS, le fichier `.desktop` sous Linux, le registre utilisateur sous Windows.
 - **Lire les fils d'une autre machine** (l. 606) : l'activité et les chats de toutes les machines connectées

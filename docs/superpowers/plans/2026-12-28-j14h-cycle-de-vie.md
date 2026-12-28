@@ -69,8 +69,8 @@ disjoints.
 **Liens et instance (spec §5.14, R16, R30, mot pour mot)**
 - « un lien ne fait que naviguer ou préremplir ; toute action reste un clic de l'humain dans l'app » ; « Paramètre
   inconnu ignoré ; chemin hors des projets connus refusé (« Ce lien vise un dossier inconnu ») ; 8 Kio au plus ».
-- Formes : `nyris://open?project=…&workspace=…&file=…&line=…`, `nyris://settings?page=…&q=…`, `nyris://prompt?
-  workspace=…&text=…` (brouillon jamais envoyé) ; les formes de J11 et J13 s'ajoutent par leur jalon ou J14k3.
+- Formes : `nyris://open?project=…&workspace=…&file=…&line=…`, `nyris://settings?page=…&q=…`, `nyris://prompt?…`
+  (brouillon jamais envoyé ; grammaire de J11e, réconciliation du 2026-12-28) ; les formes de J11 et J13 s'ajoutent par leur jalon ou J14k3.
 - R16 : « J14h **étend** `nyris open` de J8a (argument positionnel facultatif) ; les fichiers passent par l'AppCommand 23
   `open_file` de J9 ; `OpenTarget` (40) ne sert qu'aux URL `nyris://` et aux dossiers. « Ouvrir dans » étend
   `external_editor_list` / `external_editor_open` de J9a ; la liste réglable est un réglage `open_in.apps` ».
@@ -158,8 +158,9 @@ désinstallation travaillent dans des racines **injectées** (dossier temporaire
 `#[cfg(test)]`.
 
 **Interfaces :** `pub enum DeepLink { Open { project: Option<String>, workspace: Option<String>, file: Option<String>,
-line: Option<u32> }, Settings { page: Option<String>, query: Option<String> }, Prompt { workspace: String, text: String
-} }` ; `pub fn parse(url: &str) -> Result<DeepLink, LinkError>` (schéma `nyris` exact, hôte = forme, décodage
+line: Option<u32> }, Settings { page: Option<String>, query: Option<String> }, Prompt(PromptLink)
+}` (*réconciliation du 2026-12-28 : la forme `prompt` est déléguée à `nyris_runtime::prompt_link::parse` de J11e, sa
+seule grammaire ; `PromptLink` porte `workspace` ; ses limites (texte ≤ 16 Kio) priment sur `text ≤ 4 Kio` ci-dessous*) ; `pub fn parse(url: &str) -> Result<DeepLink, LinkError>` (schéma `nyris` exact, hôte = forme, décodage
 pourcent strict, paramètres inconnus ignorés, ≤ 8 Kio, `line` 1–10⁷, `text` ≤ 4 Kio) ; `LinkError::{NotNyris,
 UnknownForm, TooLong, BadParam(&'static str)}` ; la résolution d'un `file` en chemin d'un projet connu est faite par
 l'app (tâche 3), jamais ici.
@@ -186,8 +187,8 @@ l'app (tâche 3), jamais ici.
   - `open_os::route(args: OpenArgs, cx)` : dossier → espace qui le contient, sinon proposition « Ajouter comme projet »
     (confirmée ; non-git → dialogue de J3) ; fichier → éditeur de J9 dans l'espace qui le contient, sinon fichier libre ;
     URL → `deep_link::parse` puis navigation : `Open` (chemin résolu **contre les projets connus seulement**, sinon toast
-    « Ce lien vise un dossier inconnu »), `Settings` (`open_settings`), `Prompt` (brouillon dans le composer de
-    l'espace, jamais envoyé) ;
+    « Ce lien vise un dossier inconnu »), `Settings` (`open_settings`), `Prompt` (remis au gestionnaire
+    `hosts/prompt_link.rs` de J11e : brouillon dans le composer de l'espace, jamais envoyé) ;
   - `main.rs` : `cx.on_open_urls(…)` (URL et fichiers déposés sur le Dock) et `cx.on_reopen(…)` ; `argv` sous Windows et
     Linux par le même `route`.
 - [ ] **Step 1 : tests rouges** : `second_launch_forwards_and_exits` (deux `acquire` dans le même `NYRIS_HOME` → le
