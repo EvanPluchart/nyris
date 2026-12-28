@@ -83,6 +83,9 @@ pub(super) struct Meta {
     /// Dernier repère OSC 133 lu : A ou B, le shell est à son invite (`^L` la redessine). Persisté
     /// comme `shell_ready`.
     pub last_phase: Option<v1::CommandPhase>,
+    /// Repères OSC 133 A lus depuis le lancement du démon (mémoire seulement) : situe une invite avant ou
+    /// après l'écriture d'une commande d'agent (J6b).
+    pub prompts: u64,
     /// Sortie de la dernière commande finie, entre ses repères C et D (`None` : inconnue ou perdue).
     pub last_output: Option<String>,
     /// Début de cette sortie perdu (historique tourné, ou plus de `MAX_OUTPUT`).
@@ -332,6 +335,7 @@ impl Terminal {
             cwd_reported: false,
             shell_ready: false,
             last_phase: None,
+            prompts: 0,
             last_output: None,
             last_truncated: false,
             last_exit_code: None,
@@ -916,6 +920,7 @@ impl Session {
             osc::Mark::StatusQuery | osc::Mark::Status(_) | osc::Mark::Notify { .. } => {}
             &osc::Mark::Command(phase, exit_code) => {
                 meta.shell_ready |= phase == v1::CommandPhase::Prompt;
+                meta.prompts += u64::from(phase == v1::CommandPhase::Prompt);
                 meta.last_phase = Some(phase);
                 if let Some(output) = finished {
                     meta.last_truncated = output.as_ref().is_some_and(|(_, cut)| *cut);

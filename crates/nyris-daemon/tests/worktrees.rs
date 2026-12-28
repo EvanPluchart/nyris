@@ -24,6 +24,8 @@ struct Home {
     dir: tempfile::TempDir,
     /// `PATH` du démon, s'il n'est pas celui du test.
     path: Option<String>,
+    /// Environnement de connexion coupé (`NYRIS_LOGIN_ENV=0`) : les shells gardent le `PATH` du démon.
+    no_login_env: bool,
 }
 
 impl Home {
@@ -43,6 +45,7 @@ impl Home {
             _host: host,
             dir,
             path: None,
+            no_login_env: false,
         }
     }
 
@@ -70,6 +73,9 @@ impl Home {
         }
         if let Some(path) = &self.path {
             cmd.env("PATH", path);
+        }
+        if self.no_login_env {
+            cmd.env("NYRIS_LOGIN_ENV", "0");
         }
         let home = self.root().join("home");
         let child = cmd
@@ -1338,4 +1344,171 @@ async fn wrong_hash_on_skip_records_nothing() {
     assert_eq!(result.warnings, ["default_tabs_not_run"], "{result:?}");
     let result = created(&f.conn, req("b", "")).await;
     assert_eq!(result.warnings, ["default_tabs_not_run"], "{result:?}");
+}
+
+// J6b, tâche 8 : agent d'un nouvel espace, `wait-for-setup`.
+
+impl Home {
+    /// `PATH` fermé du démon (faux `claude` dans `<racine>/bin`, liens vers les seuls outils nécessaires
+    /// pris dans `/usr/bin` et `/bin`, jamais le `PATH` du test), environnement de connexion coupé, faux
+    /// `claude` en surcharge absolue : aucun vrai agent n'est détecté ni lancé. Le faux note ses
+    /// arguments dans le fichier rendu.
+    fn fake_claude(&mut self) -> PathBuf {
+        const TOOLS: [&str; 16] = [
+            "sh", "bash", "zsh", "env", "git", "touch", "rm", "mkdir", "cat", "sleep", "ps",
+            "lsof", "uname", "sed", "awk", "ls",
+        ];
+        let root = self.root();
+        let (bin, tools) = (root.join("bin"), root.join("tools"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        for name in TOOLS {
+            let found = ["/usr/bin", "/bin"]
+                .into_iter()
+                .map(|d| Path::new(d).join(name))
+                .find(|p| p.is_file());
+            if let Some(found) = found {
+                std::os::unix::fs::symlink(found, tools.join(name)).unwrap();
+            }
+        }
+        let launched = root.join("launched");
+        let claude = bin.join("claude");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            launched.display()
+        );
+        std::fs::write(&claude, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        self.path = Some(format!("{}:{}", bin.display(), tools.display()));
+        self.no_login_env = true;
+        // Chemin absolu (`agents.claude.command`) : le shell du terminal, qui peut refaire son `PATH`
+        // (`/etc/profile`), ne trouve jamais un vrai `claude` à sa place.
+        let settings = self.paths.settings_path();
+        let mut v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        v["agents"] = serde_json::json!({ "claude": { "command": [claude] } });
+        std::fs::write(&settings, v.to_string()).unwrap();
+        launched
+    }
+}
+
+/// Fichier `path` une fois écrit, `WAIT` au plus.
+async fn written(path: &Path) -> String {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            return text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} : jamais écrit",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+/// Terminal d'agent de l'espace `ws` (une commande en attente), une fois créé.
+async fn pending_agent(conn: &Connection, ws: &str) -> String {
+    let read = async || {
+        let list = conn.terminal_list().await.unwrap();
+        list.into_iter()
+            .find(|t| t.workspace_id == ws && t.pending_launch)
+            .map(|t| t.terminal_id)
+    };
+    until(conn, "agent en attente", read).await
+}
+
+/// `orca.yaml` : setup `script`, `wait-for-setup`, un onglet « Dev » qui crée `tab`.
+fn waiting_yaml(script: &str, tab: &Path) -> String {
+    format!(
+        "{}setupAgentStartupPolicy: wait-for-setup\ndefaultTabs:\n  - title: Dev\n    command: \"touch {}\"\n",
+        yaml(script),
+        tab.display()
+    )
+}
+
+fn with_agent(f: &Fixture, hash: String, prompt: &str) -> v1::WorkspaceCreate {
+    v1::WorkspaceCreate {
+        project_id: f.project.clone(),
+        name: "a".into(),
+        setup: "run".into(),
+        approved_setup_hash: hash,
+        agent: Some(v1::AgentLaunch {
+            agent: "claude".into(),
+            prompt: prompt.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// `wait-for-setup` : setup qui attend un fichier témoin → ni l'agent ni la commande de l'onglet ne
+/// partent, même le shell prêt ; témoin posé, setup réussi → les deux partent, l'agent avec son
+/// identifiant de session et son invite.
+#[tokio::test]
+async fn wait_for_setup_holds_agent_and_tabs() {
+    let mut home = Home::new().await;
+    let launched = home.fake_claude();
+    let root = home.root();
+    let (go, tab) = (root.join("go"), root.join("tab-ran"));
+    let script = format!("while [ ! -e '{}' ]; do sleep 0.05; done", go.display());
+    let f = home.with_worktree("wt", &waiting_yaml(&script, &tab)).await;
+    let result = created(&f.conn, with_agent(&f, f.hash().await, "go")).await;
+    assert!(result.warnings.is_empty(), "{result:?}");
+    let ws = result.workspace_id;
+    let agent = pending_agent(&f.conn, &ws).await;
+    // Shell prêt et entrée lue : une commande écrite serait passée avant le repère.
+    typed_marker(&f.conn, &agent).await;
+    assert!(!launched.exists() && !tab.exists());
+    assert!(f.terminal(&agent).await.unwrap().pending_launch);
+    std::fs::write(&go, "").unwrap();
+    set_up(&f.conn, &ws).await;
+    let args = written(&launched).await;
+    let words: Vec<&str> = args.split_whitespace().collect();
+    assert_eq!(
+        (words.len(), words[0], &words[2..]),
+        (4, "--session-id", &["--", "go"][..])
+    );
+    written(&tab).await;
+    assert!(!f.terminal(&agent).await.unwrap().pending_launch);
+}
+
+/// Setup en échec : bandeau « Setup en échec : agent non lancé », rien ne part, la commande reste en
+/// attente ; « Lancer quand même » (`AgentLaunchNow`) la lance, une fois ; l'onglet ne part pas.
+#[tokio::test]
+async fn setup_failure_keeps_pending() {
+    let mut home = Home::new().await;
+    let launched = home.fake_claude();
+    let tab = home.root().join("tab-ran");
+    let f = home
+        .with_worktree("wt", &waiting_yaml("exit 3", &tab))
+        .await;
+    let result = created(&f.conn, with_agent(&f, f.hash().await, "")).await;
+    let ws = result.workspace_id;
+    let agent = pending_agent(&f.conn, &ws).await;
+    let failed = async || {
+        let t = f.terminal(&agent).await?;
+        t.banner
+            .filter(|b| b.kind == v1::BannerKind::SetupFailed as i32)
+    };
+    let banner = until(&f.conn, "bandeau du setup", failed).await;
+    assert_eq!(banner.text, "Setup en échec : agent non lancé");
+    typed_marker(&f.conn, &agent).await;
+    assert!(!launched.exists() && !tab.exists());
+    assert!(f.terminal(&agent).await.unwrap().pending_launch);
+    let now = |id: &str| {
+        Method::AgentLaunchNow(v1::AgentLaunchNow {
+            terminal_id: id.into(),
+        })
+    };
+    f.conn.request(now(&agent)).await.unwrap();
+    let args = written(&launched).await;
+    assert!(args.starts_with("--session-id "), "{args}");
+    let t = f.terminal(&agent).await.unwrap();
+    assert!(!t.pending_launch && t.banner.is_none(), "{t:?}");
+    let again = f.conn.request(now(&agent)).await.map(drop);
+    assert_eq!(code(again), "not_found");
+    assert!(!tab.exists());
 }

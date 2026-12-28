@@ -6,11 +6,13 @@
 //! pour Nyris : le marqueur de shell prêt d'Orca est remplacé par le premier repère OSC 133 A de
 //! l'intégration au shell, avec une échéance (spec J4 §5.13).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use nyris_protocol::v1;
 use tokio::sync::broadcast::{self, error::RecvError};
 
+use super::Projects;
 use super::config::Tab;
 use super::operations::OpCtx;
 use crate::db::WorkspaceRow;
@@ -25,13 +27,15 @@ pub(crate) const MAX_DEFAULT_TABS: usize = 10;
 /// Ouvre un terminal d'arrière-plan de l'espace par onglet, l'un après l'autre (ordre de la barre),
 /// titre et couleur en indices. `approved` : chaque commande part dans le sien, telle qu'approuvée,
 /// une fois le shell prêt ; sinon aucune. Au plus `MAX_DEFAULT_TABS` ; plafond de terminaux atteint
-/// ou pty-host injoignable : les suivants ne sont pas tentés. Rend les avertissements
-/// (`default_tab_failed`, `default_tabs_not_run`, `default_tabs_capped`), chacun une fois.
+/// ou pty-host injoignable : les suivants ne sont pas tentés. `wait_setup` (`wait-for-setup`, J6b) :
+/// chaque commande attend aussi la réussite du setup de l'espace, et ne part pas s'il échoue. Rend les
+/// avertissements (`default_tab_failed`, `default_tabs_not_run`, `default_tabs_capped`), chacun une fois.
 pub(crate) async fn open(
     ctx: &OpCtx,
     ws: &WorkspaceRow,
     tabs: &[Tab],
     approved: bool,
+    wait_setup: bool,
 ) -> Vec<String> {
     let mut warnings: Vec<String> = Vec::new();
     if tabs.len() > MAX_DEFAULT_TABS {
@@ -69,8 +73,18 @@ pub(crate) async fn open(
         }
         let bytes = typed(command);
         let terminals = ctx.terminals.clone();
+        let setup = wait_setup.then(|| setup_outcome(ctx.projects.clone(), ws.id.clone()));
         tokio::spawn(async move {
-            wait_ready(events, &id, READY_TIMEOUT).await;
+            if let Some(setup) = setup
+                && !setup.await
+            {
+                tracing::info!(terminal = %id, "commande d'onglet non lancée : setup en échec");
+                return;
+            }
+            // Le shell a pu afficher son invite pendant le setup.
+            if !terminals.readiness(&id).is_some_and(|(ready, _)| ready) {
+                wait_ready(events, &id, READY_TIMEOUT).await;
+            }
             if let Err(e) = terminals.write_startup(&id, bytes.as_bytes()) {
                 tracing::warn!(terminal = %id, code = %e.code, "commande d'onglet : {}", e.message);
             }
@@ -85,6 +99,25 @@ pub(crate) async fn open(
 /// envoyée comme Entrée, puis Entrée.
 fn typed(command: &str) -> String {
     format!("{}\r", command.replace('\n', "\r"))
+}
+
+/// Issue du setup de l'espace `workspace_id` pour `wait-for-setup` : vrai à `succeeded`, ou sans setup
+/// (état vide) ; faux à l'échec, ou si l'espace disparaît ; attend tant qu'il est `running` (relu à
+/// chaque `ProjectsChanged`).
+pub(crate) async fn setup_outcome(projects: Arc<Projects>, workspace_id: String) -> bool {
+    // Abonné avant la première lecture : aucune fin ne tombe entre les deux.
+    let mut events = projects.events();
+    loop {
+        let state = projects.db().workspace(&workspace_id);
+        match state.ok().flatten().map(|w| w.setup_state).as_deref() {
+            Some("" | "succeeded") => return true,
+            Some("running") => {}
+            _ => return false,
+        }
+        if let Err(RecvError::Closed) = events.recv().await {
+            return false;
+        }
+    }
 }
 
 /// Rend à la première invite (OSC 133 A) du terminal `id` (vrai), ou à l'échéance (faux).
@@ -167,7 +200,7 @@ mod tests {
             ..Tab::default()
         };
         let start = Instant::now();
-        let warnings = open(&ctx, &ws, &[tab.clone(), tab.clone(), tab], false).await;
+        let warnings = open(&ctx, &ws, &[tab.clone(), tab.clone(), tab], false, false).await;
         assert_eq!(warnings, ["default_tab_failed"]);
         // Une attente du pty-host (5 s), pas trois.
         assert!(

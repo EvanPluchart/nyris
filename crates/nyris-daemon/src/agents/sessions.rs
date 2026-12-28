@@ -12,7 +12,7 @@ use super::status_osc::clean_notice;
 use crate::db::{Db, SessionRow, SessionTouch};
 
 /// Agents du catalogue qui ont des hooks : seuls à avoir des sessions (le `statusLine` est celui de Claude).
-const HOOKED: [&str; 2] = ["claude", "codex"];
+pub(crate) const HOOKED: [&str; 2] = ["claude", "codex"];
 /// Raisons de `SessionEnd` choisies par l'utilisateur : `/exit` ou Ctrl+D, `/logout`, `/clear`, `/resume`.
 const CHOSEN: [&str; 4] = ["prompt_input_exit", "logout", "clear", "resume"];
 /// Titre de session, en caractères.
@@ -163,6 +163,8 @@ impl Agents {
                 Some(source) if !line => source,
                 _ => REPLACED,
             };
+            // Agent lancé par Nyris sans identifiant choisi (Codex) : ses choix du lancement priment.
+            let chosen = self.take_chosen(terminal, &ev.agent).unwrap_or_default();
             let row = SessionRow {
                 id: uuid::Uuid::now_v7().to_string(),
                 terminal_id: terminal.to_owned(),
@@ -171,8 +173,9 @@ impl Agents {
                 session_id: ev.session_id.clone(),
                 transcript_path: some(&ev.transcript_path).map(str::to_owned),
                 cwd: ev.cwd.clone(),
-                model: model.map(str::to_owned),
-                effort: effort.map(str::to_owned),
+                model: chosen.model.or(model.map(str::to_owned)),
+                effort: chosen.effort.or(effort.map(str::to_owned)),
+                permission_mode: chosen.permission.map(str::to_owned),
                 title: some(&title).or(some(&prompt_title)).map(str::to_owned),
                 state: state_name(ev).unwrap_or("idle").to_owned(),
                 started_at: now_ms,

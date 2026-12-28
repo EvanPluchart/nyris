@@ -2400,6 +2400,77 @@ mod cadence {
         );
     }
 
+    /// J6b : un agent demandé avec l'issue remplace `issueCommand` (même approuvée) ; invite vide → l'URL de
+    /// l'issue, validée. Faux `claude` en surcharge absolue (`agents.claude.command`) : aucun vrai agent.
+    #[tokio::test]
+    async fn issue_agent_replaces_issue_command() {
+        let f = forged(gh_rules(json!([]))).await;
+        let (p, _) = project(&f, None).await;
+        let repo = f.root.join("app").join("repo");
+        let ran = f.root.join("issue-ran");
+        std::fs::write(
+            repo.join("orca.yaml"),
+            format!("issueCommand: touch {}\n", ran.display()),
+        )
+        .unwrap();
+        let launched = f.root.join("launched");
+        let claude = f.root.join("faux-claude");
+        std::fs::write(
+            &claude,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                launched.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let settings = json!({ "agents": { "claude": { "command": [claude] } } });
+        std::fs::write(f.home.paths.settings_path(), settings.to_string()).unwrap();
+        f.rules(with_first(issue_rule(5, "https://github.com/o/r/issues/5")));
+        let preview = f
+            .conn
+            .workspace_create_preview(v1::WorkspaceCreatePreview {
+                project_id: p.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut req = from(&p, "", "github:5");
+        req.approved_issue_hash = preview.issue_command.expect("issueCommand").hash;
+        req.agent = Some(v1::AgentLaunch {
+            agent: "claude".into(),
+            ..Default::default()
+        });
+        let r = ws_result(ws_until_done(&f, req).await);
+        assert!(r.warnings.is_empty(), "{r:?}");
+        let deadline = Instant::now() + WAIT;
+        let args = loop {
+            if let Ok(text) = std::fs::read_to_string(&launched) {
+                break text;
+            }
+            assert!(Instant::now() < deadline, "agent jamais lancé");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let words: Vec<&str> = args.split_whitespace().collect();
+        assert_eq!(
+            (words.len(), words[0], &words[2..]),
+            (
+                4,
+                "--session-id",
+                &["--", "https://github.com/o/r/issues/5"][..]
+            )
+        );
+        // Un seul onglet `#5` : celui de l'agent ; la commande du dépôt n'a jamais tourné.
+        let list = f.conn.terminal_list().await.unwrap();
+        let tabs: Vec<_> = list
+            .iter()
+            .filter(|t| t.workspace_id == r.workspace_id && t.tab_title == "#5")
+            .collect();
+        assert_eq!(tabs.len(), 1, "{list:?}");
+        assert!(!ran.exists());
+    }
+
     /// `Shutdown` pendant la lecture de la PR (faux `gh` qui attend) : le démon sort dans le budget.
     #[tokio::test]
     async fn shutdown_during_review_workspace_returns_within_budget() {

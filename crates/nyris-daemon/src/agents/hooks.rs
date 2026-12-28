@@ -290,6 +290,7 @@ impl Agents {
             .remove(id);
         self.foreground.drop_terminal(id);
         self.forget_live_session(id);
+        self.forget_launch(id);
         let banner = self
             .banners
             .lock()

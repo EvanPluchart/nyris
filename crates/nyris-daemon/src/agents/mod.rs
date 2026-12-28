@@ -9,6 +9,7 @@ pub(crate) mod foreground;
 pub(crate) mod hooks;
 pub(crate) mod integrations;
 pub(crate) mod json_file;
+pub(crate) mod launch;
 pub(crate) mod resume;
 pub(crate) mod sessions;
 pub(crate) mod settings;
@@ -88,6 +89,13 @@ pub(crate) struct Agents {
     sessions: Mutex<HashMap<String, sessions::Live>>,
     /// Bandeau de chaque terminal qui en a un (`TerminalInfo.banner`, J6b).
     banners: Mutex<HashMap<String, v1::AgentBanner>>,
+    /// Terminaux où une commande (reprise, lancement) est en cours d'écriture (`resume::Writing`).
+    writing: Mutex<HashSet<String>>,
+    /// Lancements d'agents en attente de l'invite ou du setup, par terminal (J6b, `launch.rs`).
+    launches: Mutex<HashMap<String, launch::Pending>>,
+    /// Choix du lancement d'un agent sans identifiant de session choisi (Codex), rangés dans la première
+    /// session qu'il ouvre dans ce terminal.
+    chosen: Mutex<HashMap<String, launch::Chosen>>,
     /// Barrière d'écriture du démon : les fins de session venues des terminaux (invite, fermeture)
     /// écrivent sous elle.
     writes: WriteGate,
@@ -123,6 +131,9 @@ impl Agents {
             opened: Mutex::default(),
             sessions: Mutex::default(),
             banners: Mutex::default(),
+            writing: Mutex::default(),
+            launches: Mutex::default(),
+            chosen: Mutex::default(),
             writes,
         })
     }
@@ -169,10 +180,6 @@ impl Agents {
     pub(crate) fn catalog(&self, force: bool) -> v1::AgentCatalog {
         let detection = self.detection(force);
         let settings = self.settings();
-        let disabled = |id: &str| match &settings.disabled {
-            Some(list) => list.iter().any(|d| d == id),
-            None => CATALOG.iter().any(|d| d.id == id && d.default_disabled),
-        };
         let path = self.terminals.login_path_now().unwrap_or_default();
         let agents: Vec<v1::AgentInfo> = CATALOG
             .iter()
@@ -191,7 +198,7 @@ impl Agents {
                     id: def.id.into(),
                     name: def.name.into(),
                     installed,
-                    enabled: !disabled(def.id),
+                    enabled: !settings.disabled(def),
                     command: words.join(" "),
                 }
             })
@@ -482,6 +489,7 @@ impl Agents {
             }
             Some(Kind::TerminalCommand(c)) => match c.phase() {
                 v1::CommandPhase::Running => {
+                    self.launch_ran(&c.terminal_id);
                     self.foreground.forget(&c.terminal_id);
                     self.after_command(&c.terminal_id);
                 }
@@ -496,7 +504,12 @@ impl Agents {
                     self.foreground.forget(&c.terminal_id);
                     let (agents, id) = (self.clone(), c.terminal_id);
                     // Session courante à l'arrivée du repère : seule elle peut être close par lui.
-                    let row = self.current_row(&id);
+                    // Celle d'un lancement dont la commande n'a pas encore tourné, jamais : cette
+                    // invite précède l'agent.
+                    let row = match self.launch_unarmed(&id) {
+                        true => None,
+                        false => self.current_row(&id),
+                    };
                     tokio::spawn(async move {
                         let shell = matches!(
                             agents.foreground_lookup(&id, Duration::ZERO).await,

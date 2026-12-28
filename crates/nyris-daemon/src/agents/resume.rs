@@ -74,7 +74,7 @@ impl Shell {
         }
     }
 
-    fn quote(self, word: &str) -> Option<String> {
+    pub(crate) fn quote(self, word: &str) -> Option<String> {
         match self {
             Shell::Posix => quote_word(word, false),
             Shell::Pwsh => quote_word(word, true),
@@ -83,7 +83,7 @@ impl Shell {
     }
 }
 
-fn banner(kind: v1::BannerKind, text: String) -> v1::AgentBanner {
+pub(crate) fn banner(kind: v1::BannerKind, text: String) -> v1::AgentBanner {
     v1::AgentBanner {
         kind: kind as i32,
         text,
@@ -103,15 +103,17 @@ fn is_uuid(s: &str) -> bool {
     s.len() == 36 && uuid::Uuid::try_parse(s).is_ok()
 }
 
-/// Modèle sûr à écrire : 1 à 128 caractères de `A-Za-z0-9._:/@[]-`.
-fn safe_model(m: &str) -> bool {
+/// Modèle sûr à écrire : 1 à 128 caractères de `A-Za-z0-9._:/@[]-`, sans `-` en tête (il serait lu
+/// comme une option).
+pub(crate) fn safe_model(m: &str) -> bool {
     (1..=128).contains(&m.len())
+        && !m.starts_with('-')
         && m.chars()
             .all(|c| c.is_ascii_alphanumeric() || "._:/@[]-".contains(c))
 }
 
 /// Effort sûr : 1 à 32 lettres ou chiffres ASCII (`low`, `high`, `xhigh`…).
-fn safe_effort(e: &str) -> bool {
+pub(crate) fn safe_effort(e: &str) -> bool {
     (1..=32).contains(&e.len()) && e.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
@@ -242,7 +244,7 @@ impl Agents {
     }
 
     /// Pose (ou efface) le bandeau de `id` ; un changement est publié (`AgentChanged`).
-    fn set_banner(&self, id: &str, banner: Option<v1::AgentBanner>) {
+    pub(crate) fn set_banner(&self, id: &str, banner: Option<v1::AgentBanner>) {
         let changed = {
             let mut banners = self.banners.lock().unwrap_or_else(|e| e.into_inner());
             match banner {
@@ -281,14 +283,27 @@ impl Agents {
         }
     }
 
+    /// Écriture d'une commande (reprise, lancement) au shell de `id` : `None` si une autre y est déjà en
+    /// cours. Jamais deux écritures à la fois dans un terminal ; la garde rend la place à sa destruction.
+    pub(crate) fn try_writing(self: &Arc<Self>, id: &str) -> Option<Writing> {
+        let mut writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        writing.insert(id.to_owned()).then(|| Writing {
+            agents: self.clone(),
+            id: id.to_owned(),
+        })
+    }
+
     /// Shell neuf d'un terminal restauré dont le PTY a été perdu (signal `Reborn`, jamais pour un démon
     /// redémarré seul qui retrouve son pty-host) : sa session restée ouverte est reprise à la première
     /// invite, sous la barrière d'écriture, une seule fois ; garde-fou si la commande a été écrite à
-    /// l'invite.
+    /// l'invite. Une reprise déjà en cours (« Réessayer ») : rien.
     pub(crate) async fn resume_restored(self: &Arc<Self>, id: &str) {
         if self.current_row(id).is_none() {
             return;
         }
+        let Some(writing) = self.try_writing(id) else {
+            return;
+        };
         let events = self.terminals.events();
         let Some((ready, _)) = self.terminals.readiness(id) else {
             return;
@@ -297,21 +312,29 @@ impl Agents {
         let Ok(_entered) = self.writes.enter().await else {
             return;
         };
-        let guard = self.terminals.events();
+        let after = self.terminals.events();
         match self.resume_now(id).await {
-            Ok(()) if at_prompt => self.guard(id, guard),
-            Ok(()) => tracing::info!(
-                terminal = id,
-                "reprise écrite sans invite : pas de garde-fou"
-            ),
+            Ok(()) if at_prompt => self.guard(id, after, writing),
+            Ok(()) => {
+                tracing::info!(
+                    terminal = id,
+                    "reprise écrite sans invite : pas de garde-fou"
+                );
+                drop(writing);
+                self.forget_unseen_resume(id, after);
+            }
             Err(e) if e.code == "not_found" => {}
             Err(e) => tracing::info!(terminal = id, code = e.code, "reprise : {}", e.message),
         }
     }
 
     /// « Réessayer » (`AgentResume`, sous la barrière de la requête) : la reprise de la session ouverte de
-    /// `id` refaite tout de suite si le shell est à l'invite (sinon `busy`), avec le même garde-fou.
+    /// `id` refaite tout de suite si le shell est à l'invite (sinon `busy`), avec le même garde-fou. Une
+    /// reprise déjà en cours (automatique, ou un autre « Réessayer ») : `busy`.
     pub(crate) async fn resume_request(self: &Arc<Self>, id: &str) -> Result<(), v1::Error> {
+        let writing = self
+            .try_writing(id)
+            .ok_or_else(|| err("busy", "reprise déjà en cours"))?;
         if !self.terminals.knows(id) {
             return Err(err("not_found", format!("terminal {id} inconnu")));
         }
@@ -329,7 +352,7 @@ impl Agents {
         }
         let guard = self.terminals.events();
         self.resume_now(id).await?;
-        self.guard(id, guard);
+        self.guard(id, guard, writing);
         Ok(())
     }
 
@@ -403,43 +426,100 @@ impl Agents {
         }
     }
 
-    /// Garde-fou : si le shell de `id` revient à l'invite (OSC 133 A, shell au premier plan, sonde
-    /// `IDLE`) dans les 10 s, bandeau « Reprise échouée » et marque de reprise effacée ; jamais de
-    /// nouvelle tentative automatique. `events` : abonnement pris avant l'écriture de la commande.
-    fn guard(self: &Arc<Self>, id: &str, mut events: broadcast::Receiver<v1::Event>) {
-        let (agents, id) = (self.clone(), id.to_owned());
-        tokio::spawn(async move {
-            let returned = async {
-                loop {
-                    match events.recv().await {
-                        Ok(v1::Event {
-                            kind: Some(v1::event::Kind::TerminalCommand(c)),
-                        }) if c.terminal_id == id && c.phase() == v1::CommandPhase::Prompt => {
-                            let shell = matches!(
-                                agents.foreground_lookup(&id, Duration::ZERO).await,
-                                Some((_, None))
-                            );
-                            if shell
-                                && matches!(
-                                    agents.terminals.probe(&id).await,
-                                    Ok(v1::ProbeState::Idle)
-                                )
-                            {
-                                return true;
-                            }
-                        }
-                        Ok(_) | Err(RecvError::Lagged(_)) => {}
-                        Err(RecvError::Closed) => return false,
+    /// Attend le retour du shell de `id` à l'invite : OSC 133 A, shell au premier plan, sonde `IDLE` (un
+    /// repère forgé par l'agent ne compte pas). Faux si le terminal sort ou si le canal ferme.
+    async fn back_at_prompt(&self, events: &mut broadcast::Receiver<v1::Event>, id: &str) -> bool {
+        loop {
+            match events.recv().await {
+                Ok(v1::Event {
+                    kind: Some(v1::event::Kind::TerminalCommand(c)),
+                }) if c.terminal_id == id && c.phase() == v1::CommandPhase::Prompt => {
+                    let shell = matches!(
+                        self.foreground_lookup(id, Duration::ZERO).await,
+                        Some((_, None))
+                    );
+                    if shell && matches!(self.terminals.probe(id).await, Ok(v1::ProbeState::Idle)) {
+                        return true;
                     }
                 }
-            };
+                Ok(v1::Event {
+                    kind: Some(v1::event::Kind::TerminalExited(e)),
+                }) if e.terminal_id == id => return false,
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return false,
+            }
+        }
+    }
+
+    /// Garde-fou : si le shell de `id` revient à l'invite dans les 10 s, marque de reprise effacée et, si
+    /// la session est encore ouverte (un `/exit` l'a close), bandeau « Reprise échouée » ; jamais de
+    /// nouvelle tentative automatique. `events` : abonnement pris avant l'écriture de la commande ;
+    /// `writing` : rendue à la fin du garde-fou.
+    fn guard(
+        self: &Arc<Self>,
+        id: &str,
+        mut events: broadcast::Receiver<v1::Event>,
+        writing: Writing,
+    ) {
+        let (agents, id) = (self.clone(), id.to_owned());
+        tokio::spawn(async move {
+            let _writing = writing;
+            let returned = agents.back_at_prompt(&mut events, &id);
             if tokio::time::timeout(GUARD, returned).await.unwrap_or(false) {
                 tracing::info!(terminal = id, "reprise échouée : invite revenue");
                 agents.mark_resumed(&id, 0);
-                let text = "Reprise échouée".to_owned();
-                agents.set_banner(&id, Some(banner(v1::BannerKind::ResumeFailed, text)));
+                if agents.current_row(&id).is_some() {
+                    let text = "Reprise échouée".to_owned();
+                    agents.set_banner(&id, Some(banner(v1::BannerKind::ResumeFailed, text)));
+                }
             }
         });
+    }
+
+    /// Reprise écrite sans invite (pas de garde-fou) : une fois la commande lancée par le shell (OSC 133
+    /// C), la première invite qui suit efface la marque de reprise, que l'agent se soit montré ou non ;
+    /// un agent lancé ensuite à la main n'en hérite pas. Le shell sans intégration n'a ni l'un ni l'autre :
+    /// la tâche finit avec le terminal.
+    fn forget_unseen_resume(
+        self: &Arc<Self>,
+        id: &str,
+        mut events: broadcast::Receiver<v1::Event>,
+    ) {
+        let (agents, id) = (self.clone(), id.to_owned());
+        tokio::spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(v1::Event {
+                        kind: Some(v1::event::Kind::TerminalCommand(c)),
+                    }) if c.terminal_id == id && c.phase() == v1::CommandPhase::Running => break,
+                    Ok(v1::Event {
+                        kind: Some(v1::event::Kind::TerminalExited(e)),
+                    }) if e.terminal_id == id => return,
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return,
+                }
+            }
+            if agents.back_at_prompt(&mut events, &id).await {
+                agents.mark_resumed(&id, 0);
+            }
+        });
+    }
+}
+
+/// Une écriture en cours au shell d'un terminal (`Agents::try_writing`).
+pub(crate) struct Writing {
+    agents: Arc<Agents>,
+    id: String,
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        let mut writing = self
+            .agents
+            .writing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        writing.remove(&self.id);
     }
 }
 
@@ -490,6 +570,10 @@ mod tests {
         );
         assert_eq!(banner, None);
         // Mots non sûrs : ignorés, jamais écrits.
+        r.model = Some("--dangerously-skip-permissions".into());
+        r.effort = None;
+        let (line, _) = run(plan(&r, here, Some(&cwd), None, Shell::Posix, None));
+        assert_eq!(line, format!("claude --resume {ID}"), "option en tête");
         r.model = Some("m; rm -rf ~".into());
         r.effort = Some("high'".into());
         let (line, _) = run(plan(&r, here, Some(&cwd), None, Shell::Posix, None));

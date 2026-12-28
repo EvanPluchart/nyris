@@ -855,7 +855,9 @@ pub struct LaunchSpec<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub session_id: Option<&'a str>,
-    pub permission: Option<&'a str>,
+    /// Drapeaux de permission choisis par le démon (`--permission-mode acceptEdits`,
+    /// `-s workspace-write`…), posés après le modèle et l'effort, avant l'invite.
+    pub permission_args: &'a [String],
 }
 
 /// Reprise d'une session.
@@ -907,7 +909,8 @@ pub fn launch_argv(def: &AgentDef, spec: &LaunchSpec) -> Vec<String> {
     if let (Some(flag), Some(id)) = (def.session_flag, spec.session_id) {
         argv.extend([flag.to_owned(), id.to_owned()]);
     }
-    argv.extend(options(def, spec.model, spec.effort, spec.permission));
+    argv.extend(options(def, spec.model, spec.effort, None));
+    argv.extend(spec.permission_args.iter().cloned());
     if let Some(prompt) = spec.prompt.map(str::trim).filter(|p| !p.is_empty()) {
         match def.prompt {
             PromptMode::Argv => {

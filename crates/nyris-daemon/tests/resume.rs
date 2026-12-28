@@ -20,6 +20,30 @@ use tokio::time::sleep;
 
 const WAIT: Duration = Duration::from_secs(20);
 
+/// `PATH` fermé du démon et de ses shells : `$HOME/bin` (faux agents) et des liens vers les seuls outils
+/// nécessaires, pris dans `/usr/bin` et `/bin` (jamais le `PATH` du test) ; un vrai `claude`, `codex` ou
+/// `omp` ne peut jamais être détecté ni lancé.
+fn closed_path(home: &Path, root: &Path) -> String {
+    const TOOLS: [&str; 20] = [
+        "sh", "bash", "git", "touch", "mv", "rm", "mkdir", "cat", "env", "sleep", "ps", "lsof",
+        "uname", "sed", "awk", "tr", "head", "tail", "dirname", "ls",
+    ];
+    let tools = root.join("tools");
+    if !tools.exists() {
+        std::fs::create_dir_all(&tools).unwrap();
+        for name in TOOLS {
+            let found = ["/usr/bin", "/bin"]
+                .into_iter()
+                .map(|d| Path::new(d).join(name))
+                .find(|p| p.is_file());
+            if let Some(found) = found {
+                std::os::unix::fs::symlink(found, tools.join(name)).unwrap();
+            }
+        }
+    }
+    format!("{}:{}", home.join("bin").display(), tools.display())
+}
+
 /// Dossier temporaire : données de Nyris, `HOME`, configuration git, dépôts ; pty-host et démon.
 struct Home {
     paths: Paths,
@@ -71,7 +95,7 @@ impl Home {
             .envs(common::test_git::isolated_env(root))
             .env("NYRIS_LOGIN_ENV", "0")
             .env("NYRIS_AGENT_INTEGRATIONS", "0")
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("PATH", closed_path(home, root))
             .env("HOME", home)
             .env("USER", "nyris-test")
             .env("SHELL", "/bin/sh")
@@ -116,10 +140,15 @@ impl Home {
         .unwrap();
     }
 
-    /// Faux agent de reprise (`agents.claude.command`) : note ses arguments (une ligne par lancement dans
-    /// `$HOME/resumed`), puis joue `script`.
+    /// Faux agent de reprise (`agents.claude.command`) : note son dossier (`$HOME/resumed-pwd`) et ses
+    /// arguments (une ligne par lancement dans `$HOME/resumed`), puis joue `script` (`gate N` attend que le
+    /// test crée `$HOME/gate-N`).
     fn resume_script(&self, script: &str) {
-        let body = format!("printf '%s\\n' \"$*\" >> \"$HOME/resumed\"\n{script}\n");
+        let body = format!(
+            "gate() {{ while [ ! -e \"$HOME/gate-$1\" ]; do sleep 0.02; done; }}\n\
+             printf '%s\\n' \"$PWD\" >> \"$HOME/resumed-pwd\"\n\
+             printf '%s\\n' \"$*\" >> \"$HOME/resumed\"\n{script}\n"
+        );
         std::fs::write(self.home.join("resume.sh"), body).unwrap();
     }
 
@@ -484,6 +513,12 @@ async fn resume_after_sigterm() {
     home.reboot().await;
     let runs = home.resumed_until(1).await;
     assert_eq!(runs, [format!("--resume {SID}")]);
+    // Même dossier que la session : aucun `cd` écrit, l'agent repart là où il était.
+    let pwd = std::fs::read_to_string(home.home.join("resumed-pwd")).unwrap();
+    assert_eq!(
+        pwd.lines().collect::<Vec<_>>(),
+        [home.home.to_str().unwrap()]
+    );
     let deadline = Instant::now() + WAIT;
     while session_state(&home, &id).2 != 1 {
         assert!(Instant::now() < deadline, "reprise jamais comptée");
@@ -637,4 +672,176 @@ async fn kill_closes_pty_death_does_not() {
         sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(home.sessions(&died), [(SID.to_owned(), None, None)]);
+}
+
+/// Code d'erreur d'une requête `AgentResume` sur `id` ; `None` : acceptée.
+async fn resume_code(conn: &Connection, id: &str) -> Option<String> {
+    let req = Method::AgentResume(v1::AgentResume {
+        terminal_id: id.into(),
+    });
+    match conn.request(req).await {
+        Ok(response::Result::Ok(_)) => None,
+        Err(nyris_runtime::client::ClientError::Daemon(e)) => Some(e.code),
+        other => panic!("Ok ou erreur attendu : {other:?}"),
+    }
+}
+
+/// Deux « Réessayer » ensemble : l'un part, l'autre est refusé (`busy`) ; une seule ligne écrite.
+#[tokio::test]
+async fn concurrent_resume_requests_write_once() {
+    let mut home = Home::start().await;
+    home.prompt_marks();
+    home.resume_script("exit 1");
+    let conn = home.conn().await;
+    let id = agent_terminal(&home, &conn, "gate 1").await;
+    drop(conn);
+    home.reboot().await;
+    let conn = home.conn().await;
+    let failed = |b: Option<&v1::AgentBanner>| {
+        b.is_some_and(|b| b.kind == v1::BannerKind::ResumeFailed as i32)
+    };
+    banner_until(&conn, &id, "reprise échouée", failed).await;
+    sentinel(&home, &conn, &id, "after-1").await;
+    // La reprise suivante tient : son garde-fou garde la place pendant l'essai concurrent.
+    home.resume_script("gate again");
+    let (a, b) = tokio::join!(resume_code(&conn, &id), resume_code(&conn, &id));
+    let mut codes = vec![a, b];
+    codes.sort();
+    assert_eq!(codes, [None, Some("busy".to_owned())]);
+    home.resumed_until(2).await;
+    std::fs::write(home.home.join("gate-again"), "").unwrap();
+    sentinel(&home, &conn, &id, "after-2").await;
+    assert_eq!(home.resumed().len(), 2, "une seule ligne écrite");
+}
+
+/// `AgentResume` pendant que l'agent tourne : `busy` ; à l'invite, identifiant qui n'est pas un UUID :
+/// `resume_invalid` et bandeau « Session non reprise : identifiant invalide ».
+#[tokio::test]
+async fn resume_request_refusals() {
+    let home = Home::start().await;
+    let conn = home.conn().await;
+    let id = home.terminal(&conn, &home.home, "").await;
+    let line = fake_agent(&home.home, "hook SessionStart s1; gate 1");
+    conn.terminal_input(&id, line.as_bytes()).await.unwrap();
+    home.sessions_until(&id, "session ouverte", |rows| rows.len() == 1)
+        .await;
+    assert_eq!(resume_code(&conn, &id).await.as_deref(), Some("busy"));
+    std::fs::write(home.home.join("gate-1"), "").unwrap();
+    sentinel(&home, &conn, &id, "after").await;
+    assert_eq!(
+        resume_code(&conn, &id).await.as_deref(),
+        Some("resume_invalid")
+    );
+    let banner = banner_until(&conn, &id, "refus", |b| b.is_some())
+        .await
+        .unwrap();
+    assert_eq!(banner.kind, v1::BannerKind::NotResumed as i32);
+    assert_eq!(banner.text, "Session non reprise : identifiant invalide");
+    assert_eq!(
+        resume_code(&conn, "inconnu").await.as_deref(),
+        Some("not_found")
+    );
+}
+
+/// Terminal d'agent (`TerminalCreate.agent`) : la commande part à la première invite du shell, avec
+/// l'identifiant de session choisi par Nyris, le modèle, la permission et l'invite ; la session est
+/// rangée avec ces choix, l'invite qui précède l'agent ne la clôt pas, celle qui suit sa sortie si.
+#[tokio::test]
+async fn launch_types_after_prompt() {
+    let home = Home::start().await;
+    home.prompt_marks();
+    home.resume_script("gate launched");
+    // Installe le faux `claude` (copie de `bash`) de la surcharge `agents.claude.command`.
+    fake_agent(&home.home, "");
+    let conn = home.conn().await;
+    let create = v1::TerminalCreate {
+        cwd: home.home.to_string_lossy().into_owned(),
+        cols: 100,
+        rows: 30,
+        agent: Some(v1::AgentLaunch {
+            agent: "claude".into(),
+            prompt: "fix it".into(),
+            model: "opus".into(),
+            permission: v1::Permission::AcceptEdits as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let id = conn.terminal_create(create).await.unwrap();
+    let runs = home.resumed_until(1).await;
+    let rows = home
+        .sessions_until(&id, "session lancée", |rows| rows.len() == 1)
+        .await;
+    let sid = rows[0].0.clone();
+    assert!(uuid::Uuid::try_parse(&sid).is_ok(), "{sid}");
+    assert_eq!(
+        runs,
+        [format!(
+            "--session-id {sid} --model opus --permission-mode acceptEdits -- fix it"
+        )]
+    );
+    let db = rusqlite::Connection::open(&home.paths.db_path).unwrap();
+    let stored: (String, Option<String>, Option<String>) = db
+        .query_row(
+            "SELECT agent, model, permission_mode FROM agent_sessions WHERE terminal_id = ?1",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        stored,
+        (
+            "claude".into(),
+            Some("opus".into()),
+            Some("acceptEdits".into())
+        )
+    );
+    let list = conn.terminal_list().await.unwrap();
+    let info = list.iter().find(|t| t.terminal_id == id).unwrap();
+    assert!(!info.pending_launch);
+    // Toujours ouverte pendant que l'agent tourne.
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(home.sessions(&id)[0].2, None);
+    std::fs::write(home.home.join("gate-launched"), "").unwrap();
+    let rows = home
+        .sessions_until(&id, "close à l'invite", |rows| rows[0].2.is_some())
+        .await;
+    assert_eq!(rows[0].2.as_deref(), Some("prompt"));
+    // Rien n'attend plus : « Lancer quand même » ne trouve rien.
+    let now = Method::AgentLaunchNow(v1::AgentLaunchNow {
+        terminal_id: id.clone(),
+    });
+    match conn.request(now).await {
+        Err(nyris_runtime::client::ClientError::Daemon(e)) => assert_eq!(e.code, "not_found"),
+        other => panic!("not_found attendu : {other:?}"),
+    }
+}
+
+/// Agent absent du `PATH` fermé, ou dont la surcharge de commande n'existe pas : `agent_not_installed` ;
+/// agent inconnu, ou `argv` avec un agent : `invalid_argument` ; aucun terminal créé.
+#[tokio::test]
+async fn not_installed_refused() {
+    let home = Home::start().await;
+    let conn = home.conn().await;
+    let create = |agent: &str, argv: Vec<String>| v1::TerminalCreate {
+        argv,
+        agent: Some(v1::AgentLaunch {
+            agent: agent.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let code = async |req: v1::TerminalCreate| match conn.terminal_create(req).await {
+        Err(nyris_runtime::client::ClientError::Daemon(e)) => e.code,
+        other => panic!("erreur du démon attendue : {other:?}"),
+    };
+    assert_eq!(code(create("codex", vec![])).await, "agent_not_installed");
+    assert_eq!(code(create("claude", vec![])).await, "agent_not_installed");
+    assert_eq!(code(create("inconnu", vec![])).await, "invalid_argument");
+    fake_agent(&home.home, "");
+    assert_eq!(
+        code(create("claude", vec!["/bin/sh".into()])).await,
+        "invalid_argument"
+    );
+    assert!(conn.terminal_list().await.unwrap().is_empty());
 }

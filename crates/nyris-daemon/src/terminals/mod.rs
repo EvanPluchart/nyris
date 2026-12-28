@@ -492,6 +492,11 @@ impl Terminals {
         Some((meta.shell_ready, meta.cwd.clone()))
     }
 
+    /// Repères OSC 133 A lus dans le terminal `id` depuis le lancement du démon ; `None` : inconnu.
+    pub(crate) fn prompts(&self, id: &str) -> Option<u64> {
+        Some(self.get(id)?.meta().prompts)
+    }
+
     /// Les `n` dernières lignes de texte du terminal `id`, historique puis écran : lignes repliées
     /// rejointes, blancs de fin ôtés. `None` : terminal inconnu ou fermé.
     pub(crate) async fn tail(&self, id: &str, n: usize) -> Option<Vec<String>> {

@@ -288,6 +288,10 @@ pub(crate) async fn start(
         }
         (checkout, folder)
     };
+    // Agent demandé : refusé avant tout git s'il ne peut pas partir (non installé, désactivé, invalide).
+    if let (Some(launch), Some(agents)) = (&req.agent, &ctx.agents) {
+        agents.prepare_launch(launch).await?;
+    }
     let (setup, local_only) = main_setup(ctx, &checkout, folder).await?;
     if needs_decision(&req, &setup, local_only) {
         return Err(err(
@@ -793,12 +797,21 @@ async fn create_folder(
     let id = ctx
         .projects
         .db()
-        .in_transaction(|db| write_metadata(db, row));
+        .in_transaction(|db| write_metadata(db, row.clone()));
     let id = id.map_err(db_err)?;
     ctx.projects.changed();
+    let mut warnings = Vec::new();
+    if let Some(launch) = &req.agent {
+        let ws = WorkspaceRow {
+            id: id.clone(),
+            ..row
+        };
+        warnings = agent_tab(ctx, &ws, launch, None, None, false).await;
+    }
     Ok(v1::OperationResult {
         project_id: req.project_id.clone(),
         workspace_id: id,
+        warnings,
         ..Default::default()
     })
 }
@@ -1028,9 +1041,12 @@ async fn create_worktree(
 
     op.progress("Setup", None, "");
     let setup = run_setup(ctx, op, req, checkout, &ws, &mut warnings, strict).await?;
+    // `wait-for-setup` (J6b) : les commandes d'onglet et l'agent attendent la réussite du setup.
+    let commands = setup.tabs.iter().any(|t| t.command.is_some());
+    let wait_setup = (commands || req.agent.is_some()) && waits_for_setup(ctx, checkout, &ws).await;
     // Sans attendre la fin du setup ; créés avant la fin de l'opération, l'espace activé les montre.
     if op.check().is_ok() {
-        let tabs = default_tabs::open(ctx, &ws, &setup.tabs, setup.approved).await;
+        let tabs = default_tabs::open(ctx, &ws, &setup.tabs, setup.approved, wait_setup).await;
         warnings.extend(tabs);
     }
     // PR ou issue : `issueCommand` (spec §5.15), URL et numéro de l'élément.
@@ -1046,16 +1062,26 @@ async fn create_worktree(
         }
         None => None,
     };
-    if let Some((title, url, host, number)) = linked
-        && op.check().is_ok()
-    {
-        let linked = Linked {
-            title,
-            url,
-            host,
-            number,
-        };
-        warnings.extend(issue_tab(ctx, req, checkout, &ws, &linked, strict).await);
+    match (linked, &req.agent) {
+        _ if op.check().is_err() => {}
+        // L'agent remplace `issueCommand` : l'URL de l'élément (validée) pour invite si elle est vide.
+        (Some((title, url, host, _)), Some(launch)) => {
+            let url = nyris_runtime::quote::artifact_url_ok(url, host).then_some(url.as_str());
+            warnings.extend(agent_tab(ctx, &ws, launch, Some(title), url, wait_setup).await);
+        }
+        (Some((title, url, host, number)), None) => {
+            let linked = Linked {
+                title,
+                url,
+                host,
+                number,
+            };
+            warnings.extend(issue_tab(ctx, req, checkout, &ws, &linked, strict).await);
+        }
+        (None, Some(launch)) => {
+            warnings.extend(agent_tab(ctx, &ws, launch, None, None, wait_setup).await);
+        }
+        (None, None) => {}
     }
     Ok(v1::OperationResult {
         project_id: req.project_id.clone(),
@@ -1064,6 +1090,58 @@ async fn create_worktree(
         setup_skipped: setup.skipped,
         ..Default::default()
     })
+}
+
+/// Politique `wait-for-setup` de l'espace `ws` (`config::waits_for_setup`), lue hors du runtime.
+async fn waits_for_setup(ctx: &OpCtx, checkout: &CheckoutRow, ws: &WorkspaceRow) -> bool {
+    let hooks = LocalHooks::from_json(&checkout.hook_settings_json);
+    let (root, settings) = (PathBuf::from(&ws.path), ctx.settings.clone());
+    let read = move || {
+        let fallback = crate::agents::settings::read(&settings, None).setup_startup;
+        super::config::waits_for_setup(&hooks, &root, fallback.as_deref())
+    };
+    tokio::task::spawn_blocking(read).await.unwrap_or(false)
+}
+
+/// Onglet d'agent d'un nouvel espace (`WorkspaceCreate.agent`, J6b) : titre `title` (élément lié), invite
+/// `issue_url` si celle demandée est vide ; avec `wait_setup`, la commande attend la réussite du setup.
+/// Un échec n'est qu'un avertissement (`agent_launch_failed`) : l'espace existe.
+async fn agent_tab(
+    ctx: &OpCtx,
+    ws: &WorkspaceRow,
+    launch: &v1::AgentLaunch,
+    title: Option<String>,
+    issue_url: Option<&str>,
+    wait_setup: bool,
+) -> Vec<String> {
+    let Some(agents) = &ctx.agents else {
+        return vec!["agent_launch_failed".into()];
+    };
+    let mut launch = launch.clone();
+    if launch.prompt.trim().is_empty()
+        && let Some(url) = issue_url
+    {
+        launch.prompt = url.into();
+    }
+    let create = v1::TerminalCreate {
+        workspace_id: ws.id.clone(),
+        cwd: ws.path.clone(),
+        background: true,
+        tab_title: title.unwrap_or_default(),
+        agent: Some(launch),
+        ..Default::default()
+    };
+    let hold = wait_setup.then(|| {
+        let outcome = default_tabs::setup_outcome(ctx.projects.clone(), ws.id.clone());
+        Box::pin(outcome) as crate::agents::launch::SetupHold
+    });
+    match agents.launch_terminal(create, hold).await {
+        Ok(_) => Vec::new(),
+        Err(e) => {
+            tracing::warn!(workspace = %ws.id, code = %e.code, "agent non lancé : {}", e.message);
+            vec!["agent_launch_failed".into()]
+        }
+    }
 }
 
 /// PR ou issue d'où part un espace, pour `issue_tab` : titre de l'onglet (`#5`, `!45`), URL, hôte, numéro.
@@ -1133,7 +1211,7 @@ async fn issue_tab(
         command,
         color: None,
     };
-    warnings.extend(default_tabs::open(ctx, ws, &[tab], true).await);
+    warnings.extend(default_tabs::open(ctx, ws, &[tab], true, false).await);
     warnings
 }
 

@@ -862,6 +862,14 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
     }
     match method {
         Some(Method::GetStatus(_)) => response::Result::Status(status(&state)),
+        // Terminal d'agent (J6b) : shell, puis la commande de l'agent à la première invite.
+        Some(Method::TerminalCreate(create)) if create.agent.is_some() => state
+            .agents
+            .launch_terminal(create, None)
+            .await
+            .map_or_else(Error, |terminal_id| {
+                response::Result::TerminalCreated(v1::TerminalCreated { terminal_id })
+            }),
         Some(Method::TerminalCreate(create)) => terminals
             .create(create)
             .await
@@ -873,6 +881,7 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             for t in &mut items {
                 t.agent = state.agents.state_of(&t.terminal_id);
                 t.banner = state.agents.banner_of(&t.terminal_id);
+                t.pending_launch = state.agents.pending_launch(&t.terminal_id);
             }
             response::Result::Terminals(v1::Terminals { items })
         }
@@ -1279,10 +1288,8 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         // Reprise et bandeaux (J6b, tâche 7), sous la barrière d'écriture (`mutates`).
         Some(Method::AgentResume(r)) => ok(state.agents.resume_request(&r.terminal_id).await),
         Some(Method::AgentBannerDismiss(r)) => ok(state.agents.dismiss_banner(&r.terminal_id)),
-        // J6b : bras remplacé à la tâche 8 (lancement).
-        Some(Method::AgentLaunchNow(_)) => {
-            Error(projects::err("unsupported", "not implemented yet"))
-        }
+        // « Lancer quand même » (J6b), sous la barrière d'écriture (`mutates`).
+        Some(Method::AgentLaunchNow(r)) => ok(state.agents.launch_now(&r.terminal_id).await),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -2446,7 +2453,7 @@ mod tests {
             "invalid_argument"
         );
         let writes = [
-            (Method::AgentLaunchNow(Default::default()), "unsupported"),
+            (Method::AgentLaunchNow(Default::default()), "not_found"),
             (Method::AgentResume(Default::default()), "not_found"),
             (Method::AgentBannerDismiss(Default::default()), "not_found"),
         ];
