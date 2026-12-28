@@ -5822,6 +5822,12 @@ mod daemon_tests {
             .unwrap();
         let claude = dir.path().join("claude");
         std::fs::copy(bash, &claude).unwrap();
+        // macOS 27 tue au lancement la copie d'un binaire système (SIGKILL) : signature ad hoc.
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("/usr/bin/codesign")
+            .args(["-f", "-s", "-"])
+            .arg(&claude)
+            .output();
         let frozen = r#"[ -z "$NYRIS_HOOK" ] || "$NYRIS_HOOK" hook claude >/dev/null 2>&1 || : # nyris-agent-hook"#
             .replace('\'', r"'\''");
         let gates = dir.path().display().to_string();
@@ -7393,6 +7399,35 @@ mod right_bar_tests {
             )
             .is_empty()
         );
+    }
+
+    /// Toasts « Démon trop ancien » montrés à la connexion d'un démon aux capacités `caps`.
+    fn old_daemon_toasts(cx: &mut TestAppContext, caps: &[&str]) -> Vec<String> {
+        let fake = Fake::with(cx, caps, &[], Vec::new());
+        let (_shell, cx) = super::tests::setup(cx, "[]");
+        let link = cx.update(|_, cx| Link::global(cx)).unwrap();
+        link.update(cx, |l, cx| {
+            for load in l.connected(fake.conn.clone(), false, cx) {
+                load.detach();
+            }
+        });
+        until(cx, "prête", |cx| link.read_with(cx, |l, _| l.ready()));
+        crate::daemon_link::OLD_DAEMON_TOASTS.with(|t| t.borrow().clone())
+    }
+
+    /// Démon J5 (sans `agent.v1`) : le toast « Démon trop ancien » des agents (spec J6 §3).
+    #[gpui::test]
+    fn old_daemon_without_agents_toasts(cx: &mut TestAppContext) {
+        let toasts = old_daemon_toasts(cx, &crate::daemon_link::tests::J5);
+        assert_eq!(toasts, [crate::daemon_link::NO_AGENT]);
+    }
+
+    /// Démon J6a (`agent.v1`) : aucun toast « Démon trop ancien ».
+    #[gpui::test]
+    fn agent_daemon_has_no_old_toast(cx: &mut TestAppContext) {
+        let mut caps = crate::daemon_link::tests::J5.to_vec();
+        caps.push(nyris_protocol::CAP_AGENT);
+        assert!(old_daemon_toasts(cx, &caps).is_empty());
     }
 
     /// Démon J4 (`layout.tabs.v1` sans `git.v1`) : barre absente, même ouverte ; un toast « Démon

@@ -174,7 +174,11 @@ impl Tracker {
         if let Some(def) = find(&ev.agent) {
             self.agent = Some(def.id);
         }
-        self.hook_at = Some(now_ms);
+        // `statusLine` (toutes les 15 s) ne dit rien de l'état : il ne retient ni le repli sur OSC 7501
+        // après 2 min de silence des hooks, ni l'effacement à la sortie de l'agent.
+        if ev.event != "StatusLine" {
+            self.hook_at = Some(now_ms);
+        }
         if !ev.session_id.is_empty() && ev.event != "StatusLine" {
             if ev.session_id != self.session_id {
                 self.session_title.clear();
@@ -196,7 +200,14 @@ impl Tracker {
         if !ev.message.is_empty() {
             self.line = clean_notice(&ev.message, LINE_MAX);
         }
-        if let Some((status, kind)) = hook_state(ev, self.seen) {
+        // `PreToolUse` est asynchrone et peut arriver après le `PermissionRequest` de la même commande, au
+        // même `stamp_ms` ou plus tard : il ne lève pas un `blocked`. `PostToolUse`, `PostToolBatch`,
+        // `ElicitationResult`, `UserPromptSubmit`, `Stop`, `Interrupt` et `SessionEnd` le lèvent.
+        let keep_blocked = ev.event == "PreToolUse"
+            && self
+                .hook
+                .is_some_and(|h| h.status == v1::AgentStatus::Blocked);
+        if let Some((status, kind)) = hook_state(ev, self.seen).filter(|_| !keep_blocked) {
             if status == v1::AgentStatus::Working {
                 self.line.clear();
             }
@@ -433,6 +444,34 @@ mod tests {
         assert_eq!(t.state().unwrap().agent, "claude");
     }
 
+    /// `PreToolUse` reçu après le `PermissionRequest` de la même commande (même horodatage ou plus tard) :
+    /// reste `blocked` ; `PostToolUse` (outil approuvé) le lève, comme `Stop` ou `UserPromptSubmit`.
+    #[test]
+    fn pre_tool_use_keeps_blocked() {
+        for lift in [
+            "PostToolUse",
+            "UserPromptSubmit",
+            "Stop",
+            "Interrupt",
+            "SessionEnd",
+        ] {
+            let mut t = Tracker::default();
+            t.step(hook("UserPromptSubmit"), 0);
+            t.step(hook("PermissionRequest"), 10);
+            t.step(hook("PreToolUse"), 10);
+            assert_eq!(status(&t), Some((S::Blocked, K::Permission)), "même ms");
+            t.step(hook("PreToolUse"), 12);
+            assert_eq!(status(&t), Some((S::Blocked, K::Permission)), "plus tard");
+            t.step(hook(lift), 13);
+            assert_ne!(status(&t).map(|s| s.0), Some(S::Blocked), "{lift}");
+        }
+        // Hors `blocked`, `PreToolUse` mène toujours à `working`.
+        let mut t = Tracker::default();
+        t.step(hook("Stop"), 0);
+        t.step(hook("PreToolUse"), 1);
+        assert_eq!(status(&t), Some((S::Working, K::None)));
+    }
+
     /// `blocked` par hook puis rapport 7501 `working` : reste `blocked` ; après 2 min de silence des hooks
     /// et un rapport `working` : `working`.
     #[test]
@@ -447,6 +486,18 @@ mod tests {
         // Un hook reparle : il reprend la main.
         t.step(hook("Stop"), HOOK_SILENCE_MS + 2);
         assert_eq!(status(&t), Some((S::Done, K::None)));
+    }
+
+    /// `StatusLine` ne compte pas comme un hook qui parle : après 2 min sans autre hook, un rapport 7501
+    /// reprend la main.
+    #[test]
+    fn status_line_is_not_hook_activity() {
+        let mut t = Tracker::default();
+        t.step(hook("PermissionRequest"), 0);
+        t.step(hook("StatusLine"), HOOK_SILENCE_MS);
+        t.step(osc("working", None), HOOK_SILENCE_MS + 1);
+        assert_eq!(status(&t), Some((S::Working, K::None)));
+        assert_eq!(t.state().unwrap().source(), v1::StateSource::Osc);
     }
 
     /// `blocked` par hook, puis `working` répété par 7501 pendant plus de 2 min (Claude, question

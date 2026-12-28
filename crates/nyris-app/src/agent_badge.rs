@@ -41,7 +41,8 @@ pub(crate) fn badge(state: &v1::AgentState, tokens: &NyrisTokens) -> Option<Badg
     let name = agent_name(&state.agent);
     let (color, icon, what) = match state.status() {
         v1::AgentStatus::Unspecified => return None,
-        v1::AgentStatus::Working => (tokens.agent_working, None, "travaille"),
+        // Icône d'activité : jamais confondu avec le point non-lu ambre posé à côté.
+        v1::AgentStatus::Working => (tokens.agent_working, Some(IconName::Activity), "travaille"),
         v1::AgentStatus::Blocked => match state.kind() {
             v1::BlockKind::Question => (
                 tokens.agent_waiting,
@@ -476,7 +477,7 @@ mod tests {
                 K::None,
                 false,
                 t.agent_working,
-                None,
+                Some(IconName::Activity),
                 "Claude travaille",
             ),
             (

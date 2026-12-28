@@ -19,7 +19,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::notification::Notification;
-use nyris_protocol::v1::ProbeState;
+use nyris_protocol::v1::{self, ProbeState};
 use nyris_runtime::client::{ClientError, Connection};
 
 use crate::gpui_tokio::Tokio;
@@ -35,9 +35,10 @@ pub(crate) fn enabled(cx: &App) -> bool {
         .is_none_or(|s| s.settings.terminal().0.confirm_close_running)
 }
 
-/// État du terminal `id` selon le démon ; `Unknown` si la sonde échoue, n'est pas prise en charge, ou
+/// État du terminal `id` selon le démon, et le nom court du programme au premier plan (`Probe.command`,
+/// vide : inconnu ou démon d'avant J6a) ; `Unknown` si la sonde échoue, n'est pas prise en charge, ou
 /// ne répond pas en [`PROBE_TIMEOUT`] (minuterie de GPUI : `advance_clock` la fait passer en test).
-pub(crate) fn probe(conn: Arc<Connection>, id: String, cx: &App) -> Task<ProbeState> {
+pub(crate) fn probe(conn: Arc<Connection>, id: String, cx: &App) -> Task<(ProbeState, String)> {
     #[cfg(test)]
     let ask = tests::fake_probe(cx).unwrap_or_else(|| ask_daemon(conn, id, cx));
     #[cfg(not(test))]
@@ -46,19 +47,19 @@ pub(crate) fn probe(conn: Arc<Connection>, id: String, cx: &App) -> Task<ProbeSt
     cx.background_spawn(async move {
         timed.await.unwrap_or_else(|_| {
             tracing::debug!("sonde sans réponse en {PROBE_TIMEOUT:?}");
-            ProbeState::Unknown
+            (ProbeState::Unknown, String::new())
         })
     })
 }
 
-fn ask_daemon(conn: Arc<Connection>, id: String, cx: &App) -> Task<ProbeState> {
-    let asked = Tokio::spawn(cx, async move { conn.terminal_probe(&id).await });
+fn ask_daemon(conn: Arc<Connection>, id: String, cx: &App) -> Task<(ProbeState, String)> {
+    let asked = Tokio::spawn(cx, async move { conn.terminal_probe_full(&id).await });
     cx.background_spawn(async move {
         match asked.await {
             Ok(result) => state_of(result),
             Err(e) => {
                 tracing::debug!("sonde : {e}");
-                ProbeState::Unknown
+                (ProbeState::Unknown, String::new())
             }
         }
     })
@@ -66,15 +67,27 @@ fn ask_daemon(conn: Arc<Connection>, id: String, cx: &App) -> Task<ProbeState> {
 
 /// Réponse du démon : terminal déjà oublié (`not_found`), rien à arrêter, fermé sans demander ; toute
 /// autre erreur (dont un démon sans la capacité) : inconnu, on demande.
-fn state_of(result: Result<ProbeState, ClientError>) -> ProbeState {
+fn state_of(result: Result<v1::Probe, ClientError>) -> (ProbeState, String) {
     match result {
-        Ok(state) => state,
-        Err(ClientError::Daemon(e)) if e.code == "not_found" => ProbeState::Idle,
+        Ok(probe) => (probe.state(), probe.command),
+        Err(ClientError::Daemon(e)) if e.code == "not_found" => (ProbeState::Idle, String::new()),
         Err(e) => {
             tracing::debug!("sonde : {e}");
-            ProbeState::Unknown
+            (ProbeState::Unknown, String::new())
         }
     }
+}
+
+/// Ce qui tourne, d'après `command` (`Probe.command`) : « Claude travaille » pour un agent du catalogue
+/// (spec J6 §5.2), « « vim » tourne » sinon ; `None` si le nom est inconnu.
+pub(crate) fn running(command: &str) -> Option<String> {
+    if command.is_empty() {
+        return None;
+    }
+    Some(match nyris_runtime::agents::by_process(command) {
+        Some(def) => format!("{} travaille", def.name),
+        None => format!("« {command} » tourne"),
+    })
 }
 
 /// Titre du dialogue. `other` : le panneau sondé n'est plus l'actif, il est nommé par son titre (vide :
@@ -87,24 +100,23 @@ pub(crate) fn heading(other: Option<&str>) -> String {
     }
 }
 
-/// Dialogue `heading` (voir [`heading`]), « Le fermer l'arrêtera. » ; « Fermer quand même » (ou Entrée) appelle `close`, après avoir
+/// Dialogue `heading` (voir [`heading`]), « Le fermer l'arrêtera. », précédé de ce qui tourne si
+/// `command` est connu (voir [`running`]) ; « Fermer quand même » (ou Entrée) appelle `close`, après avoir
 /// écrit `confirm_close_running: false` si « Ne plus demander » est cochée ; « Annuler » (ou Échap)
 /// ferme le dialogue seul. Les actions de gpui-kit n'atteignent pas nos vues : `close` tient ce qu'il
 /// lui faut (un `WeakEntity`).
 pub(crate) fn confirm(
     heading: String,
+    command: &str,
     window: &mut Window,
     cx: &mut App,
     close: impl Fn(&mut Window, &mut App) + 'static,
 ) {
-    confirm_with(
-        heading,
-        "Le fermer l'arrêtera.".into(),
-        true,
-        window,
-        cx,
-        close,
-    );
+    let description = match running(command) {
+        Some(what) => format!("{what}. Le fermer l'arrêtera."),
+        None => "Le fermer l'arrêtera.".into(),
+    };
+    confirm_with(heading, description, true, window, cx, close);
 }
 
 /// [`confirm`] avec son texte (`description`) ; `dont_ask_box` : un programme tourne, la case « Ne
@@ -226,6 +238,8 @@ pub(crate) mod tests {
         /// Réponse imposée à la sonde : `Some(None)` ne répond jamais, `Some(Some(état))` répond
         /// aussitôt ; `None` : vraie sonde.
         pub(crate) static FAKE: RefCell<Option<Option<ProbeState>>> = const { RefCell::new(None) };
+        /// Programme au premier plan rendu par la sonde imposée (`Probe.command`).
+        pub(crate) static FAKE_COMMAND: RefCell<String> = const { RefCell::new(String::new()) };
         /// Sondes lancées.
         pub(crate) static PROBES: Cell<usize> = const { Cell::new(0) };
         /// Titre du dernier dialogue ouvert.
@@ -246,9 +260,22 @@ pub(crate) mod tests {
                 message: String::new(),
             }))
         };
-        assert_eq!(state_of(daemon("not_found")), ProbeState::Idle);
-        assert_eq!(state_of(daemon("unknown_method")), ProbeState::Unknown);
-        assert_eq!(state_of(Ok(ProbeState::Busy)), ProbeState::Busy);
+        assert_eq!(state_of(daemon("not_found")).0, ProbeState::Idle);
+        assert_eq!(state_of(daemon("unknown_method")).0, ProbeState::Unknown);
+        let busy = v1::Probe {
+            state: ProbeState::Busy as i32,
+            command: "claude".into(),
+        };
+        assert_eq!(state_of(Ok(busy)), (ProbeState::Busy, "claude".into()));
+    }
+
+    /// La confirmation nomme ce qui tourne : l'agent du catalogue par son nom, sinon la commande ;
+    /// rien d'inconnu (démon d'avant J6a).
+    #[test]
+    fn close_confirm_names_command() {
+        assert_eq!(running("claude").as_deref(), Some("Claude travaille"));
+        assert_eq!(running("vim").as_deref(), Some("« vim » tourne"));
+        assert_eq!(running(""), None);
     }
 
     /// Panneau sondé qui n'est plus l'actif : nommé par son titre (sinon « un autre panneau ») ;
@@ -266,10 +293,10 @@ pub(crate) mod tests {
         );
     }
 
-    pub(super) fn fake_probe(cx: &App) -> Option<Task<ProbeState>> {
+    pub(super) fn fake_probe(cx: &App) -> Option<Task<(ProbeState, String)>> {
         PROBES.with(|n| n.set(n.get() + 1));
         Some(match FAKE.with(|f| *f.borrow())? {
-            Some(state) => Task::ready(state),
+            Some(state) => Task::ready((state, FAKE_COMMAND.with(|c| c.borrow().clone()))),
             None => cx.background_spawn(std::future::pending()),
         })
     }

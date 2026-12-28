@@ -2606,7 +2606,10 @@ pub(crate) mod tests {
     /// reconnexion : son toast paraît dans la fenêtre ouverte.
     #[gpui::test]
     fn reconnect_reread_too_new_shows_toast(cx: &mut TestAppContext) {
-        let fake = Fake::new(cx, &[("ui.windows", ONE)], Vec::new());
+        // Démon à jour (`agent.v1`) : seul le toast de la version plus récente compte.
+        let mut caps = crate::daemon_link::tests::J5.to_vec();
+        caps.push(nyris_protocol::CAP_AGENT);
+        let fake = Fake::with(cx, &caps, &[("ui.windows", ONE)], Vec::new());
         let (link, handle) = default_written(cx, &fake);
         let toasts = |cx: &mut TestAppContext| {
             cx.update(|cx| {
