@@ -13,7 +13,8 @@ J10). À la date de ce plan (2026-12-28), `main` est à `788e0d1` : **J0 à J5 s
 `crates/nyris-daemon/src/upkeep/ports/`), **J6a est poussé sur `origin/j6a` sans être fusionné** (`agents/token.rs`,
 `migrations/0011_agents.sql` avec `agent_sessions`), **J6b à J11 ne sont pas fusionnés** (leurs plans du 2026-12-24
 seuls existent ; leurs numéros J11 et J14a sont caducs, §3). J12a part de `main` **après la fusion de J6a, J6b
-(lignes de `agent_sessions`), J8a, J9a et J10a** ; J11 n'est pas requis (R53 ne bloque que J12m, J12n, J12o). Chaque
+(lignes de `agent_sessions`), J8a, J9a, J10a et de tout J11** (réconciliation du 2026-12-28 : chaîne J10 → J11 → J12 ;
+chaque plan J12 ajoute son bras dans `link/scope.rs` de J11a2, R53 corrigé). Chaque
 nom repris d'un plan non fusionné est cité avec son plan ; **la tâche 1 relève les noms réels** (Step 0) et corrige ce
 plan avant tout le reste si l'un a changé.
 
@@ -122,9 +123,9 @@ Chaque fichier qui reprend une valeur ou une forme le dit dans son en-tête ; no
    `Fetch` (`*://[*`, `*://0*` … `*://9*`, `*://localhost*`), qui couperait le WebSocket de rechargement à chaud d'un
    serveur `localhost` permis ; J12a y pose les **littéraux refusés** (lien local, métadonnées, plages privées non
    accordées), recalculés à chaque accord.
-6. **Mobile à preuve humaine** (`ConsentAnswer`, §5.24) : J11 n'est pas requis par J12a. La branche « mobile à preuve
-   humaine » n'est écrite en J12a que si `ClientKind::Mobile` et la preuve de J11 existent au Step 0 de la tâche 1 ;
-   sinon J12m T1 l'ajoute (table des reports).
+6. **Mobile à preuve humaine** (`ConsentAnswer`, §5.24) : J11 est fusionné avant J12a (réconciliation du 2026-12-28) ;
+   `ClientKind::Mobile` (J11a1) et la preuve humaine (J11a2, `Request.human_proof` 319) existent, la branche « mobile à
+   preuve humaine » est écrite en J12a.
 7. **Valeurs du plan, que la spec ne fixe pas** : une carte d'accord expire après 10 min ; la série de trois morts
    d'un moteur se remet à zéro au prochain geste humain sur ce profil ; l'onglet actif d'un espace est celui dont
    `max(last_visible_ms, agent_acted_ms)` est le plus grand.
@@ -143,7 +144,7 @@ Les quatorze autres plans recopient cette section telle quelle. **Le nombre fait
 
 | Plan | Sujet | Tâches | Dépend de | Capacité |
 |---|---|---|---|---|
-| J12a | Moteur Chrome, profils, règles d'accès, cartes d'accord (démon), CLI de base, `snapshot` et `screenshot` | 14 | J6a, J8a, J9a, J5e | `browser.v1` |
+| J12a | Moteur Chrome, profils, règles d'accès, cartes d'accord (démon), CLI de base, `snapshot` et `screenshot` | 14 | J6a, J8a, J9a, J10a, J5e, **J11** (dont J11a2 : `link/scope.rs`) | `browser.v1` |
 | J12b | Onglet navigateur dans l'app, routage des liens, guide (squelette) | 15 | J12a, J4, J9b | `browser.view.v1` |
 | J12c | Agents dans le navigateur (`nyris browser …`) | 12 | J12a ; J12b pour la tâche du curseur | `browser.agent.v1` |
 | J12d | Design Mode, annotations, enregistrements | 7 | J12b, J12c, J7d | `browser.design.v1` |
@@ -562,7 +563,7 @@ LGPL seulement en liaison dynamique et signalée). Valeurs d'Orca créditées da
 - Consumes : `FileRef`, `FileWritten` (`files.proto`, J9a T1), `Error`, `ProjectSettings`, `ProjectSettingsSet`
   (`worktree.proto`), `Status`, `StreamData` (`daemon.proto`), `skip_debug` de `ProjectClone` (`build.rs`), `require`
   du client (J5a), `CAPABILITIES`, `dispatch`, `mutates` (`server.rs`), `exit_for`, `emit` (J8a T5), `ClientKind`
-  (J8a ; `Mobile` si J11a1 est fusionné).
+  (J8a ; `Mobile` de J11a1, fusionné).
 - Produces :
   - `browser.proto` : `syntax = "proto3"; package nyris.v1; import "nyris/v1/files.proto";` ; en-tête : capacités de
     J12 et leur plan, crédit Orca, règle des sections et copie de « Variantes imbriquées » ; sections vides `// J12b

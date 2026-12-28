@@ -1166,7 +1166,9 @@ les lignes en texte.
   d'un onglet, jamais par un tunnel qui expose le port du serveur** — rien n'écoute de plus sur la machine (J11) — si
   faux : pas de rendu natif de la page sur le téléphone. Portées de J11 : regarder = `read`, toucher et taper =
   `control` ; répondre à une carte d'accord depuis le téléphone = geste humain à preuve humaine (J11 §5.10).
-- Ruling R53: **J12m, J12n et J12o attendent que J11 soit construit** — ils s'appuient sur le lien chiffré, les hôtes
+- Ruling R53 *(corrigé le 2026-12-28 : tout J12 part après la fusion de J11, chaîne J10 → J11 → J12 ; J12a à J12l
+  y ajoutent leurs bras de `link/scope.rs` (J11a2) ; ce qui suit vaut pour l'usage du lien, des hôtes et des téléphones)* :
+  **J12m, J12n et J12o attendent que J11 soit construit** — ils s'appuient sur le lien chiffré, les hôtes
   SSH, les portées et la preuve humaine, dont aucun plan n'est fusionné — si faux : rien ; ils partiraient plus tôt.
 
 ### 5.23 Aides natives d'Orca (l. 727–732)
@@ -1461,7 +1463,7 @@ physique ; empilement de la vue d'aperçu et accord `AcceleratorKeyPressed` sous
 Ruling R55: **quinze plans, dans l'ordre J12a → (J12b ∥ J12c) → (J12d ∥ J12e) → (J12f ∥ J12i) → (J12g ∥ J12h) →
 J12j → (J12k ∥ J12l) → J12m → (J12n ∥ J12o)** — l'ordre sert le propriétaire : ses agents pilotent un navigateur sans
 l'app (J12a), il le voit (J12b), puis ses données et le Design Mode, puis l'aperçu ; computer use et émulateurs,
-moins quotidiens, ensuite ; le distant attend J11 (R53) — si faux : un plan glisse, la table des numéros ne bouge pas.
+moins quotidiens, ensuite ; tout J12 part après J11 (R53 corrigé) — si faux : un plan glisse, la table des numéros ne bouge pas.
 Deux plans parallèles ont chacun un seul agent lourd. J12c part en parallèle de J12b, mais sa tâche du curseur de
 l'agent attend la fusion de J12b. À la fusion de deux plans parallèles, le second garde les lignes des deux dans
 `proto/nyris/v1/{browser,daemon}.proto` (sections disjointes, imports, bras voisins), `crates/nyris-daemon/src/
@@ -1481,7 +1483,7 @@ plan par dépôt mobile comme J11k2 et J11l — si faux : un plan de plus à rel
 
 | Plan | Sujet | Tâches | Dépend de | Capacité |
 |---|---|---|---|---|
-| J12a | Moteur Chrome, profils, règles d'accès, cartes d'accord (démon), CLI de base, `snapshot` et `screenshot` | 14 | J6a, J6b (`agent_sessions`), J8a, J9a, J10a (`human_gesture`), J5e | `browser.v1` |
+| J12a | Moteur Chrome, profils, règles d'accès, cartes d'accord (démon), CLI de base, `snapshot` et `screenshot` | 14 | J6a, J6b (`agent_sessions`), J8a, J9a, J10a (`human_gesture`), J5e, **J11** (J11a2 : `link/scope.rs`) | `browser.v1` |
 | J12b | Onglet navigateur dans l'app, routage des liens, guide (squelette) | 15 | J12a, J4, J9b | `browser.view.v1` |
 | J12c | Agents dans le navigateur (`nyris browser …`) | 12 | J12a ; J12b pour la tâche du curseur | `browser.agent.v1` |
 | J12d | Design Mode, annotations, enregistrements | 7 | J12b, J12c, J7d | `browser.design.v1` |
