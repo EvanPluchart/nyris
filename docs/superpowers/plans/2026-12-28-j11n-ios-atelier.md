@@ -431,7 +431,7 @@ dans la liste des machines, report de J11l écart 4) ; Test : `McpModelTests.swi
 - Produces : `McpModel`, `MachineModel` (pression tant que la vue est visible : `.task` annulée à la disparition ;
   « Mettre à jour » vers le démon qui gère l'hôte, par Face ID sur les octets exacts de `method`) ;
   `enum PromptLinks { static let textMax = 16 * 1024 ; static func parse(_ url: String) -> Result<PromptLink,
-  PromptLinkError> }` (portage de `runtime/prompt_link.rs` de J11e T12, mêmes règles et mêmes vecteurs que J11m T9) ;
+  PromptLinkError> }` (portage de `runtime/prompt_link.rs` de J11e T12, mêmes règles, mêmes champs dont `workspace`, et mêmes vecteurs que J11m T9) ;
   liens profonds de J11m T9.
 - [ ] **Step 1 : tests rouges** : `test_mcp_check_and_enable`, `test_mcp_hidden_without_cap`,
   `test_pressure_subscribed_while_visible`, `test_managed_update_needs_human_proof`,

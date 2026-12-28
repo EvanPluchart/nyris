@@ -151,7 +151,7 @@ bloquer la suite. Le dépôt est public : aucun chemin, compte ni réglage du pr
 **Ce qui change par rapport au 2026-12-24** (rien d'autre ne change de sens) :
 1. **Numéros** dans les blocs réservés (§10.1). Les verbes de fin de vie des travailleurs passent par une requête,
    ceux de permission par une autre, et `dispatch`, `dispatch-show` et `brief` par une troisième.
-2. **Jetons de Linear et Jira dans le trousseau du système** (crate `keyring`), collés dans l'app comme chez Orca.
+2. **Jetons de Linear et Jira dans le trousseau du système** (`keyring-core` 1.1 et les magasins du système), collés dans l'app comme chez Orca.
    Ils partent vers `curl` par sa configuration sur stdin (`-K -`), jamais par l'environnement ni `argv`. La référence
    à une variable d'environnement ne reste qu'en repli, quand la machine n'a pas de trousseau (§5.15).
 3. **Ancrage** sur les vrais modules :
@@ -339,7 +339,7 @@ et suit la livraison — coût si faux : une ligne visible dans le terminal à c
 | **`curl` du système, configuration et jeton sur stdin (`-K -`)** | présent sur les trois OS ; ni `argv` ni environnement ne portent le jeton ; aucun crate réseau | une exception nommée à « pas de client HTTP » |
 
 Ruling: Linear et Jira passent par la commande `curl` du système, et le jeton n'arrive à `curl` que par sa
-configuration lue sur stdin — c'est la même place que `git`, `gh` et `glab`, et c'est la forme que J14i prévoyait —
+configuration lue sur stdin — c'est la même place que `git`, `gh` et `glab`, et c'est la forme que J14d prévoyait —
 coût si faux : une exception à « pas de client HTTP » ; si J12 change de pile, `net/curl.rs` (§5.15) est le seul point
 à remplacer.
 
@@ -349,11 +349,11 @@ coût si faux : une exception à « pas de client HTTP » ; si J12 change de pil
 |---|---|---|
 | Variable d'environnement nommée dans les réglages (spec du 24) | aucun crate | le jeton est dans chaque shell et visible par `ps eww` ; contraire à la règle |
 | Fichier chiffré à côté de la base (forme d'Orca, `safeStorage`) | pas d'invite du trousseau | une clé de chiffrement à ranger quelque part : le trousseau, de toute façon |
-| **Trousseau du système par `keyring` 4.2** (Keychain, Gestionnaire d'identifiants, Secret Service) | règle du coordinateur ; J14i le choisit déjà | un crate neuf ; une invite du trousseau à chaque nouveau binaire non signé (§13 Q1) |
+| **Trousseau du système par `keyring-core` 1.1 et trois magasins** (Keychain, Gestionnaire d'identifiants, Secret Service) | règle du coordinateur ; J14d le choisit déjà | un crate neuf ; une invite du trousseau à chaque nouveau binaire non signé (§13 Q1) |
 
 Ruling: les jetons de Linear et de Jira vivent dans le trousseau du système, écrits par le démon au moment où
 l'humain les colle dans l'app, et lus seulement pour l'appel `curl` qui en a besoin — c'est la règle du coordinateur et
-la forme de J14i ; un jeton hors de l'environnement ne fuit plus vers chaque shell — coût si faux : J14i doit reprendre
+la forme de J14d ; un jeton hors de l'environnement ne fuit plus vers chaque shell — coût si faux : J14d doit reprendre
 ce magasin au lieu de le créer (`vault/store.rs` posé ici, §14).
 
 Ruling: si aucun trousseau n'existe (Linux sans Secret Service, session SSH), le repli est un fichier
@@ -1393,7 +1393,7 @@ Chaque Ruling est écrit en entier à l'endroit où il sert. Liste :
   - modèle d'Orca dans le démon ;
   - réveil par `AgentSend` et `ChatSend` ;
   - `curl` du système, secret sur stdin ;
-  - trousseau par `keyring` ;
+  - trousseau par `keyring-core` (`vault/`) ;
   - repli par fichier 0600 ;
   - jeton des chats ;
   - pages numérotées.
@@ -1480,7 +1480,7 @@ Un sous-agent neuf a relu cette spec comme un constructeur (2026-12-27). Ses ré
      effacé s'il vient d'un client.
 3. **`ChatSend.sender = 60`.** Les blocs de J7 vont jusqu'à 59 dans chaque message créé par J7a.
 4. **Crates.**
-   - `keyring` 4.2, `keyring-core` et `zeroize` en dépendance directe.
+   - `keyring-core` 1.1, les trois magasins du système et `zeroize` en dépendance directe (pas `keyring`, §5.15, §16).
    - Le magasin global de la feature `v1` (`LazyLock`) n'est pas utilisé : `vault/store.rs` choisit et construit
      lui-même le magasin du système à la première utilisation. Les tests injectent celui de `keyring-core`. Le
      Step 0 de J10e vérifie l'API exacte dans les sources du crate.

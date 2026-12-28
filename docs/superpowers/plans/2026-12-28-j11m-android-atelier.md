@@ -642,7 +642,7 @@ déclaré) ; Test : `McpViewModelTest.kt`,
     pastille « chargée » = `HostPressure.loaded`, sur l'écran Machine et dans la liste des machines de J11k2 T4
     (`hosts/HostsScreen.kt`, abonnement tant que la liste est visible ; report de J11k2, écart 4) ;
   - `object PromptLinks { const val TEXT_MAX = 16 * 1024 ; fun parse(uri: String): Result<PromptLink> }` : portage de
-    `runtime/prompt_link.rs` de J11e T12 (`text`, `repo`, `agent`, `model`, `pr`, `host` ; schéma `nyris` et chemin
+    `runtime/prompt_link.rs` de J11e T12 (`text`, `repo`, `agent`, `model`, `pr`, `host`, `workspace` ; schéma `nyris` et chemin
     `prompt` seuls, `nyris://pair` et `https://` refusés ; `%XX` décodés ; texte ≤ 16 Kio après décodage ; caractères de
     contrôle retirés sauf `\n` et `\t` ; paramètres inconnus ignorés ; `agent` inconnu → brouillon sans agent et note
     « agent inconnu ») ; `repo` choisi parmi les projets connus (sinon demandé) ; résultat →

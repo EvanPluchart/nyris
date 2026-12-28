@@ -673,7 +673,7 @@ Reprise de la spec du 2026-12-24 §5.6, avec ses errata :
   l'exigence désignée du démon : stable au chemin A, redemandée après chaque mise à jour au chemin B) ; Windows :
   Gestionnaire d'identifiants (DPAPI ; 2 560 octets au plus par valeur, au-delà refus avec la raison) ; Linux : Secret
   Service (GNOME Keyring, KWallet) par `zbus` (l. 816). Sans Secret Service (serveur sans session), `vault.v1` s'annonce
-  avec l'état `unavailable`, `VaultSet` est refusé et chaque page qui voudrait un secret dit « Aucun trousseau sur cette
+  avec l'état `unavailable`, `SecretSet` est refusé et chaque page qui voudrait un secret dit « Aucun trousseau sur cette
   machine : posez la variable dans le profil de votre shell » ; jamais de fichier en clair. « Electron safeStorage »
   (l. 815) : **sans objet**.
 - **Table `vault_entries`** (posée par J10a dans `0015`, reprise sans changement ; noms seulement) : `name`, `kind`

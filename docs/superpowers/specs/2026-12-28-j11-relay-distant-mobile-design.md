@@ -368,7 +368,7 @@ ne peut rien faire (question §14, Q7).
 
 ### 5.2 Secrets et trousseau du système
 
-Ruling: **tout secret de J11 vit dans le trousseau du système par le crate `keyring` : Trousseau sous macOS,
+Ruling: **tout secret de J11 vit dans le trousseau du système par `keyring-core` et les magasins de J10e : Trousseau sous macOS,
 Gestionnaire d'informations d'identification sous Windows, Secret Service (D-Bus) sous Linux ; jamais en base, dans un
 journal, un argument ou une variable d'environnement** — pourquoi : consigne du propriétaire (jetons dans le trousseau
 du système) et architecture §7 ; un fichier 0600 se copie avec une sauvegarde du dossier personnel, un élément du
@@ -1747,7 +1747,7 @@ Chaque Ruling est écrit en entier à sa section ; ici, la liste pour relecture.
 8. UnifiedPush chiffré sous Android, ntfy générique sous iOS, APNs seulement avec un compte Apple (§4).
 9. Apps natives sur le cœur `nyris-link` (§4).
 10. Aucune surface HTTP pour navigateur ; client web et coque web remplacés par les apps natives (§4).
-11. Secrets dans le trousseau du système par `keyring` (§5.2).
+11. Secrets dans le trousseau du système par `keyring-core` et le `Vault` de J10e (§5.2).
 12. Repli sur un fichier 0600 dit, jamais de bascule silencieuse, `secrets migrate` (§5.2).
 13. P-256 partout, `ring` (§5.3).
 14. Clé de lien sans vérification par usage, clé humaine biométrique (§5.3).

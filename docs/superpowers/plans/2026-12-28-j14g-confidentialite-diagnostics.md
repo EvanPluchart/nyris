@@ -19,13 +19,13 @@ des budgets de charge utile tenus par la CI » (spec §1, §5.13).
 - **Protocole** : section `// J14g (diag.v1)` de `settings.proto` ; `Request` 400, `Response` 187, `Event` 67.
 - **Runtime** : `crates/nyris-runtime/src/{crash.rs,log_writer.rs}` (crochet de panique commun aux quatre binaires,
   `MakeWriter` à plafond de taille, partagés).
-- **Démon** : module neuf `crates/nyris-daemon/src/diag/{mod.rs,crashes.rs,native.rs,hangs.rs,traces.rs,bundle.rs,
-  doctor.rs}` ; `db/diag.rs` (table `crash_reports` de `0019`) ; `logging.rs` (plafond, couche de traces).
+- **Démon** : module neuf `crates/nyris-daemon/src/diag/{mod.rs,crashes.rs,native.rs,hangs.rs,traces.rs,bundle.rs}` ;
+  `load/doctor.rs` de J11i étendu (Modify : `Facts` et `lines` gagnent les points de J14g) ; `db/diag.rs` (table `crash_reports` de `0019`) ; `logging.rs` (plafond, couche de traces).
 - **App** : `crates/nyris-app/src/diag/{mod.rs,watchdog.rs,safe_mode.rs,banner.rs,feedback.rs,pages.rs}` (garde des gels,
   marqueur de première image, mode sans échec, bandeau de plantage, « Envoyer un avis », pages Confidentialité,
   Autorisations, Diagnostics par `register_block` de J14a) ; `main.rs` (crochet, marqueur, plafond du journal).
 - **pty-host** : `crates/nyris-pty-host/src/main.rs` (crochet de panique, plafond du journal).
-- **CLI** : `crates/nyris-cli/src/{diag.rs,doctor.rs}` : `nyris logs`, `nyris trace list|show|export`, `nyris diagnostics
+- **CLI** : `crates/nyris-cli/src/diag.rs` (et `doctor.rs` de J11i, Modify) : `nyris logs`, `nyris trace list|show|export`, `nyris diagnostics
   bundle|symbolize` ; `nyris doctor` **existe** (J11i) : J14g y ajoute ses lignes (réconciliation du 2026-12-28).
 - **CI** : `proto/budgets.toml`, test `budgets_within_limits`.
 
@@ -59,7 +59,7 @@ touchent des fichiers disjoints.
 | 3 | app | 4 | `nyris-app/src/diag/{watchdog,safe_mode}.rs`, `main.rs` |
 | 4 | démon | 5, 6 | `diag/{traces,bundle}.rs`, `logging.rs` |
 | 5 | app | 7, 8 | `nyris-app/src/diag/{banner,feedback,pages}.rs` |
-| 6 | CLI | 9 | `nyris-cli/src/{diag,doctor}.rs`, guides |
+| 6 | CLI | 9 | `nyris-cli/src/diag.rs`, `nyris-cli/src/doctor.rs` (J11i, Modify), guides |
 | 7 | CI | 10 | `proto/budgets.toml`, `nyris-protocol/tests/budgets.rs` |
 | 8 | seule | 11 | bout en bout, notices, `features.md` |
 
@@ -276,8 +276,8 @@ Test : `#[cfg(test)]`, `tests/diag.rs`.
 
 ### Task 6 : paquet de diagnostic et `nyris doctor` (démon)
 
-**Files :** Create `crates/nyris-daemon/src/diag/{bundle.rs,doctor.rs}` ; Modify `crates/nyris-daemon/{Cargo.toml,
-src/server.rs}` ; Test : `#[cfg(test)]`, `tests/diag.rs`.
+**Files :** Create `crates/nyris-daemon/src/diag/bundle.rs` ; Modify `crates/nyris-daemon/src/load/doctor.rs` (J11i),
+`crates/nyris-daemon/{Cargo.toml,src/server.rs}` ; Test : `#[cfg(test)]`, `tests/diag.rs`.
 
 **Interfaces :**
 - Consumes : `InstallInfo` (J14b, si fusionné ; sinon `versions` seulement), `SettingsStore` et `Policy` (J14a),
@@ -290,8 +290,8 @@ src/server.rs}` ; Test : `#[cfg(test)]`, `tests/diag.rs`.
     passé par `scrub`** avant l'aperçu ; `preview` limité à 4 Kio par fichier ;
   - `bundle::write(path, excluded)` : relit, renettoie, écrit l'archive `zip` (`deflate`) par fichier temporaire puis
     `rename` ; opération longue (`OperationStarted`, `OperationDone`) ; refuse un chemin dans `NYRIS_HOME` ;
-  - `doctor.rs` étend le docteur de J11i (`DoctorLine` ajoutées au `DoctorReport` de la requête 307, rien de neuf au
-    protocole) : contrôles `daemon`, `pty_host`, `install` (paquet, signature), `path_cli` (le
+  - `load/doctor.rs` de J11i étendu : `Facts` gagne ses champs et la sonde de production (`trait Probe` de J11i) les
+    remplit ; `lines` ajoute les `DoctorLine` de J14g au `DoctorReport` de la requête 307 (rien de neuf au protocole) : contrôles `daemon`, `pty_host`, `install` (paquet, signature), `path_cli` (le
     `nyris` du `PATH` est-il celui de l'installation : résolution par `which` maison, comparaison canonique), `vault`
     (`store_state`), `update` (phase, dernière vérification), `policy` (source, ignorées), `curl` (chemin absolu,
     version ≥ 7.76), `disk` (espace libre de `NYRIS_HOME`), `bin_current` (copie stable à jour, J14c) ; un contrôle dont
@@ -422,7 +422,7 @@ rapports, `GitStatus` de 1 000 fichiers…) ; le test construit chaque message p
 | Fenêtre « À propos » complète (versions, canal, signature) | J14h (la ligne de l'étoile vient d'ici) |
 | « Nouveautés » qui affichent la ligne de l'étoile | J14h |
 | Publication des symboles de débogage à côté des paquets | J14b (étape à ajouter à `release.yml` par amendement) |
-| Contrôles de `doctor` des plans suivants (service utilisateur, WSL) | J14h, J14j (ajout d'un `DoctorCheck`) |
+| Contrôles de `doctor` des plans suivants (service utilisateur, WSL) | J14h, J14j (ajout d'une `DoctorLine` au docteur de J11i) |
 
 ## Self-review
 

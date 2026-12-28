@@ -191,7 +191,9 @@ refuse `skills install --mcp` avec la phrase de J8a. `mutates()` vrai pour `net_
 démon en anglais ; textes d'interface en français.
 
 **`net::fetch` (§5.16)**
-- « **`net::fetch`** (`daemon::net`), seule fonction du démon qui sort sur le réseau hors de J10 et J11 : l'appel
+- *(Citation de la spec avant réconciliation ; R11 corrigé : `net::fetch` est la sortie à garde de destination, les
+  appels à hôte fixe restent sur `net::curl::call`, un jeton passe par l'`Auth` de J10e sur stdin.)*
+  « **`net::fetch`** (`daemon::net`), seule fonction du démon qui sort sur le réseau hors de J10 et J11 : l'appel
   `curl` gardé de J10 (`-q` en premier, `--proto =https` — `=http` pour la seule exception locale, hôte `127.0.0.1` ou
   `localhost` —, `-N` pour une réponse SSE, aucune redirection par `curl`, environnement réduit), **sans jeton**, plus
   une **garde de destination** : le démon résout le nom et refuse boucle, privé, lien local, métadonnées,

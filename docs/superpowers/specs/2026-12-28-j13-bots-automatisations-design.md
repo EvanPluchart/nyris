@@ -4,7 +4,7 @@ Date : 2026-12-28. Remplace `2026-12-24-j13-bots-automatisations-design.md` et s
 ont été écrits avant que le coordinateur fixe les numéros de J10 à J14 et avant le code de J5 et J6 ; leurs idées
 justes (accord par empreinte, courtier, profil fermé, filtre de secrets) sont reprises ici, citées par section, et
 leurs numéros (`Request` 514–631…) sont caducs. Rien n'est retiré de `main` par cette spec : la PR qui la fusionne
-marque l'ancienne spec « remplacée » en tête (tâche finale de J13i).
+marque l'ancienne spec « remplacée » en tête (fait par la réconciliation du 2026-12-28 ; J13i le vérifie).
 
 Spec parente : `2026-12-17-nyris-architecture-design.md` (§2 rien d'hébergé, §4 le démon seul propriétaire de l'état,
 l'app client mince, §5 `nyris` « pour l'humain et pour les agents », §7 aucun secret en clair : « jetons d'API et
@@ -174,8 +174,8 @@ l. 741 (tour d'horizon sans Slack ni Linear, `[cloud]`), l. 764 (workflows sans 
 - **Interface** : direction « Atelier » (graphite `#0e0f11`, barre `#121316`, un seul accent ambre `#e0a458` réservé
   au focus, au non-lu, à un setup en cours et à la ligne de dépôt) ; dense, clavier d'abord ; textes en français ;
   toute taille par `zoom::scaled` ; couleurs par `nyris_ui::tokens`, jamais en dur dans une vue.
-- **Licences** : valeurs et règles d'Orca créditées (`THIRD_PARTY_NOTICES.md`, section J13) ; `keyring` et
-  `tokio-tungstenite` ajoutés à la liste des licences.
+- **Licences** : valeurs et règles d'Orca créditées (`THIRD_PARTY_NOTICES.md`, section J13) ; rien de neuf à la liste des licences
+  (`keyring-core` est crédité par J10e, `tokio-tungstenite` par J11a1).
 - **Construction** : au plus deux agents lourds à la fois ; chaque sous-plan dans son worktree et son `target/`.
 - **Ordre des jalons** : J13 démarre après la fusion de J12. Il s'appuie sur les contrats de J6 à J9 (écrits). De
   J10, J11 et J12 (dont les specs s'écrivent en parallèle), il n'utilise que des **coutures nommées** (§5.26) ; si
@@ -217,9 +217,9 @@ quarantaine, `google` une trentaine).
 |---|---|---|
 | Fichier `0600` créé par l'utilisateur (ancienne spec J13) | aucun crate | contraire à la consigne et à l'architecture §7 ; lisible par tout processus de l'utilisateur, agents compris |
 | Chiffrement maison avec une clé en fichier | portable | la clé est à côté du coffre |
-| **Trousseau du système par `keyring`, tenu par le démon, écrit par l'app seule, jamais relu par une requête** | Trousseau macOS, Gestionnaire d'identifiants Windows, Secret Service Linux ; ACL du système | un crate neuf ; serveur Linux sans session : pas de Secret Service |
+| **Trousseau du système par `keyring-core` (`Vault` de J10e), tenu par le démon, écrit par l'app seule, jamais relu par une requête** | Trousseau macOS, Gestionnaire d'identifiants Windows, Secret Service Linux ; ACL du système | aucun crate neuf (J10e) ; serveur Linux sans session : pas de Secret Service |
 
-- Ruling: coffre dans le trousseau du système par le crate `keyring`, sans repli en fichier clair (§5.2) — consigne du
+- Ruling: coffre dans le trousseau du système par `keyring-core` (`Vault` de J10e), sans repli en fichier clair (§5.2) — consigne du
   propriétaire et architecture §7 ; J14 (« coffre », `vault:<nom>`) étend le même module au lieu de le refaire —
   un serveur Linux sans Secret Service ne peut pas connecter de bot à un service tant que J14 n'a pas son repli scellé
   (§10, Q8).
@@ -1027,7 +1027,9 @@ sert suit le nouveau nom sans changer de comportement.
 | Navigateur (J12) | aucune : l'assistant Google ouvre le navigateur du système | — |
 | Coffre élargi, repli scellé sous Linux, paquet et signature de l'aide iMessage (J14) | `vault::Store`, crate `nyris-imessage` | §10, Q5, Q8, Q9 |
 
-Ruling: J13 ne dépend d'aucun type de J10, J11 ou J12 ; il appelle des fonctions nommées, avec un repli écrit ; seule
+Ruling *(corrigé le 2026-12-28 : J13 part après J12 et réutilise des types de J10e, J11 et J12e — `Vault`, `Fallback`,
+`net::curl::{call, Call, Auth}`, `link::scope::rule` ; le reste de ce ruling vaut pour les coutures de J7 et J10 ci-dessous)* :
+J13 ne dépend d'aucun type de J10, J11 ou J12 ; il appelle des fonctions nommées, avec un repli écrit ; seule
 la couture de J7 est exigée — leurs specs s'écrivent en même temps et peuvent changer — un repli fait en double ce
 que J10 fera mieux : on le retire quand la couture arrive (tâche de suivi dans le plan qui l'utilise).
 
@@ -1341,7 +1343,7 @@ et le `curl` en `http://127.0.0.1` permis par les `Seams` de J8a (§5.2), jamais
 - Membres distants d'un groupe, partage de bots → J11 s'il le décide, sinon `[cloud]`.
 - Méthodes de J0 à J12 sans verbe de CLI à la fusion de J13i : exceptions datées dans `capabilities.rs`, chacune avec
   son jalon.
-- L'ancienne spec `2026-12-24-j13-…` et ses dix plans : marqués « remplacés par la spec du 2026-12-28 » (J13i).
+- L'ancienne spec `2026-12-24-j13-…` et ses dix plans : marqués « remplacés par la spec du 2026-12-28 » (fait par la réconciliation du 2026-12-28).
 
 ## 9. Index des Rulings
 
@@ -1349,7 +1351,7 @@ et le `curl` en `http://127.0.0.1` permis par les `Seams` de J8a (§5.2), jamais
 |---|---|
 | §4 | rien d'hébergé, chaque connecteur sort de la machine |
 | §4 | une requête par famille à `oneof`, une réponse par domaine |
-| §4 | coffre dans le trousseau par `keyring`, sans repli en clair |
+| §4 | coffre dans le trousseau par `keyring-core` (J10e), sans repli en clair |
 | §4 | `curl` en sous-processus, configuration sur l'entrée standard |
 | §4 | deux exceptions réseau : WebSocket de Lark, écoute OAuth sur `127.0.0.1` |
 | §4 | exécutions sans humain = chats de J7 au profil fermé, courtier |

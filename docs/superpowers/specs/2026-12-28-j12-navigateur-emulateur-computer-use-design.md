@@ -362,7 +362,9 @@ lecture seule tant qu'un remplaçant n'est pas choisi ; la ligne l. 719 reste se
 SHA-256 vérifié avant chaque `adb push` ; jamais téléchargé (Orca le télécharge depuis GitHub au premier usage)** —
 flux H.264 et canal de commandes, appareils réels et AVD — si faux : `adb exec-out screencap` à quelques images/s.
 
-**Pile réseau.** Ruling R11: **une seule fonction `net::fetch` du démon, au-dessus de l'appel `curl` gardé de J10,
+**Pile réseau.** Ruling R11 *(corrigé le 2026-12-28 : `net::fetch` est la sortie à garde de destination ; les appels à
+hôte fixe de J10e, J11d et J13a restent sur `net::curl::call` ; un jeton, quand il y en a, passe par l'`Auth` de J10e
+sur l'entrée standard)* : **une seule fonction `net::fetch` du démon, au-dessus de l'appel `curl` gardé de J10,
 sans jeton, plus une garde de destination ; aucun crate HTTP** — une seule voie de sortie à relire — si faux (curl
 absent ou trop vieux) : `net_failed` et les fonctions réseau éteintes, l'app reste utilisable.
 

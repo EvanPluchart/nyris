@@ -853,7 +853,8 @@ démon de `test_support.rs`).
 
 ### Task 10 : relecture adverse, bout en bout, notices, `features.md` (seule)
 
-**Files :** Create `crates/nyris-daemon/tests/link_e2e.rs`, `.superpowers/sdd/j11b-security-review.md` ; Modify les
+**Files :** Modify `crates/nyris-daemon/tests/link_e2e.rs` (créé par J11a2 T9 : J11b y ajoute ses scénarios) ; Create
+`.superpowers/sdd/j11b-security-review.md` ; Modify les
 fichiers des corrections, `docs/security-link.md`, `THIRD_PARTY_NOTICES.md`, `docs/features.md` ; Test : `link_e2e.rs`,
 suite complète.
 

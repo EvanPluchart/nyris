@@ -203,7 +203,7 @@ opencode_go.rs,gemini.rs,kimi.rs,deepseek.rs,minimax.rs,muse.rs,claude_oauth.rs}
 **Interfaces :**
 - Produces : un `Provider` par fichier, chacun avec en tête l'emplacement du jeton et le point d'accès repris d'Orca
   (`rate-limits/providers/<nom>/`), la forme de la réponse et sa conversion en `UsageWindow` ; `claude_oauth.rs` : lit
-  l'élément de trousseau de Claude Code par `keyring` de J14d en lecture d'un service tiers (macOS ; nom de service
+  l'élément de trousseau de Claude Code par `keyring-core` (J10e) en lecture d'un service tiers (macOS ; nom de service
   relevé dans Orca `claude-usage/` ; jamais par `security` en ligne de commande), ou le fichier d'identifiants de Claude
   (Linux, Windows), appelle le point d'usage OAuth ; échec → repli silencieux sur le `statusLine` de J6d (état
   `ok`, `detail: "statusLine"`) ; `accounts.rs` : comptes Antigravity comme ceux de J6d (dossier par compte, bascule à la
@@ -341,6 +341,6 @@ list|add|rm|probe` (`add` : le jeton passe par `nyris secret set`, jamais par la
   CLI → 9. Hors J14m1 et nommés : agents par lots (m2, m3), voix (m4).
 - **Types** : `Provider` (T2) implémenté par T3 ; `ProviderUsage` (T1) montré par T8 et poussé par T2 ; `CliVersion` (T1)
   produit par T5 ; `ForeignReport` (T1) par T7 ; numéros d'`AgentsExtraOp` 1–9 pris, 10–19 libres pour J14m1.
-- **Écart tranché** : la lecture du trousseau de Claude passe par `keyring` en lecture d'un service tiers (pas de
+- **Écart tranché** : la lecture du trousseau de Claude passe par `keyring-core` (J10e) en lecture d'un service tiers (pas de
   `security` en ligne de commande, qui mettrait le secret dans une sortie de processus).
 - **Proportion** : signatures, valeurs, assertions ; aucun corps.
