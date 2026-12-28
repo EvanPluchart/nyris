@@ -925,8 +925,9 @@ file open` (J9) quand l'extension la désigne (`preview::route_by_mime`, un seul
 
 ### 5.16 Pile réseau (l. 155, 376, 431, 506)
 
-- **`net::fetch`** (`daemon::net`, module posé par J10e et étendu ici), seule fonction du démon qui sort sur le réseau
-  hors des appels à jeton de `net::curl::call` (J10e, J11d, J13a) ; J14a l'étend de ses usages : l'appel
+- **`net::fetch`** (`daemon::net`, module posé par J10e et étendu ici), sortie réseau à garde de destination
+  du démon ; les appels à hôte fixe passent par `net::curl::call` (J10e, J11d, J13a) ; J14a étend `fetch` de ses usages ;
+  les deux passent un secret de la même façon (`Auth` de J10e sur l'entrée standard) : l'appel
   `curl` gardé de J10 (`-q` en premier, `--noproxy '*'` (sinon `--resolve` n'épingle plus rien), `--proto =https` — `=http` pour la seule exception locale, hôte
   `127.0.0.1` ou `localhost` —, `-N` pour une réponse SSE, aucune redirection par `curl`, environnement réduit),
   **sans jeton**, plus une **garde de destination** : le démon résout le nom et refuse boucle, privé, lien local,
@@ -949,7 +950,7 @@ file open` (J9) quand l'extension la désigne (`preview::route_by_mime`, un seul
   couper SchemaStore.
 - **Skills servies par MCP** (l. 431) : extension `io.modelcontextprotocol/skills` des serveurs que J8d connaît ;
   `stdio` lancés seulement sur demande de l'humain ; HTTP par `net::fetch` (réponse SSE lue jusqu'à la réponse
-  attendue), en-têtes d'autorisation par référence de variable comme J10, jamais gardés ; seule exception à la garde :
+  attendue), en-têtes d'autorisation passés sur l'entrée standard de `curl` (`Auth` de J10e), jamais gardés ; seule exception à la garde :
   un serveur que l'humain a déclaré sur `http://127.0.0.1` ou `http://localhost`. Bornes d'Orca (nom 64, description
   1 024, `SKILL.md` 256 Kio, 512 ressources, empreintes `sha256:`) ; installation par le plan et `--approve` de J8c.
 
@@ -1664,8 +1665,9 @@ la requête, sans fonction `op_scope`). La preuve est `scope_rule_exhaustive` de
 - **Portées (C1)** : plus d'option `(nyris.scope)` ni de type de portée propre à J12 ; chaque plan ajoute son bras dans
   `link/scope.rs` de J11a2 (§11.1).
 - **Réseau (C3)** : `net/mod.rs` et `net/curl.rs` sont posés par J10e ; J12i les modifie (`net::fetch`, `FetchReq`,
-  `Usage`, `Redirects`, `args` renommé `fetch_args`) et crée `guard.rs`, `cache.rs`, `log.rs`. J13a et J14a étendent
-  `FetchReq` et ses usages sans le redéfinir.
+  `Usage`, `Redirects`, `args` renommé `fetch_args`) et crée `guard.rs`, `cache.rs`, `log.rs`. J13a étend `Call` et
+  `Provider` de J10e (pas `FetchReq`) ; J14a ajoute des champs et des usages à `FetchReq`. Un seul type de secret :
+  `vault::curl_stdin::Auth` de J10e, écrit dans la configuration lue sur stdin ; `FetchReq.auth` est un `Option<Auth>`.
 - **Coffre (C2)** : le coffre du navigateur de J12e reste le sien (mots de passe, `VaultEntry`, `VaultList`), mais sa clé
   maîtresse est rangée par `vault::Vault` de J10e sous le nom `browser/<vault_id>`, sans repli fichier.
 - **Champs partagés (I2)** : `ProjectSettings` 43 `browser_profile_id`, 44 `localhost_hostnames` ; `ProjectSettingsSet`

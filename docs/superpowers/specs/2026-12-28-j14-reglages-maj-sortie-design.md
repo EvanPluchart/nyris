@@ -421,9 +421,10 @@ suffit pas).
 **Sortie réseau gardée** (`crates/nyris-daemon/src/net/` de J10e et J12i, étendu ; neufs : `hosts.rs`, `proxy.rs`). Ce qui suit
 décrit les **champs ajoutés** au `FetchReq` de J12i (il n'y a pas de type `FetchSpec`) ; `fetch(state, req)` rend
 `v1::Error` comme en J12i :
-- `fetch(FetchReq { usage, url, method: Get | Head | Post { body_file } , headers[], secret_headers: Option<VaultRef>,
-  max_bytes, max_time, dest: Memory | File { path, resume } }) -> Result<FetchOut { status, headers, body | path,
-  final_url }, NetError>`.
+- `fetch(state, FetchReq { usage, url, method: Get | Head | Post, body_file, headers[], auth: Option<Auth>, max_bytes,
+  max_time, dest: Memory | File { path, resume }, … })` → `Result<Fetched { status, headers, body | path, final_url },
+  v1::Error>` ; `auth` est l'`Auth` de J10e, écrit dans la configuration lue sur stdin (`-K -`), seule forme de secret
+  vers `curl` dans Nyris ; J14d le remplit par `vault::resolve::auth(nom, forme)`.
 - Usages fermés, chacun avec sa liste d'hôtes et ses plafonds : `update` (`github.com` chemin `/<propriétaire>/nyris/
   releases/download/…` et les hôtes de stockage vers lesquels GitHub redirige, liste arrêtée au plan à partir d'une
   vraie réponse), `openvsx` (`open-vsx.org` et son stockage), `forge` (hôte du distant déclaré par l'humain, J14n),

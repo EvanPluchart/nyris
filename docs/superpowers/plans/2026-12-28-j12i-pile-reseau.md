@@ -23,7 +23,8 @@ commit son bras dans `crates/nyris-daemon/src/link/scope.rs` (J11a2, bloc `// J1
 humain → `HumanGesture`, reste → `LocalOnly` (J12m ouvre ensuite `Control` et `ControlHuman`) ; test : la ligne de
 `scope_rule_exhaustive` (J11a2). Pas d'option `(nyris.scope)`.
 
-**Goal :** une seule fonction du démon, `net::fetch`, sort sur le réseau hors de J10 et J11 ; elle sert, à la demande de
+**Goal :** `net::fetch` est la sortie réseau à garde de destination du démon (les appels à hôte fixe de J10e, J11d et
+J13a passent par `net::curl::call`, J14a étend `fetch`) ; elle sert, à la demande de
 l'humain, les icônes de projet (avatar, favicon) et les aperçus de liens du chat, puis les schémas JSON de l'éditeur
 et les skills servies par MCP, sans jamais joindre une adresse interne ni suivre une redirection non revérifiée ;
 Réglages > Réseau montre chaque appel (spec §7, « Livré par plan », J12i).
@@ -62,7 +63,7 @@ entier** (R41) ; §5.25 (codes `net_*`) ; §5.26 (`net_log`) ; §5.27 (`net.prot
 (« `net::fetch` d'un aperçu de lien (réseau sain) ≤ 1,5 s, abandon à 10 s ») ; §5.31 (« Réseau ») ; §6 (« garde de
 destination de `net::fetch` », `net_address_refused_after_redirect`) ; §7 (R58) ; §8. Rulings : R11, R40, R41, R55,
 R58 (cités, jamais rouverts). Plans amont cités : `2026-12-28-j10e-linear-jira.md` (`net::curl::{locate,
-parse_version, MIN_VERSION, env}`, `vault::curl_stdin::Auth`, `--variable`/`--expand-header`, `RLIMIT_CORE`, faux `curl`
+parse_version, MIN_VERSION, env}`, `vault::curl_stdin::{Auth, config}` (secret écrit dans la configuration lue sur stdin par `-K -`), `RLIMIT_CORE`, faux `curl`
 `nyris-fake-tracker`), `2026-12-24-j8d-mcp.md` (`mcp::check::{route, Route, RepoGate, repo_admitted, expand}`,
 `Mcp::list`), `2026-12-24-j8c-skills-rail.md` (`SkillSource`, plan, empreinte, `--approve`, page Skills,
 `frontmatter.rs`), `2026-12-24-j5d-hebergeurs.md` (`forge::detect`, `forge::run`), `2026-12-24-j7a-socle-chat.md`
@@ -214,7 +215,7 @@ démon en anglais ; textes d'interface en français.
   7 jours ; aucun `$ref` vers un autre hôte ; diagnostics dans l'éditeur de J9 ; réglage pour couper SchemaStore ».
 - Skills MCP : « extension `io.modelcontextprotocol/skills` des serveurs que J8d connaît ; `stdio` lancés seulement sur
   demande de l'humain ; HTTP par `net::fetch` (réponse SSE lue jusqu'à la réponse attendue), en-têtes d'autorisation
-  par référence de variable comme J10, jamais gardés ; seule exception à la garde : un serveur que l'humain a déclaré
+  sur l'entrée standard de `curl` comme J10e (`Auth`, réconciliation du 2026-12-28), jamais gardés ; seule exception à la garde : un serveur que l'humain a déclaré
   sur `http://127.0.0.1` ou `http://localhost`. Bornes d'Orca (nom 64, description 1 024, `SKILL.md` 256 Kio,
   512 ressources, empreintes `sha256:`) ; installation par le plan et `--approve` de J8c. »
 - Anti-objectif : « une requête réseau faite automatiquement vers une URL écrite par un agent ». Aucune requête
@@ -223,8 +224,8 @@ démon en anglais ; textes d'interface en français.
   { refresh }` ne joint que les serveurs déclarés, par geste humain.
 
 **Secrets** : « une URL complète de `net::fetch` » n'entre jamais dans `tracing` ni la base (hôte et usage seulement) ;
-la valeur d'un en-tête d'autorisation n'est ni dans `argv` de `curl`, ni dans un journal, ni dans la base (référence de
-variable, J10e) ; stderr de `curl` réduit à son code et à son message, sans l'URL ; `RLIMIT_CORE` à 0 pour `curl` ;
+la valeur d'un en-tête d'autorisation n'est ni dans `argv` de `curl`, ni dans un journal, ni dans la base (`Auth` de J10e
+écrit dans la configuration lue sur stdin) ; stderr de `curl` réduit à son code et à son message, sans l'URL ; `RLIMIT_CORE` à 0 pour `curl` ;
 tests sur valeurs `factice-…`.
 
 **Atelier** (R40) : graphite `#0e0f11`, barre latérale `#121316` ; ambre `#e0a458` réservé au focus, au non-lu, à un
@@ -367,27 +368,29 @@ fichiers nommés, message en français, lignes d'attribution du dispatch ; jamai
 
 **Interfaces :**
 - Consumes : `guard::{check_url, pick, Target}` (tâche 1) ; `access::Resolver` (J12a, injecté en test) ;
-  `spawn::{isolated, IsolatedSpec, StdioMode, base_env}` (J12a) ; `net::curl::locate` et `vault::curl_stdin::Auth` (J10e) ; `login_env` (variable d'en-tête d'autorisation) ; table `net_log`
+  `spawn::{isolated, IsolatedSpec, StdioMode, base_env}` (J12a) ; `net::curl::locate` et `vault::curl_stdin::Auth` (J10e) ; `login_env` (valeur d'une variable citée par un en-tête de serveur MCP, lue par le démon) ; table `net_log`
   (J12a) ; `Db::setting_get|setting_put` ; `confirm::human_gesture` (J10a).
 - Produces :
   - `curl.rs` (Modify ; `call`, `args`, `env` de J10e inchangés) : `pub(crate) struct CurlArgs<'a> { pub url: &'a Url, pub method: Method,
-    pub body: bool, pub headers: &'a [(String, String)], pub auth: Option<(&'a str /* variable */, &'a Auth)>, pub
+    pub body: bool, pub headers: &'a [(String, String)], pub auth: Option<&'a Auth> /* `Auth` de J10e */, pub body_file: Option<&'a Path>, pub
     max_bytes: u64, pub resolve: (&'a str, u16, IpAddr), pub http: bool, pub sse: bool }` ; `pub(crate) fn fetch_args(a:
     &CurlArgs) -> Vec<String>` (nommée ainsi : `args` est celle de J10e) (pur ; ordre : `-q`, `--proto` `=https` (`=http` si `http`), `--tlsv1.2`, `-sS`,
     `--max-time 10`, `--max-filesize <max_bytes>`, `--noproxy '*'`, `--resolve <hôte>:<port>:<adresse>` (IPv6 entre
-    crochets), `--variable %<VAR>` et `--expand-header "Authorization: …{{<VAR>}}"` si `auth`, `-H` de `headers`, `-X
-    POST` et `--data-binary @-` si `body`, `-N` si `sse`, `-o -`, `-w '%{stderr}%{json}\n'` (métadonnées sur stderr,
-    corps propre sur stdout), l'URL ; **jamais** `-L`, `--location`, `-k`, `--insecure`) ; `pub(crate) struct CurlOut {
+    crochets), `-K -` (configuration sur stdin : `url`, `header` de `headers`, ligne d'autorisation de `curl_stdin::config` si
+    `auth`, `request = "POST"` et `data-binary = "@<body_file>"` si corps ; réconciliation du 2026-12-28 : plus de
+    `--variable`/`--expand-header`, ni de `-H` en `argv`, ni de corps sur stdin), `-N` si `sse`, `-o -`, `-w '%{stderr}%{json}\n'` (métadonnées sur stderr,
+    corps propre sur stdout), sans l'URL (elle est dans la configuration) ; **jamais** `-L`, `--location`, `-k`, `--insecure`) ; `pub(crate) struct CurlOut {
     pub status: u16, pub content_type: String, pub redirect_url: Option<String>, pub body: Vec<u8> }` ; `pub(crate)
-    async fn run(a: &CurlArgs, body: Option<&[u8]>, env: Vec<(OsString, OsString)>) -> Result<CurlOut, v1::Error>`
-    (`isolated` avec `base_env` sans variable de mandataire, plus la seule variable d'autorisation ; `RLIMIT_CORE` 0 ;
+    async fn run(a: &CurlArgs, env: Vec<(OsString, OsString)>) -> Result<CurlOut, v1::Error>`
+    (`isolated` avec `base_env` sans variable de mandataire ; configuration écrite sur stdin puis stdin fermé ; corps dans
+    un fichier temporaire 0600 (`private::open`) effacé après l'appel ; `RLIMIT_CORE` 0 ;
     lecture de stdout bornée à `max_bytes + 1` : au-delà, `curl` tué, `net_too_large` ; code de sortie 63 de `curl` →
     `net_too_large` ; autre échec → `net_failed` avec le code et le message de `curl`, sans l'URL).
   - `net/mod.rs` : `pub(crate) enum Usage { ProjectIcon, LinkPreview, Schema, McpSkills, Plugin(String) }` (nom au
     journal : `icon`, `preview`, `schema`, `mcp_skills`, `plugin:<clé>` ; `Plugin` servi par J12h) ; `pub(crate) enum
     Redirects { None, Follow, OnlyTo(&'static [&'static str]), SameHost }` ; `pub(crate) struct FetchReq { pub url:
     Url, pub usage: Usage, pub method: Method /* Get | Post */, pub body: Option<Vec<u8>>, pub headers: Vec<(String,
-    String)>, pub auth: Option<(String, Auth)>, pub accept: &'static [&'static str], pub max_bytes: u64, pub redirects:
+    String)>, pub auth: Option<Auth> /* J10e */, pub accept: &'static [&'static str], pub max_bytes: u64, pub redirects:
     Redirects, pub target: Target, pub cache: Option<Duration>, pub sse_until: Option<u64 /* id JSON-RPC */> }` ;
     `pub(crate) struct Fetched { pub status: u16, pub content_type: String, pub body: Vec<u8>, pub final_host: String,
     pub from_cache: bool }` ; `pub(crate) async fn fetch(state: &State, req: FetchReq) -> Result<Fetched, v1::Error>` :
@@ -412,7 +415,8 @@ fichiers nommés, message en français, lignes d'attribution du dispatch ; jamai
 - [ ] **Step 1 : tests rouges** :
   - `curl.rs` : `net_args_resolve_noproxy` (`--resolve a.test:443:93.184.216.34`, `--resolve
     a.test:443:[2606:2800::1]`, `--noproxy '*'`, `-q` en premier, aucun `-L`, `--location`, `-k`) ; `sse_adds_n` ;
-    `auth_by_reference` (`--variable %MCP_TOKEN`, la valeur `factice-jeton` absente de `args`) ; `write_out_parsed`.
+    `auth_on_stdin_only` (la valeur `factice-jeton` absente de `fetch_args`, présente une fois dans la configuration
+    écrite sur stdin, ligne `header = "Authorization: …"`) ; `write_out_parsed`.
   - `net/mod.rs` (résolveur injecté, faux `curl`) : `pinned_resolve_no_second_dns` (résolveur : première résolution
     publique, seconde `127.0.0.1` → `curl` reçoit l'adresse de la première, une résolution par saut) ;
     `net_address_refused_after_redirect` (302 vers `https://10.0.0.1/` → `net_address_refused` ; vers un nom résolu
@@ -615,7 +619,7 @@ Modify `crates/nyris-daemon/src/{mcp/mod.rs,net/mod.rs,skills/source.rs,skills/p
     - transports : `stdio` (route `Stdio` de J8d seulement, **lancé seulement par `refresh` avec geste humain** ;
       serveur de dépôt non admis → état `untrusted`, non lancé) ; HTTP : `net::fetch` `Post` JSON-RPC, `Accept:
       application/json, text/event-stream`, `Mcp-Session-Id` repris de la réponse d'`initialize`, en-tête
-      d'autorisation par référence de variable (`auth`, jamais la valeur), `sse_until` = id de la requête ; serveur
+      d'autorisation par `auth` (`Auth::Header` de J10e, valeur lue de la variable citée par le serveur, jamais gardée), `sse_until` = id de la requête ; serveur
       déclaré en `http://127.0.0.1` ou `http://localhost` → `Target::LoopbackDeclared`, sinon `Public` ; séquence
       `initialize` → `notifications/initialized` → `skills/list` (`cursor`, 10 pages au plus) ;
     - `pub(crate) struct McpSkillsCache` (mémoire + `daemon_settings` `mcp.skills.cache`) ; variante `mcp_skill_list` de
@@ -638,8 +642,8 @@ Modify `crates/nyris-daemon/src/{mcp/mod.rs,net/mod.rs,skills/source.rs,skills/p
     empreinte différente, frontmatter de 33 Kio ou de nom différent → `Err`) ; `declares_skills_needs_both`.
   - `tests/mcp_skills.rs` (faux serveur MCP stdio de J8d étendu de `skills/list` et `resources/read` ; faux `curl` pour
     HTTP) : `list_never_launches` (`refresh` faux → aucun processus lancé, aucun appel) ; `refresh_human_only`
-    (connexion `Cli` → `confirmation_required`, aucun lancement) ; `repo_server_untrusted` ; `http_auth_by_reference`
-    (`argv` du faux `curl` : `--variable` et `--expand-header`, la valeur `factice-jeton` absente) ;
+    (connexion `Cli` → `confirmation_required`, aucun lancement) ; `repo_server_untrusted` ; `http_auth_on_stdin`
+    (`argv` du faux `curl` sans la valeur `factice-jeton` ; stdin noté par le faux `curl` : la ligne d'autorisation) ;
     `loopback_declared_only` (`http://127.0.0.1:9000` déclaré → joint ; `http://192.168.1.4` → `net_address_refused`) ;
     `install_through_plan` (installation → plan, sortie 3 sans `--approve`, puis copie vérifiée).
   - `crates/nyris-cli/tests/skills.rs` : `install_mcp_needs_approve`.

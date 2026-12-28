@@ -241,18 +241,22 @@ celui de `nyris-fake-tracker` (J10e), et non un second binaire.
 
 **Interfaces :**
 - Produces (ajouts à `net/curl.rs`) :
-  - `pub(crate) struct Call { pub method: Method, pub url: Url /* déjà vérifiée */, pub headers: Vec<(String,
-    HeaderValue)>, pub body: Option<Body>, pub max_time: Duration, pub max_bytes: u64 }` ; `HeaderValue::{Plain(String),
-    Secret(Secret)}` ; `Body::{Json(Vec<u8>), Form(Vec<(String, String)>), File(PathBuf)}`.
+  - *(réconciliation du 2026-12-28 : pas de second `Call`.)* `Call<'a>` de J10e et J11d (`provider`, `url: &str`,
+    `method`, `body`, `auth: Auth`, `max_bytes`, `cache`, `target`, `max_time_s`, `retries`) gagne seulement
+    `headers: &'a [(String, String)]` (en-têtes **non secrets**, écrits dans la configuration) et `form: Option<&'a
+    [(String, String)]>` (formulaire écrit dans la configuration) ; un corps JSON passe par `body`, un fichier par
+    `Target::Secret { body_file }` de J11d ; **le secret passe par `auth: Auth` de J10e** (`Auth::Header("Authorization:
+    Bearer …")`, ou `Auth::User`), jamais par un en-tête ni une `HeaderValue::Secret`. `Secret` (tâche 3) se convertit en
+    `Auth` par `Auth::header(name, &Secret)`, ajouté à `vault/curl_stdin.rs`.
   - `pub(crate) fn url(base: &'static str, path: &[&str], query: &[(&str, &str)]) -> Result<Url>` : segments et
     valeurs encodés ; refus si un segment encodé sort de `[A-Za-z0-9_.~%-]`.
   - `call(&state.net, Call { provider: Provider::Service(<service>), .. })` (fonction de J10e ; `Seams` lu par `Net`) ;
-    `NetError` est le type d'erreur interne de `Provider::Service`, converti en `v1::Error` par `call` ; `Response { status: u16,
-    body: Vec<u8>, headers: Vec<(String, String)> }` ; configuration écrite sur l'entrée standard (`url = "…"`,
+    erreurs `v1::Error` comme pour les autres fournisseurs (codes de J13 pour `Provider::Service`) ; réponse `Reply` de
+    J10e (`status`, `content_type`, `body`) ; configuration écrite sur l'entrée standard (`url = "…"`,
     `header = "…"`, `data-binary = @-` refusé : le corps passe par un fichier temporaire 0600 effacé, ou par la
     configuration pour un formulaire) ; environnement réduit ; arbre tué à `max_time` + 5 s.
-  - `NetError::{Timeout, TooLarge, Http(u16, String /* filtré */), Spawn, Refused}` ; le texte de `curl` passe
-    `outbound::filter::scrub_exact` avant d'être rangé.
+  - pour `Provider::Service`, le texte d'erreur de `curl` et du serveur passe `outbound::filter::scrub_exact` avant
+    d'entrer dans le `v1::Error`.
   - `http://127.0.0.1:<port>` permis seulement si `seams.allow_loopback_http`.
 - `fake_http.rs` : serveur `httparse` sur `127.0.0.1:0`, routes déclarées par test, enregistre requêtes (en-têtes,
   corps) pour assertion.
@@ -260,7 +264,7 @@ celui de `nyris-fake-tracker` (J10e), et non un second binaire.
   `argv`, son environnement et son entrée standard : l'`argv` ne contient ni l'URL ni le jeton, l'environnement n'a
   que la liste blanche) ; `curl_reaches_fake_server_with_bearer` (vrai `curl`, faux serveur : en-tête
   `Authorization` reçu) ; `curl_no_redirect` (302 → rendu tel quel, jamais suivi) ; `curl_max_bytes` ;
-  `curl_error_text_filtered` (le serveur renvoie le jeton dans son corps d'erreur → `NetError::Http` sans le jeton) ;
+  `curl_error_text_filtered` (le serveur renvoie le jeton dans son corps d'erreur → `v1::Error` sans le jeton) ;
   `url_segment_refused` (`"../x"`, `"{{a}}"` encodés et acceptés ; caractère de contrôle refusé) ;
   `loopback_http_refused_without_seam`.
 - [ ] **Step 2 :** → FAIL ; implémenter ; → PASS ; portes.

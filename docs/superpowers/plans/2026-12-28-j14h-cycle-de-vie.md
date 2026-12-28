@@ -243,7 +243,7 @@ l'app (tâche 3), jamais ici.
 
 **Interfaces :**
 - Consumes : réglages `network.proxy`, `network.proxy_url`, `network.no_proxy`, `network.pac_url`, `network.ca_files`
-  (registre de J14a, ajoutés par cette tâche), `VaultSecret` (J14d : `proxy/<hôte>` ; absent → proxy sans identifiant).
+  (registre de J14a, ajoutés par cette tâche), `vault::resolve::auth` (J14d : `proxy/<hôte>` ; absent → proxy sans identifiant).
 - Produces : `pub enum ProxyMode { System, None, Manual { url, no_proxy }, Pac { url } }` ; `fn system_proxy() ->
   Option<Manual>` (macOS `SCDynamicStoreCopyProxies` par `system-configuration` ; Windows
   `WinHttpGetIEProxyConfigForCurrentUser` ; Linux `HTTPS_PROXY`/`NO_PROXY` de l'environnement de connexion) ; `fn

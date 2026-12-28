@@ -411,7 +411,10 @@ notify/mod.rs,activity_feed.rs,link/devices.rs,main.rs}`, `crates/nyris-fake-tra
   `RevokedBy::Expiry` par `expiry_loop`) ; `forget_device` (T1) ; `Paths` (`NYRIS_HOME`).
 - Produces :
   - `net/curl.rs` (J10e) — même fonction `call`, rien de dupliqué :
-    - `Auth::None` et `Provider::Notify` (aucune variable de jeton, sémaphore de 4 comme les autres fournisseurs) ;
+    - `Provider::Notify` (sémaphore de 4 comme les autres fournisseurs) ; *(réconciliation du 2026-12-28 : un en-tête
+      secret — jeton ntfy, `Authorization` VAPID — passe par `Call.auth: Auth` de J10e (`Auth::Header`), écrit par
+      `curl_stdin::config` ; `Target::Secret.headers` ne porte que des en-têtes non secrets, et `secret_config` appelle
+      `curl_stdin::config` pour l'URL et l'autorisation au lieu de les écrire lui-même)* ;
     - `pub(crate) enum Target<'a> { Argv(&'a str), Secret { url: &'a str, headers: Vec<(String, String)>, body_file:
       Option<&'a Path> } }` (champ `Call.target`) : `Secret` → argv `-q -K - --proto =https --tlsv1.2 -sS --max-time
       <s> --max-filesize <n> -o - -w "\n%{http_code}"` sans URL ni en-tête, et sur stdin la configuration rendue par

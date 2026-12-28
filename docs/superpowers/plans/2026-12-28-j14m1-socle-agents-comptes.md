@@ -32,7 +32,7 @@ visible par geste humain ; les sessions d'autres outils s'importent en lecture s
 
 **Tech Stack :** Rust 1.100.1, tokio 1.54, prost / protox, rusqlite 0.44 (lecture des copies instantanées), `serde_json`,
 gpui `=0.3.0`, gpui-kit `1.0.0` (rendu hors écran de la carte), `net::fetch` (J14a, usages `UsageSource` et
-`AgentRegistry`), coffre (J14d, `VaultSecret`). Aucun crate neuf ; le PNG de la carte passe par l'encodeur déjà au lock
+`AgentRegistry`), coffre (J14d, `vault::resolve::auth`). Aucun crate neuf ; le PNG de la carte passe par l'encodeur déjà au lock
 de gpui (`image`, Step 0 de la tâche 6).
 
 **Spec :** `docs/superpowers/specs/2026-12-28-j14-reglages-maj-sortie-design.md`. Sections utilisées : §2 objectif 13 ;
@@ -92,7 +92,7 @@ Repris de la spec, mot pour mot pour ce qui touche J14m1.
 - Ruling 42 : « une source sur la boucle locale (CLIProxyAPI) est admise seulement si l'humain la déclare telle, par
   exception nommée de `net` » ; R23 : exception « réseau privé » déclarée par hôte.
 - Un jeton lu chez un agent **n'est jamais copié** au coffre ni en base ; il ne vit qu'en mémoire le temps de l'appel,
-  dans un `Zeroizing`, passé à `curl` par stdin (`SecretSource`).
+  dans un `Zeroizing`, passé à `curl` par stdin (`Auth` de J10e).
 
 **Mises à jour des CLI**
 - « « Mettre à jour » lance la commande de mise à jour de l'agent **dans un terminal visible** (geste humain) ; réglage
@@ -173,7 +173,7 @@ lecture d'un vrai dossier d'agent (`HOME` temporaire dans chaque test) ; aucun c
 readings.rs}` (J6d) ; Test : `#[cfg(test)]`.
 
 **Interfaces :**
-- Consumes : `usage::readings` et l'élément Limites de J6d, `net::{fetch, Usage::UsageSource, SecretSource}` (J14a),
+- Consumes : `usage::readings` et l'élément Limites de J6d, `net::{fetch, Usage::UsageSource}` (J12i, J14a), `FetchReq.auth` (`Auth` de J10e),
   `nyris_runtime::agents::CATALOG` (J6a).
 - Produces :
   - `pub trait Provider: Send + Sync { fn id(&self) -> &'static str; fn credentials(&self, home: &Path) ->
@@ -227,7 +227,7 @@ opencode_go.rs,gemini.rs,kimi.rs,deepseek.rs,minimax.rs,muse.rs,claude_oauth.rs}
 ; Test : `#[cfg(test)]`, `tests/usage_providers.rs`.
 
 **Interfaces :**
-- Consumes : table `usage_sources` (`0019`), `VaultSecret` (J14d), `net::Usage::UsageSource { host, loopback }`
+- Consumes : table `usage_sources` (`0019`), `vault::resolve::auth` (J14d), `net::Usage::UsageSource { host, loopback }`
   (`private_ok` de R23).
 - Produces : `sources::upsert(db, src) -> Result<(), UsageError>` (URL `https://` obligatoire **sauf** `loopback: true`
   où `http://127.0.0.1:<port>` est admis ; `fields_json` : chemins JSON de `used`, `limit`, `resets_at`, validés) ;
