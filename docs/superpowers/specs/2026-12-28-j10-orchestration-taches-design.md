@@ -872,8 +872,8 @@ réglable.
     connexion. Aucune variable de jeton.
   - `RLIMIT_CORE` à 0 pour l'enfant (Unix).
   - Chemin de `curl` : d'abord `/usr/bin/curl` ou `%SystemRoot%\System32\curl.exe`, puis le `PATH`. Sa version est lue
-    une fois ; en dessous de 7.68, `curl_too_old`. Le Step 0 vérifie dans le manuel de `curl` que `-K -`,
-    `--proto` et `-w` sont servis à cette version.
+    une fois ; en dessous de 7.76 (`net::curl::MIN_VERSION`, plancher unique du projet), `curl_too_old`. Le Step 0 vérifie dans le manuel de `curl` que `-K -`,
+    `--proto`, `-w` et `--fail-with-body` sont servis à cette version.
   - stderr de `curl` est réduit à son code et son message, passé par `redact`, sans l'URL.
 
   Ruling: tout ce qui porte un secret ou du texte de ticket passe par stdin, rien par `argv` ni l'environnement — `ps`

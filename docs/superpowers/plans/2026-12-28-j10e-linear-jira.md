@@ -29,7 +29,7 @@ Aucun agent ne connecte une source. Le jeton ne passe ni par `argv`, ni par l'en
   (J5d), `commands.rs`.
 
 **Tech Stack :** Rust 1.100.1, tokio 1.54, prost 0.14 / protox, rusqlite 0.44, `serde_json`, clap 4, gpui `=0.3.0`,
-gpui-kit 1.0.0 (`TextView` de gpui-base pour le Markdown, J9), commande système `curl` ≥ 7.68. Crates neufs (spec §3,
+gpui-kit 1.0.0 (`TextView` de gpui-base pour le Markdown, J9), commande système `curl` ≥ 7.76 (`net::curl::MIN_VERSION`, plancher unique du projet, fixé par le `--fail-with-body` de J14). Crates neufs (spec §3,
 §15.1.4, tous « MIT OR Apache-2.0 ») : `keyring-core` 1.1, `zeroize` 1.9 (déjà au lock), et les magasins du système
 que tire `keyring` 4.2 (voir Écarts, 1). Test seulement : `rustls` 0.23 et `tokio-rustls` 0.26, déjà au lock par
 transitivité, dans `nyris-fake-tracker` (jamais livré).
@@ -60,7 +60,7 @@ et 6 ; §3 ; §4 (Rulings `curl`, trousseau, repli `file`) ; §5.9 (lignes sourc
    global `LazyLock` que §15.1.4 écarte, et aucun magasin n'est réexporté — coût si faux : trois lignes ciblées au
    lieu d'une ; si le Step 0 trouve un réexport, on revient à `keyring` 4.2 seul.
 2. Ruling: la ligne de commande garde la forme du §5.15, plus `%header{retry-after}` dans `-w` quand `curl` ≥ 7.84 ;
-   entre 7.68 et 7.83, un 429 attend 30 s une fois, puis `tracker_rate_limited` — `-w` ne lit un en-tête qu'à partir de
+   entre 7.76 (`MIN_VERSION`) et 7.83, un 429 attend 30 s une fois, puis `tracker_rate_limited` — `-w` ne lit un en-tête qu'à partir de
    7.84, et un `-D <fichier>` ajouterait un fichier par appel — coût si faux : un 429 sur un vieux `curl` attend 30 s.
 3. Ruling: les clés des liens d'Orca (§5.16, « noms vérifiés au plan ») sont `linkedLinearIssue` et
    `linkedLinearIssueOrganizationUrlKey` pour Linear ; pour Jira, `linkedWorkItem` et chaque entrée de `linkedItems`
@@ -258,7 +258,7 @@ Citations de la spec qui concernent J10e.
     déclenche le repli, écrit dans l'en-tête) ; aucun réexport dans `keyring` 4.2 (Écarts 1). `cargo` peut
     télécharger les crates par le proxy ;
   - manuel de `curl` : `-K -` (config sur stdin), `-q` en premier, `--proto =https`, `--tlsv1.2`, `--max-filesize`,
-    `-w '%{content_type}'` servis à 7.68 ; `%header{…}` à 7.84 ; syntaxe des valeurs entre guillemets de la
+    `-w '%{content_type}'`, `--fail-with-body` servis à 7.76 ; `%header{…}` à 7.84 ; syntaxe des valeurs entre guillemets de la
     configuration (échappements `\\`, `\"`, `\t`, `\n`, `\r`) ; `data-binary` qui lit un fichier après `@`.
 - [ ] **Step 1 : tests rouges** :
   - `trackers_messages_roundtrip` (chaque message encodé puis décodé égal) ;
@@ -378,7 +378,7 @@ server.rs}`, `Cargo.toml` (membre du workspace) ; Test : `#[cfg(test)]` de `curl
   - `curl.rs` :
     - `pub(crate) fn locate(login_path: Option<&str>) -> Option<PathBuf>` (`/usr/bin/curl`,
       `%SystemRoot%\System32\curl.exe`, puis le `PATH` de connexion) ; `pub(crate) fn parse_version(out: &str) ->
-      Option<(u32, u32, u32)>` ; `MIN_VERSION = (7, 68, 0)`, `HEADER_W_VERSION = (7, 84, 0)` ; version lue une fois
+      Option<(u32, u32, u32)>` ; `MIN_VERSION = (7, 76, 0)` (plancher unique du projet : J11d, J11i, J12i, J14a et J14g le relisent, aucun autre), `HEADER_W_VERSION = (7, 84, 0)` ; version lue une fois
       (`OnceCell`), à la première requête de suivi, jamais au démarrage ;
     - `pub(crate) fn args(out_file: &Path, with_retry_after: bool) -> Vec<OsString>` (pur ; ordre exact : `-q`, `-K`,
       `-`, `-sS`, `--proto`, `=https`, `--tlsv1.2`, `--max-time`, `20`, `--max-filesize`, `16M`, `-o`, `<fichier>`,
@@ -399,7 +399,7 @@ server.rs}`, `Cargo.toml` (membre du workspace) ; Test : `#[cfg(test)]` de `curl
       - 3xx → `tracker_redirect` ; 401 → `tracker_auth_failed` ; 403 → `tracker_scope_missing` ; 429 →
         `Retry-After` ≤ 60 s attendu puis un essai, au-delà `tracker_rate_limited` (Écarts 2) ; autre ≥ 400 →
         `tracker_failed` avec le message du service, texte de tiers coupé à 300 signes ;
-      - `curl` absent → `curl_missing` ; trop vieux → `curl_too_old` (« Mettez curl à jour : 7.68 ou plus récent ») ;
+      - `curl` absent → `curl_missing` ; trop vieux → `curl_too_old` (« Mettez curl à jour : 7.76 ou plus récent ») ;
         sortie non nulle → `tracker_failed` « curl <code> : <message> », stderr réduit à sa dernière ligne, passé par
         `redact`, l'URL retirée ;
       - cache de lecture de 60 s en mémoire, clé SHA-256 de `(source, url, corps)`, jamais pour une écriture.
@@ -414,8 +414,8 @@ server.rs}`, `Cargo.toml` (membre du workspace) ; Test : `#[cfg(test)]` de `curl
     (`@/etc/passwd` → `invalid_argument`) ; `http_refused` (`http://x` → `tracker_http_refused`).
   - `curl.rs` : `args_exact` (liste égale à l'ordre ci-dessus ; aucun élément ne contient `https://` ni
     `Authorization`) ; `env_reduced` (`HOME`, `CURL_HOME`, `LD_PRELOAD`, `LINEAR_API_KEY` absents ; proxys des deux
-    casses gardés) ; `parse_version_forms` (`curl 8.7.1 (x86_64-apple-darwin…)` → (8,7,1) ; `curl 7.67.0` → trop
-    vieux) ; `status_mapping` (302, 401, 403, 429 + `Retry-After: 120`, 500 → codes ci-dessus).
+    casses gardés) ; `parse_version_forms` (`curl 8.7.1 (x86_64-apple-darwin…)` → (8,7,1) ; `curl 7.75.0` → trop
+    vieux ; `curl 7.76.0` → accepté ; bord vérifié contre `MIN_VERSION`) ; `status_mapping` (302, 401, 403, 429 + `Retry-After: 120`, 500 → codes ci-dessus).
   - `curl.rs`, sur le binaire `nyris-fake-tracker` copié sous le nom `curl` dans un dossier temporaire placé en tête
     du `PATH` d'un `Net` de test : `tracker_curl_guarded` (jeton connu absent d'`argv` et de l'environnement relevés,
     présent sur stdin seulement ; `-q` en premier même avec un `.curlrc` qui contient `-L` dans le `HOME` de
@@ -860,7 +860,7 @@ valeurs et assertions ; aucun corps de fonction.
 - noms des modules de J8a, J8b, J8c, J9, J10a, J10b, J10d après fusion ;
 - API de `keyring-core` 1.1 et des trois magasins ; comportement de `zbus` sans bus de session ; absence de réexport
   dans `keyring` 4.2 ;
-- manuel de `curl` à 7.68 (`-K -`, `--proto`, `-w`) et à 7.84 (`%header{}`) ; prise en compte de `CURL_CA_BUNDLE` par
+- manuel de `curl` à 7.76 (`-K -`, `--proto`, `-w`, `--fail-with-body`) et à 7.84 (`%header{}`) ; prise en compte de `CURL_CA_BUNDLE` par
   le `curl` de macOS (tâche 5) ;
 - en-tête d'une clé personnelle Linear (`Authorization: <clé>` sans `Bearer`) (tâche 5) ;
 - énumération de source de J10d (Écarts 5) ; fonction de validation des noms de branche (§5.6) ;

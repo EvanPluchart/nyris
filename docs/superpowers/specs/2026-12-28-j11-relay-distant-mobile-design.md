@@ -757,7 +757,7 @@ téléphone.
 
 - **Envoi** par l'appel `curl` gardé de J10 (une seule fonction du démon) : HTTPS seul, aucune redirection, corps sur
   stdin, 10 s, 3 essais espacés. Ruling: **aucun client HTTP neuf dans le démon** — pourquoi : l'exception `curl` est
-  déjà nommée, gardée et testée par J10 — coût si faux : `curl` 8.3 au moins est requis (déjà requis par J10).
+  déjà nommée, gardée et testée par J10 — coût si faux : `curl` ≥ `net::curl::MIN_VERSION` de J10e (7.76) est requis, plancher unique déjà requis par J10.
 - **Android : UnifiedPush.** L'app s'enregistre auprès du distributeur installé (l'app ntfy ou un autre) et donne son
   point de livraison (`NotifyRegister { unifiedpush }`). Ruling: **chaque notification est chiffrée par le chiffrement
   Web Push (RFC 8291, `aes128gcm`) vers la clé que l'app fournit à l'enregistrement, comme UnifiedPush le recommande ;

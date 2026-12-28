@@ -1866,7 +1866,7 @@ magasins de J10e ; test `keyring_features_locked` qui lit `Cargo.lock` : `keyrin
 `zbus-secret-service-keyring-store` avec `crypto-rust`, aucun magasin `keyutils` ni `db-keystore`.
 
 **R23. `curl`.** Chemin absolu fixe (`/usr/bin/curl` ; macOS `/usr/bin/curl` ; Windows `%SystemRoot%\System32\curl.exe`),
-jamais par le `PATH` ; `curl --version` au démarrage, **minimum 7.76** (pour `--fail-with-body`), sinon `net_unavailable`
+jamais par le `PATH` ; `curl --version` au démarrage, **minimum `net::curl::MIN_VERSION` de J10e, 7.76** (plancher unique du projet, fixé ici par `--fail-with-body`), sinon `net_unavailable`
 dit (« curl trop ancien : mettez Windows à jour ») ; résolution par Nyris et `--resolve hôte:port:ip` à chaque saut
 (contre le rebond DNS) ; derrière un proxy, le refus des adresses privées s'applique à l'hôte demandé seulement ; les
 usages `forge` et `usage` admettent une **exception « réseau privé » déclarée par l'humain** par hôte (forges

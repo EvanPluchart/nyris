@@ -294,7 +294,7 @@ Test : `#[cfg(test)]`, `tests/diag.rs`.
     remplit ; `lines` ajoute les `DoctorLine` de J14g au `DoctorReport` de la requête 307 (rien de neuf au protocole) : contrôles `daemon`, `pty_host`, `install` (paquet, signature), `path_cli` (le
     `nyris` du `PATH` est-il celui de l'installation : résolution par `which` maison, comparaison canonique), `vault`
     (`store_state`), `update` (phase, dernière vérification), `policy` (source, ignorées), `curl` (chemin absolu,
-    version ≥ 7.76), `disk` (espace libre de `NYRIS_HOME`), `bin_current` (copie stable à jour, J14c) ; un contrôle dont
+    version ≥ `MIN_VERSION` de J10e, 7.76), `disk` (espace libre de `NYRIS_HOME`), `bin_current` (copie stable à jour, J14c) ; un contrôle dont
     le plan n'est pas fusionné → `state: "warn"`, `detail: "non disponible"`.
 - [ ] **Step 1 : tests rouges** : `bundle_every_file_scrubbed` (fixtures avec chemin personnel, e-mail, `ghp_` dans
   journaux, réglages et rapports → aucun dans l'archive) ; `bundle_respects_exclusions` ; `bundle_refuses_inside_home` ;

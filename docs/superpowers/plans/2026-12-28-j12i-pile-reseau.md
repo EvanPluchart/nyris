@@ -32,7 +32,7 @@ Réglages > Réseau montre chaque appel (spec §7, « Livré par plan », J12i).
 **Architecture :**
 - **Protocole** : `proto/nyris/v1/net.proto` (neuf, section `// J12i (net.v1)`), importé par `daemon.proto` ; `Request`
   344 `net_request`, 345 `net_log_list` ; `Response` 167 `net_result`. Capacité `net.v1` (`CAP_NET`), annoncée
-  seulement si `curl` ≥ 8.3 est trouvé (règle de J10e).
+  seulement si `curl` ≥ `net::curl::MIN_VERSION` de J10e (7.76) est trouvé.
 - **Démon** (`crates/nyris-daemon/src/`) : module `net/` **posé par J10e** (`net/{mod.rs,curl.rs}`, `net::curl::call`),
   étendu ici : `mod.rs` (Modify : `fetch`, `FetchReq`, `Usage`), `guard.rs` (neuf ; garde de destination, pure),
   `curl.rs` (Modify : `CurlArgs`, `fetch_args`, `run` pour `net::fetch`, à côté de `call` de J10e, sans y toucher), `cache.rs`, `log.rs`, `icons.rs`, `preview.rs` (aperçus de liens), `sse.rs` ; `schemas.rs` ;
@@ -48,7 +48,7 @@ Réglages > Réseau montre chaque appel (spec §7, « Livré par plan », J12i).
 
 **Tech Stack :** Rust 1.100.1, tokio 1.54, prost 0.14.6 / protox, rusqlite 0.44, `serde_json` 1, `url` 2.5.9 (direct
 dans le démon depuis J12a), `sha2` 0.11, `yaml-rust2` 0.13 (déjà au démon, frontmatter de J8c), `image` 0.25.10 (app,
-déjà là), gpui `=0.3.0`, gpui-kit `1.0.0`, commande système `curl` ≥ 8.3 (J10e). **Crate neuf, nommé par la spec §3** :
+déjà là), gpui `=0.3.0`, gpui-kit `1.0.0`, commande système `curl` ≥ `net::curl::MIN_VERSION` de J10e (7.76). **Crate neuf, nommé par la spec §3** :
 `jsonschema` (MIT) **avec `default-features = false`** dans le démon ; version arrêtée au Step 0 de la tâche 5
 (dernière publiée, épinglée par `=`) ; contrôle : `nice -n 10 cargo tree -p nyris-daemon -e normal --prefix none
 --format '{p} {l}' | sort -u` → `jsonschema` MIT, **aucune** ligne `reqwest`, `hyper`, `rustls`, `native-tls`,
@@ -345,7 +345,7 @@ fichiers nommés, message en français, lignes d'attribution du dispatch ; jamai
     "https://a.test/?d=factice-secret" } }` → `Debug` contient `a.test`, pas `factice-secret`) ; `j12i_numbers`.
   - `client.rs` : `net_methods_need_cap`.
   - `server.rs` : `net_cap_needs_curl` (sans `curl` dans le `PATH` de connexion du test → `HelloAck` sans `net.v1` ;
-    faux `curl` 8.3 → avec ; faux `curl` 7.88 → sans).
+    faux `curl` 7.76 → avec ; faux `curl` 7.75 → sans ; bord = `MIN_VERSION`).
   - `output.rs` : `net_exit_codes`.
   - `guard.rs` : `guard_refuses_ranges` (`127.1`, `0x7f000001`, `2130706433`, `[::1]`, `10.0.0.5`, `172.16.0.1`,
     `192.168.1.1`, `100.64.0.1`, `169.254.169.254`, `metadata.google.internal`, `x.localhost`, `a.internal`,
@@ -411,7 +411,7 @@ fichiers nommés, message en français, lignes d'attribution du dispatch ; jamai
     `schemastore` = réglage `net.schemastore`, défaut vrai, `curl_version`) ; variante `settings` de 344 (connexion
     `Desktop` avec `human_gesture`, sinon `confirmation_required`).
   - `settings_window/network.rs` : volet « Réseau » : en-tête « curl <version> » ou « curl introuvable — installez curl
-    8.3 ou plus récent » ; texte « Nyris ne sort sur le réseau qu'à votre demande, par curl, jamais vers une adresse
+    7.76 ou plus récent » (texte tiré de `MIN_VERSION`) ; texte « Nyris ne sort sur le réseau qu'à votre demande, par curl, jamais vers une adresse
     interne » ; tableau Hôte · Usage · Statut · Taille · Heure (relu à l'ouverture du volet et par « Actualiser ») ;
     interrupteur « Schémas JSON de SchemaStore ».
 - [ ] **Step 1 : tests rouges** :

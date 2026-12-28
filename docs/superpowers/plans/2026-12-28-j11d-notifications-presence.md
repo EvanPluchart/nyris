@@ -39,7 +39,7 @@ notification n'est dans la base, un journal, un argument ou une variable d'envir
 `ring` 0.17.14 en dépendance directe du démon (`agreement::ECDH_P256`, `hkdf::HKDF_SHA256`, `aead::AES_128_GCM`,
 `signature::ECDSA_P256_SHA256_FIXED_SIGNING`, `rand::SystemRandom` ; même version que `nyris-link`, J11a1) ; `base64`
 0.22.1 (au lock, dépendance de `nyris-link` J11a1 ; base64url sans remplissage) ; **`p256` (« Apache-2.0 OR MIT ») en dépendance de test
-seulement** (§15 R16), version et licence vérifiées par la tâche 3 qui l'ajoute ; commande système `curl` ≥ 8.3 (J10e).
+seulement** (§15 R16), version et licence vérifiées par la tâche 3 qui l'ajoute ; commande système `curl` ≥ `net::curl::MIN_VERSION` de J10e (7.76).
 Aucun autre crate.
 
 **Spec :** `docs/superpowers/specs/2026-12-28-j11-relay-distant-mobile-design.md`. Sections utilisées : §2 objectif 4 ;
@@ -207,7 +207,7 @@ Reprises de la spec, mot pour mot entre « », pour ce qui touche J11d.
   stdin, 10 s, 3 essais espacés. Ruling: **aucun client HTTP neuf dans le démon** » (corps : Ruling 1 ci-dessus).
 - Appel gardé de J10 (version du 2026-12-24, §5.15) : « `-q` en premier : le `.curlrc` de l'utilisateur n'est jamais
   lu » ; « **aucune redirection suivie** (pas de `-L`) » ; « environnement réduit » ; « `curl` cherché d'abord à son
-  chemin système […], puis dans le `PATH` » ; « 8.3 au moins sinon `curl_too_old` » ; « stderr de `curl` jamais montré
+  chemin système […], puis dans le `PATH` » ; « `MIN_VERSION` (7.76, J10e) au moins sinon `curl_too_old` » ; « stderr de `curl` jamais montré
   tel quel ».
 - Android : « chaque notification est chiffrée par le chiffrement Web Push (RFC 8291, `aes128gcm`) vers la clé que
   l'app fournit à l'enregistrement » ; « le clair porte `{host_id, compteur, instant, type, titre, corps, lien

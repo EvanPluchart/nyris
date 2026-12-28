@@ -605,8 +605,8 @@ lib.rs}`, `crates/nyris-cli/{Cargo.toml,src/main.rs}`, `crates/nyris-app/src/{ma
   (`wsl.exe`) et leurs fonctions d'état ; brancher ceux qui existent, `module_absent` pour les autres, et le noter dans
   la table des reports.
 - [ ] **Step 1 : tests rouges** :
-  - `doctor.rs` : `doctor_lines_order_and_reasons` (faits de test : `git` absent → `FAIL`/`missing` ; `curl` 7.88 →
-    `WARN`/`too_old` ; magasin fichier → `WARN`/`file_fallback` ; source de J11c absente → `SKIP`/`module_absent` ;
+  - `doctor.rs` : `doctor_lines_order_and_reasons` (faits de test : `git` absent → `FAIL`/`missing` ; `curl` 7.75 (sous
+    `MIN_VERSION` de J10e) → `WARN`/`too_old` ; `curl` 7.76 → `OK` ; magasin fichier → `WARN`/`file_fallback` ; source de J11c absente → `SKIP`/`module_absent` ;
     ordre des clés fixe) ; `doctor_daemon_target_no_external` (cible `DAEMON` → six clés, aucune sonde de commande
     appelée).
   - `doctor_text.rs` : `doctor_text_fr` (texte exact du repli du §5.2 ; raison inconnue → son code).
