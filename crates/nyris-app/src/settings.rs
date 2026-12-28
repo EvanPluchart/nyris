@@ -320,6 +320,7 @@ pub(crate) fn show_warnings(settings: &Settings, cx: &mut App) {
     let (_, mut warnings) = settings.terminal();
     warnings.extend(settings.ui_zoom().1);
     warnings.extend(crate::status_bar::Prefs::read(settings).1);
+    warnings.extend(crate::notify::warnings(settings));
     let quick = crate::terminal::quick_commands::quick_commands(settings).1;
     let ignored = quick.len();
     crate::terminal::quick_commands::warned(quick.clone(), cx);

@@ -174,6 +174,62 @@ mod tests {
         );
     }
 
+    /// J6c : `Attention` avec un seul réglage importé se relit à l'identique (les autres restent absents) ;
+    /// un `Workspace` d'avant J6c se relit sans sourdine ; requête 100, réponse 52 et événement 17 sur le fil.
+    #[test]
+    fn attention_messages_roundtrip() {
+        let attention = v1::Attention {
+            keep_awake: true,
+            awake_held: false,
+            imported: Some(v1::NotificationDefaults {
+                dock_badge: Some(true),
+                ..Default::default()
+            }),
+        };
+        let read = v1::Attention::decode(attention.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(read, attention);
+        let imported = read.imported.unwrap();
+        assert_eq!(imported.enabled, None);
+        assert_eq!(imported.dock_badge, Some(true));
+        let old = v1::Workspace {
+            id: "w".into(),
+            ..Default::default()
+        };
+        let mut bytes = old.encode_to_vec();
+        assert!(!v1::Workspace::decode(bytes.as_slice()).unwrap().muted);
+        bytes.clear();
+        let muted = v1::Workspace { muted: true, ..old };
+        muted.encode(&mut bytes).unwrap();
+        assert!(v1::Workspace::decode(bytes.as_slice()).unwrap().muted);
+        let seen = v1::Request {
+            id: 4,
+            method: Some(v1::request::Method::AgentSeen(v1::AgentSeen {
+                terminal_ids: vec!["t".into()],
+            })),
+        };
+        assert_eq!(
+            v1::Request::decode(seen.encode_to_vec().as_slice()).unwrap(),
+            seen
+        );
+        let reply = v1::Response {
+            id: 4,
+            result: Some(v1::response::Result::Attention(attention)),
+        };
+        assert_eq!(
+            v1::Response::decode(reply.encode_to_vec().as_slice()).unwrap(),
+            reply
+        );
+        let event = v1::Event {
+            kind: Some(v1::event::Kind::AwakeChanged(v1::AwakeChanged {
+                held: true,
+            })),
+        };
+        assert_eq!(
+            v1::Event::decode(event.encode_to_vec().as_slice()).unwrap(),
+            event
+        );
+    }
+
     #[test]
     fn clone_url_is_not_in_debug() {
         let clone = v1::ProjectClone {

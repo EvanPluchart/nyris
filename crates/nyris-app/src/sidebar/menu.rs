@@ -42,6 +42,9 @@ pub enum MenuItem {
     Unpin,
     MarkRead,
     MarkUnread,
+    /// J6c : sourdine de l'espace (notifications), selon `Workspace.muted`.
+    Mute,
+    Unmute,
     CopyPath,
     CopyBranch,
     Reveal,
@@ -72,6 +75,8 @@ impl MenuItem {
             MenuItem::Unpin => "Désépingler",
             MenuItem::MarkRead => "Marquer comme lu",
             MenuItem::MarkUnread => "Marquer comme non lu",
+            MenuItem::Mute => MUTE,
+            MenuItem::Unmute => UNMUTE,
             MenuItem::CopyPath => "Copier le chemin",
             MenuItem::CopyBranch => "Copier la branche",
             MenuItem::Reveal => REVEAL,
@@ -97,6 +102,7 @@ impl MenuItem {
             MenuItem::Rename => Box::new(cmd::RenameWorkspace),
             MenuItem::Pin | MenuItem::Unpin => Box::new(cmd::TogglePinWorkspace),
             MenuItem::MarkRead | MenuItem::MarkUnread => Box::new(cmd::ToggleWorkspaceUnread),
+            MenuItem::Mute | MenuItem::Unmute => Box::new(cmd::ToggleWorkspaceMute),
             MenuItem::CopyPath => Box::new(cmd::CopyWorkspacePath),
             MenuItem::CopyBranch => Box::new(cmd::CopyWorkspaceBranch),
             MenuItem::Reveal => Box::new(cmd::RevealWorkspace),
@@ -158,6 +164,7 @@ pub fn workspace_items(ws: &v1::Workspace, snapshot: &v1::ProjectSnapshot) -> Ve
         Some(Rename),
         Some(if ws.pinned { Unpin } else { Pin }),
         Some(if ws.unread { MarkRead } else { MarkUnread }),
+        Some(if ws.muted { Unmute } else { Mute }),
         Some(CopyPath),
         (!ws.branch.is_empty()).then_some(CopyBranch),
         (!gone).then_some(Reveal),
@@ -353,6 +360,23 @@ pub fn toggle_pin(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
         let update = v1::WorkspaceUpdate {
             workspace_id: ws.id,
             pinned: Some(!ws.pinned),
+            ..Default::default()
+        };
+        update_space(shell, cx, update);
+    }
+}
+
+/// « Couper les notifications de cet espace » (J6c).
+pub(crate) const MUTE: &str = "Couper les notifications de cet espace";
+/// « Réactiver les notifications de cet espace » (J6c).
+pub(crate) const UNMUTE: &str = "Réactiver les notifications de cet espace";
+
+/// Sourdine de l'espace visé basculée (J6c) : `WorkspaceUpdate { muted }`.
+pub fn toggle_mute(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    if let Some(ws) = space(shell, window, cx) {
+        let update = v1::WorkspaceUpdate {
+            workspace_id: ws.id,
+            muted: Some(!ws.muted),
             ..Default::default()
         };
         update_space(shell, cx, update);
@@ -580,6 +604,24 @@ mod tests {
         workspace_items(ws, &snap)
     }
 
+    /// J6c : l'entrée suit `Workspace.muted` et vise `ToggleWorkspaceMute`.
+    #[test]
+    fn mute_item_toggles() {
+        let mut snap = fixture();
+        let ws = snap.workspaces.iter_mut().find(|w| w.id == "w2").unwrap();
+        assert!(workspace_items(&ws.clone(), &fixture()).contains(&Mute));
+        assert_eq!(Mute.label(), "Couper les notifications de cet espace");
+        ws.muted = true;
+        let ws = ws.clone();
+        let items = workspace_items(&ws, &snap);
+        assert!(items.contains(&Unmute) && !items.contains(&Mute));
+        assert_eq!(Unmute.label(), "Réactiver les notifications de cet espace");
+        assert_eq!(
+            Unmute.command().name(),
+            gpui::Action::name(&crate::commands::ToggleWorkspaceMute)
+        );
+    }
+
     /// `orca` est au chemin de l'emplacement de son projet : « Retirer le projet… », jamais
     /// « Oublier… » (le démon refuserait).
     #[test]
@@ -590,6 +632,7 @@ mod tests {
                 Rename,
                 Pin,
                 MarkUnread,
+                Mute,
                 CopyPath,
                 CopyBranch,
                 Reveal,
@@ -663,7 +706,7 @@ mod tests {
     fn folder_group_workspace_forgettable() {
         assert_eq!(
             items("notes"),
-            [Rename, Pin, MarkUnread, CopyPath, Reveal, Forget]
+            [Rename, Pin, MarkUnread, Mute, CopyPath, Reveal, Forget]
         );
     }
 

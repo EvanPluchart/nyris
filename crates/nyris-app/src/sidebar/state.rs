@@ -165,6 +165,8 @@ pub struct SidebarState {
     pub expanded: BTreeSet<String>,
     /// Chemins des worktrees externes gardés masqués : hors du compte de leur ligne (errata J3d).
     pub kept_hidden: BTreeSet<String>,
+    /// Section « Agents » dépliée (`agentsOpen`, J6c) ; vrai par défaut.
+    pub agents_open: bool,
 }
 
 /// Document `ui.sidebar` entier, clés inconnues comprises.
@@ -303,6 +305,7 @@ impl SidebarDoc {
                 .unwrap_or_else(default_statuses),
             expanded: read(own("expanded")).unwrap_or_default(),
             kept_hidden: read(own("keptHidden")).unwrap_or_default(),
+            agents_open: read(own("agentsOpen")).unwrap_or(true),
         }
     }
 }
@@ -420,6 +423,17 @@ mod tests {
         assert_eq!(s.group_by, GroupBy::Project);
         let s = doc(serde_json::json!({"orca": {"sortBy": "futur", "groupBy": 3}})).resolve();
         assert_eq!((s.sort_by, s.group_by), (SortBy::Manual, GroupBy::Project));
+    }
+
+    /// J6c : section « Agents » dépliée par défaut ; repliée, relue repliée ; clés inconnues gardées.
+    #[test]
+    fn agents_open_roundtrip() {
+        let mut d = doc(serde_json::json!({"futur": 3}));
+        assert!(d.resolve().agents_open);
+        d.set("agentsOpen", Some(false));
+        let back = SidebarDoc::parse(&d.to_json());
+        assert!(!back.resolve().agents_open);
+        assert_eq!(back.raw["futur"], 3);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Agents (J6a) : catalogue effectif et détection. Le catalogue lui-même vit dans
 //! `nyris_runtime::agents`.
 
+pub(crate) mod awake;
 pub(crate) mod detect;
 pub(crate) mod foreground;
 pub(crate) mod hooks;
@@ -17,7 +18,7 @@ use std::time::Duration;
 
 use nyris_protocol::v1;
 use nyris_runtime::agents::CATALOG;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast, watch};
 use tokio::time::Instant;
 
 use crate::db::Db;
@@ -37,6 +38,65 @@ const PUBLISH_EVERY: Duration = Duration::from_millis(100);
 const TICK_EVERY: Duration = Duration::from_secs(10);
 /// Âge du premier plan lu pour accepter un rapport 7501.
 const STATUS_FOREGROUND_AGE: Duration = Duration::from_secs(2);
+/// Clé de `daemon_settings` du réglage d'éveil (J6c) ; au-dessus de l'import d'Orca.
+pub(crate) const KEEP_AWAKE_KEY: &str = "agents.keep_awake";
+
+/// Réglage d'éveil effectif (J6c) : `agents.keep_awake`, sinon l'import d'Orca (`agents.orca` →
+/// `keep_awake`, rangé par J6a depuis `keepComputerAwakeWhileAgentsRun`), sinon faux. Une valeur non
+/// booléenne est ignorée.
+pub(crate) fn keep_awake(db: &Db) -> bool {
+    let read = |key: &str| db.setting_get(key).ok().flatten();
+    read(KEEP_AWAKE_KEY)
+        .and_then(|v| v.as_bool())
+        .or_else(|| read(ORCA_SETTINGS_KEY).and_then(|v| v.get("keep_awake")?.as_bool()))
+        .unwrap_or(false)
+}
+
+/// Réglages de notification importés d'Orca (`agents.orca` → `notifications`) ; une clé absente ou non
+/// booléenne reste absente.
+pub(crate) fn imported_notifications(db: &Db) -> v1::NotificationDefaults {
+    let orca = db.setting_get(ORCA_SETTINGS_KEY).ok().flatten();
+    let n = orca.as_ref().and_then(|o| o.get("notifications"));
+    let get = |key: &str| n.and_then(|n| n.get(key)?.as_bool());
+    v1::NotificationDefaults {
+        enabled: get("enabled"),
+        agent_done: get("agentTaskComplete"),
+        agent_needs_you: get("agentNeedsInput"),
+        terminal_bell: get("terminalBell"),
+        suppress_when_focused: get("suppressWhenFocused"),
+        dock_badge: get("dockUnreadBadge"),
+    }
+}
+
+/// Plus d'identifiants dans un `AgentSeen` (J6c).
+pub(crate) const SEEN_MAX: usize = 256;
+
+/// L'état vient d'entrer en `done` non vu (J6c : non-lu de l'espace) : `after` est `done` non vu et
+/// `before` ne l'était pas (absent compte comme `idle`).
+pub(crate) fn entered_done(
+    before: Option<&v1::AgentState>,
+    after: Option<&v1::AgentState>,
+) -> bool {
+    let done = v1::AgentStatus::Done as i32;
+    after.is_some_and(|a| a.status == done && !a.seen) && before.is_none_or(|b| b.status != done)
+}
+
+/// Applique `input` à l'état de `id` dans `trackers` (verrou tenu) : `(changé, entré en done non vu)`.
+fn step_in(
+    trackers: &mut HashMap<String, state::Tracker>,
+    id: &str,
+    input: state::Input,
+    now_ms: i64,
+) -> (bool, bool) {
+    let tracker = trackers.entry(id.to_owned()).or_default();
+    let before = tracker.state();
+    let changed = tracker.step(input, now_ms);
+    let done = changed && entered_done(before.as_ref(), tracker.state().as_ref());
+    if tracker.state().is_none() {
+        trackers.remove(id);
+    }
+    (changed, done)
+}
 
 /// Agents du démon (dans `State`).
 pub(crate) struct Agents {
@@ -63,6 +123,14 @@ pub(crate) struct Agents {
     /// établi : une détection faite avant (`PATH` du démon, minimal pour une app lancée du Finder) est
     /// refaite à la lecture suivante.
     detection: Mutex<Option<(Instant, Detection, bool)>>,
+    /// Terminal dont l'agent vient d'entrer en `done` non vu (J6c, `finished`).
+    finished: broadcast::Sender<String>,
+    /// Un agent travaille (J6c : machine éveillée).
+    working: watch::Sender<bool>,
+    /// Réglage d'éveil effectif (J6c).
+    keep_awake: watch::Sender<bool>,
+    /// `caffeinate` tient la machine éveillée (J6c) ; faux tant que l'éveil n'est pas démarré.
+    awake_held: Mutex<watch::Receiver<bool>>,
 }
 
 impl Agents {
@@ -71,6 +139,7 @@ impl Agents {
         db: Arc<Mutex<Db>>,
         data_dir: &std::path::Path,
     ) -> Arc<Agents> {
+        let keep = keep_awake(&db.lock().unwrap_or_else(|e| e.into_inner()));
         Arc::new(Agents {
             terminals,
             db,
@@ -85,6 +154,10 @@ impl Agents {
             spool_notify: Notify::new(),
             foreground: foreground::ForegroundCache::default(),
             detection: Mutex::new(None),
+            finished: broadcast::channel(64).0,
+            working: watch::channel(false).0,
+            keep_awake: watch::channel(keep).0,
+            awake_held: Mutex::new(watch::channel(false).1),
         })
     }
 
@@ -203,26 +276,136 @@ impl Agents {
         self.step(&id, state::Input::Hook(Box::new(ev)), now_ms);
     }
 
-    /// Applique `input` à l'état de `id` ; un changement est publié (regroupé sur 100 ms).
+    /// Applique `input` à l'état de `id` ; un changement est publié (regroupé sur 100 ms), une entrée en
+    /// `done` non vu annoncée à `finished`.
     fn step(&self, id: &str, input: state::Input, now_ms: i64) {
-        let changed = {
+        let outcome = {
             let mut trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
-            let tracker = trackers.entry(id.to_owned()).or_default();
-            let changed = tracker.step(input, now_ms);
-            if tracker.state().is_none() {
-                trackers.remove(id);
-            }
-            changed
+            step_in(&mut trackers, id, input, now_ms)
         };
+        self.after_step(id, outcome);
+    }
+
+    /// Publie un changement rendu par `step_in` : `(changé, entré en done)`.
+    fn after_step(&self, id: &str, (changed, done): (bool, bool)) {
         if changed {
             self.mark_changed(id);
         }
+        if done {
+            // Personne n'écoute (tests) : rien.
+            let _ = self.finished.send(id.to_owned());
+        }
+    }
+
+    /// Événement de hook `event` de l'agent `claude` appliqué à `id`, sans jeton (tests d'autres modules).
+    #[cfg(test)]
+    pub(crate) fn test_hook(&self, id: &str, event: &str) {
+        let ev = v1::AgentHookEvent {
+            terminal_id: id.into(),
+            agent: "claude".into(),
+            event: event.into(),
+            ..Default::default()
+        };
+        self.step(id, state::Input::Hook(Box::new(ev)), crate::db::now_ms());
+    }
+
+    /// Terminaux dont l'agent entre en `done` non vu (J6c : non-lu de l'espace, `activity::run`).
+    pub(crate) fn finished(&self) -> broadcast::Receiver<String> {
+        self.finished.subscribe()
+    }
+
+    /// `AgentSeen` (J6c) : ces terminaux sont montrés à l'écran par un client ; un `done` non vu y devient
+    /// `idle`, vu. Plus de `SEEN_MAX` identifiants : `invalid_argument` ; inconnu ou sans état : ignoré.
+    pub(crate) fn seen(&self, ids: &[String]) -> Result<(), v1::Error> {
+        if ids.len() > SEEN_MAX {
+            return Err(crate::projects::err(
+                "invalid_argument",
+                format!("too many terminals: {} (max {SEEN_MAX})", ids.len()),
+            ));
+        }
+        let now = crate::db::now_ms();
+        // Un seul passage sous le verrou ; publications après l'avoir rendu.
+        let outcomes: Vec<(&String, (bool, bool))> = {
+            let mut trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for id in ids {
+                if trackers.contains_key(id) {
+                    out.push((id, step_in(&mut trackers, id, state::Input::Seen, now)));
+                }
+            }
+            out
+        };
+        for (id, outcome) in outcomes {
+            self.after_step(id, outcome);
+        }
+        Ok(())
     }
 
     fn mark_changed(&self, id: &str) {
-        let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
-        dirty.insert(id.to_owned());
+        {
+            let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            dirty.insert(id.to_owned());
+        }
         self.dirty_notify.notify_one();
+        // Calculé et publié sous le verrou : deux changements concurrents ne publient pas dans le
+        // désordre.
+        let trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
+        let working = trackers.values().any(|t| {
+            t.state()
+                .is_some_and(|s| !s.agent.is_empty() && s.status() == v1::AgentStatus::Working)
+        });
+        self.working
+            .send_if_modified(|w| std::mem::replace(w, working) != working);
+    }
+
+    /// Un agent travaille (J6c), recalculé à chaque changement d'état.
+    pub(crate) fn working(&self) -> watch::Receiver<bool> {
+        self.working.subscribe()
+    }
+
+    /// Démarre l'éveil (J6c) avec `program` : `AwakeChanged` publié à chaque changement de « tenu ».
+    /// Rend les deux tâches (l'éveil et sa publication), à arrêter avec le démon.
+    pub(crate) fn awake_start(
+        self: &Arc<Self>,
+        program: PathBuf,
+        timing: awake::Timing,
+    ) -> [tokio::task::JoinHandle<()>; 2] {
+        let (mut held, task) =
+            awake::start(program, timing, self.working(), self.keep_awake.subscribe());
+        *self.awake_held.lock().unwrap_or_else(|e| e.into_inner()) = held.clone();
+        let terminals = self.terminals.clone();
+        let publish = tokio::spawn(async move {
+            while held.changed().await.is_ok() {
+                let held = *held.borrow_and_update();
+                terminals.publish(v1::event::Kind::AwakeChanged(v1::AwakeChanged { held }));
+            }
+        });
+        [task, publish]
+    }
+
+    /// Réglages d'attention (J6c, `AttentionGet`).
+    pub(crate) fn attention(&self) -> v1::Attention {
+        let imported = imported_notifications(&self.db.lock().unwrap_or_else(|e| e.into_inner()));
+        v1::Attention {
+            keep_awake: *self.keep_awake.borrow(),
+            awake_held: *self
+                .awake_held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .borrow(),
+            imported: Some(imported),
+        }
+    }
+
+    /// `AwakeSet` (J6c) : réglage écrit (`agents.keep_awake`) puis appliqué ; rend les réglages.
+    pub(crate) fn awake_set(&self, enabled: bool) -> Result<v1::Attention, v1::Error> {
+        self.db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .setting_put(KEEP_AWAKE_KEY, &serde_json::Value::Bool(enabled))
+            .map_err(|e| crate::projects::err("db", e.to_string()))?;
+        self.keep_awake.send_replace(enabled);
+        Ok(self.attention())
     }
 
     /// État de l'agent de chaque terminal qui en a un (`AgentStatesGet`).
@@ -239,6 +422,24 @@ impl Agents {
             .collect();
         items.sort_by(|a, b| a.terminal_id.cmp(&b.terminal_id));
         items
+    }
+
+    /// Un agent travaille ou attend l'utilisateur dans l'un de ces terminaux (J6c : bloquant `live-agent`
+    /// du nettoyage).
+    pub(crate) fn live_agent(&self, terminal_ids: &[String]) -> bool {
+        let trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
+        terminal_ids.iter().any(|id| {
+            trackers
+                .get(id)
+                .and_then(state::Tracker::state)
+                .is_some_and(|s| {
+                    !s.agent.is_empty()
+                        && matches!(
+                            s.status(),
+                            v1::AgentStatus::Working | v1::AgentStatus::Blocked
+                        )
+                })
+        })
     }
 
     /// État de l'agent du terminal `id` (`TerminalInfo.agent`).
@@ -464,18 +665,30 @@ impl Agents {
         }
     }
 
-    /// Repli sur OSC 7501 après le silence des hooks : sans entrée nouvelle, l'état peut changer.
+    /// Repli sur OSC 7501 après le silence des hooks : sans entrée nouvelle, l'état peut changer (une
+    /// entrée en `done` comprise).
     fn tick(&self) {
         let now = crate::db::now_ms();
-        let changed: Vec<String> = {
+        let changed: Vec<(String, bool)> = {
             let mut trackers = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
             trackers
                 .iter_mut()
-                .filter_map(|(id, t)| t.tick(now).then(|| id.clone()))
+                .filter_map(|(id, t)| {
+                    let before = t.state();
+                    t.tick(now).then(|| {
+                        (
+                            id.clone(),
+                            entered_done(before.as_ref(), t.state().as_ref()),
+                        )
+                    })
+                })
                 .collect()
         };
-        for id in changed {
+        for (id, done) in changed {
             self.mark_changed(&id);
+            if done {
+                let _ = self.finished.send(id);
+            }
         }
     }
 
@@ -596,6 +809,222 @@ pub(crate) mod tests {
         assert_eq!(c.terminal_ids, ["t"]);
         tokio::time::advance(Duration::from_millis(500)).await;
         assert!(events.try_recv().is_err(), "un seul AgentChanged");
+    }
+
+    fn hook_ev(event: &str) -> state::Input {
+        state::Input::Hook(Box::new(v1::AgentHookEvent {
+            agent: "claude".into(),
+            event: event.into(),
+            ..Default::default()
+        }))
+    }
+
+    fn status_of(agents: &Agents, id: &str) -> Option<(v1::AgentStatus, bool)> {
+        agents.state_of(id).map(|s| (s.status(), s.seen))
+    }
+
+    /// `done` non vu, puis `AgentSeen` : `idle`, vu, et un `AgentChanged`.
+    #[tokio::test(start_paused = true)]
+    async fn seen_turns_done_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        agents.step("t", hook_ev("Stop"), 1);
+        assert_eq!(
+            status_of(&agents, "t"),
+            Some((v1::AgentStatus::Done, false))
+        );
+        tokio::spawn(agents.clone().publish_loop());
+        let mut events = agents.terminals.events();
+        agents.seen(&["t".into()]).unwrap();
+        assert_eq!(status_of(&agents, "t"), Some((v1::AgentStatus::Idle, true)));
+        tokio::time::advance(Duration::from_millis(200)).await;
+        let ev = events.recv().await.unwrap();
+        assert!(
+            matches!(&ev.kind, Some(v1::event::Kind::AgentChanged(c)) if c.terminal_ids == ["t"]),
+            "{ev:?}"
+        );
+    }
+
+    /// Identifiant inconnu : `Ok`, aucun état créé ; `working` reste `working`.
+    #[test]
+    fn seen_ignores_unknown_and_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        agents.step("w", hook_ev("UserPromptSubmit"), 1);
+        agents.seen(&["inconnu".into(), "w".into()]).unwrap();
+        assert_eq!(agents.state_of("inconnu"), None);
+        assert!(agents.trackers.lock().unwrap().get("inconnu").is_none());
+        assert_eq!(
+            status_of(&agents, "w"),
+            Some((v1::AgentStatus::Working, false))
+        );
+    }
+
+    /// 257 identifiants : `invalid_argument` ; 256 : accepté.
+    #[test]
+    fn seen_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        let ids: Vec<String> = (0..=SEEN_MAX).map(|i| i.to_string()).collect();
+        assert_eq!(agents.seen(&ids).unwrap_err().code, "invalid_argument");
+        assert!(agents.seen(&ids[..SEEN_MAX]).is_ok());
+    }
+
+    #[test]
+    fn entered_done_cases() {
+        let st = |status: v1::AgentStatus, seen: bool| v1::AgentState {
+            agent: "claude".into(),
+            status: status as i32,
+            seen,
+            ..Default::default()
+        };
+        let (working, done) = (
+            st(v1::AgentStatus::Working, false),
+            st(v1::AgentStatus::Done, false),
+        );
+        assert!(entered_done(Some(&working), Some(&done)));
+        assert!(!entered_done(Some(&done), Some(&done)));
+        assert!(!entered_done(
+            Some(&working),
+            Some(&st(v1::AgentStatus::Done, true))
+        ));
+        assert!(entered_done(None, Some(&done)));
+        assert!(!entered_done(Some(&done), None));
+    }
+
+    /// `Stop` annoncé une fois à `finished` ; un second `Stop` (déjà `done`) ne l'est pas.
+    #[test]
+    fn finished_announces_entry_in_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        let mut finished = agents.finished();
+        agents.step("t", hook_ev("UserPromptSubmit"), 1);
+        agents.step("t", hook_ev("Stop"), 2);
+        agents.step("t", hook_ev("Stop"), 3);
+        assert_eq!(finished.try_recv().unwrap(), "t");
+        assert!(finished.try_recv().is_err());
+    }
+
+    #[test]
+    fn keep_awake_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&dir.path().join("nyris.db")).unwrap();
+        assert!(!keep_awake(&db), "rien");
+        db.setting_put(ORCA_SETTINGS_KEY, &serde_json::json!({"keep_awake": true}))
+            .unwrap();
+        assert!(keep_awake(&db), "import seul");
+        db.setting_put(KEEP_AWAKE_KEY, &serde_json::json!(false))
+            .unwrap();
+        assert!(!keep_awake(&db), "réglage Nyris au-dessus");
+        db.setting_put(KEEP_AWAKE_KEY, &serde_json::json!("oui"))
+            .unwrap();
+        assert!(keep_awake(&db), "non booléen ignoré : l'import");
+        db.setting_put(ORCA_SETTINGS_KEY, &serde_json::json!({"keep_awake": "oui"}))
+            .unwrap();
+        assert!(!keep_awake(&db));
+    }
+
+    #[test]
+    fn imported_notifications_maps_orca_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&dir.path().join("nyris.db")).unwrap();
+        assert_eq!(
+            imported_notifications(&db),
+            v1::NotificationDefaults::default()
+        );
+        db.setting_put(
+            ORCA_SETTINGS_KEY,
+            &serde_json::json!({"notifications": {
+                "enabled": true, "agentTaskComplete": false, "agentNeedsInput": true,
+                "terminalBell": "oui", "suppressWhenFocused": false, "dockUnreadBadge": true
+            }}),
+        )
+        .unwrap();
+        assert_eq!(
+            imported_notifications(&db),
+            v1::NotificationDefaults {
+                enabled: Some(true),
+                agent_done: Some(false),
+                agent_needs_you: Some(true),
+                terminal_bell: None,
+                suppress_when_focused: Some(false),
+                dock_badge: Some(true),
+            }
+        );
+    }
+
+    /// `working` suit l'existence d'un agent `working`.
+    #[test]
+    fn working_follows_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        let working = agents.working();
+        agents.step("t", hook_ev("UserPromptSubmit"), 1);
+        assert!(*working.borrow());
+        agents.step("t", hook_ev("Stop"), 2);
+        assert!(!*working.borrow());
+    }
+
+    /// `AwakeSet` écrit le réglage et le relit ; « tenu » faux sans éveil démarré.
+    #[test]
+    fn awake_set_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        assert!(!agents.attention().keep_awake);
+        let a = agents.awake_set(true).unwrap();
+        assert!(a.keep_awake && !a.awake_held);
+        assert!(keep_awake(&agents.db.lock().unwrap()));
+    }
+
+    /// Éveil démarré avec un faux programme : un agent qui travaille → `AwakeChanged { held: true }`,
+    /// lu aussi par `attention()`.
+    #[tokio::test]
+    async fn awake_changed_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        let prog = dir.path().join("caffeinate");
+        std::fs::write(&prog, "#!/bin/sh\nexec sleep 600\n").unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        agents.awake_set(true).unwrap();
+        let mut events = agents.terminals.events();
+        let timing = awake::Timing {
+            release_after: Duration::from_secs(600),
+            retry_base: Duration::from_secs(600),
+        };
+        let tasks = agents.awake_start(prog, timing);
+        agents.step("t", hook_ev("UserPromptSubmit"), 1);
+        let ev = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(v1::event::Kind::AwakeChanged(a)) = events.recv().await.unwrap().kind {
+                    return a;
+                }
+            }
+        })
+        .await
+        .expect("AwakeChanged attendu");
+        assert!(ev.held);
+        assert!(agents.attention().awake_held);
+        for t in tasks {
+            t.abort();
+        }
+    }
+
+    #[test]
+    fn live_agent_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = bare(dir.path());
+        let ids = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(!agents.live_agent(&ids(&["aucun"])), "aucun état");
+        for (event, live) in [
+            ("UserPromptSubmit", true),
+            ("PermissionRequest", true),
+            ("Stop", false),
+            ("SessionStart", false),
+            ("StopFailure", false),
+        ] {
+            agents.step("t", hook_ev(event), 1);
+            assert_eq!(agents.live_agent(&ids(&["x", "t"])), live, "{event}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

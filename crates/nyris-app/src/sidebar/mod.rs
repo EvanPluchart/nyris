@@ -9,6 +9,7 @@ use nyris_runtime::client::ClientError;
 use crate::gpui_tokio::Tokio;
 
 pub mod add;
+pub(crate) mod agents;
 pub mod card;
 pub mod clone;
 pub mod delete;

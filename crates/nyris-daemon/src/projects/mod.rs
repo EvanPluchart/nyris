@@ -311,6 +311,7 @@ impl Projects {
                     review_hooks_off: create::review_mark(&w.extra_json).is_some_and(|m| m.fork),
                     ports: self.upkeep.ports.ports_of(&w.id),
                     disk_bytes: disk.get(&w.id).copied(),
+                    muted: w.muted,
                 }
             })
             .collect();

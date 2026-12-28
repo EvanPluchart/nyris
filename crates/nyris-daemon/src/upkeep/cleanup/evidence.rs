@@ -231,18 +231,24 @@ fn at_risk_digest(a: Option<&AtRisk>) -> String {
     )
 }
 
-/// `running-terminal` si un terminal vivant de l'espace est occupé, `terminal-liveness-unknown` si l'un
-/// d'eux ne se sonde pas. Un terminal parti entre-temps ne compte pas.
+/// `live-agent` si un agent y travaille ou attend l'utilisateur (J6c), `running-terminal` si un
+/// terminal vivant de l'espace est occupé, `terminal-liveness-unknown` si l'un d'eux ne se sonde pas.
+/// Un terminal parti entre-temps ne compte pas.
 async fn terminal_blockers(ctx: &OpCtx, ws: &str) -> Vec<Blocker> {
+    let mut out = Vec::new();
+    let live = ctx.terminals.live_in(ws);
+    // J6c : un agent qui travaille ou attend l'utilisateur garde l'espace (avant `running-terminal`).
+    if ctx.agents.as_ref().is_some_and(|a| a.live_agent(&live)) {
+        out.push(Blocker::LiveAgent);
+    }
     let mut states = Vec::new();
-    for id in ctx.terminals.live_in(ws) {
+    for id in live {
         states.push(match ctx.terminals.probe(&id).await {
             Ok(state) => Some(state),
             Err(e) if e.code == "not_found" => continue,
             Err(_) => None,
         });
     }
-    let mut out = Vec::new();
     if states.contains(&Some(v1::ProbeState::Busy)) {
         out.push(Blocker::RunningTerminal);
     }
@@ -1007,6 +1013,61 @@ mod tests {
             c.input.blockers.contains(&Blocker::TerminalLivenessUnknown),
             "{c:?}"
         );
+    }
+
+    /// Contexte de `bench` avec des agents sur ses terminaux.
+    fn ctx_with_agents(b: &Bench) -> OpCtx {
+        let mut ctx = ctx(&b.projects, b.dir.path());
+        let db = Arc::new(std::sync::Mutex::new(
+            crate::db::open(&b.dir.path().join("agents.db")).unwrap(),
+        ));
+        ctx.agents = Some(crate::agents::Agents::new(
+            ctx.terminals.clone(),
+            db,
+            b.dir.path(),
+        ));
+        ctx
+    }
+
+    /// J6c : un agent qui travaille dans un terminal de l'espace, terminal occupé → `live-agent`, qui
+    /// nomme la cause avant `running-terminal`.
+    #[tokio::test]
+    async fn live_agent_blocks_cleanup() {
+        use crate::terminals::tests::add_in_phase;
+        let b = bench();
+        let ctx = ctx_with_agents(&b);
+        add_in_phase(&ctx.terminals, "t1", "w", Some(v1::CommandPhase::Running));
+        ctx.agents
+            .as_ref()
+            .unwrap()
+            .test_hook("t1", "UserPromptSubmit");
+        let c = b.collect_with(&ctx, &Limits::default()).await;
+        assert!(c.input.blockers.contains(&Blocker::LiveAgent), "{c:?}");
+        assert!(
+            c.input.blockers.contains(&Blocker::RunningTerminal),
+            "{c:?}"
+        );
+        let cause = rules::PROTECTIONS
+            .iter()
+            .find(|(b, _)| c.input.blockers.contains(b))
+            .map(|(_, k)| k.id());
+        assert_eq!(cause, Some("agent-running"));
+    }
+
+    /// Un agent au repos ou qui a fini ne garde pas l'espace (le terminal, lui, le peut).
+    #[tokio::test]
+    async fn idle_agent_does_not_block() {
+        use crate::terminals::tests::add_in_phase;
+        let b = bench();
+        let ctx = ctx_with_agents(&b);
+        add_in_phase(&ctx.terminals, "t1", "w", None);
+        let agents = ctx.agents.as_ref().unwrap();
+        agents.test_hook("t1", "Stop");
+        let c = b.collect_with(&ctx, &Limits::default()).await;
+        assert!(!c.input.blockers.contains(&Blocker::LiveAgent), "{c:?}");
+        agents.test_hook("t1", "SessionStart");
+        let c = b.collect_with(&ctx, &Limits::default()).await;
+        assert!(!c.input.blockers.contains(&Blocker::LiveAgent), "{c:?}");
     }
 
     /// Espace occupé (son `write_lock` tenu) et démon qui s'arrête : rendu sans attendre, gardé.

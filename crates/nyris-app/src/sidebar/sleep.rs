@@ -72,7 +72,13 @@ pub(crate) fn sleep(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>)
         return;
     };
     let title = format!("Mettre {} en veille ?", label(&ws));
-    let description = terminals_closed(ws.live_terminals);
+    // Agents vivants de l'espace (J6c) : listés avant de confirmer.
+    let agents = crate::agent_badge::AgentStates::global(cx)
+        .and_then(|m| live_agents_line(&crate::attention::space_states(m.read(cx), &ws.id)));
+    let description = match (terminals_closed(ws.live_terminals), agents) {
+        (Some(t), Some(a)) => Some(format!("{t}\n{a}")),
+        (t, a) => t.or(a),
+    };
     confirm(
         window,
         cx,
@@ -115,6 +121,24 @@ pub(crate) fn sleep(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>)
             .detach();
         },
     );
+}
+
+/// « Agents vivants : Claude — Corriger le login, Codex » (titre de la session s'il y en a un) ;
+/// `None` sans agent.
+pub(crate) fn live_agents_line(states: &[&v1::AgentState]) -> Option<String> {
+    let names: Vec<String> = states
+        .iter()
+        .filter(|s| crate::attention::model::is_agent(s))
+        .map(|s| {
+            let name = nyris_runtime::agents::find(&s.agent).map_or(s.agent.as_str(), |d| d.name);
+            if s.title.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{name} — {}", s.title)
+            }
+        })
+        .collect();
+    (!names.is_empty()).then(|| format!("Agents vivants : {}", names.join(", ")))
 }
 
 /// `kill` sur chaque terminal, tous en même temps (sur Tokio) : un pty-host bloqué ne retarde pas
@@ -203,6 +227,34 @@ mod tests {
 
     /// Terminal parti entre la liste et le kill (`not_found`) : la veille voulait ça, pas d'erreur
     /// (sinon « Dossier introuvable »). Un autre refus reste un refus.
+    #[test]
+    fn confirm_lists_live_agents() {
+        let claude = v1::AgentState {
+            agent: "claude".into(),
+            status: v1::AgentStatus::Working as i32,
+            title: "Corriger le login".into(),
+            ..Default::default()
+        };
+        let codex = v1::AgentState {
+            agent: "codex".into(),
+            status: v1::AgentStatus::Idle as i32,
+            ..Default::default()
+        };
+        let notice = v1::AgentState {
+            notice: "x".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            live_agents_line(&[&claude]).as_deref(),
+            Some("Agents vivants : Claude — Corriger le login")
+        );
+        assert_eq!(
+            live_agents_line(&[&claude, &codex, &notice]).as_deref(),
+            Some("Agents vivants : Claude — Corriger le login, Codex")
+        );
+        assert_eq!(live_agents_line(&[&notice]), None);
+    }
+
     #[test]
     fn terminal_gone_counts_as_killed() {
         let daemon = |code: &str| {

@@ -124,6 +124,8 @@ message Workspace {
   // `forge.v1` (T11 tour 1) : vrai pour un espace créé depuis la PR d'un fork, dont tout git de Nyris qui
   // écrit coupe les crochets, toujours. Faux : ceux du dépôt.
   bool review_hooks_off = 41;
+  // J6c : notifications coupées pour cet espace (pastilles gardées). 46 et 47 : libres pour J6c.
+  bool muted = 45;
 }
 message StringList { repeated string items = 1; }
 
@@ -170,6 +172,8 @@ message WorkspaceUpdate {
   // Liens de l'espace (formes de `Workspace.linked_*`) ; `""` : délier ; autre forme : `invalid_argument`.
   optional string linked_review = 12;
   optional string linked_issue = 13;
+  // J6c : sourdine de l'espace. 18 et 19 : libres pour J6c.
+  optional bool muted = 17;
 }
 message WorkspaceForget { string workspace_id = 1; }
 // `workspace_id` vide : hors projet (`main`).

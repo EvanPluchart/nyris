@@ -524,6 +524,21 @@ fn blank(w: &WorkspaceRow) -> bool {
         && w.manual_order.is_none()
         && !w.pinned
         && !w.unread
+        && !w.muted
+}
+
+#[cfg(test)]
+#[test]
+fn muted_space_is_not_blank() {
+    let w = WorkspaceRow {
+        origin: "external".into(),
+        ..Default::default()
+    };
+    assert!(blank(&w));
+    assert!(
+        !blank(&WorkspaceRow { muted: true, ..w }),
+        "sourdine posée : touché"
+    );
 }
 
 /// Espace tiré d'un `worktreeMeta` ou d'un `folderWorkspace` (champs absents = défauts d'Orca).

@@ -160,6 +160,7 @@ mod tests {
             terminals: std::sync::Arc::new(terminals),
             writes: Default::default(),
             settings: dir.path().join("settings.json"),
+            agents: None,
         };
         let tab = Tab {
             title: Some("A".into()),

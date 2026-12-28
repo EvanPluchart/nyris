@@ -152,6 +152,10 @@ message Request {
     AgentDetect agent_detect = 86;
     AgentStatesGet agent_states_get = 87;
     AgentHookEvent agent_hook_event = 88;
+    // J6c : attention (`agent.v1`). 103 à 107 : libres pour J6c.
+    AgentSeen agent_seen = 100;
+    AttentionGet attention_get = 101;
+    AwakeSet awake_set = 102;
   }
   reserved 55, 56, 57;
 }
@@ -229,6 +233,8 @@ message Response {
     // J6a : agents (`agent.v1`) ; `AgentCatalogGet`, `AgentDetect` et `AgentStatesGet` y répondent. 46 à 67 :
     // J6b à J6e.
     AgentReply agent_reply = 45;
+    // J6c : attention (`agent.v1`) ; réponse d'`AttentionGet` et d'`AwakeSet`. 53 à 56 : libres pour J6c.
+    Attention attention = 52;
   }
 }
 message Empty {}
@@ -265,6 +271,8 @@ message Event {
     UpkeepChanged upkeep_changed = 13;
     // J6a : agents (`agent.v1`) ; seulement aux clients qui l'annoncent.
     AgentChanged agent_changed = 14;
+    // J6c : machine tenue éveillée (`agent.v1`) ; seulement aux clients qui l'annoncent. 18 : libre pour J6c.
+    AwakeChanged awake_changed = 17;
   }
 }
 message ShuttingDown {}

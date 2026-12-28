@@ -128,3 +128,32 @@ message AgentReply {
 
 // Événement : les états de ces terminaux ont changé (regroupé sur 100 ms) ; relire par `AgentStatesGet`.
 message AgentChanged { repeated string terminal_ids = 1; }
+
+// J6c : attention (`agent.v1`). « Vu », réglages de notification importés d'Orca, machine éveillée.
+// Requête `AgentSeen` (100) : ces terminaux sont montrés à l'écran par un client ; un `done` non vu devient
+// `idle` (vu). Au plus 256 identifiants (`invalid_argument` au-delà) ; inconnu ou sans état : ignoré.
+message AgentSeen {
+  repeated string terminal_ids = 1;
+  // 2 réservé à J7a (`repeated string chat_ids`).
+}
+// Requête 101 : réglages d'attention du démon (`Attention`).
+message AttentionGet {}
+// Requête 102 : garder la machine éveillée pendant que des agents travaillent (`agents.keep_awake`).
+message AwakeSet { bool enabled = 1; }
+// Réglages de notification importés d'Orca (`agents.orca` → `notifications`) ; absent : non importé.
+message NotificationDefaults {
+  optional bool enabled = 1;
+  optional bool agent_done = 2;
+  optional bool agent_needs_you = 3;
+  optional bool terminal_bell = 4;
+  optional bool suppress_when_focused = 5;
+  optional bool dock_badge = 6;
+}
+// Réponse 52. `keep_awake` : réglage effectif ; `awake_held` : `caffeinate` tient la machine éveillée.
+message Attention {
+  bool keep_awake = 1;
+  bool awake_held = 2;
+  NotificationDefaults imported = 3;
+}
+// Événement 17 : la machine est tenue éveillée, ou ne l'est plus.
+message AwakeChanged { bool held = 1; }

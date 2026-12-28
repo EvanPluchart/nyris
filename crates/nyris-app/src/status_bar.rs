@@ -42,17 +42,20 @@ pub(crate) enum Item {
     /// Hébergeur du projet de l'espace de la fenêtre (J5d) : montré seulement s'il y a un souci.
     Forge,
     Disk,
+    /// Machine tenue éveillée pendant que des agents travaillent (J6c).
+    Awake,
 }
 
 impl Item {
     /// Ordre du menu ; la place dans la barre vient de `render` (J5d et J5e ajoutent `Forge` puis
     /// `Disk` derrière).
-    pub(crate) const ALL: [Item; 5] = [
+    pub(crate) const ALL: [Item; 6] = [
         Item::Daemon,
         Item::Resources,
         Item::Branch,
         Item::Forge,
         Item::Disk,
+        Item::Awake,
     ];
 
     /// Identifiant écrit dans `status_bar.hidden`.
@@ -63,6 +66,7 @@ impl Item {
             Item::Branch => "branch",
             Item::Forge => "forge",
             Item::Disk => "disk",
+            Item::Awake => "awake",
         }
     }
 
@@ -73,6 +77,7 @@ impl Item {
             Item::Branch => "Branche",
             Item::Forge => "Hébergeur",
             Item::Disk => "Espace disque",
+            Item::Awake => "Machine éveillée",
         }
     }
 }
@@ -433,6 +438,14 @@ pub(crate) fn disk(cx: &App) -> Option<String> {
     crate::space::disk_text(projects.snapshot()?)
 }
 
+/// Libellé lu et infobulle de « Éveillé ».
+pub(crate) const AWAKE_LABEL: &str = "Machine gardée éveillée tant que des agents travaillent";
+
+/// `caffeinate` tient la machine éveillée (J6c, `AwakeChanged`).
+pub(crate) fn awake(cx: &App) -> bool {
+    crate::agent_badge::AgentStates::global(cx).is_some_and(|m| m.read(cx).attention().held)
+}
+
 /// Une entrée du menu.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Entry {
@@ -478,6 +491,7 @@ fn available(entry: Entry, shell: &Shell, cx: &App) -> bool {
                 && crate::review::forge_of(&shell.current_space(cx), cx).is_some()
         }
         Entry::Toggle(Item::Disk) => disk(cx).is_some(),
+        Entry::Toggle(Item::Awake) => awake(cx),
         _ => true,
     }
 }
@@ -576,6 +590,18 @@ pub(crate) fn render(
                 .on_click(
                     cx.listener(|shell, _, window, cx| crate::space::open_space(shell, window, cx)),
                 ),
+        );
+    }
+    if prefs.shows(Item::Awake) && awake(cx) {
+        bar = bar.right(
+            div()
+                .id("status-awake")
+                .debug_selector(|| "status-awake".into())
+                .role(Role::Status)
+                .aria_label(AWAKE_LABEL)
+                .whitespace_nowrap()
+                .tooltip(|window, cx| Tooltip::new(AWAKE_LABEL).build(window, cx))
+                .child("Éveillé"),
         );
     }
     if prefs.shows(Item::Resources)
@@ -1058,6 +1084,36 @@ mod tests {
                 })
             })
         });
+    }
+
+    /// « Éveillé » seulement quand le démon tient la machine éveillée (`AwakeChanged`) ; masqué par
+    /// `status_bar.hidden: ["awake"]`.
+    #[gpui::test]
+    fn awake_item_only_when_held(cx: &mut TestAppContext) {
+        let fake = git_fake(cx);
+        let link = launched(cx, &fake);
+        let win = first(cx, &link);
+        show(cx, &win, "lab");
+        assert!(frame(cx, win.1).debug_bounds("status-awake").is_none());
+        let agents = link.read_with(cx, |l, _| l.agents.clone());
+        let held = v1::Event {
+            kind: Some(v1::event::Kind::AwakeChanged(v1::AwakeChanged {
+                held: true,
+            })),
+        };
+        agents.update(cx, |m, cx| m.on_event(&held, cx));
+        assert!(frame(cx, win.1).debug_bounds("status-awake").is_some());
+        assert_eq!(Item::Awake.label(), "Machine éveillée");
+        cx.update(|cx| {
+            set_prefs(
+                Prefs {
+                    visible: true,
+                    hidden: vec!["awake".into()],
+                },
+                cx,
+            )
+        });
+        assert!(frame(cx, win.1).debug_bounds("status-awake").is_none());
     }
 
     /// Menu de la barre : « Branche » décoché, l'élément disparaît.

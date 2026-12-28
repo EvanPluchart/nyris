@@ -162,9 +162,16 @@ actions!(
         ShowForgeStatus,
         NewWorkspaceFromItem,
         OpenDiskSpace,
-        OpenCleanupPreview
+        OpenCleanupPreview,
+        GoToNextAgentNeedingYou,
+        ToggleAgentsSection,
+        ToggleWorkspaceMute
     ]
 );
+
+// J6c : la machine éveillée n'existe que sous macOS (Linux et Windows → J14).
+#[cfg(target_os = "macos")]
+actions!(nyris, [ToggleKeepAwake]);
 
 /// Une action et ses libellés, source de vérité de la palette et de l'éditeur de raccourcis.
 pub struct CommandInfo {
@@ -844,6 +851,40 @@ pub fn commands() -> Vec<CommandInfo> {
     v.extend(git_commands());
     v.extend(forge_commands());
     v.extend(space_commands());
+    v.extend(agent_commands());
+    v
+}
+
+/// Agents (J6c, spec §5.20) ; catégorie « Agents » (J6b y ajoute les siennes).
+fn agent_commands() -> Vec<CommandInfo> {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut v = vec![
+        CommandInfo {
+            action: Box::new(GoToNextAgentNeedingYou),
+            label: "Aller au prochain agent qui a besoin de vous",
+            category: "Agents",
+            keywords: &["agent", "attention", "permission", "fini", "suivant"],
+        },
+        CommandInfo {
+            action: Box::new(ToggleWorkspaceMute),
+            label: "Couper ou réactiver les notifications de cet espace",
+            category: "Agents",
+            keywords: &["sourdine", "notifications", "silence", "muet"],
+        },
+        CommandInfo {
+            action: Box::new(ToggleAgentsSection),
+            label: "Section Agents",
+            category: "Affichage",
+            keywords: &["agents", "barre", "section", "afficher", "masquer"],
+        },
+    ];
+    #[cfg(target_os = "macos")]
+    v.push(CommandInfo {
+        action: Box::new(ToggleKeepAwake),
+        label: "Garder la machine éveillée pendant que les agents travaillent",
+        category: "Agents",
+        keywords: &["caffeinate", "veille", "éveil"],
+    });
     v
 }
 
@@ -1528,6 +1569,12 @@ mod tests {
         // nettoyage ».
         let espaces = list.iter().filter(|c| c.category == "Espaces").count();
         assert_eq!(espaces, 3);
+        // J6c : « Aller au prochain agent qui a besoin de vous », la sourdine de l'espace, « Garder la machine éveillée… »
+        // (macOS seulement) ; « Section Agents » dans « Affichage ».
+        let agents = list.iter().filter(|c| c.category == "Agents").count();
+        assert_eq!(agents, 2 + usize::from(cfg!(target_os = "macos")));
+        let affichage = list.iter().filter(|c| c.category == "Affichage").count();
+        assert_eq!(affichage, 1);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

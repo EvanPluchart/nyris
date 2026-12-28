@@ -161,6 +161,12 @@ pub(crate) enum Item {
     /// Fenêtre d'onglets : « Revenir à la fenêtre principale ».
     ReturnToMain,
     CopyId,
+    /// Onglet d'un terminal d'agent (J6c) : « Marquer comme vu » (`AgentSeen` de ses terminaux).
+    MarkSeen,
+    /// « Copier l'identifiant de session » : celui de l'agent de l'onglet.
+    CopySessionId(String),
+    /// Sourdine de l'espace de l'onglet (J6c) ; vrai : déjà en sourdine (« Réactiver… »).
+    Mute(bool),
 }
 
 impl Item {
@@ -190,6 +196,10 @@ impl Item {
             Item::ToWindow(_, title) => title,
             Item::ReturnToMain => "Revenir à la fenêtre principale",
             Item::CopyId => "Copier l'identifiant",
+            Item::MarkSeen => "Marquer comme vu",
+            Item::CopySessionId(_) => "Copier l'identifiant de session",
+            Item::Mute(false) => crate::sidebar::menu::MUTE,
+            Item::Mute(true) => crate::sidebar::menu::UNMUTE,
         }
     }
 
@@ -202,6 +212,23 @@ impl Item {
             other => format!("tab-menu-{}", other.label()),
         }
     }
+}
+
+/// Entrées des agents d'un onglet (J6c) : « Marquer comme vu » si un de ses terminaux a un agent,
+/// « Copier l'identifiant de session » si l'agent le plus urgent en a une.
+fn agent_items(leaves: &[&str], cx: &App) -> Vec<Item> {
+    let Some(agents) = AgentStates::global(cx) else {
+        return Vec::new();
+    };
+    let agents = agents.read(cx);
+    let Some(state) = agents.most_urgent(leaves.iter().copied()) else {
+        return Vec::new();
+    };
+    let mut items = vec![Item::MarkSeen];
+    if !state.session_id.is_empty() {
+        items.push(Item::CopySessionId(state.session_id.clone()));
+    }
+    items
 }
 
 /// Largeurs des onglets dans `available` : chacun à sa largeur naturelle bornée à 88–220 px (au
@@ -354,6 +381,15 @@ impl TabArea {
                     items.push(Item::ReturnToMain);
                 }
                 items.push(Item::CopyId);
+                let agents = agent_items(&this.tree.leaf_ids(), cx);
+                if !agents.is_empty() {
+                    let space = self.space(cx);
+                    let muted = self.projects_muted(&space, cx);
+                    items.extend(agents);
+                    if !space.is_empty() {
+                        items.push(Item::Mute(muted));
+                    }
+                }
                 items
             }
             MenuLevel::Tabs => {
@@ -614,7 +650,32 @@ impl TabArea {
             Item::ReturnToMain => self.move_to_window(tab, String::new(), cx),
             Item::MoveToSplit | Item::ToTab(..) | Item::MoveToWindow => {}
             Item::CopyId => cx.write_to_clipboard(ClipboardItem::new_string(tab)),
+            Item::MarkSeen => {
+                let terminals: Vec<String> = self
+                    .doc
+                    .read(cx)
+                    .doc
+                    .as_ref()
+                    .and_then(|d| d.tabs.iter().find(|t| t.id == tab))
+                    .map(|t| t.tree.leaf_ids().into_iter().map(str::to_owned).collect())
+                    .unwrap_or_default();
+                crate::attention::mark_seen(terminals, cx);
+            }
+            Item::CopySessionId(id) => cx.write_to_clipboard(ClipboardItem::new_string(id)),
+            Item::Mute(_) => {
+                window.dispatch_action(Box::new(crate::commands::ToggleWorkspaceMute), cx)
+            }
         }
+    }
+
+    /// L'espace `space` est en sourdine (J6c).
+    fn projects_muted(&self, space: &str, cx: &App) -> bool {
+        crate::daemon_link::Link::global(cx)
+            .and_then(|l| {
+                let snap = l.read(cx).projects.read(cx).snapshot()?;
+                Some(snap.workspaces.iter().any(|w| w.id == space && w.muted))
+            })
+            .unwrap_or(false)
     }
 
     /// Espace de la zone (`""` : « Hors projet »).
@@ -1768,6 +1829,39 @@ mod menu_tests {
             first_tab_label(f) == format!("{title}, Claude attend votre permission")
         });
         assert_eq!(f.agent_reads.load(SeqCst), 2);
+    }
+
+    /// J6c : onglet d'agent avec session → « Marquer comme vu », « Copier l'identifiant de session » ;
+    /// sans session → seul le premier ; onglet sans agent → aucun.
+    #[gpui::test]
+    fn agent_tab_menu_items(cx: &mut TestAppContext) {
+        use super::Item;
+        let mut f = setup(cx, ABC, 3);
+        let states = f.cx.update(|_, cx| AgentStates::global(cx).unwrap());
+        states.update(f.cx, |s, cx| {
+            let mut a = agent("a", v1::AgentStatus::Working, v1::BlockKind::None)
+                .state
+                .unwrap();
+            a.session_id = "s-1".into();
+            s.set("a", a, cx);
+            let b = agent("b", v1::AgentStatus::Idle, v1::BlockKind::None)
+                .state
+                .unwrap();
+            s.set("b", b, cx);
+        });
+        let items = |f: &mut Fake<'_>, tab: &str| {
+            f.area.read_with(f.cx, |a, cx| {
+                a.menu_items(tab, &super::MenuLevel::Root, cx).unwrap()
+            })
+        };
+        let a = items(&mut f, "A");
+        assert!(a.contains(&Item::MarkSeen));
+        assert!(a.contains(&Item::CopySessionId("s-1".into())));
+        let b = items(&mut f, "B");
+        assert!(b.contains(&Item::MarkSeen));
+        assert!(!b.iter().any(|i| matches!(i, Item::CopySessionId(_))));
+        let c = items(&mut f, "C");
+        assert!(!c.contains(&Item::MarkSeen));
     }
 
     /// Faux démon sans `agent.v1` : aucune requête 87, aucun point.

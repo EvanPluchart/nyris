@@ -195,12 +195,15 @@ pub(crate) async fn run_with(
         terminals.local_url(),
         crate::upkeep::ports::scan::scan,
     ));
+    let agents = crate::agents::Agents::new(terminals.clone(), db.clone(), &paths.data_dir);
+    // Non-lu : sonneries et, depuis J6c, fins d'agents.
     let activity = {
         let terminals = terminals.clone();
         tokio::spawn(activity::run(
             projects.clone(),
             terminals.events(),
             terminals.activity(),
+            agents.finished(),
             move |t| terminals.workspace_of(t),
         ))
     };
@@ -208,11 +211,23 @@ pub(crate) async fn run_with(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
     let (shutdown, mut shutdown_requests) = mpsc::channel(1);
-    let agents = crate::agents::Agents::new(terminals.clone(), db.clone(), &paths.data_dir);
     // Dossier d'attente des hooks : vidé maintenant, puis toutes les 5 s tant qu'il n'est pas vide.
     let spool = tokio::spawn(agents.clone().spool_loop());
     // États des agents : repères des terminaux, titres, phases du shell ; `AgentChanged` regroupé.
     let agent_states = tokio::spawn(agents.clone().run());
+    // Machine éveillée pendant que des agents travaillent (J6c) : `caffeinate`, macOS seulement.
+    let awake = if cfg!(target_os = "macos") {
+        let timing = crate::agents::awake::Timing {
+            release_after: crate::agents::awake::RELEASE_AFTER,
+            retry_base: crate::agents::awake::RETRY_BASE,
+        };
+        agents
+            .awake_start(crate::agents::awake::CAFFEINATE.into(), timing)
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
     let state = Arc::new(State {
         token,
         host_id,
@@ -299,7 +314,10 @@ pub(crate) async fn run_with(
         ports,
         space,
         cleanup,
-    ] {
+    ]
+    .into_iter()
+    .chain(awake)
+    {
         task.abort();
         let _ = task.await;
     }
@@ -400,7 +418,7 @@ impl ClientCaps {
             }
             Some(v1::event::Kind::GitChanged(_)) => self.git,
             Some(v1::event::Kind::UpkeepChanged(_)) => self.upkeep,
-            Some(v1::event::Kind::AgentChanged(_)) => self.agent,
+            Some(v1::event::Kind::AgentChanged(_) | v1::event::Kind::AwakeChanged(_)) => self.agent,
             Some(v1::event::Kind::LayoutChanged(l)) => {
                 // ponytail: une lecture JSON par événement et par connexion, à mettre en cache par
                 // version si les dispositions grossissent.
@@ -813,6 +831,8 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::SpaceScan(_)
                 | Method::CleanupPolicySet(_)
                 | Method::AgentHookEvent(_)
+                | Method::AgentSeen(_)
+                | Method::AwakeSet(_)
         )
     )
 }
@@ -1210,6 +1230,13 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
                 Err(e) => Error(e),
             }
         }
+        // Attention (J6c) : sous la barrière d'écriture (`mutates`).
+        Some(Method::AgentSeen(r)) => ok(state.agents.seen(&r.terminal_ids)),
+        Some(Method::AttentionGet(_)) => response::Result::Attention(state.agents.attention()),
+        Some(Method::AwakeSet(r)) => state
+            .agents
+            .awake_set(r.enabled)
+            .map_or_else(Error, response::Result::Attention),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1564,6 +1591,7 @@ impl State {
             terminals: self.terminals.clone(),
             writes: self.writes.clone(),
             settings: self.terminals.settings_path().to_path_buf(),
+            agents: Some(self.agents.clone()),
         }
     }
 }
@@ -2284,6 +2312,71 @@ mod tests {
             agent: false,
         };
         assert!(!others.forwards(&changed));
+    }
+
+    /// `AwakeChanged` ne part qu'aux clients `agent.v1` (J6c).
+    #[test]
+    fn awake_changed_only_to_agent_clients() {
+        let changed = v1::Event {
+            kind: Some(v1::event::Kind::AwakeChanged(v1::AwakeChanged {
+                held: true,
+            })),
+        };
+        assert!(ClientCaps::from_hello(&[nyris_protocol::CAP_AGENT.into()]).forwards(&changed));
+        let others = ClientCaps {
+            layout_named: true,
+            layout_workspace: true,
+            project: true,
+            worktree: true,
+            layout_tabs: true,
+            git: true,
+            upkeep: true,
+            forge: true,
+            agent: false,
+        };
+        assert!(!others.forwards(&changed));
+    }
+
+    /// `AgentSeen` (100) et `AwakeSet` (102) passent par la barrière, pas `AttentionGet` (101) ; 100 est
+    /// servi (identifiant inconnu : succès).
+    #[tokio::test]
+    async fn seen_and_awake_set_go_through_gate() {
+        assert!(mutates(Some(&Method::AgentSeen(Default::default()))));
+        assert!(mutates(Some(&Method::AwakeSet(Default::default()))));
+        assert!(!mutates(Some(&Method::AttentionGet(Default::default()))));
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let seen = Method::AgentSeen(v1::AgentSeen {
+            terminal_ids: vec!["inconnu".into()],
+        });
+        let (request, mut rx) = request_of(&state, seen).await;
+        request.await;
+        assert!(matches!(
+            reply(rx.recv().await.unwrap()),
+            response::Result::Ok(_)
+        ));
+    }
+
+    /// `AwakeSet { true }` (102) répond par `Attention` (52) et `AttentionGet` (101) relit le réglage.
+    #[tokio::test]
+    async fn attention_get_and_awake_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        for (method, want) in [
+            (Method::AttentionGet(Default::default()), false),
+            (Method::AwakeSet(v1::AwakeSet { enabled: true }), true),
+            (Method::AttentionGet(Default::default()), true),
+        ] {
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            match reply(rx.recv().await.unwrap()) {
+                response::Result::Attention(a) => {
+                    assert_eq!(a.keep_awake, want);
+                    assert!(!a.awake_held);
+                }
+                other => panic!("Attention attendu : {other:?}"),
+            }
+        }
     }
 
     /// Requêtes 85 et 86 (catalogue), 87 (états, vides) servies ; 88 refusé pour un terminal inconnu ;

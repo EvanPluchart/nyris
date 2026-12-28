@@ -201,7 +201,7 @@ pub struct Shell {
     _right: Option<Subscription>,
     /// Flottant vidé ; instantané relu ; espace choisi dans la barre ; focus perdu ; état et
     /// événements de la liaison ; focus entré dans la barre d'onglets.
-    _observe: [Subscription; 7],
+    _observe: [Subscription; 8],
 }
 
 /// Attente avant de rattraper un focus perdu : un dialogue qui se ferme le rend lui-même à la fin de
@@ -271,6 +271,9 @@ impl Shell {
         let floating = cx.new(|cx| Floating::new(floating, window, cx));
         // État du démon : la barre d'état le montre.
         let state = cx.observe(&link, |_, _, cx| cx.notify());
+        // États des agents (J6c) : titre de la fenêtre et « vu » suivent.
+        let agents = crate::agent_badge::AgentStates::install(cx);
+        let agents = cx.observe(&agents, |_, _, cx| cx.notify());
         let events = cx.subscribe_in(&link, window, Self::link_event);
         // Dernier panneau du flottant fermé : il se cache.
         let emptied = cx.subscribe_in(
@@ -410,7 +413,7 @@ impl Shell {
             _watch: watch,
             _emptied: None,
             _right: right,
-            _observe: [emptied, gone, activate, lost, state, events, bar],
+            _observe: [emptied, gone, activate, lost, state, events, bar, agents],
         };
         if let (WinKind::Tabs, StartSpace::Space(space)) = (init.kind, &init.space) {
             shell.mount_tabs(space, window, cx);
@@ -652,12 +655,47 @@ impl Shell {
                         && crate::jump::model::live(snap, &w.id)
                 })
             });
+        // Agents des terminaux des onglets que montre la fenêtre (J6c).
+        let agents = crate::agent_badge::AgentStates::global(cx).map(|m| m.read(cx));
+        let states: Vec<&nyris_protocol::v1::AgentState> = match (area, agents) {
+            (Some(a), Some(m)) => a
+                .doc
+                .read(cx)
+                .tabs_in(&a.scope)
+                .iter()
+                .flat_map(|t| t.tree.leaf_ids())
+                .filter_map(|id| m.state(id))
+                .collect(),
+            _ => Vec::new(),
+        };
         window_title(
             self.kind,
             name.as_deref(),
             tab.as_deref(),
-            tab_unread || space_unread,
+            crate::windows::title::marker(tab_unread || space_unread, &states),
         )
+    }
+
+    /// Terminaux que la fenêtre montre à l'écran : panneaux de l'onglet affiché de sa zone (le
+    /// panneau agrandi seul), et ceux de l'onglet du flottant s'il est montré.
+    pub(crate) fn shown_terminals(&self, cx: &App) -> Vec<String> {
+        let panes = |area: &Entity<TabArea>| -> Vec<String> {
+            let area = area.read(cx);
+            let doc = area.doc.read(cx);
+            let Some(tab) = doc.shown(&area.scope) else {
+                return Vec::new();
+            };
+            match crate::tab_area::zoomed_leaf(tab) {
+                Some(zoomed) => vec![zoomed.to_owned()],
+                None => tab.tree.leaf_ids().into_iter().map(str::to_owned).collect(),
+            }
+        };
+        let mut out = self.workspace.as_ref().map(panes).unwrap_or_default();
+        let floating = self.floating.read(cx);
+        if floating.visible {
+            out.extend(panes(&floating.workspace));
+        }
+        out
     }
 
     /// `shown_space`, l'état vide lu comme « Hors projet » (projet ou dossier par défaut).
@@ -1688,6 +1726,11 @@ impl Render for Shell {
         self.probe_while_a11y(window, cx);
         let hints = self.hints(window, cx);
         // Une seule chaîne : titre système (VoiceOver, menu « Fenêtre ») et barre intérieure.
+        // Terminaux montrés par une fenêtre au premier plan : « vus » (J6c).
+        if window.is_window_active() && crate::attention::any_wants_seen(cx) {
+            let shown = self.shown_terminals(cx);
+            crate::attention::sync_seen(&shown, cx);
+        }
         let title = self.title(cx);
         if title != self.window_title {
             window.set_window_title(&title);
@@ -1737,6 +1780,7 @@ impl Render for Shell {
             None => v_flex().on_action(|_: &CloseTab, _, _| {}),
         };
         let root = crate::sidebar::org::actions(jump_actions(root, cx), cx);
+        let root = agent_actions(root, cx);
         root.size_full()
             .relative()
             .key_context("Workspace")
@@ -1925,6 +1969,22 @@ impl Render for Shell {
                 }
             }))
             .child(title_bar(&hints, &title, cx))
+            // Annonce « a besoin de vous » (J6c, spec §5.23) : une région vivante hors de la vue
+            // (taille nulle), toujours montée (l'activation de la fenêtre ne la relit pas), neuve à
+            // chaque annonce.
+            .children(
+                cx.try_global::<crate::attention::Announcement>()
+                    .and_then(|a| a.0.clone())
+                    .map(|(n, text)| {
+                        gpui_kit::component::live_region::LiveRegion::new(
+                            SharedString::from(format!("agent-announce-{n}")),
+                            text,
+                        )
+                        .absolute()
+                        .size_0()
+                        .overflow_hidden()
+                    }),
+            )
             .child(
                 h_flex()
                     .flex_1()
@@ -2031,6 +2091,37 @@ fn space_alive(projects: &ProjectsModel, id: &str) -> bool {
         || projects
             .snapshot()
             .is_some_and(|s| crate::jump::model::live(s, id))
+}
+
+/// Commandes des agents (J6c).
+fn agent_actions(el: Div, cx: &mut Context<Shell>) -> Div {
+    let el = el
+        .on_action(
+            cx.listener(|s, _: &crate::commands::GoToNextAgentNeedingYou, _, cx| {
+                let shown = s.shown_terminals(cx);
+                crate::attention::go_to_next_needing_you(&shown, cx);
+            }),
+        )
+        .on_action(
+            cx.listener(|s, _: &crate::commands::ToggleAgentsSection, _, cx| {
+                s.sidebar.update(cx, |v, cx| v.toggle_agents(cx));
+                crate::menus::set_menus(cx);
+            }),
+        )
+        .on_action(
+            cx.listener(|s, a: &crate::commands::ToggleWorkspaceMute, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    crate::sidebar::menu::toggle_mute(s, w, cx);
+                }
+            }),
+        );
+    #[cfg(target_os = "macos")]
+    let el = el.on_action(
+        cx.listener(|_, _: &crate::commands::ToggleKeepAwake, _, cx| {
+            crate::agent_badge::toggle_keep_awake(cx)
+        }),
+    );
+    el
 }
 
 /// ⌘1–9 : `GoToWorkspace1`…`9` vers `Shell::go_to_workspace`.
@@ -5805,6 +5896,107 @@ mod daemon_tests {
         std::fs::write(dir.path().join("gate-1"), "").unwrap();
         until(cx, "Claude a fini", |cx| {
             label(cx).iter().any(|l| l.contains(", Claude a fini"))
+        });
+        std::fs::write(dir.path().join("gate-2"), "").unwrap();
+    }
+
+    /// Bout en bout (J6c) : vrai démon, app sans tête, identité posée, paquet simulé. Un faux agent
+    /// `claude` dans le panneau montré, fenêtre au second plan : `UserPromptSubmit` → travaille ;
+    /// `Stop` → une notification « Claude a fini — … » ; clic de la notification puis fenêtre au
+    /// premier plan → `AgentSeen` envoyé, l'état relu au démon est `idle` vu.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn attention_end_to_end(cx: &mut TestAppContext) {
+        use gpui::SystemNotificationResponse;
+        cx.update(|cx| cx.set_app_identity("dev.nyris.app", "Nyris"));
+        let Some((daemon, shell, cx)) = open(cx) else {
+            return;
+        };
+        let hook = std::env::current_exe().ok().and_then(|exe| {
+            exe.ancestors()
+                .skip(1)
+                .take(5)
+                .map(|d| d.join("nyris"))
+                .find(|p| p.is_file())
+        });
+        if hook.is_none() {
+            let required = std::env::var("NYRIS_REQUIRE_DAEMON_TESTS").is_ok_and(|v| v == "1");
+            assert!(!required, "binaire nyris absent de target/<profil>/");
+            return;
+        }
+        let link = shell.read_with(cx, |s, _| s.link.clone());
+        let notifier = cx.update(|_, cx| crate::notify::Notifier::install(&link, cx));
+        notifier.update(cx, |n, _| n.set_outside_bundle(false));
+        wait(&shell, cx, "connecté", connected);
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
+        until(cx, "premier panneau", |cx| {
+            ws.read_with(cx, |ws, cx| {
+                ws.active_view(cx).is_some_and(|v| v.read(cx).is_linked())
+            })
+        });
+        let id = ws.read_with(cx, |ws, cx| {
+            ws.active_view(cx).unwrap().read(cx).terminal_id.clone()
+        });
+        cx.deactivate_window();
+        let dir = tempfile::tempdir().unwrap();
+        let bash = ["/bin/bash", "/bin/sh"]
+            .into_iter()
+            .find(|s| std::path::Path::new(s).is_file())
+            .unwrap();
+        let claude = dir.path().join("claude");
+        std::fs::copy(bash, &claude).unwrap();
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("/usr/bin/codesign")
+            .args(["-f", "-s", "-"])
+            .arg(&claude)
+            .output();
+        let frozen = r#"[ -z "$NYRIS_HOOK" ] || "$NYRIS_HOOK" hook claude >/dev/null 2>&1 || : # nyris-agent-hook"#
+            .replace('\'', r"'\''");
+        let gates = dir.path().display().to_string();
+        let script = format!(
+            "hook() {{ printf '{{\"session_id\":\"s1\",\"hook_event_name\":\"%s\",\"cwd\":\"%s\"}}' \"$1\" \"$PWD\" | /bin/sh -c '{frozen}'; }}\n\
+             gate() {{ while [ ! -e '{gates}/gate-'\"$1\" ]; do sleep 0.02; done; }}\n\
+             hook SessionStart; hook UserPromptSubmit; gate 1; hook Stop; gate 2\n"
+        );
+        let file = dir.path().join("agent.sh");
+        std::fs::write(&file, script).unwrap();
+        let line = format!("'{}' '{}'\n", claude.display(), file.display());
+        let rt = cx.update(|_, cx| Tokio::handle(cx));
+        let conn = rt.block_on(daemon.connect());
+        rt.block_on(conn.terminal_input(&id, line.as_bytes()))
+            .unwrap();
+        let status = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                crate::agent_badge::AgentStates::global(cx)
+                    .and_then(|m| m.read(cx).state(&id).map(|s| (s.status(), s.seen)))
+            })
+        };
+        until(cx, "travaille", |cx| {
+            cx.run_until_parked();
+            status(cx).is_some_and(|(s, _)| s == v1::AgentStatus::Working)
+        });
+        std::fs::write(dir.path().join("gate-1"), "").unwrap();
+        until(cx, "notification", |cx| {
+            cx.run_until_parked();
+            !cx.shown_system_notifications().is_empty()
+        });
+        let shown = cx.shown_system_notifications();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].tag.as_ref(), id.as_str());
+        assert!(
+            shown[0].title.starts_with("Claude a fini — "),
+            "{}",
+            shown[0].title
+        );
+        cx.simulate_system_notification_response(SystemNotificationResponse {
+            tag: id.clone().into(),
+            action_id: None,
+        });
+        cx.update(|window, _| window.activate_window());
+        until(cx, "vu", |cx| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            status(cx) == Some((v1::AgentStatus::Idle, true))
         });
         std::fs::write(dir.path().join("gate-2"), "").unwrap();
     }

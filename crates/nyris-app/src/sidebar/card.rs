@@ -107,6 +107,32 @@ pub fn dot(ws: &v1::Workspace) -> Dot {
     }
 }
 
+/// Points d'agent de la carte (J6c) : rangs présents dans l'ordre d'urgence, avec leur nombre.
+pub fn agent_dots(c: &crate::attention::model::Counts) -> Vec<(u8, u32)> {
+    (0u8..).zip(c.0).filter(|(_, n)| *n > 0).collect()
+}
+
+/// Glyphe d'un point d'agent : `◉`, `◉2` à partir de deux ; un tour en échec (rang 1) a `⚠` en plus,
+/// la couleur atténuée ne disant pas seule l'échec.
+pub fn agent_dot_text(rank: u8, n: u32) -> String {
+    let glyph = if rank == 1 { "⚠◉" } else { "◉" };
+    if n >= 2 {
+        format!("{glyph}{n}")
+    } else {
+        glyph.to_owned()
+    }
+}
+
+/// Couleur du rang `rank` (jetons de J6a) : besoin de vous, en échec, travaille, fini, au repos.
+pub fn agent_dot_color(rank: u8, tokens: &nyris_ui::NyrisTokens) -> gpui::Hsla {
+    match rank {
+        0 => tokens.agent_waiting,
+        2 => tokens.agent_working,
+        3 => tokens.agent_done,
+        _ => tokens.agent_idle,
+    }
+}
+
 /// Pastille de PR d'une carte (spec J5 §5.14) : `#412` ou `!45`, l'icône de l'état et le point des
 /// vérifications ; grisée hors ligne (`stale`). Titre de l'hébergeur échappé et coupé.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -223,6 +249,55 @@ mod tests {
             )),
             None
         );
+    }
+
+    /// Thèmes sombre et clair : chaque rang prend le jeton `agent_*` du thème ; l'échec a son glyphe,
+    /// et chaque point son infobulle en mots (`rank_label`) : la couleur ne dit rien seule.
+    #[gpui::test]
+    fn agent_colors_follow_theme(cx: &mut gpui::TestAppContext) {
+        use nyris_ui::ThemeChoice;
+        let dir = tempfile::tempdir().unwrap();
+        cx.executor().allow_parking();
+        cx.update(|cx| nyris_ui::init(cx, ThemeChoice::Dark, &dir.path().join("themes")));
+        cx.run_until_parked();
+        for choice in [ThemeChoice::Dark, ThemeChoice::Light] {
+            cx.update(|cx| nyris_ui::set_theme_choice(choice, None, cx));
+            cx.run_until_parked();
+            let t = cx.update(|cx| nyris_ui::tokens(cx).clone());
+            let want = [
+                t.agent_waiting,
+                t.agent_idle,
+                t.agent_working,
+                t.agent_done,
+                t.agent_idle,
+            ];
+            for (rank, color) in (0u8..).zip(want) {
+                assert_eq!(agent_dot_color(rank, &t), color, "{choice:?} rang {rank}");
+                assert!(!crate::attention::model::rank_label(rank, 1).is_empty());
+            }
+        }
+        assert_ne!(
+            agent_dot_text(1, 1),
+            agent_dot_text(4, 1),
+            "échec : glyphe à lui"
+        );
+    }
+
+    /// `working` ×2, `blocked` ×1 → `[(0, 1), (2, 2)]`, rendus `◉` puis `◉2`.
+    #[test]
+    fn agent_dots_order_and_counts() {
+        use crate::attention::model::{counts, tests::st};
+        use v1::AgentStatus as S;
+        let states = [
+            st(S::Working, false),
+            st(S::Blocked, false),
+            st(S::Working, false),
+        ];
+        let dots = agent_dots(&counts(states.iter()));
+        assert_eq!(dots, [(0, 1), (2, 2)]);
+        let text: Vec<String> = dots.iter().map(|(r, n)| agent_dot_text(*r, *n)).collect();
+        assert_eq!(text, ["◉", "◉2"]);
+        assert_eq!(agent_dot_text(1, 1), "⚠◉");
     }
 
     fn reviewed(provider: &str, state: &str, checks: &str, stale: bool) -> v1::Workspace {
