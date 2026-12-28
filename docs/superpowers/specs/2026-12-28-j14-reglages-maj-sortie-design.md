@@ -1203,7 +1203,10 @@ faux : une réserve trop courte, signalée par l'amendement qui la dépasse (il 
   leur base SQLite (jamais d'ouverture directe), sources fermées listées au plan (celles d'Orca `foreign-sqlite-readers`).
 - **Dictée** (J6 §8 l. 343–345 ; J8 §8 `speech`) — Ruling: **la dictée sur l'appareil tourne dans l'app, pas dans le
   démon** — pourquoi : l'accès au micro est accordé à l'app (TCC, identité du paquet) ; le texte n'a pas à traverser le
-  démon — coût si faux : un client mobile ne peut pas dicter vers l'ordinateur (relève de J11). `sherpa-onnx` ≥ 2.0.0,
+  démon — coût si faux : un client mobile ne peut pas dicter vers l'ordinateur. *(Réconciliation du 2026-12-28 : ce cas est
+  couvert ; J11d pose `speech_transcribe` 281 et le point d'accroche `SpeechEngine`, et J14m4 (tâche 8b) y inscrit un
+  moteur `sherpa-onnx` côté démon qui lit les modèles déjà téléchargés : `speech_transcribe` cesse de rendre
+  `speech_unavailable` dès qu'un modèle est choisi.)* `sherpa-onnx` ≥ 2.0.0,
   familles de modèles d'Orca (Parakeet, Nemotron, Zipformer, SenseVoice, Whisper), téléchargées à la demande par le démon
   (`SpeechOp.ModelInstall`, usage `speech_models` de `net`, sommes épinglées dans un catalogue compilé) dans
   `<NYRIS_HOME>/speech/` ; micro par `cpal`, choix du micro, détection de voix (VAD Silero du même runtime), modes
