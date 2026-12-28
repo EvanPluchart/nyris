@@ -28,7 +28,7 @@ if [[ -n ${NYRIS_HOOK-} ]] && ! builtin typeset -f codex >/dev/null 2>&1; then
   function codex {
     builtin emulate -L zsh
     local __nyris_a __nyris_l __nyris_help= __nyris_in= __nyris_sub= __nyris_skip=
-    if [[ -z ${__nyris_codex_nd-} ]] && command -v codex >/dev/null 2>&1; then
+    if [[ -z ${__nyris_codex_nd-} ]] && whence -p codex >/dev/null 2>&1; then
       builtin typeset -g __nyris_codex_nd=0 __nyris_codex_cmds=' agents queue '
       __nyris_help=$(command codex --help 2>/dev/null </dev/null) || :
       [[ $__nyris_help != *--no-daemon* ]] || __nyris_codex_nd=1

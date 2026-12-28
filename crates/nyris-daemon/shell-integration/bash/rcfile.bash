@@ -138,7 +138,7 @@ unset __nyris_login
 if [ -n "${NYRIS_HOOK-}" ] && ! declare -F codex >/dev/null 2>&1; then
   function codex {
     local __nyris_a __nyris_l __nyris_help= __nyris_in= __nyris_sub= __nyris_skip=
-    if [ -z "${__nyris_codex_nd-}" ] && command -v codex >/dev/null 2>&1; then
+    if [ -z "${__nyris_codex_nd-}" ] && type -P codex >/dev/null 2>&1; then
       __nyris_codex_nd=0
       __nyris_codex_cmds=' agents queue '
       __nyris_help=$(command codex --help 2>/dev/null </dev/null) || :
