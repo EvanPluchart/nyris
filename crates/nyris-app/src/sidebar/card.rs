@@ -251,6 +251,38 @@ mod tests {
         );
     }
 
+    /// Thèmes sombre et clair : chaque rang prend le jeton `agent_*` du thème ; l'échec a son glyphe,
+    /// et chaque point son infobulle en mots (`rank_label`) : la couleur ne dit rien seule.
+    #[gpui::test]
+    fn agent_colors_follow_theme(cx: &mut gpui::TestAppContext) {
+        use nyris_ui::ThemeChoice;
+        let dir = tempfile::tempdir().unwrap();
+        cx.executor().allow_parking();
+        cx.update(|cx| nyris_ui::init(cx, ThemeChoice::Dark, &dir.path().join("themes")));
+        cx.run_until_parked();
+        for choice in [ThemeChoice::Dark, ThemeChoice::Light] {
+            cx.update(|cx| nyris_ui::set_theme_choice(choice, None, cx));
+            cx.run_until_parked();
+            let t = cx.update(|cx| nyris_ui::tokens(cx).clone());
+            let want = [
+                t.agent_waiting,
+                t.agent_idle,
+                t.agent_working,
+                t.agent_done,
+                t.agent_idle,
+            ];
+            for (rank, color) in (0u8..).zip(want) {
+                assert_eq!(agent_dot_color(rank, &t), color, "{choice:?} rang {rank}");
+                assert!(!crate::attention::model::rank_label(rank, 1).is_empty());
+            }
+        }
+        assert_ne!(
+            agent_dot_text(1, 1),
+            agent_dot_text(4, 1),
+            "échec : glyphe à lui"
+        );
+    }
+
     /// `working` ×2, `blocked` ×1 → `[(0, 1), (2, 2)]`, rendus `◉` puis `◉2`.
     #[test]
     fn agent_dots_order_and_counts() {

@@ -616,6 +616,15 @@ plus `streaming-iterator` 0.1.9 (MIT ou Apache-2.0).
     (`defaultTuiAgent`, `disabledTuiAgents`, `agentCmdOverrides`, `agentDefaultArgs`, `agentStatusHooksEnabled`,
     notifications, éveil, renommage ; de `agentDefaultEnv`, les noms seulement), dans
     `crates/nyris-daemon/src/projects/orca_import.rs`.
+- Attention (J6c), même commit ; valeurs et règles reprises, code écrit pour Nyris :
+  - `src/shared/notifications/notification-settings-defaults.ts` : défauts des notifications (activées,
+    agent fini, agent qui a besoin de vous, sonnerie coupée, suppression au focus, badge du Dock coupé),
+    dans `crates/nyris-app/src/notify.rs` et `crates/nyris-app/src/dock.rs` ;
+  - `src/shared/agent-status/presentation/agent-list-status.ts` (`AGENT_LIST_STATUS_RANK`) : rangs de la
+    section Agents, des points de carte et de ⌘J, dans `crates/nyris-app/src/attention/model.rs` ;
+  - `src/main/power/macos-system-sleep-assertion.ts` : `caffeinate -i -s -w <pid>`, nouvel essai après 30 s
+    doublé jusqu'à 16 fois, enfant rétabli seulement après avoir vécu le délai de base, dans
+    `crates/nyris-daemon/src/agents/awake.rs`.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

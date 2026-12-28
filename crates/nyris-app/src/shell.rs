@@ -1969,6 +1969,21 @@ impl Render for Shell {
                 }
             }))
             .child(title_bar(&hints, &title, cx))
+            // Annonce « a besoin de vous » (J6c, spec §5.23), dans la fenêtre active seulement :
+            // une région vivante hors de la vue (taille nulle).
+            .children(
+                window
+                    .is_window_active()
+                    .then(|| cx.try_global::<crate::attention::Announcement>())
+                    .flatten()
+                    .and_then(|a| a.0.clone())
+                    .map(|text| {
+                        gpui_kit::component::live_region::LiveRegion::new("agent-announce", text)
+                            .absolute()
+                            .size_0()
+                            .overflow_hidden()
+                    }),
+            )
             .child(
                 h_flex()
                     .flex_1()
@@ -5880,6 +5895,107 @@ mod daemon_tests {
         std::fs::write(dir.path().join("gate-1"), "").unwrap();
         until(cx, "Claude a fini", |cx| {
             label(cx).iter().any(|l| l.contains(", Claude a fini"))
+        });
+        std::fs::write(dir.path().join("gate-2"), "").unwrap();
+    }
+
+    /// Bout en bout (J6c) : vrai démon, app sans tête, identité posée, paquet simulé. Un faux agent
+    /// `claude` dans le panneau montré, fenêtre au second plan : `UserPromptSubmit` → travaille ;
+    /// `Stop` → une notification « Claude a fini — … » ; clic de la notification puis fenêtre au
+    /// premier plan → `AgentSeen` envoyé, l'état relu au démon est `idle` vu.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn attention_end_to_end(cx: &mut TestAppContext) {
+        use gpui::SystemNotificationResponse;
+        cx.update(|cx| cx.set_app_identity("dev.nyris.app", "Nyris"));
+        let Some((daemon, shell, cx)) = open(cx) else {
+            return;
+        };
+        let hook = std::env::current_exe().ok().and_then(|exe| {
+            exe.ancestors()
+                .skip(1)
+                .take(5)
+                .map(|d| d.join("nyris"))
+                .find(|p| p.is_file())
+        });
+        if hook.is_none() {
+            let required = std::env::var("NYRIS_REQUIRE_DAEMON_TESTS").is_ok_and(|v| v == "1");
+            assert!(!required, "binaire nyris absent de target/<profil>/");
+            return;
+        }
+        let link = shell.read_with(cx, |s, _| s.link.clone());
+        let notifier = cx.update(|_, cx| crate::notify::Notifier::install(&link, cx));
+        notifier.update(cx, |n, _| n.set_outside_bundle(false));
+        wait(&shell, cx, "connecté", connected);
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
+        until(cx, "premier panneau", |cx| {
+            ws.read_with(cx, |ws, cx| {
+                ws.active_view(cx).is_some_and(|v| v.read(cx).is_linked())
+            })
+        });
+        let id = ws.read_with(cx, |ws, cx| {
+            ws.active_view(cx).unwrap().read(cx).terminal_id.clone()
+        });
+        cx.deactivate_window();
+        let dir = tempfile::tempdir().unwrap();
+        let bash = ["/bin/bash", "/bin/sh"]
+            .into_iter()
+            .find(|s| std::path::Path::new(s).is_file())
+            .unwrap();
+        let claude = dir.path().join("claude");
+        std::fs::copy(bash, &claude).unwrap();
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("/usr/bin/codesign")
+            .args(["-f", "-s", "-"])
+            .arg(&claude)
+            .output();
+        let frozen = r#"[ -z "$NYRIS_HOOK" ] || "$NYRIS_HOOK" hook claude >/dev/null 2>&1 || : # nyris-agent-hook"#
+            .replace('\'', r"'\''");
+        let gates = dir.path().display().to_string();
+        let script = format!(
+            "hook() {{ printf '{{\"session_id\":\"s1\",\"hook_event_name\":\"%s\",\"cwd\":\"%s\"}}' \"$1\" \"$PWD\" | /bin/sh -c '{frozen}'; }}\n\
+             gate() {{ while [ ! -e '{gates}/gate-'\"$1\" ]; do sleep 0.02; done; }}\n\
+             hook SessionStart; hook UserPromptSubmit; gate 1; hook Stop; gate 2\n"
+        );
+        let file = dir.path().join("agent.sh");
+        std::fs::write(&file, script).unwrap();
+        let line = format!("'{}' '{}'\n", claude.display(), file.display());
+        let rt = cx.update(|_, cx| Tokio::handle(cx));
+        let conn = rt.block_on(daemon.connect());
+        rt.block_on(conn.terminal_input(&id, line.as_bytes()))
+            .unwrap();
+        let status = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                crate::agent_badge::AgentStates::global(cx)
+                    .and_then(|m| m.read(cx).state(&id).map(|s| (s.status(), s.seen)))
+            })
+        };
+        until(cx, "travaille", |cx| {
+            cx.run_until_parked();
+            status(cx).is_some_and(|(s, _)| s == v1::AgentStatus::Working)
+        });
+        std::fs::write(dir.path().join("gate-1"), "").unwrap();
+        until(cx, "notification", |cx| {
+            cx.run_until_parked();
+            !cx.shown_system_notifications().is_empty()
+        });
+        let shown = cx.shown_system_notifications();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].tag.as_ref(), id.as_str());
+        assert!(
+            shown[0].title.starts_with("Claude a fini — "),
+            "{}",
+            shown[0].title
+        );
+        cx.simulate_system_notification_response(SystemNotificationResponse {
+            tag: id.clone().into(),
+            action_id: None,
+        });
+        cx.update(|window, _| window.activate_window());
+        until(cx, "vu", |cx| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            status(cx) == Some((v1::AgentStatus::Idle, true))
         });
         std::fs::write(dir.path().join("gate-2"), "").unwrap();
     }

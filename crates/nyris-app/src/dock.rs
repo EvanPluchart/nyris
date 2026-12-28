@@ -1,6 +1,9 @@
 //! Badge du Dock (J6c, spec §5.8 ; Orca `dockUnreadBadge: false`) : le nombre de terminaux qui ont
 //! besoin de vous, hors espaces en sourdine, par `NSApp.dockTile.setBadgeLabel`. Réglage
 //! `notifications.dock_badge`, désactivé par défaut. macOS seulement ; le lanceur Linux est en J14.
+//!
+//! Défaut repris d'Orca (MIT, « Copyright (c) 2026 Lovecast Inc. », commit `aa011193`) :
+//! `src/shared/notifications/notification-settings-defaults.ts`. Voir `THIRD_PARTY_NOTICES.md`.
 
 use std::collections::HashSet;
 

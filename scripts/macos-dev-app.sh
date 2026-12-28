@@ -15,7 +15,7 @@ if [ "$(uname -s)" != "Darwin" ]; then
     exit 2
 fi
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 profile=debug
 bin_dir=
 out="$root/target"

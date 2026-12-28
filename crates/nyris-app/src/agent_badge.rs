@@ -300,7 +300,10 @@ impl AgentStates {
         self.attention_read = None;
         self.seen_sent.clear();
         self.spaces.clear();
-        self.synced = false;
+        // Les observateurs (notifications) apprennent la coupure même sans état à effacer.
+        if std::mem::replace(&mut self.synced, false) {
+            cx.notify();
+        }
         if self.attention != AttentionInfo::default() {
             self.attention = AttentionInfo::default();
             cx.notify();

@@ -153,7 +153,8 @@ pub(crate) fn changes(
                 _ => {}
             }
         }
-        if !n.notice.is_empty() && p.is_none_or(|p| p.notice != n.notice) {
+        // OSC 9 / 777 d'un terminal sans agent seulement (celui d'un agent va dans sa ligne d'état).
+        if !model::is_agent(n) && !n.notice.is_empty() && p.is_none_or(|p| p.notice != n.notice) {
             out.push((id.clone(), Change::Notice(n.notice.clone())));
         }
     }
@@ -235,6 +236,8 @@ pub(crate) struct Notifier {
     /// Lancée hors d'un paquet sous macOS : rien n'est envoyé (gpui n'en envoie aucune).
     outside_bundle: bool,
     toast_shown: bool,
+    /// Annonces « a besoin de vous » de la région vivante (accessibilité, même en sourdine).
+    announcer: crate::attention::Announcer,
     /// Dernier libellé posé au badge du Dock (J6c, tâche 7) ; `None` : jamais posé.
     badge: Option<Option<String>>,
     _subs: Vec<Subscription>,
@@ -282,6 +285,7 @@ impl Notifier {
                 outside_bundle,
                 toast_shown: false,
                 badge: None,
+                announcer: Default::default(),
                 _subs: subs,
             }
         });
@@ -406,6 +410,16 @@ impl Notifier {
             };
             let space = agents.read(cx).space_of(&terminal).map(str::to_owned);
             let ws = space.clone().unwrap_or_default();
+            // Accessibilité d'abord : annoncée même en sourdine (ce n'est pas une notification).
+            if matches!(change, Change::Done | Change::Needs(_))
+                && self.announcer.due(&terminal, std::time::Instant::now())
+                && let Some(badge) = crate::agent_badge::badge(state, nyris_ui::tokens(cx))
+            {
+                let text =
+                    crate::attention::announce_text(&badge.label, &Self::space_label(&ws, cx));
+                cx.set_global(crate::attention::Announcement(Some(text.into())));
+                cx.refresh_windows();
+            }
             let muted = Self::muted(&ws, cx);
             let watched = Self::watched(&terminal, cx);
             if !allowed(&prefs, change.category(), muted, watched) {
@@ -424,10 +438,9 @@ impl Notifier {
         let next: HashMap<String, String> = snap
             .workspaces
             .iter()
-            .filter_map(|w| {
-                let r = w.review.as_ref().filter(|r| !r.stale)?;
-                Some((w.id.clone(), r.checks.clone()))
-            })
+            // Servies du cache (`stale`) comprises : la base les retient, et la relecture fraîche qui
+            // confirme le même échec ne notifie pas.
+            .filter_map(|w| Some((w.id.clone(), w.review.as_ref()?.checks.clone())))
             .collect();
         let Some(prev) = self.checks.replace(next.clone()) else {
             return;
@@ -435,7 +448,13 @@ impl Notifier {
         let prefs = Prefs::current(cx);
         let mut failed: Vec<&String> = next
             .iter()
-            .filter(|(ws, c)| *c == "failure" && prev.get(*ws).is_none_or(|p| p != "failure"))
+            .filter(|(ws, c)| {
+                let fresh = snap
+                    .workspaces
+                    .iter()
+                    .any(|w| w.id == **ws && w.review.as_ref().is_some_and(|r| !r.stale));
+                fresh && *c == "failure" && prev.get(*ws).is_none_or(|p| p != "failure")
+            })
             .map(|(ws, _)| ws)
             .collect();
         failed.sort();
@@ -458,9 +477,12 @@ impl Notifier {
 
     fn bell(&mut self, terminal: &str, cx: &mut Context<Self>) {
         let prefs = Prefs::current(cx);
-        let ws = AgentStates::global(cx)
-            .and_then(|m| m.read(cx).space_of(terminal).map(str::to_owned))
-            .unwrap_or_default();
+        // Espace inconnu (terminal jamais lu par `TerminalList`) : ni sourdine ni clic sûrs, rien.
+        let Some(ws) =
+            AgentStates::global(cx).and_then(|m| m.read(cx).space_of(terminal).map(str::to_owned))
+        else {
+            return;
+        };
         let muted = Self::muted(&ws, cx);
         if !allowed(&prefs, Category::Bell, muted, Self::watched(terminal, cx)) {
             return;
@@ -726,6 +748,33 @@ mod tests {
         });
         h.cx.run_until_parked();
         assert!(h.shown().is_empty());
+        // La relecture fraîche confirme l'échec : toujours rien.
+        projects.update(h.cx, |m, cx| {
+            let mut snap = m.snapshot().cloned().unwrap();
+            for w in &mut snap.workspaces {
+                if let Some(r) = w.review.as_mut() {
+                    r.stale = false;
+                }
+            }
+            m.set_snapshot(snap, cx)
+        });
+        h.cx.run_until_parked();
+        assert!(h.shown().is_empty());
+    }
+
+    /// Reconnexion sans aucun état à la coupure : la première relecture repose la base, sans rafale.
+    #[gpui::test]
+    fn reconnect_does_not_burst(cx: &mut TestAppContext) {
+        let mut h = harness(cx, Vec::new());
+        h.background();
+        let model = h.cx.update(|cx| AgentStates::global(cx).unwrap());
+        let conn = h.fake.conn.clone();
+        model.update(h.cx, |m, cx| m.disconnected(cx));
+        *h.states.lock().unwrap() = vec![agent("y", claude(v1::AgentStatus::Done))];
+        model.update(h.cx, |m, cx| m.connected(conn, cx));
+        until(h.cx, "relu", |cx| model.read_with(cx, |m, _| m.synced()));
+        h.cx.run_until_parked();
+        assert!(h.shown().is_empty());
     }
 
     /// Fenêtre au second plan : `working` → `done` dans `w10` → une notification, étiquette = terminal ;
@@ -850,6 +899,29 @@ mod tests {
         h.set(vec![agent("y", claude(v1::AgentStatus::Working))]);
         let calls = crate::dock::SET.with(|c| c.borrow().clone());
         assert_eq!(calls, [None]);
+    }
+
+    /// Entrée en « a besoin de vous » : annoncée dans la région vivante (même fenêtre active, sans
+    /// notification) ; un second `blocked` dans la minute ne l'est pas.
+    #[gpui::test]
+    fn needs_you_announced(cx: &mut TestAppContext) {
+        let mut h = harness(cx, vec![agent("y", claude(v1::AgentStatus::Working))]);
+        h.set(vec![agent("y", claude(v1::AgentStatus::Blocked))]);
+        let text = |h: &mut H<'_>| {
+            h.cx.update(|cx| {
+                cx.try_global::<crate::attention::Announcement>()
+                    .and_then(|a| a.0.clone())
+            })
+        };
+        let first = text(&mut h).expect("annonce");
+        assert!(
+            first.starts_with("Claude attend votre permission, espace "),
+            "{first}"
+        );
+        h.cx.update(|cx| cx.set_global(crate::attention::Announcement(None)));
+        h.set(vec![agent("y", claude(v1::AgentStatus::Working))]);
+        h.set(vec![agent("y", claude(v1::AgentStatus::Blocked))]);
+        assert_eq!(text(&mut h), None, "une fois par minute");
     }
 
     /// Sonnerie : coupée par défaut.

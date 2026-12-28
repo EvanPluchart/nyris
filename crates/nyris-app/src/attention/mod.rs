@@ -211,6 +211,40 @@ fn reveal_in_window(space: String, tab: Option<String>, cx: &mut App) -> bool {
     true
 }
 
+/// Annonces de la région vivante (spec §5.23) : au plus une fois par minute et par terminal.
+#[derive(Default)]
+pub(crate) struct Announcer {
+    last: std::collections::HashMap<String, std::time::Instant>,
+}
+
+/// Délai minimal entre deux annonces d'un même terminal.
+const ANNOUNCE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl Announcer {
+    /// Le terminal peut-il être annoncé à `now` ? Si oui, l'annonce est notée.
+    pub(crate) fn due(&mut self, terminal: &str, now: std::time::Instant) -> bool {
+        let due = self
+            .last
+            .get(terminal)
+            .is_none_or(|at| now.duration_since(*at) >= ANNOUNCE_EVERY);
+        if due {
+            self.last.insert(terminal.to_owned(), now);
+        }
+        due
+    }
+}
+
+/// Dernière annonce « a besoin de vous » (`Shell` la pose dans sa région vivante).
+#[derive(Default)]
+pub(crate) struct Announcement(pub(crate) Option<gpui::SharedString>);
+
+impl gpui::Global for Announcement {}
+
+/// Texte de l'annonce : « Claude attend votre permission, espace api ».
+pub(crate) fn announce_text(badge_label: &str, space: &str) -> String {
+    format!("{badge_label}, espace {space}")
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::TestAppContext;
@@ -277,6 +311,21 @@ mod tests {
             AgentStates::install(cx);
             assert!(!super::reveal_terminal("inconnu", cx));
         });
+    }
+
+    /// Deux `blocked` en 30 s : une annonce ; 61 s plus tard : une seconde ; un autre terminal : la sienne.
+    #[test]
+    fn announce_once_per_minute() {
+        let mut a = super::Announcer::default();
+        let t0 = std::time::Instant::now();
+        assert!(a.due("t", t0));
+        assert!(!a.due("t", t0 + std::time::Duration::from_secs(30)));
+        assert!(a.due("u", t0 + std::time::Duration::from_secs(30)));
+        assert!(a.due("t", t0 + std::time::Duration::from_secs(61)));
+        assert_eq!(
+            super::announce_text("Claude attend votre permission", "api"),
+            "Claude attend votre permission, espace api"
+        );
     }
 
     #[test]
