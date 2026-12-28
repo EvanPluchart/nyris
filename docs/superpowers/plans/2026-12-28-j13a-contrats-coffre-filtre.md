@@ -383,7 +383,7 @@ Modify `crates/nyris-app/src/settings_window/mod.rs`, `crates/nyris-app/src/daem
 - **Couverture de la spec** : §5.2 → 3, 4, 5, 7, 9 ; §5.16 → 6 ; §5.27 table → 1 ; §5.28 → 2 ; §5.34 filtre → 6 ;
   §6 lignes coffre et filtre → 10 ; §11 points 1 (numéros, T1 step 2), 5 (aucun champ d'entrée : T1 n'en pose pas),
   6, 9, 10, 13, 19 → 1 à 7.
-- **Types** : `Secret` (T3) repris par `net::curl::HeaderValue` (T4, ajouté au `net/curl.rs` de J10e) et `Filter::rebuild` (T6) ; `Seams` (T7) par T3
+- **Types** : `Secret` (T3) converti en `Auth` de J10e par `Auth::header` (T4, `vault/curl_stdin.rs`) et `Filter::rebuild` (T6) ; `Seams` (T7) par T3
   et T4 ; `VaultRow` (T2) par T3 et T8.
 - **Review Focus** : les cinq lignes ont leur test dans la tâche propriétaire.
 - **Proportion** : signatures, valeurs, assertions ; aucun corps de fonction.
