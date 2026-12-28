@@ -1915,7 +1915,7 @@ impl TabArea {
 
     /// Bouton du bandeau d'agent du terminal `id` : sa requête au démon (`agent.v1`) ; un refus en
     /// toast (`banner_error_text`), le bandeau suit le démon (`AgentChanged`).
-    fn banner_action(&mut self, id: &str, action: BannerAction, cx: &mut Context<Self>) {
+    pub(crate) fn banner_action(&mut self, id: &str, action: BannerAction, cx: &mut Context<Self>) {
         let Some(conn) = self.connection(cx) else {
             offline_hint(cx);
             return;

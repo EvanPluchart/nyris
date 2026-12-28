@@ -43,6 +43,7 @@ use crate::space_doc::Scope;
 use crate::tab_area::{TabArea, zoomed_leaf};
 use crate::tab_drag::{DraggedPane, DraggedTab, Preview, started};
 use crate::terminal::close_guard;
+use crate::terminal::header::BannerAction;
 use crate::terminal::model::sanitize_title;
 
 actions!(tab_bar, [OpenMenu]);
@@ -172,6 +173,8 @@ pub(crate) enum Item {
     CopyId,
     /// « Copier l'identifiant de session » d'un onglet d'agent : la session.
     CopySession(String),
+    /// Bouton du bandeau d'agent du panneau actif (J6b, au clavier) : le terminal, l'action.
+    Banner(String, BannerAction),
 }
 
 impl Item {
@@ -202,6 +205,9 @@ impl Item {
             Item::ReturnToMain => "Revenir à la fenêtre principale",
             Item::CopyId => "Copier l'identifiant",
             Item::CopySession(_) => "Copier l'identifiant de session",
+            Item::Banner(_, BannerAction::Retry) => "Réessayer",
+            Item::Banner(_, BannerAction::LaunchNow) => "Lancer quand même",
+            Item::Banner(_, BannerAction::Dismiss) => "Fermer le bandeau",
         }
     }
 
@@ -249,6 +255,24 @@ fn session_of(tab: &DocTab, cx: &App) -> Option<String> {
         .filter_map(|id| states.get(id))
         .find(|s| !s.agent.is_empty() && !s.session_id.is_empty())
         .map(|s| s.session_id.clone())
+}
+
+/// Boutons du bandeau d'agent du panneau actif de `tab`, en entrées du menu : le menu s'ouvre au
+/// clavier (`OpenMenu`), le bandeau du terminal non (le terminal garde Tab).
+fn banner_items(tab: &DocTab, cx: &App) -> Vec<Item> {
+    let Some(id) = tab.tree.active() else {
+        return Vec::new();
+    };
+    let Some(states) = AgentStates::global(cx) else {
+        return Vec::new();
+    };
+    let Some(kind) = states.read(cx).banner(id).map(|b| b.kind()) else {
+        return Vec::new();
+    };
+    crate::terminal::header::banner_buttons(kind)
+        .into_iter()
+        .map(|(.., action)| Item::Banner(id.to_owned(), action))
+        .collect()
 }
 
 /// « 28/12/2026 à 14:05 » de l'instant `ms` (ms Unix), à l'heure locale décalée de `offset` secondes ;
@@ -399,6 +423,7 @@ impl TabArea {
                 }
                 items.push(Item::CopyId);
                 items.extend(session_of(this, cx).map(Item::CopySession));
+                items.extend(banner_items(this, cx));
                 items
             }
             MenuLevel::Tabs => {
@@ -660,6 +685,7 @@ impl TabArea {
             Item::MoveToSplit | Item::ToTab(..) | Item::MoveToWindow => {}
             Item::CopyId => cx.write_to_clipboard(ClipboardItem::new_string(tab)),
             Item::CopySession(session) => cx.write_to_clipboard(ClipboardItem::new_string(session)),
+            Item::Banner(id, action) => self.banner_action(&id, action, cx),
         }
     }
 
@@ -853,6 +879,12 @@ pub(crate) fn render_bar(
     let shown = doc.shown(&area.scope).map(|t| t.id.clone());
     // L'onglet montré : ses agents relancés sont vus (dans cette fenêtre, en mémoire).
     let mut seen = area.bar.seen_resumed.borrow_mut();
+    // Élagué : terminal oublié ou marque effacée par le démon.
+    seen.retain(|id, _| {
+        agents
+            .and_then(|a| a.get(id))
+            .is_some_and(|s| s.resumed_at != 0)
+    });
     if let (Some(a), Some(tab)) = (agents, shown.as_ref().and_then(|id| d.tab(id))) {
         for leaf in tab.tree.leaf_ids() {
             if let Some(at) = a.get(leaf).map(|s| s.resumed_at).filter(|at| *at != 0) {
@@ -1826,6 +1858,7 @@ mod menu_tests {
     #[gpui::test]
     fn tab_shows_agent_badge(cx: &mut TestAppContext) {
         use crate::view_slot::daemon_tests::fake_with;
+        use std::sync::atomic::Ordering::SeqCst;
         let caps = [
             "mux.v1",
             nyris_protocol::CAP_LAYOUT_TABS,
@@ -1871,11 +1904,13 @@ mod menu_tests {
         f.wait("permission", |f| {
             first_tab_label(f) == format!("{title}, Claude attend votre permission")
         });
+        assert_eq!(f.agent_reads.load(SeqCst), 2);
     }
 
-    /// Faux démon sans `agent.v1` : rien relu, aucun point.
+    /// Faux démon sans `agent.v1` : aucune requête 87, aucun point.
     #[gpui::test]
     fn no_badge_without_capability(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering::SeqCst;
         let mut f = setup(cx, ABC, 3);
         *f.agents.lock().unwrap() = vec![agent("a", v1::AgentStatus::Working, v1::BlockKind::None)];
         let states = f.cx.update(|_, cx| AgentStates::global(cx).unwrap());
@@ -1890,6 +1925,7 @@ mod menu_tests {
         }
         assert!(f.cx.debug_bounds("tab-agent-0").is_none());
         assert!(states.read_with(f.cx, |s, _| s.get("a").is_none()));
+        assert_eq!(f.agent_reads.load(SeqCst), 0);
     }
 
     /// État d'agent `claude` posé sans démon sur le terminal `id`.
@@ -1955,6 +1991,64 @@ mod menu_tests {
             !shown(&mut f, "tab-resumed-1"),
             "marque effacée par le démon"
         );
+        let seen = f
+            .area
+            .read_with(f.cx, |a, _| a.bar.seen_resumed.borrow().contains_key("b"));
+        assert!(!seen, "élagué avec la marque");
+    }
+
+    /// Menu de l'onglet ouvert au clavier (`OpenMenu`) : les boutons du bandeau du panneau actif y
+    /// sont, selon son genre, et envoient leurs requêtes ; sans bandeau, aucun.
+    #[gpui::test]
+    fn banner_actions_in_tab_menu(cx: &mut TestAppContext) {
+        let caps = [
+            "mux.v1",
+            nyris_protocol::CAP_LAYOUT_TABS,
+            nyris_protocol::CAP_AGENT,
+        ];
+        let mut f = crate::view_slot::daemon_tests::fake_with(cx, ABC, &["a", "b", "c"], &caps);
+        f.wait("onglets montrés", |f| {
+            f.cx.debug_bounds("tab-2").is_some()
+                && f.area.read_with(f.cx, |a, _| !a.views.is_empty())
+        });
+        let states = f.cx.update(|_, cx| AgentStates::global(cx).unwrap());
+        let set = |f: &mut Fake, kind: Option<v1::BannerKind>| {
+            let banner = kind.map(|kind| v1::AgentBanner {
+                kind: kind as i32,
+                text: "x".into(),
+            });
+            states.update(f.cx, |s, cx| s.set_extra("a", banner, false, cx));
+            f.frame();
+        };
+        let open = |f: &mut Fake| {
+            f.cx.dispatch_action(super::OpenMenu);
+            f.frame();
+            assert!(shown(f, "tab-menu"), "menu ouvert au clavier");
+        };
+        let requests = |f: &Fake| {
+            f.noted()
+                .into_iter()
+                .filter(|n| !n.starts_with("set ") && n != "create")
+                .collect::<Vec<_>>()
+        };
+        open(&mut f);
+        assert!(!shown(&mut f, "tab-menu-Fermer le bandeau"), "sans bandeau");
+        f.cx.simulate_keystrokes("escape");
+        set(&mut f, Some(v1::BannerKind::ResumeFailed));
+        open(&mut f);
+        assert!(!shown(&mut f, "tab-menu-Lancer quand même"));
+        // Dernières entrées : « Réessayer », « Fermer le bandeau ».
+        f.cx.simulate_keystrokes("end up enter");
+        f.wait("reprise", |f| requests(f).len() == 1);
+        open(&mut f);
+        f.cx.simulate_keystrokes("end enter");
+        f.wait("fermeture", |f| requests(f).len() == 2);
+        set(&mut f, Some(v1::BannerKind::SetupFailed));
+        open(&mut f);
+        assert!(!shown(&mut f, "tab-menu-Réessayer"));
+        f.cx.simulate_keystrokes("end up enter");
+        f.wait("lancement", |f| requests(f).len() == 3);
+        assert_eq!(requests(&f), ["resume a", "dismiss a", "launch-now a"]);
     }
 
     /// Menu d'un onglet d'agent avec session : « Copier l'identifiant de session » la copie ; onglet

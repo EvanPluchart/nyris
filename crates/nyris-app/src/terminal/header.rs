@@ -80,7 +80,7 @@ impl AgentBar {
 }
 
 /// Boutons d'un bandeau de genre `kind`, avant « Fermer » : sélecteur, libellé, libellé lu, action.
-fn banner_buttons(
+pub(crate) fn banner_buttons(
     kind: v1::BannerKind,
 ) -> Vec<(&'static str, &'static str, &'static str, BannerAction)> {
     let mut buttons = match kind {
@@ -453,6 +453,44 @@ mod tests {
         let at = f.cx.debug_bounds(selector).expect(selector).center();
         f.cx.simulate_click(at, Modifiers::none());
         f.frame();
+    }
+
+    /// Bandeau et attente rendus par le `TerminalList` du démon : relus par `AgentStates` (connexion,
+    /// puis `AgentChanged`) jusqu'au bandeau du panneau.
+    #[gpui::test]
+    fn banner_read_from_terminal_list(cx: &mut TestAppContext) {
+        let caps = [
+            "mux.v1",
+            nyris_protocol::CAP_LAYOUT_TABS,
+            nyris_protocol::CAP_AGENT,
+        ];
+        let mut f = fake_with(cx, ONE, &["a"], &caps);
+        f.wait("panneau", |f| f.cx.debug_bounds("terminal-a").is_some());
+        f.banners.lock().unwrap().insert("a".into(), (None, true));
+        let states = f.cx.update(|_, cx| AgentStates::global(cx).unwrap());
+        let conn = f.conn.clone();
+        states.update(f.cx, |s, cx| s.connected(conn, cx));
+        f.wait("en attente", |f| {
+            f.cx.debug_bounds("agent-pending-a").is_some()
+        });
+        let banner = v1::AgentBanner {
+            kind: v1::BannerKind::ResumeFailed as i32,
+            text: "Reprise échouée".into(),
+        };
+        f.banners
+            .lock()
+            .unwrap()
+            .insert("a".into(), (Some(banner), false));
+        let changed = v1::Event {
+            kind: Some(v1::event::Kind::AgentChanged(v1::AgentChanged {
+                terminal_ids: vec!["a".into()],
+            })),
+        };
+        states.update(f.cx, |s, cx| s.on_event(&changed, cx));
+        f.wait("bandeau", |f| {
+            f.cx.debug_bounds("agent-banner-retry").is_some()
+        });
+        assert!(f.cx.debug_bounds("agent-pending-a").is_none());
     }
 
     /// Requêtes du bandeau reçues par le faux démon.

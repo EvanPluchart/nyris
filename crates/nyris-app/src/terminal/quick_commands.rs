@@ -22,6 +22,8 @@ use crate::settings::{Loaded, Settings, SettingsPath, load, warnings_toast};
 
 const MAX_LABEL: usize = 80;
 const MAX_COMMAND: usize = 4000;
+/// Identifiant d'agent d'une commande d'invite, en caractères (ceux du catalogue font moins de 20).
+const MAX_AGENT: usize = 64;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuickCommand {
@@ -232,7 +234,8 @@ fn agent_prompt(
         return Err("libellé de plus de 80 caractères");
     }
     let agent = agent.trim();
-    if agent.is_empty() || agent.chars().any(char::is_control) {
+    if agent.is_empty() || agent.chars().count() > MAX_AGENT || agent.chars().any(char::is_control)
+    {
         return Err("agent invalide");
     }
     let prompt = crate::agents::launch_dialog::clean_prompt(prompt)?;
@@ -516,17 +519,20 @@ pub(crate) mod tests {
             {"label": "L", "agent": "claude", "prompt": "C:\\tmp"},
             {"label": "L", "agent": "claude", "prompt": "  "},
             {"label": "L", "agent": "", "prompt": "p"},
+            {"label": "L", "agent": "a".repeat(65), "prompt": "p"},
+            {"label": "L", "agent": "a".repeat(64), "prompt": "p"},
             {"label": "L", "prompt": "p"},
             {"label": "L", "agent": "claude"},
         ]});
         let (list, warnings) = of(&json.to_string());
-        assert_eq!(list.len(), 2, "{list:?}");
+        assert_eq!(list.len(), 3, "{list:?}");
+        assert_eq!(list[2].agent.as_ref().map(String::len), Some(64));
         let revue = &list[0];
         assert_eq!(revue.agent.as_deref(), Some("claude"));
         assert_eq!(revue.prompt.as_deref(), Some("Relis la PR\npuis résume"));
         assert!(revue.command.is_empty());
         assert_eq!(list[1].prompt.as_ref().map(String::len), Some(4000));
-        assert_eq!(warnings.len(), 8, "{warnings:?}");
+        assert_eq!(warnings.len(), 9, "{warnings:?}");
         assert!(warnings[0].starts_with("quick_commands[2] : 4 000 caractères"));
         assert!(warnings[1].starts_with("quick_commands[3] : libellé de plus"));
         assert_eq!(
@@ -568,7 +574,7 @@ pub(crate) mod tests {
         let fake_conn = f.conn.clone();
         link.update(f.cx, |l, _| l.set_connection(fake_conn));
         let shown = f.cx.update(|_, cx| menu_commands("", cx)).0;
-        assert_eq!(labels(&shown), ["Revue", "L"]);
+        assert_eq!(labels(&shown), ["Revue", "L", "L"]);
         let view = f.area.read_with(f.cx, |a, _| a.views["a"].clone());
         view.update_in(f.cx, |v, window, cx| {
             v.run_quick_command(&shown[0], window, cx)
