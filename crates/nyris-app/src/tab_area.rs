@@ -3374,10 +3374,11 @@ pub(crate) mod tests {
         wait(&mut h, "un panneau flottant", |h| h.panes().len() == 1);
         let f = h.panes()[0].clone();
         h.ready(&f);
+        // Comme `floating_exited_while_hidden_reopens` : tapé par la vue, sorti une fois caché.
+        h.type_in(&f, b"sleep 1; exit\r");
         h.cx.dispatch_action(ToggleFloatingTerminal);
         frame(h.cx);
         assert!(!floating_shown(&shell, &mut h));
-        h.send(&f, b"exit\r");
         wait(&mut h, "sorti avec 0", |h| {
             h.list()
                 .iter()
