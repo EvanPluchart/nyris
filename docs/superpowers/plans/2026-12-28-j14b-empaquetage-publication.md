@@ -138,8 +138,11 @@ Test : `#[cfg(test)]` de `install.rs`, `server.rs`, `client.rs`.
 
 ### Task 2 : format du manifeste, clés, vérification (`nyris-runtime::release`)
 
-**Files :** Create `crates/nyris-runtime/src/release/{mod.rs,manifest.rs,keys.rs,verify.rs,version.rs}` ; Test :
-`#[cfg(test)]` de chacun.
+**Files :** Modify `crates/nyris-runtime/src/release/{mod.rs,manifest.rs,keys.rs,verify.rs,version.rs}` (**posés par
+J11f** au format ci-dessous : format complet, clés par rôle, `signed_bytes`, `verify_manifest` avec signature, rôle,
+schéma, canal et taille ; réconciliation du 2026-12-28) ; Modify `packaging/keys/*.pub` (J11f) ; Test : `#[cfg(test)]` de
+chacun. J14b ajoute : `Signing` et ses rangs, `Seen` et `NotNewer`, `FromFuture`, `Replayed`, `Expired` (sautée quand
+`allow_older`), `WeakerSigning`, `Revoked`, `verify_freshness`, `verify_rotation` ; les tests de J11f restent.
 
 **Interfaces :**
 - Produces :
@@ -291,7 +294,7 @@ nyris.sources.tmpl,AppRun}`, `scripts/package/linux.sh`, `scripts/release/linux-
 
 ### Task 7 : flux `release.yml`, `nightly.yml`, `freshness.yml`, `package-check`
 
-**Files :** Create `.github/workflows/{release.yml,nightly.yml,freshness.yml}`, `scripts/release/{sign-manifest.sh,
+**Files :** Remove `.github/workflows/server-release.yml` (J11f, J11j : ses jobs `debian:bullseye`, musl et contrôle glibc passent dans `release.yml`, archives `nyris-server-*` gardées comme artefacts `kind: server` du manifeste ; réconciliation du 2026-12-28) ; Create `.github/workflows/{release.yml,nightly.yml,freshness.yml}`, `scripts/release/{sign-manifest.sh,
 publish.sh}`, `crates/nyris-release/tests/workflows.rs` ; Modify `.github/workflows/ci.yml`.
 
 **Interfaces :**

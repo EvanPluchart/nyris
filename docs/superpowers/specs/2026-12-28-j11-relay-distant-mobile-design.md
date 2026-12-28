@@ -956,8 +956,9 @@ J12.
   Orca) ; `nyris doctor --host` le diagnostique.
 - **Démon géré** (l. 572) : à la première connexion, `uname -sm`, puis installation de `nyris-daemon`, `nyris-pty-host`
   et `nyris` de **la même version** dans `~/.nyris/server/<version>/`. Ruling: **chaque publication porte un manifeste
-  `SHA256SUMS` signé par une clé de publication P-256 dont la clé publique est compilée dans le client et vérifiée par
-  `ring` ; la clé privée est un secret de la CI ; la somme de l'archive est calculée sur l'hôte et comparée localement ;
+  signé par une clé de publication P-256 dont la clé publique est compilée dans le client et vérifiée par `ring`
+  (*réconciliation du 2026-12-28 : c'est le manifeste `nyris-release.json` de J14 §5.5 et ses clés par rôle, vérifiés par
+  `nyris_runtime::release::verify_manifest`, que J11f crée et que J14b étend ; `SHA256SUMS` reste publié, §17*) ; la clé privée est un secret de la CI ; la somme de l'archive est calculée sur l'hôte et comparée localement ;
   un écart supprime l'archive (`install_checksum`), une signature fausse arrête tout (`install_signature`)** —
   pourquoi : une somme compilée dans le binaire est circulaire — coût si faux : perdre la clé de publication oblige à en
   compiler une nouvelle (question §14, Q6). Même plateforme : « Envoyer depuis cette machine » d'abord (archive poussée

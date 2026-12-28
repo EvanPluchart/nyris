@@ -553,8 +553,9 @@ suivant remplit ses tables sans migration.
   "macos", "windows", "linux_glibc" }, "pty_protocol", "min_pty_protocol", "db_schema", "reads_newer_schema",
   "min_safe_version", "security", "artifacts": [{ "name", "platform", "arch", "kind", "size", "sha256", "signing" }] }` ;
   `expires_at` = `published_at` + 120 jours.
-- **Vérification** (fonction pure `nyris_runtime::release::verify(bytes, sig, &Trust, &Seen, now) -> Result<Manifest,
-  ReleaseError>`) : signature par la clé du canal, non révoquée ; `schema` connu ; `channel` égal au canal demandé ;
+- **Vérification** (fonction pure `nyris_runtime::release::verify_manifest(bytes, sig, channel, &Trust, &Seen, now,
+  allow_older) -> Result<Manifest, ReleaseError>` ; module créé par J11f à ce format pour le démon géré, étendu par J14b,
+  réconciliation du 2026-12-28) : signature par la clé du canal, non révoquée ; `schema` connu ; `channel` égal au canal demandé ;
   `version` strictement plus grande que l'installée, sauf retour arrière humain ; `published_at` ≤ maintenant + 1 jour et
   ≥ le plus haut `published_at` déjà vu pour ce canal ; manifeste ≤ 64 Kio ; chaque `size` ≤ 400 Mio ; chaque `signing`
   ≥ celui de la version installée.
