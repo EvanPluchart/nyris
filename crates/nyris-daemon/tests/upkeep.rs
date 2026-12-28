@@ -704,6 +704,89 @@ async fn kept_branch_deleted_and_undone() {
     assert_eq!(b.branch("fini"), Some(sha), "rendue au même sha");
 }
 
+/// Dépôt approuvé dont un crochet `reference-transaction` touche un témoin : la suppression d'une branche
+/// gardée (passage du nettoyage) ne le lance pas, alors qu'un `git branch` ordinaire, si.
+#[cfg(unix)]
+#[tokio::test]
+async fn kept_branch_delete_runs_no_hook() {
+    use std::os::unix::fs::PermissionsExt;
+    let b = Cleanup::new(
+        &[],
+        |repo| {
+            common::git(repo, &["branch", "fini"]);
+            common::git(
+                repo,
+                &[
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "--no-verify",
+                    "-m",
+                    "après",
+                ],
+            );
+        },
+        &[],
+    )
+    .await;
+    let marker = b.root.join("transaction");
+    let hook = b
+        .repo
+        .join(".git")
+        .join("hooks")
+        .join("reference-transaction");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::git(&b.repo, &["branch", "temoin"]);
+    assert!(marker.exists(), "le crochet tourne pour git");
+    common::git(&b.repo, &["branch", "-D", "temoin"]);
+    std::fs::remove_file(&marker).unwrap();
+    // L'emplacement approuvé tel que relevé (crochet compris) : la lecture d'état fait le relevé.
+    b.conn.git_status_get("m").await.unwrap();
+    let s = match b
+        .conn
+        .request(nyris_protocol::v1::request::Method::ProjectList(
+            v1::ProjectList {},
+        ))
+        .await
+    {
+        Ok(nyris_protocol::v1::response::Result::ProjectSnapshot(s)) => s,
+        other => panic!("ProjectSnapshot attendu : {other:?}"),
+    };
+    let trust = s.projects[0].checkouts[0]
+        .git_trust
+        .clone()
+        .expect("relevé fait");
+    assert!(!trust.hooks.is_empty(), "{trust:?}");
+    let approve = v1::HookTrust {
+        project_id: "p".into(),
+        file: "c".into(),
+        kind: "git-checkout".into(),
+        hash: trust.hash,
+        always: false,
+    };
+    b.conn.hook_trust(approve).await.unwrap();
+    let sha = b.branch("fini").unwrap();
+    let plan = b.announced(b.conn.cleanup_preview(true)).await.unwrap();
+    assert_eq!(plan.branches.len(), 1, "{plan:?}");
+    let kept = v1::KeptBranch {
+        project_id: "p".into(),
+        branch: "fini".into(),
+        sha,
+        proof: "base".into(),
+    };
+    let done = b
+        .run(v1::CleanupRun {
+            branches: vec![kept],
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(done[0].outcome, "deleted", "{done:?}");
+    assert_eq!(b.branch("fini"), None);
+    assert!(!marker.exists(), "crochet lancé par la suppression");
+}
+
 /// Ni une branche non fusionnée, ni la branche par défaut, ni une branche extraite ne sont listées.
 #[tokio::test]
 async fn unmerged_branch_never_listed() {
@@ -1026,7 +1109,8 @@ async fn submodule_never_forced() {
     // L2 : la suppression refusée par git n'est pas une carte en échec pour l'utilisateur.
     let snapshot = b.conn.project_list().await.unwrap();
     assert!(snapshot.operations.is_empty(), "{:?}", snapshot.operations);
-    // m7 : refusée par git, la cible n'est plus proposée tant que ses preuves ne changent pas.
+    // m7 : refus durable (`submodule_refused`, un `git_failed` étant passager), la cible n'est plus
+    // proposée tant que ses preuves ne changent pas.
     let plan = b.announced(b.conn.cleanup_preview(true)).await.unwrap();
     let again = plan.items.iter().find(|c| c.workspace_id == "w").unwrap();
     assert!(again.dismissed, "reproposée : {again:?}");

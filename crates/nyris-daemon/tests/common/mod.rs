@@ -34,6 +34,11 @@ pub fn git(dir: &Path, args: &[&str]) {
     test_git::sh_git(dir, args);
 }
 
+/// `git <args>` dans `dir` ; sa sortie, blancs de fin retirés.
+pub fn git_out(dir: &Path, args: &[&str]) -> String {
+    test_git::sh_git_out(dir, args)
+}
+
 /// Délai de retrait injecté au pty-host qu'un démon lance : il sort 300 ms
 /// après le départ du démon s'il n'a plus de PTY, au lieu de 60 s.
 pub const HOST_IDLE_MS: &str = "300";

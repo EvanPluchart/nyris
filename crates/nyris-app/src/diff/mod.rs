@@ -202,6 +202,8 @@ pub(crate) struct DiffTab {
     notes: Entity<Notes>,
     composer: Option<notes::Composer>,
     last_line: Option<DiffLinePosition>,
+    /// Diff de la page d'une PR (onglet « Fichiers ») : ses fils, « Commenter sur la PR ».
+    pub(crate) pr: Option<notes::PrLink>,
     _notes: Subscription,
     /// Coloration syntaxique mise en cache par bloc ; reposée à chaque changement de thème.
     pub(crate) syntax: Arc<syntax::SyntaxCache>,
@@ -366,6 +368,7 @@ impl DiffTab {
             notes,
             composer: None,
             last_line: None,
+            pr: None,
             _notes: notes_changed,
             syntax: Arc::default(),
             _theme: theme,
@@ -901,7 +904,7 @@ impl DiffTab {
 
     /// `git diff` du fichier montré, construit par l'app (`model::git_command`) : source, chemin, `-w`
     /// de la lecture. `None` sans patch lu (diff combiné, refus) ou sans citation sûre.
-    fn git_command(&self) -> Option<String> {
+    fn git_command(&self) -> Option<model::CopyCommand> {
         let patch = self.patch.as_ref()?;
         let blobless = patch.old_blob.is_empty() && patch.new_blob.is_empty();
         // Non suivi : patch écrit par le démon, sans ligne `index` (`added_file_patch`) ; trop
@@ -919,7 +922,7 @@ impl DiffTab {
     /// le raccourci), afficher tout le fichier, copier la commande git diff (grisée sans patch lu ou
     /// sans citation sûre du chemin).
     pub(crate) fn more_entries(&self) -> Vec<MoreEntry> {
-        let command = self.git_command().unwrap_or_default();
+        let command = self.git_command();
         let entry = |label, what, checked, disabled| MoreEntry {
             label,
             what,
@@ -945,7 +948,7 @@ impl DiffTab {
                 "Copier la commande git diff",
                 More::Copy(command.clone()),
                 false,
-                command.is_empty(),
+                command.is_none(),
             ),
         ]
     }
@@ -954,7 +957,7 @@ impl DiffTab {
     fn run_more(&mut self, what: &More, cx: &mut Context<Self>) {
         match what {
             More::WholeFile => self.toggle_whole_file(cx),
-            More::Copy(command) => copy_command(command, cx),
+            More::Copy(Some(command)) => copy_command(command, cx),
             _ => {}
         }
     }
@@ -1322,8 +1325,8 @@ pub(crate) enum More {
     Split,
     Whitespace,
     WholeFile,
-    /// La commande à copier (vide : pas de commande, entrée grisée).
-    Copy(String),
+    /// La commande à copier (`None` : pas de commande, entrée grisée).
+    Copy(Option<model::CopyCommand>),
 }
 
 impl More {
@@ -2385,8 +2388,13 @@ fn open_tabs(space: &str, files: &[(String, String)], cx: &mut App) {
 /// Commande copiée telle quelle si elle ne porte aucun caractère caché (contrôle, bidi, blanc
 /// exotique : règle de `trust::escape_hidden`) ; sinon refusée : le presse-papiers ne reçoit
 /// jamais d'octet de contrôle.
-fn copy_command(command: &str, cx: &mut App) {
-    if command.chars().any(crate::terminal::hyperlink::hidden)
+fn copy_command(command: &model::CopyCommand, cx: &mut App) {
+    let command = match command {
+        model::CopyCommand::Text(text) => text.as_str(),
+        model::CopyCommand::Hidden => "",
+    };
+    if command.is_empty()
+        || command.chars().any(crate::terminal::hyperlink::hidden)
         || crate::sidebar::trust::escape_hidden(command).1 > 0
     {
         let text = "Commande non copiée : le chemin porte des caractères cachés";
@@ -2928,11 +2936,13 @@ pub(crate) mod tests {
     fn copy_refuses_blank_characters(cx: &mut TestAppContext) {
         for c in ['\u{2028}', '\u{3000}', '\u{2800}'] {
             cx.write_to_clipboard(ClipboardItem::new_string("avant".into()));
-            cx.update(|cx| copy_command(&format!("git diff -- 'a{c}b.rs'"), cx));
+            let text = model::CopyCommand::Text(format!("git diff -- 'a{c}b.rs'"));
+            cx.update(|cx| copy_command(&text, cx));
             let copied = cx.read_from_clipboard().and_then(|c| c.text());
             assert_eq!(copied.as_deref(), Some("avant"), "{c:?}");
         }
-        cx.update(|cx| copy_command("git diff -- 'a b.rs'", cx));
+        let text = model::CopyCommand::Text("git diff -- 'a b.rs'".into());
+        cx.update(|cx| copy_command(&text, cx));
         let copied = cx.read_from_clipboard().and_then(|c| c.text());
         assert_eq!(copied.as_deref(), Some("git diff -- 'a b.rs'"));
     }
@@ -3136,7 +3146,9 @@ pub(crate) mod tests {
         // Construite par l'app depuis la source, le chemin et `-w` : jamais grisée sur un diff lu.
         assert_eq!(
             t.read_with(cx, |t, _| t.more_entries()[4].what.clone()),
-            More::Copy("git diff -- src/app.rs".into())
+            More::Copy(Some(model::CopyCommand::Text(
+                "git diff -- src/app.rs".into()
+            )))
         );
         t.update(cx, |t, cx| {
             t.spec.wrap = true;
@@ -3245,7 +3257,9 @@ pub(crate) mod tests {
         loaded(cx, &t, 1);
         assert_eq!(
             t.read_with(cx, |t, _| t.more_entries()[4].what.clone()),
-            More::Copy("git diff --no-index -- /dev/null src/app.rs".into())
+            More::Copy(Some(model::CopyCommand::Text(
+                "git diff --no-index -- /dev/null src/app.rs".into()
+            )))
         );
     }
 

@@ -120,6 +120,8 @@ mod tests {
             "sidebar.accent.background",
             4.5,
         ),
+        // Bouton principal pressé (J5e, report : 4,24:1 en sombre).
+        ("primary.foreground", "primary.active.background", 4.5),
         ("tab.foreground", "tab_bar.background", 4.5),
         ("tab.active.foreground", "tab.active.background", 4.5),
         // Onglet survolé (J4b).

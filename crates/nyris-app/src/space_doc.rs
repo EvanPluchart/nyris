@@ -1145,6 +1145,19 @@ impl SpaceDoc {
         placement: Placement,
         focus: bool,
         cwd: Option<String>,
+        size: (u16, u16),
+        cx: &mut Context<Self>,
+    ) {
+        self.create_running(Vec::new(), placement, focus, cwd, size, cx)
+    }
+
+    /// `create`, le terminal lançant `argv` au lieu du shell (`gh auth login`, J5d).
+    pub(crate) fn create_running(
+        &mut self,
+        argv: Vec<String>,
+        placement: Placement,
+        focus: bool,
+        cwd: Option<String>,
         (cols, rows): (u16, u16),
         cx: &mut Context<Self>,
     ) {
@@ -1188,6 +1201,7 @@ impl SpaceDoc {
         let create = Tokio::spawn(cx, async move {
             conn.terminal_create(v1::TerminalCreate {
                 cwd,
+                argv,
                 cols: cols.into(),
                 rows: rows.into(),
                 background,

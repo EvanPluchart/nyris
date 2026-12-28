@@ -77,8 +77,20 @@ pub(crate) struct Projects {
     pub(crate) operations: operations::Operations,
     /// Git de J5 : relevés des emplacements, version.
     pub(crate) scm: crate::scm::Scm,
+    /// Hébergeur détecté de chaque projet (`Project.forge`, `forge::detect_project`).
+    forge: Mutex<HashMap<String, v1::ForgeRef>>,
+    /// PR / MR et issue de chaque espace (`Workspace.review`, `.issue`), tenues par la cadence des
+    /// hébergeurs (`forge::cadence`).
+    reviews: Mutex<HashMap<String, Reviewed>>,
     /// Entretien des espaces (J5e) : ports à l'écoute.
     pub(crate) upkeep: crate::upkeep::Upkeep,
+}
+
+/// PR / MR et issue d'un espace.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Reviewed {
+    pub review: Option<v1::ReviewSummary>,
+    pub issue: Option<v1::IssueSummary>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -96,8 +108,83 @@ impl Projects {
             active: Mutex::default(),
             operations: operations::Operations::default(),
             scm: crate::scm::Scm::default(),
+            forge: Mutex::default(),
+            reviews: Mutex::default(),
             upkeep: crate::upkeep::Upkeep::default(),
         })
+    }
+
+    /// PR et issue retenues pour l'espace.
+    pub(crate) fn reviewed(&self, workspace_id: &str) -> Reviewed {
+        lock(&self.reviews)
+            .get(workspace_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Espaces qui ont une PR ou une issue retenue.
+    pub(crate) fn reviewed_ids(&self) -> Vec<String> {
+        lock(&self.reviews).keys().cloned().collect()
+    }
+
+    /// Retient la PR et l'issue de l'espace ; republié (au plus une fois par 2 s) si autre chose que
+    /// `fetched_at` change. Rend (vérifications changées, reste de la PR changé).
+    pub(crate) fn set_reviewed(&self, workspace_id: &str, new: Reviewed) -> (bool, bool) {
+        let undated = |r: &Reviewed| {
+            let mut r = r.clone();
+            if let Some(x) = r.review.as_mut() {
+                x.fetched_at = 0;
+            }
+            if let Some(x) = r.issue.as_mut() {
+                x.fetched_at = 0;
+            }
+            r
+        };
+        let (checks, review, any) = {
+            let mut map = lock(&self.reviews);
+            let old = map.get(workspace_id).cloned().unwrap_or_default();
+            let (a, b) = (undated(&old), undated(&new));
+            let checks_of = |r: &Reviewed| r.review.as_ref().map(|x| x.checks.clone());
+            let without_checks = |r: &Reviewed| {
+                r.review.clone().map(|mut x| {
+                    x.checks.clear();
+                    x
+                })
+            };
+            let checks = checks_of(&a) != checks_of(&b);
+            let review = without_checks(&a) != without_checks(&b);
+            match new == Reviewed::default() {
+                true => map.remove(workspace_id),
+                false => map.insert(workspace_id.to_owned(), new),
+            };
+            (checks, review, a != b)
+        };
+        if any {
+            self.scm.summary_changed();
+        }
+        (checks, review)
+    }
+
+    /// Hébergeur retenu pour le projet.
+    pub(crate) fn forge_of(&self, project_id: &str) -> Option<v1::ForgeRef> {
+        lock(&self.forge).get(project_id).cloned()
+    }
+
+    /// Retient l'hébergeur du projet (`None` : aucun) ; changé, l'instantané est republié par la cadence (au
+    /// plus une fois par 2 s).
+    pub(crate) fn set_forge(&self, project_id: &str, forge: Option<v1::ForgeRef>) {
+        let changed = {
+            let mut map = lock(&self.forge);
+            let changed = map.get(project_id) != forge.as_ref();
+            match forge {
+                Some(f) => map.insert(project_id.to_owned(), f),
+                None => map.remove(project_id),
+            };
+            changed
+        };
+        if changed {
+            self.scm.summary_changed();
+        }
     }
 
     pub(crate) fn db(&self) -> MutexGuard<'_, Db> {
@@ -138,7 +225,7 @@ impl Projects {
         // Révision lue avant les lignes : une écriture concurrente laisse au client une révision plus
         // ancienne (il relira), jamais une plus récente sur des lignes périmées.
         let revision = self.revision();
-        let (groups, projects, checkouts, workspaces, active, space) = {
+        let (groups, projects, checkouts, workspaces, active, mut links, space) = {
             let db = self.db();
             (
                 db.groups()?,
@@ -146,6 +233,7 @@ impl Projects {
                 db.checkouts()?,
                 db.workspaces()?,
                 db.meta_get("active_workspace")?,
+                db.workspace_links_all()?,
                 db.space_all()?,
             )
         };
@@ -160,6 +248,8 @@ impl Projects {
         };
         // Hors du verrou de la base : `path_key` et `is_dir` touchent le disque.
         let git = lock(&self.git).clone();
+        let forges = lock(&self.forge).clone();
+        let reviews = lock(&self.reviews).clone();
         let project_of: HashMap<&str, &ProjectRow> =
             projects.iter().map(|p| (p.id.as_str(), p)).collect();
         let checkout_of: HashMap<&str, &CheckoutRow> =
@@ -178,6 +268,7 @@ impl Projects {
                     None => v1::WorkspaceVisibility::Visible,
                 };
                 let facts = git.get(&w.id).cloned().unwrap_or_default();
+                let (linked_review, linked_issue) = links.remove(&w.id).unwrap_or_default();
                 v1::Workspace {
                     id: w.id.clone(),
                     project_id: owner.map(|(c, _)| c.project_id.clone()).unwrap_or_default(),
@@ -213,6 +304,11 @@ impl Projects {
                     setup_state: w.setup_state.clone(),
                     setup_terminal_id: w.setup_terminal_id.clone().unwrap_or_default(),
                     git: self.scm.summary(&w.id),
+                    review: reviews.get(&w.id).and_then(|r| r.review.clone()),
+                    issue: reviews.get(&w.id).and_then(|r| r.issue.clone()),
+                    linked_review: linked_review.unwrap_or_default(),
+                    linked_issue: linked_issue.unwrap_or_default(),
+                    review_hooks_off: create::review_mark(&w.extra_json).is_some_and(|m| m.fork),
                     ports: self.upkeep.ports.ports_of(&w.id),
                     disk_bytes: disk.get(&w.id).copied(),
                     muted: w.muted,
@@ -234,6 +330,7 @@ impl Projects {
                 agent_trust: p.agent_trust.clone().unwrap_or_default(),
                 orca_id: p.orca_id.clone().unwrap_or_default(),
                 created_at: p.created_at,
+                forge: forges.get(&p.id).cloned(),
                 checkouts: checkouts
                     .iter()
                     .filter(|c| c.project_id == p.id)

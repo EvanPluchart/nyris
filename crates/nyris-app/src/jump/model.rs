@@ -1,6 +1,9 @@
 //! Palette de saut ⌘J : candidats et sections, sans vue. D'après Orca (MIT, commit `aa011193`) :
 //! `cmd-j/palette-section-render-cap.ts` (50 lignes par section, « Voir plus » +20) et
 //! `worktree-jump/`. Valeurs et comportement seulement, code écrit pour Nyris.
+//!
+//! Indices J5d (`#123`, `!45`, état des vérifications) : `worktree-palette-evidence.ts:169-203` et
+//! `cmd-j/worktree-checks-review-index.ts`, même commit.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -35,8 +38,55 @@ pub(crate) struct SpaceItem {
     pub(crate) label: String,
     pub(crate) project_id: String,
     pub(crate) project: String,
-    /// Branche, nom du dossier, projet.
+    /// Branche, nom du dossier, projet, PR et issue (`#412 <titre>`).
     pub(crate) keywords: Vec<String>,
+    /// PR et issue de l'espace, de l'instantané : `#412 Ajoute…` / `!45 …` (échappés, tronqués).
+    pub(crate) hint: String,
+}
+
+/// Titre d'une PR ou d'une issue montré au plus, en caractères.
+const HINT_TITLE: usize = 60;
+
+/// `#412 <titre>` (GitHub), `!45 <titre>` (MR GitLab), `#7 <titre>` (issue) ; titre de l'hébergeur
+/// échappé (`hyperlink::display`) et tronqué. Rien d'inconnu : vide.
+fn item_hint(provider: &str, number: u32, title: &str, review: bool) -> String {
+    if number == 0 {
+        return String::new();
+    }
+    let sigil = if review && provider == "gitlab" {
+        '!'
+    } else {
+        '#'
+    };
+    let mut short: String = title.chars().take(HINT_TITLE).collect();
+    if title.chars().count() > HINT_TITLE {
+        short.push('…');
+    }
+    let short = crate::terminal::hyperlink::display(&short);
+    format!("{sigil}{number} {short}").trim_end().to_owned()
+}
+
+/// `#412`, `!45`, ou l'URL `https` d'une PR, d'une MR ou d'une issue : de quoi créer un espace depuis
+/// l'hébergeur (« Créer un espace depuis #n »).
+pub(crate) fn item_query(query: &str) -> bool {
+    let number = |n: &str| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit());
+    if let Some(n) = query.strip_prefix('#').or_else(|| query.strip_prefix('!')) {
+        return number(n);
+    }
+    query.starts_with("https://")
+        && !query.contains(char::is_whitespace)
+        && ["/pull/", "/issues/", "/-/merge_requests/"]
+            .iter()
+            .any(|k| query.contains(k))
+}
+
+/// PR de l'espace affiché, de l'instantané : « Ouvrir la PR ».
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CurrentReview {
+    pub(crate) project: String,
+    pub(crate) forge: v1::ForgeRef,
+    pub(crate) number: u32,
+    pub(crate) title: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,6 +125,7 @@ pub(crate) struct Candidates {
     pub(crate) current_tab: Option<(String, String)>,
     /// Espace affiché : projet de la ligne « Créer », cible de « Supprimer l'espace ».
     pub(crate) current_space: String,
+    pub(crate) current_review: Option<CurrentReview>,
 }
 
 /// Espace proposé : « Hors projet », ou présent dans `snap`, ni disparu, ni d'un projet masqué.
@@ -118,6 +169,7 @@ pub(crate) fn candidates(
         project_id: String::new(),
         project: String::new(),
         keywords: Vec::new(),
+        hint: String::new(),
     }];
     for w in &snap.workspaces {
         if !live(snap, &w.id) {
@@ -132,18 +184,37 @@ pub(crate) fn candidates(
         let folder = Path::new(&w.path)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned());
-        let keywords = [Some(w.branch.clone()), folder, Some(project.clone())]
+        // Aucun appel : PR et issue telles que l'instantané les porte.
+        let review = w.review.as_ref().map_or(String::new(), |r| {
+            item_hint(&r.provider, r.number, &r.title, true)
+        });
+        let issue = w.issue.as_ref().map_or(String::new(), |i| {
+            item_hint(&i.provider, i.number, &i.title, false)
+        });
+        let hint = [review.as_str(), issue.as_str()]
             .into_iter()
-            .flatten()
-            .filter(|k| !k.is_empty())
-            .chain(port_keywords(&w.ports))
-            .collect();
+            .filter(|h| !h.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let keywords = [
+            Some(w.branch.clone()),
+            folder,
+            Some(project.clone()),
+            Some(review),
+            Some(issue),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|k| !k.is_empty())
+        .chain(port_keywords(&w.ports))
+        .collect();
         spaces.push(SpaceItem {
             id: w.id.clone(),
             label: plan::label(w),
             project_id: w.project_id.clone(),
             project,
             keywords,
+            hint,
         });
     }
     let kept = |id: &str| spaces.iter().any(|s| s.id == id);
@@ -226,6 +297,20 @@ pub(crate) fn candidates(
             });
         }
     }
+    let current_review = snap
+        .workspaces
+        .iter()
+        .find(|w| w.id == current_space)
+        .and_then(|w| {
+            let r = w.review.as_ref().filter(|r| r.number > 0)?;
+            let p = snap.projects.iter().find(|p| p.id == w.project_id)?;
+            Some(CurrentReview {
+                project: p.id.clone(),
+                forge: p.forge.clone()?,
+                number: r.number,
+                title: r.title.clone(),
+            })
+        });
     Candidates {
         spaces,
         recent_spaces,
@@ -234,6 +319,7 @@ pub(crate) fn candidates(
         tabs,
         current_tab,
         current_space: current_space.to_owned(),
+        current_review,
     }
 }
 
@@ -296,6 +382,12 @@ pub(crate) fn filters(c: &Candidates) -> Vec<Filter> {
 pub(crate) enum QuickAction {
     NewTab,
     NewSpace,
+    /// Graphe git de l'espace (J5c).
+    OpenGraph,
+    /// Modifications de l'espace (J5b).
+    OpenChanges,
+    /// Page de la PR de l'espace affiché (J5d), si elle est connue.
+    OpenReview(CurrentReview),
     /// Passe la palette en `Mode::NewWindow`.
     OpenInNewWindow,
     /// Toujours l'espace affiché ; jamais « Hors projet ».
@@ -310,6 +402,12 @@ impl QuickAction {
         match self {
             Self::NewTab => "Nouvel onglet de terminal".into(),
             Self::NewSpace => "Nouvel espace…".into(),
+            Self::OpenGraph => "Ouvrir le graphe".into(),
+            Self::OpenChanges => "Ouvrir les modifications".into(),
+            Self::OpenReview(r) => match r.forge.provider.as_str() {
+                "gitlab" => format!("Ouvrir la MR !{}", r.number),
+                _ => format!("Ouvrir la PR #{}", r.number),
+            },
             Self::OpenInNewWindow => "Ouvrir dans une nouvelle fenêtre…".into(),
             Self::DeleteSpace { name, .. } => format!("Supprimer l'espace « {name} »…"),
         }
@@ -363,6 +461,11 @@ pub(crate) enum Target {
     Create {
         project: Option<String>,
         name: String,
+    },
+    /// « Créer un espace depuis #n » : le dialogue en mode « Smart », la recherche faite.
+    CreateFrom {
+        project: Option<String>,
+        query: String,
     },
     Action(QuickAction),
     More(Kind),
@@ -451,17 +554,27 @@ pub(crate) fn sections(
             .as_ref()
             .and_then(|id| c.projects.iter().find(|p| p.id == *id))
             .map_or(String::new(), |p| p.name.clone());
-        push(
-            Kind::Create,
-            vec![Row {
+        let row = if item_query(query) {
+            let shown = crate::terminal::hyperlink::display(query);
+            Row {
+                label: format!("Créer un espace depuis {shown}"),
+                detail,
+                target: Target::CreateFrom {
+                    project,
+                    query: query.to_owned(),
+                },
+            }
+        } else {
+            Row {
                 label: format!("Créer l'espace « {query} »"),
                 detail,
                 target: Target::Create {
                     project,
                     name: query.to_owned(),
                 },
-            }],
-        );
+            }
+        };
+        push(Kind::Create, vec![row]);
     }
     // Groupés par projet : les projets dans l'ordre de leur meilleur espace, les espaces par score.
     let mut grouped: Vec<&SpaceItem> = Vec::new();
@@ -522,7 +635,12 @@ pub(crate) fn sections(
         QuickAction::NewTab,
         QuickAction::NewSpace,
         QuickAction::OpenInNewWindow,
+        QuickAction::OpenGraph,
+        QuickAction::OpenChanges,
     ];
+    if let Some(r) = &c.current_review {
+        actions.push(QuickAction::OpenReview(r.clone()));
+    }
     if let Some(s) = c
         .spaces
         .iter()
@@ -562,11 +680,16 @@ fn cap(kind: Kind, mut rows: Vec<Row>, shown: &HashMap<Kind, usize>) -> Vec<Row>
     rows
 }
 
-/// Espace : son libellé, son projet (« Hors projet » : rien).
+/// Espace : son libellé, son projet (« Hors projet » : rien), puis sa PR et son issue.
 fn space_row(s: &SpaceItem) -> Row {
+    let detail = match (s.project.is_empty(), s.hint.is_empty()) {
+        (_, true) => s.project.clone(),
+        (true, false) => s.hint.clone(),
+        (false, false) => format!("{} · {}", s.project, s.hint),
+    };
     Row {
         label: s.label.clone(),
-        detail: s.project.clone(),
+        detail,
         target: Target::Space(s.id.clone()),
     }
 }
@@ -924,5 +1047,77 @@ pub(crate) mod tests {
         let mut expected = vec![Filter::All];
         expected.extend(names);
         assert_eq!(filters(&c), expected);
+    }
+
+    /// Indices de PR et d'issue tirés de l'instantané (aucun appel) : `#412 <titre>` cherchable et
+    /// montré, titre échappé ; « Ouvrir la PR #412 » pour l'espace affiché.
+    #[test]
+    fn hints_from_cache_no_calls() {
+        let mut snap = fixture();
+        snap.projects[0].forge = Some(v1::ForgeRef {
+            provider: "github".into(),
+            host: "github.com".into(),
+            repo: "o/r".into(),
+            ..Default::default()
+        });
+        let project = snap.projects[0].id.clone();
+        let w = snap.workspaces.iter_mut().find(|w| w.id == "w2").unwrap();
+        w.project_id = project;
+        w.review = Some(v1::ReviewSummary {
+            provider: "github".into(),
+            number: 412,
+            title: "Ajoute\u{202e} la page".into(),
+            ..Default::default()
+        });
+        w.issue = Some(v1::IssueSummary {
+            provider: "github".into(),
+            number: 7,
+            title: "Bogue".into(),
+            ..Default::default()
+        });
+        let c = candidates(&snap, &[], &[], "w2");
+        let s = sections(&c, "#412", &Filter::All, &none(), Mode::Jump).unwrap();
+        let spaces = section(&s, Kind::Spaces);
+        assert_eq!(spaces.rows[0].target, Target::Space("w2".into()));
+        assert!(
+            spaces.rows[0]
+                .detail
+                .ends_with("#412 Ajoute\\u{202e} la page · #7 Bogue"),
+            "{:?}",
+            spaces.rows[0].detail
+        );
+        assert!(!kinds(&s).contains(&Kind::Create), "un espace répond");
+        let s = sections(&c, "ouvrir", &Filter::All, &none(), Mode::Jump).unwrap();
+        let actions = labels(section(&s, Kind::Actions));
+        for a in [
+            "Ouvrir la PR #412",
+            "Ouvrir le graphe",
+            "Ouvrir les modifications",
+        ] {
+            assert!(actions.contains(&a), "{actions:?}");
+        }
+    }
+
+    /// `#n`, `!n` ou URL de PR sans espace qui réponde : « Créer un espace depuis #n », dialogue en
+    /// mode « Smart » ; texte ordinaire : « Créer l'espace ».
+    #[test]
+    fn create_from_hash_line() {
+        let c = three_spaces();
+        for q in ["#9876", "!45", "https://github.com/o/r/pull/9876"] {
+            let s = sections(&c, q, &Filter::All, &none(), Mode::Jump).unwrap();
+            let create = section(&s, Kind::Create);
+            assert_eq!(create.rows[0].label, format!("Créer un espace depuis {q}"));
+            assert!(
+                matches!(&create.rows[0].target, Target::CreateFrom { query, .. } if query == q),
+                "{:?}",
+                create.rows[0]
+            );
+        }
+        let s = sections(&c, "zzz-rien", &Filter::All, &none(), Mode::Jump).unwrap();
+        assert!(matches!(
+            section(&s, Kind::Create).rows[0].target,
+            Target::Create { .. }
+        ));
+        assert!(!item_query("#12a") && !item_query("# 12") && !item_query("https://x.com/a"));
     }
 }

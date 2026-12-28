@@ -2,7 +2,9 @@
 
 mod agents;
 pub mod db;
+mod detached;
 pub use nyris_runtime::endpoint;
+mod forge;
 pub mod logging;
 mod memory;
 mod private;

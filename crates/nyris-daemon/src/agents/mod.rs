@@ -185,7 +185,7 @@ impl Agents {
             .is_some_and(|(at, _, settled)| *settled && now.duration_since(*at) < DETECT_MAX_AGE);
         if force || !fresh {
             let settled = self.terminals.login_settled();
-            let path = self.terminals.login_path().unwrap_or_default();
+            let path = self.terminals.login_path_now().unwrap_or_default();
             let mut ms = crate::db::now_ms();
             // Toujours croissant : deux détections dans la même milliseconde se distinguent.
             if let Some((_, prev, _)) = last.as_ref() {
@@ -207,7 +207,7 @@ impl Agents {
             Some(list) => list.iter().any(|d| d == id),
             None => CATALOG.iter().any(|d| d.id == id && d.default_disabled),
         };
-        let path = self.terminals.login_path().unwrap_or_default();
+        let path = self.terminals.login_path_now().unwrap_or_default();
         let agents: Vec<v1::AgentInfo> = CATALOG
             .iter()
             .map(|def| {

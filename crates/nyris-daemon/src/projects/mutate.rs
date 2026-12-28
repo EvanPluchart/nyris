@@ -3,8 +3,10 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use nyris_protocol::v1;
+use regex::Regex;
 
 use super::discovery::db_err;
 use super::{MAX_ICON, Projects, err, icon_ok, lock, normalize_color, path_key};
@@ -302,10 +304,56 @@ pub(crate) fn group_remove(projects: &Projects, group_id: &str) -> Result<Vec<St
     Ok(ids)
 }
 
+/// Lien de PR posable : `github:<n>` ou `gitlab:<n>`, `n` entier positif d'au plus 10 chiffres.
+pub(crate) fn review_link_ok(link: &str) -> bool {
+    static FORM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(github|gitlab):[1-9][0-9]{0,9}$").expect("motif constant"));
+    FORM.is_match(link) && number_fits(link)
+}
+
+/// Le numéro d'un lien `github:` / `gitlab:` tient dans le `uint32` du contrat (`ReviewGet.number`…) ;
+/// les autres formes n'ont pas de numéro de ce genre.
+fn number_fits(link: &str) -> bool {
+    match link.split_once(':') {
+        Some(("github" | "gitlab", n)) => n.parse::<u32>().is_ok(),
+        _ => true,
+    }
+}
+
+/// Lien de ticket posable : celui d'une PR, ou `linear:<espace>/<CLÉ-n>` et `jira:<site>/<CLÉ-n>` (J10).
+pub(crate) fn issue_link_ok(link: &str) -> bool {
+    static FORM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^((github|gitlab):[1-9][0-9]{0,9}|(linear|jira):[a-z0-9][a-z0-9.-]{0,252}/[A-Z][A-Z0-9_]{0,31}-[1-9][0-9]{0,9})$",
+        )
+        .expect("motif constant")
+    });
+    FORM.is_match(link) && number_fits(link)
+}
+
+/// Lien donné : `""` délie (`Some(None)`), une forme refusée par `ok` est `invalid_argument`.
+fn link(
+    given: Option<String>,
+    ok: fn(&str) -> bool,
+    what: &str,
+) -> Result<Option<Option<String>>, v1::Error> {
+    match given {
+        None => Ok(None),
+        Some(l) if l.is_empty() => Ok(Some(None)),
+        Some(l) if ok(&l) => Ok(Some(Some(l))),
+        Some(l) => {
+            // Le début seulement : la valeur peut être longue.
+            let shown = &l[..l.floor_char_boundary(64)];
+            Err(err("invalid_argument", format!("invalid {what} {shown:?}")))
+        }
+    }
+}
+
 /// Champs donnés de l'espace ; `""` efface `display_name` (nom automatique), `status`, le parent et
 /// `base_ref` (retour à la base du projet). `base_ref` est rognée, jamais résolue ici (J5b la vérifie
 /// là où elle sert) ; refusée en `invalid_argument` si elle commence par `-` (option de git) ou `^`
-/// (refusé par `bases::commit`), contient un caractère de contrôle ou dépasse 256 octets.
+/// (refusé par `bases::commit`), contient un caractère de contrôle ou dépasse 256 octets. Liens :
+/// `""` délie, une forme hors de `review_link_ok` / `issue_link_ok` est refusée sans rien écrire.
 pub(crate) fn workspace_update(
     projects: &Projects,
     req: v1::WorkspaceUpdate,
@@ -321,6 +369,8 @@ pub(crate) fn workspace_update(
             format!("invalid base ref {shown:?}"),
         ));
     }
+    let linked_review = link(req.linked_review, review_link_ok, "review link")?;
+    let linked_issue = link(req.linked_issue, issue_link_ok, "issue link")?;
     write(projects, |db| {
         let Some(mut w) = db.workspace(&req.workspace_id)? else {
             return Ok(Err(unknown_workspace(&req.workspace_id)));
@@ -367,6 +417,14 @@ pub(crate) fn workspace_update(
             w.links_json = serde_json::to_string(&links.items).expect("liste de chaînes");
         }
         db.workspace_upsert(&w)?;
+        if linked_review.is_some() || linked_issue.is_some() {
+            let (review, issue) = db.workspace_links(&w.id)?;
+            db.set_links(
+                &w.id,
+                linked_review.unwrap_or(review).as_deref(),
+                linked_issue.unwrap_or(issue).as_deref(),
+            )?;
+        }
         Ok(Ok(()))
     })?;
     projects.changed();
@@ -937,6 +995,8 @@ mod tests {
                     items: vec!["https://exemple.test".into()],
                 }),
                 base_ref: None,
+                linked_review: None,
+                linked_issue: None,
                 muted: Some(true),
             },
         )
@@ -1011,6 +1071,88 @@ mod tests {
         set(&"r".repeat(256)).unwrap();
         set("").unwrap();
         assert_eq!(ws(&p, &id).unwrap().base_ref, None);
+    }
+
+    /// Liens posés, déliés par `""`, une forme inconnue refusée sans rien écrire ; l'instantané les rend.
+    /// Un champ absent garde l'autre lien.
+    #[test]
+    fn links_set_cleared_and_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = projects_in(dir.path());
+        let (_, checkout) = seed_project(&p);
+        let id = seed_ws(&p, Some(&checkout), None, "worktree");
+        let set = |review: Option<&str>, issue: Option<&str>| {
+            workspace_update(
+                &p,
+                v1::WorkspaceUpdate {
+                    workspace_id: id.clone(),
+                    linked_review: review.map(Into::into),
+                    linked_issue: issue.map(Into::into),
+                    ..Default::default()
+                },
+            )
+        };
+        let links = || p.db().workspace_links(&id).unwrap();
+        set(Some("github:412"), Some("gitlab:45")).unwrap();
+        assert_eq!(
+            links(),
+            (Some("github:412".into()), Some("gitlab:45".into()))
+        );
+        let snapshot = p.snapshot(&Default::default()).unwrap();
+        let shown = snapshot.workspaces.iter().find(|w| w.id == id).unwrap();
+        assert_eq!(
+            (shown.linked_review.as_str(), shown.linked_issue.as_str()),
+            ("github:412", "gitlab:45")
+        );
+        for issue in [
+            "linear:acme/ABC-12",
+            "jira:acme.atlassian.net/PROJ-7",
+            "github:4294967295",
+        ] {
+            set(None, Some(issue)).unwrap();
+            assert_eq!(links().1.as_deref(), Some(issue));
+        }
+        assert_eq!(links().0.as_deref(), Some("github:412"), "review gardé");
+        for bad in [
+            "gh:1",
+            "github:0",
+            "github:-1",
+            "github:01",
+            "github:12345678901",
+            "github:4294967296",
+            "gitlab:9999999999",
+            " github:1",
+            "github:1\n",
+            "GitHub:1",
+        ] {
+            assert_eq!(code(set(Some(bad), None)), "invalid_argument", "{bad:?}");
+            assert_eq!(code(set(None, Some(bad))), "invalid_argument", "{bad:?}");
+        }
+        for bad in [
+            "linear:ABC-12",
+            "jira:acme.atlassian.net/abc-1",
+            "linear:acme/ABC-0",
+            "jira:-acme/PROJ-1",
+        ] {
+            assert_eq!(code(set(None, Some(bad))), "invalid_argument", "{bad:?}");
+        }
+        assert_eq!(
+            code(set(Some("linear:acme/ABC-12"), None)),
+            "invalid_argument"
+        );
+        // Un refus n'écrit rien, même l'autre champ valide.
+        assert_eq!(
+            code(set(Some("github:1"), Some("gh:1"))),
+            "invalid_argument"
+        );
+        assert_eq!(links().0.as_deref(), Some("github:412"));
+        set(Some(""), None).unwrap();
+        assert_eq!(links(), (None, Some("github:4294967295".into())));
+        set(None, Some("")).unwrap();
+        assert_eq!(links(), (None, None));
+        // Un message de refus ne répète pas une valeur longue en entier.
+        let long = set(Some(&"é".repeat(5000)), None).unwrap_err();
+        assert!(long.message.len() < 200, "{}", long.message);
     }
 
     #[test]

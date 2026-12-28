@@ -51,6 +51,7 @@ const CAPABILITIES: &[&str] = &[
     nyris_protocol::CAP_LAYOUT_TABS,
     nyris_protocol::CAP_SETUP_TRUST_ONLY,
     nyris_protocol::CAP_GIT,
+    nyris_protocol::CAP_FORGE,
     nyris_protocol::CAP_UPKEEP,
     nyris_protocol::CAP_AGENT,
 ];
@@ -137,10 +138,16 @@ pub(crate) async fn run_with(
     let host_id = db.host_id();
     // Sorties des git réseau d'un démon précédent.
     crate::projects::git::init_net_dir(&paths.data_dir);
+    // Sorties de `gh` / `glab` d'un démon précédent (données de dépôts privés).
+    crate::forge::exec::init(&paths.data_dir);
     // Quarantaines d'aperçus de fusion d'un démon précédent (sous le dossier posé juste avant).
     crate::scm::graph::preview::clear_orphans();
     if let Err(e) = db.setups_settle_exited() {
         tracing::error!(error = %e, "base : setups finis avant l'arrêt");
+    }
+    // Liens d'Orca gardés dans `extra_json` (J3), recopiés une seule fois (J5d).
+    if let Err(e) = crate::projects::orca_import::copy_orca_links(&db) {
+        tracing::error!(error = %e, "base : recopie des liens d'Orca");
     }
     let db = Arc::new(Mutex::new(db));
     // En arrière-plan : ni le démarrage ni `GetStatus` n'attendent le pty-host. Les terminaux connus
@@ -159,6 +166,8 @@ pub(crate) async fn run_with(
         terminals.clone(),
         terminals.settings_path().to_path_buf(),
     );
+    // Hébergeur de chaque projet (`Project.forge`), en arrière-plan sans sonde ni `ssh`.
+    let forge_detect = crate::forge::spawn(projects.clone(), terminals.clone());
     // Historiques du shell des espaces oubliés ou disparus depuis 30 jours : au démarrage, puis toutes
     // les 24 h, hors du runtime.
     let history = {
@@ -234,6 +243,11 @@ pub(crate) async fn run_with(
     });
     let ctx = state.op_ctx();
     let setups = runner::watch_setups(ctx.clone());
+    let forge_poll = crate::forge::cadence::spawn(
+        state.projects.clone(),
+        state.terminals.clone(),
+        state.writes.clone(),
+    );
     // Espace disque (J5e) : passage quotidien, au démarrage puis toutes les 24 h.
     let space = tokio::spawn(crate::upkeep::space::run(ctx.clone()));
     // Nettoyage (J5e) : 2 min après le démarrage, puis toutes les heures ; ne supprime jamais rien.
@@ -289,7 +303,17 @@ pub(crate) async fn run_with(
     operations::abandon_launches(&ctx).await;
     state.terminals.wait_restored().await;
     for task in [
-        supervisor, watch, git_status, history, activity, setups, ports, space, cleanup,
+        supervisor,
+        watch,
+        git_status,
+        forge_detect,
+        forge_poll,
+        history,
+        activity,
+        setups,
+        ports,
+        space,
+        cleanup,
     ]
     .into_iter()
     .chain(awake)
@@ -351,6 +375,7 @@ pub(crate) struct ClientCaps {
     pub(crate) worktree: bool,
     pub(crate) layout_tabs: bool,
     pub(crate) git: bool,
+    pub(crate) forge: bool,
     pub(crate) upkeep: bool,
     pub(crate) agent: bool,
 }
@@ -365,6 +390,7 @@ impl ClientCaps {
             worktree: has(nyris_protocol::CAP_WORKTREE),
             layout_tabs: has(nyris_protocol::CAP_LAYOUT_TABS),
             git: has(nyris_protocol::CAP_GIT),
+            forge: has(nyris_protocol::CAP_FORGE),
             upkeep: has(nyris_protocol::CAP_UPKEEP),
             agent: has(nyris_protocol::CAP_AGENT),
         }
@@ -383,6 +409,12 @@ impl ClientCaps {
             Some(v1::event::Kind::ProjectsChanged(_)) => self.project,
             Some(v1::event::Kind::OperationProgress(_) | v1::event::Kind::OperationDone(_)) => {
                 self.worktree
+            }
+            // PR et vérifications (J5d) : aux seuls clients `forge.v1`.
+            Some(v1::event::Kind::GitChanged(c))
+                if c.kinds.iter().any(|k| k == "review" || k == "checks") =>
+            {
+                self.forge
             }
             Some(v1::event::Kind::GitChanged(_)) => self.git,
             Some(v1::event::Kind::UpkeepChanged(_)) => self.upkeep,
@@ -762,7 +794,8 @@ async fn handle(
     permit.send(response(request.id, result));
 }
 
-/// Requête qui écrit la base ou le disque (projets, groupes, espaces, import d'Orca, git).
+/// Requête qui écrit la base ou le disque (projets, groupes, espaces, import d'Orca, git, création de PR).
+/// Jamais `ReviewAction` : il attend `gh` jusqu'à 30 s, hors de la barrière.
 fn mutates(method: Option<&Method>) -> bool {
     matches!(
         method,
@@ -791,6 +824,7 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::GitRemoteOp(_)
                 | Method::GitRefOp(_)
                 | Method::GitUndo(_)
+                | Method::ReviewCreate(_)
                 | Method::ReviewNoteSet(_)
                 | Method::GitConflictResolve(_)
                 | Method::PortKill(_)
@@ -979,6 +1013,7 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             .await
             .map_or_else(Error, response::Result::OrcaImportReport),
         Some(Method::OperationCancel(c)) => ok(operations::cancel(&state.projects, &c.op_id)),
+        // Depuis une PR ou un ticket (T11) : l'hébergeur n'est lu que dans la tâche de l'opération.
         Some(Method::WorkspaceCreate(r)) => op(create::start(&state.op_ctx(), r).await),
         Some(Method::WorkspaceCreatePreview(r)) => op(create::preview(&state.op_ctx(), r).await),
         Some(Method::RefSearch(r)) => op(bases::search(&state.op_ctx(), r).await),
@@ -999,7 +1034,10 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             state.projects.scm.git_version(),
         )
         .map(|()| {
-            state.projects.scm.watch(conn.id, r.workspace_ids);
+            let scm = &state.projects.scm;
+            scm.watch(conn.id, r.workspace_ids, r.selected, r.visible);
+            // Priorités de la cadence des hébergeurs changées.
+            crate::forge::exec::forge().wake.notify_one();
         })),
         Some(Method::GitStatusGet(r)) => {
             let ctx = state.op_ctx();
@@ -1068,6 +1106,51 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             };
             previewed.map_or_else(Error, response::Result::MergePreview)
         }
+        Some(Method::ForgeStatus(r)) => crate::forge::status(&state.projects, &state.terminals, r)
+            .await
+            .map_or_else(Error, response::Result::ForgeState),
+        // Page de PR : hors de la barrière ; une action ne la prend que pour son écriture locale.
+        Some(Method::ReviewGet(r)) => match git_ready(&state) {
+            Ok(()) => crate::forge::review::get(&review_ctx(&state).await, r).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, |r| response::Result::Review(Box::new(r))),
+        Some(Method::ReviewAction(r)) => match git_ready(&state) {
+            Ok(()) => crate::forge::review::action(&review_ctx(&state).await, r).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, |()| Done(v1::Empty {})),
+        // Vérifications et journal : lectures de geste, hors de la barrière.
+        Some(Method::ChecksGet(r)) => match git_ready(&state) {
+            Ok(()) => crate::forge::checks::get(&review_ctx(&state).await, r).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, response::Result::Checks),
+        Some(Method::CheckLogGet(r)) => match git_ready(&state) {
+            Ok(()) => crate::forge::checks::log(&review_ctx(&state).await, r).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, response::Result::CheckLog),
+        // Créer la PR : lectures locales sous la barrière, l'hébergeur dans l'opération `git-forge-create`.
+        Some(Method::ReviewCreate(r)) => op(match git_ready(&state) {
+            Ok(()) => {
+                let rc = review_ctx(&state).await;
+                crate::forge::create::create(&state.op_ctx(), &rc, r).await
+            }
+            Err(e) => Err(e),
+        }),
+        // Recherche du dialogue « Nouvel espace » : lecture de geste, hors de la barrière.
+        Some(Method::WorkItemSearch(r)) => match git_ready(&state) {
+            Ok(()) => crate::forge::items::search(&review_ctx(&state).await, r).await,
+            Err(e) => Err(e),
+        }
+        .map_or_else(Error, response::Result::WorkItems),
+        // Hors de la barrière : demande la lecture et rend aussitôt (la cadence lit en fond).
+        Some(Method::ForgeRefresh(r)) => ok(crate::forge::cadence::refresh(
+            &state.projects,
+            &state.terminals,
+            &r,
+        )),
         Some(Method::GitDiffList(r)) => match git_ready(&state) {
             Ok(()) => crate::scm::diff::list(&state.op_ctx(), r.source.unwrap_or_default()).await,
             Err(e) => Err(e),
@@ -1172,6 +1255,19 @@ async fn agent_catalog(state: &Arc<State>, force: bool) -> response::Result {
             kind: Some(v1::agent_reply::Kind::Catalog(catalog)),
         }),
         Err(e) => response::Result::Error(projects::err("io", e.to_string())),
+    }
+}
+
+/// Contexte de la page de PR : l'exécuteur du démon, `gh` et `glab` du `PATH` de connexion.
+async fn review_ctx(state: &State) -> crate::forge::review::Ctx {
+    use crate::forge::exec::{Cli, locate};
+    crate::forge::review::Ctx {
+        forge: crate::forge::exec::forge(),
+        projects: state.projects.clone(),
+        writes: state.writes.clone(),
+        gh: locate(Cli::Gh, &state.terminals).await,
+        glab: locate(Cli::Glab, &state.terminals).await,
+        gesture: true,
     }
 }
 
@@ -1559,6 +1655,7 @@ mod tests {
             worktree: true,
             layout_tabs: true,
             git: true,
+            forge: true,
             upkeep: true,
             agent: true,
         };
@@ -2098,11 +2195,77 @@ mod tests {
             worktree: true,
             layout_tabs: true,
             git: false,
+            forge: true,
             upkeep: true,
             agent: true,
         };
         assert!(!others.forwards(&changed));
         assert!(ClientCaps::from_hello(&[nyris_protocol::CAP_GIT.into()]).git);
+    }
+
+    /// `GitChanged{review|checks}` ne part qu'aux clients `forge.v1` ; les autres genres, aux clients
+    /// `git.v1`.
+    #[test]
+    fn review_changed_only_to_forge_clients() {
+        let of = |kind: &str| v1::Event {
+            kind: Some(v1::event::Kind::GitChanged(v1::GitChanged {
+                kinds: vec![kind.into()],
+                ..Default::default()
+            })),
+        };
+        let git = ClientCaps {
+            git: true,
+            ..ClientCaps::default()
+        };
+        let forge = ClientCaps {
+            git: true,
+            forge: true,
+            ..ClientCaps::default()
+        };
+        for kind in ["review", "checks"] {
+            assert!(!git.forwards(&of(kind)), "{kind}");
+            assert!(forge.forwards(&of(kind)), "{kind}");
+        }
+        assert!(git.forwards(&of("refs")) && forge.forwards(&of("refs")));
+        assert!(ClientCaps::from_hello(&[nyris_protocol::CAP_FORGE.into()]).forge);
+    }
+
+    /// `forge.v1` est annoncé, `ForgeStatus` étant servi (tâche 3).
+    #[tokio::test]
+    async fn hello_announces_forge_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (_client, ack, _phase) = accepted(&state, &[]).await;
+        assert!(
+            ack.capabilities
+                .iter()
+                .any(|c| c == nyris_protocol::CAP_FORGE),
+            "{:?}",
+            ack.capabilities
+        );
+    }
+
+    /// `ForgeStatus` est servi hors de la barrière d'écriture ; un projet inconnu est refusé avant tout appel
+    /// (aucun `gh` lancé ici).
+    #[tokio::test]
+    async fn forge_status_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        // Lecture du cache seul (`cached`, étiquettes du graphe) : même refus.
+        for cached in [false, true] {
+            let method = Method::ForgeStatus(v1::ForgeStatus {
+                project_id: "absent".into(),
+                cached,
+            });
+            assert!(!mutates(Some(&method)));
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            assert_eq!(
+                error_code(reply(rx.recv().await.unwrap())),
+                "unknown_project",
+                "cached {cached}"
+            );
+        }
     }
 
     /// `UpkeepChanged` ne part qu'aux clients `workspace.upkeep.v1`.
@@ -2120,6 +2283,7 @@ mod tests {
             worktree: true,
             layout_tabs: true,
             git: true,
+            forge: true,
             upkeep: false,
             agent: true,
         };
@@ -2143,6 +2307,7 @@ mod tests {
             worktree: true,
             layout_tabs: true,
             git: true,
+            forge: true,
             upkeep: true,
             agent: false,
         };
@@ -2166,6 +2331,7 @@ mod tests {
             layout_tabs: true,
             git: true,
             upkeep: true,
+            forge: true,
             agent: false,
         };
         assert!(!others.forwards(&changed));
@@ -2326,6 +2492,167 @@ mod tests {
             request.await;
             assert_eq!(error_code(reply(rx.recv().await.unwrap())), code);
         }
+    }
+
+    /// `WorkItemSearch` (hors de la barrière) et `WorkspaceCreate` depuis une PR ou un ticket (sous elle,
+    /// l'hébergeur lu dans la tâche) sont servis depuis T11 : plus aucun `unsupported`.
+    #[tokio::test]
+    async fn forge_requests_routed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let methods = [
+            (Method::WorkItemSearch(Default::default()), false),
+            (
+                Method::WorkspaceCreate(v1::WorkspaceCreate {
+                    from_review: "github:412".into(),
+                    ..Default::default()
+                }),
+                true,
+            ),
+            (
+                Method::WorkspaceCreate(v1::WorkspaceCreate {
+                    from_issue: "gitlab:45".into(),
+                    ..Default::default()
+                }),
+                true,
+            ),
+        ];
+        for (method, writes) in methods {
+            assert_eq!(mutates(Some(&method)), writes, "{method:?}");
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            assert_ne!(error_code(reply(rx.recv().await.unwrap())), "unsupported");
+        }
+    }
+
+    /// `ReviewAction` hors de `mutates()` (comme `ProjectClone`) : l'appel au faux `gh` en vol (bloqué), le
+    /// côté écriture de la barrière s'obtient sous 1 s ; l'action finit ensuite.
+    #[tokio::test]
+    async fn review_action_does_not_hold_the_gate() {
+        use crate::forge::review;
+        let action = v1::ReviewAction {
+            project_id: "p0".into(),
+            number: 7,
+            kind: v1::ReviewActionKind::Comment.into(),
+            body: "Bonjour".into(),
+            ..Default::default()
+        };
+        assert!(!mutates(Some(&Method::ReviewAction(action.clone()))));
+        assert!(!mutates(Some(&Method::ReviewGet(Default::default()))));
+        let e = review::tests::ready(serde_json::json!({ "wait_for": "suite" })).await;
+        let writes = WriteGate::default();
+        let ctx = review::tests::ctx_of(&e, writes.clone());
+        let pending = tokio::spawn(async move { review::action(&ctx, action).await });
+        let posted = || {
+            e.calls()
+                .iter()
+                .any(|c| c["args"].to_string().contains("--method=POST"))
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !posted() {
+            assert!(std::time::Instant::now() < deadline, "POST jamais lancé");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let held = tokio::time::timeout(Duration::from_secs(1), writes.hold()).await;
+        assert!(held.is_ok(), "barrière tenue pendant l'appel");
+        drop(held);
+        std::fs::write(e.fake.path("suite"), "").unwrap();
+        pending.await.unwrap().unwrap();
+    }
+
+    /// `ForgeRefresh` (bras 77) : servi hors de la barrière, rend aussitôt ; sans espace ni projet,
+    /// `invalid_argument` ; inconnus, `unknown_workspace` / `unknown_project`.
+    #[tokio::test]
+    async fn forge_refresh_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let cases = [
+            (v1::ForgeRefresh::default(), "invalid_argument"),
+            (
+                v1::ForgeRefresh {
+                    workspace_id: "absent".into(),
+                    ..Default::default()
+                },
+                "unknown_workspace",
+            ),
+            (
+                v1::ForgeRefresh {
+                    project_id: "absent".into(),
+                    ..Default::default()
+                },
+                "unknown_project",
+            ),
+        ];
+        for (req, code) in cases {
+            let method = Method::ForgeRefresh(req);
+            assert!(!mutates(Some(&method)));
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            assert_eq!(error_code(reply(rx.recv().await.unwrap())), code);
+        }
+    }
+
+    /// `ForgeRefresh` d'un projet dont l'hébergeur n'est pas encore détecté : rend aussitôt, détecte, puis
+    /// demande la relecture (jamais oubliée).
+    #[tokio::test]
+    async fn forge_refresh_before_detection_detects_then_refreshes() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::projects::git::set_env(crate::projects::test_git::isolated_env(dir.path()));
+        let state = bare_state(dir.path());
+        let root = crate::projects::test_git::repo(dir.path());
+        crate::projects::test_git::sh_git(
+            &root,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://github.com/o/refresh-first",
+            ],
+        );
+        let project = uuid::Uuid::now_v7().to_string();
+        {
+            let db = state.projects.db();
+            db.project_upsert(&crate::db::ProjectRow {
+                id: project.clone(),
+                name: "P".into(),
+                kind: "git".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            db.checkout_upsert(&crate::db::CheckoutRow {
+                id: format!("c-{project}"),
+                project_id: project.clone(),
+                host_id: "local".into(),
+                path: root.display().to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        assert_eq!(state.projects.forge_of(&project), None);
+        let req = v1::ForgeRefresh {
+            project_id: project.clone(),
+            ..Default::default()
+        };
+        let (request, mut rx) = request_of(&state, Method::ForgeRefresh(req)).await;
+        request.await;
+        assert!(matches!(
+            reply(rx.recv().await.unwrap()),
+            response::Result::Ok(_)
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut asked = false;
+        while !asked {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "jamais détecté puis demandé"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            asked = state.projects.forge_of(&project).is_some()
+                && crate::forge::exec::forge().peek_refresh(&project);
+        }
+        assert_eq!(
+            state.projects.forge_of(&project).unwrap().repo,
+            "o/refresh-first"
+        );
     }
 
     /// `GitUndo` est servi sous la barrière d'écriture : journal vide, `nothing_to_undo`.

@@ -98,7 +98,7 @@ fn serves(conn: &Connection, name: &str) -> bool {
 /// Sortes de vue dont une feuille, onglet caché compris, rend son espace « montré » pour la veille git
 /// (`GitWatch`, spec J5 §5.3), dans toute fenêtre ouverte (`Link::git_watch_union`), en plus du panneau
 /// « Modifications » ouvert.
-pub(crate) const WATCHED_VIEWS: &[&str] = &["diff", "conflict", "graph"];
+pub(crate) const WATCHED_VIEWS: &[&str] = &["diff", "conflict", "graph", "review"];
 
 /// Texte du toast « Démon trop ancien » d'un démon sans `git.v1` (barre de droite absente).
 pub(crate) const NO_GIT: &str = "Démon trop ancien : git indisponible";
@@ -208,6 +208,9 @@ pub(crate) struct Link {
     pub(crate) scm: HashMap<String, Entity<ScModel>>,
     /// Union envoyée par le dernier `GitWatch` de cette connexion ; `None` : rien encore envoyé.
     pub(crate) git_watched: Option<Vec<String>>,
+    /// `selected` et `visible` du dernier `GitWatch` (cadence des hébergeurs, J5d) : un changement
+    /// seul de l'un d'eux renvoie le message, sans relire aucun statut.
+    pub(crate) watch_focus: (String, Vec<String>),
     /// Dernier envoi de `GitWatch` : le suivant l'attend.
     pub(crate) git_watch: Task<()>,
     /// Git du démon trop ancien (refus `git_too_old` d'un `GitWatch` de cette connexion) : son texte,
@@ -258,6 +261,7 @@ impl Link {
                 hidden: HashMap::new(),
                 scm: HashMap::new(),
                 git_watched: None,
+                watch_focus: Default::default(),
                 git_watch: Task::ready(()),
                 git_too_old: None,
                 status_poll: None,
@@ -1828,6 +1832,58 @@ pub(crate) mod tests {
         });
         doc.update(cx, |d, cx| d.close_view(&leaf, cx));
         until(cx, "plus suivi", |_| last(&fake) == Some(Vec::new()));
+    }
+
+    /// Derniers `selected` et `visible` envoyés par `GitWatch`.
+    fn watch_focus(fake: &Fake) -> Option<(String, Vec<String>)> {
+        fake.sent(|m| match m {
+            Method::GitWatch(w) => Some((w.selected.clone(), w.visible.clone())),
+            _ => None,
+        })
+        .last()
+        .cloned()
+    }
+
+    /// Barre de droite fermée : passer d'un espace à l'autre renvoie `GitWatch`, `selected` sur le
+    /// nouvel espace (cadence des hébergeurs, J5d).
+    #[gpui::test]
+    fn watch_sends_selected_without_panel(cx: &mut TestAppContext) {
+        use crate::windows::tests::{first, launched, show};
+        let fake = crate::source_control::tests::git_fake(cx);
+        let link = launched(cx, &fake);
+        let win = first(cx, &link);
+        show(cx, &win, "lab");
+        let lab = Some(("lab".to_owned(), vec!["lab".to_owned()]));
+        until(cx, "lab choisi", |_| watch_focus(&fake) == lab);
+        show(cx, &win, "api");
+        let api = Some(("api".to_owned(), vec!["api".to_owned()]));
+        until(cx, "api choisi", |_| watch_focus(&fake) == api);
+        let open = win
+            .2
+            .read_with(cx, |s, cx| s.right_bar.as_ref().map(|b| b.read(cx).open));
+        assert_eq!(open, Some(false), "barre de droite fermée");
+    }
+
+    /// Deux fenêtres sur deux espaces : `visible` porte les deux ; le focus passe de l'une à l'autre,
+    /// `selected` suit.
+    #[gpui::test]
+    fn watch_selected_follows_focused_window(cx: &mut TestAppContext) {
+        use crate::windows::tests::{first, launched, new_win, show};
+        let fake = crate::source_control::tests::git_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        let b = new_win(cx, &link);
+        show(cx, &b, "api");
+        let both = vec!["api".to_owned(), "lab".to_owned()];
+        cx.update(|cx| crate::windows::focus_window(&b.0, cx));
+        until(cx, "api choisi", |_| {
+            watch_focus(&fake) == Some(("api".into(), both.clone()))
+        });
+        cx.update(|cx| crate::windows::focus_window(&a.0, cx));
+        until(cx, "lab choisi", |_| {
+            watch_focus(&fake) == Some(("lab".into(), both.clone()))
+        });
     }
 }
 

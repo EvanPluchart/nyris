@@ -126,7 +126,9 @@ async fn file_change_in_shown_space_emits_status() {
     let conn = home.desktop_git().await;
     let mut events = conn.events();
     let a = added(&conn, &repo).await;
-    conn.git_watch(vec![a.ws.clone()]).await.unwrap();
+    conn.git_watch(vec![a.ws.clone()], String::new(), Vec::new())
+        .await
+        .unwrap();
     let ws = a.ws.clone();
     let first = git_changed(&mut events, "status", WAIT, |c| c.workspace_id == ws).await;
     first.expect("première lecture jamais annoncée");
@@ -285,7 +287,7 @@ async fn background_status_never_runs_local_commands() {
     let mut events = conn.events();
     let a = added(&conn, &archive).await;
     let m = added(&conn, &modules).await;
-    conn.git_watch(vec![a.ws.clone(), m.ws.clone()])
+    conn.git_watch(vec![a.ws.clone(), m.ws.clone()], String::new(), Vec::new())
         .await
         .unwrap();
     let none = |what: &str| {
@@ -398,7 +400,9 @@ async fn background_fetch_skips_hooks() {
         .output()
         .unwrap();
     let head = String::from_utf8(head.stdout).unwrap();
-    conn.git_watch(vec![a.ws.clone()]).await.unwrap();
+    conn.git_watch(vec![a.ws.clone()], String::new(), Vec::new())
+        .await
+        .unwrap();
     let fetch_head = clone.join(".git/FETCH_HEAD");
     let deadline = Instant::now() + WAIT;
     while !std::fs::read_to_string(&fetch_head).is_ok_and(|f| f.contains(head.trim())) {

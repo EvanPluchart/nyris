@@ -717,6 +717,29 @@ impl TabArea {
         });
     }
 
+    /// Un onglet neuf en fin de barre, actif et focalisé, dont le terminal lance `argv` (`gh auth
+    /// login`, J5d) dans le dossier de l'espace.
+    pub(crate) fn run_in_new_tab(&mut self, argv: Vec<String>, cx: &mut Context<Self>) {
+        if self.doc.update(cx, |doc, cx| doc.refused(cx)) {
+            return;
+        }
+        if self.connection(cx).is_none() {
+            offline_hint(cx);
+            return;
+        }
+        let window = self.scope.window().map(str::to_owned);
+        self.doc.update(cx, |doc, cx| {
+            doc.create_running(
+                argv,
+                Placement::Tab { window },
+                true,
+                None,
+                DEFAULT_SIZE,
+                cx,
+            )
+        });
+    }
+
     /// Feuille `leaf` sortie dans un onglet neuf à la place `at` (`None` : après le sien), actif et
     /// focalisé ; une écriture, aucun terminal tué ni créé. Sans barre (flottant, arbre nu) ou
     /// feuille seule : rien.

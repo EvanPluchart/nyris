@@ -162,6 +162,19 @@ pub(crate) fn run(view: WeakEntity<GraphView>, act: Act, window: &mut Window, cx
                 crate::diff::open_diff(super::detail::commit_diff(&space, &sha, None), cx);
             }
         }
+        // Un geste : la page la lit aussitôt (vue `review`).
+        Act::OpenReview(n, title) => {
+            let space = space_of(&view, cx).unwrap_or_default();
+            match crate::review::forge_of(&space, cx) {
+                Some((project, forge)) => {
+                    crate::review::page::open_page(&space, &project, &forge, n, &title, cx)
+                }
+                None => {
+                    let text = crate::review::panel::NO_FORGE;
+                    toast(Notification::info(text), text, cx)
+                }
+            }
+        }
     }
 }
 

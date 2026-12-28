@@ -176,7 +176,71 @@ enum Card {
         body: String,
         sent: bool,
     },
-    Composer(Entity<TextareaState>),
+    /// La saisie ; `pr` : dans la page d'une PR où commenter est permis (deux boutons).
+    Composer(Entity<TextareaState>, bool),
+    /// Un fil de la PR (page de PR, onglet « Fichiers »).
+    Thread {
+        id: String,
+        label: String,
+        comments: Vec<(String, String)>,
+        outdated: bool,
+        resolved: bool,
+    },
+}
+
+/// La PR d'une page (onglet « Fichiers » de la vue `review`) : ses fils en annotations, et « Commenter
+/// sur la PR » à côté de « Note locale ».
+#[derive(Clone)]
+pub(crate) struct PrLink {
+    pub(crate) project: String,
+    pub(crate) number: u32,
+    /// Tête vue par l'utilisateur : `expected_head` du commentaire.
+    pub(crate) head: String,
+    pub(crate) threads: Vec<v1::ReviewThread>,
+    /// Un espace du projet porte la PR : le démon accepte un commentaire (sinon, lecture seule).
+    pub(crate) writable: bool,
+    /// Commentaire publié : la page relit.
+    pub(crate) posted: Rc<dyn Fn(&mut App)>,
+}
+
+/// Corps d'un commentaire tapé au plus (caractères), avant tout envoi.
+pub(crate) const BODY_MAX: usize = 65_536;
+
+/// Ligne `new_line` du côté nouveau du patch unifié `text` : son numéro du côté ancien si c'est une ligne
+/// de contexte (dans un bloc ou entre deux), `None` si elle est ajoutée. GitLab exige les deux numéros
+/// d'une ligne de contexte.
+pub(crate) fn old_line_of(text: &str, new_line: u32) -> Option<u32> {
+    // Décalage (nouveau − ancien) accumulé avant la ligne.
+    let mut delta: i64 = 0;
+    let mut lines = text.lines().peekable();
+    while let Some(l) = lines.next() {
+        let Some(head) = l.strip_prefix("@@ -") else {
+            continue;
+        };
+        let nums = |s: &str| -> Option<(u32, u32)> {
+            let (a, b) = s.split_once(',').unwrap_or((s, "1"));
+            Some((a.parse().ok()?, b.parse().ok()?))
+        };
+        let (old, new) = head.split_once(" +")?;
+        let (old_start, _) = nums(old)?;
+        let (new_start, _) = nums(new.split(' ').next()?)?;
+        if new_line < new_start {
+            break;
+        }
+        let (mut o, mut n) = (old_start, new_start);
+        while let Some(body) = lines.next_if(|b| !b.starts_with("@@ ")) {
+            match body.chars().next() {
+                Some('+') if n == new_line => return None,
+                Some('+') => n += 1,
+                Some('-') => o += 1,
+                Some('\\') => {}
+                _ if n == new_line => return Some(o),
+                _ => (o, n) = (o + 1, n + 1),
+            }
+        }
+        delta = i64::from(n) - i64::from(o);
+    }
+    u32::try_from(i64::from(new_line) - delta).ok()
 }
 
 const COMPOSER_ID: &str = "note-composer";
@@ -525,9 +589,156 @@ impl DiffTab {
                 Some(at) => DiffAnnotation::line(id, at.clone()),
                 None => DiffAnnotation::file(id, c.shown_path.clone()),
             });
-            cards.insert(COMPOSER_ID.into(), Card::Composer(c.input.clone()));
+            let pr = self.pr.as_ref().is_some_and(|p| p.writable);
+            cards.insert(COMPOSER_ID.into(), Card::Composer(c.input.clone(), pr));
+        }
+        if let Some(pr) = &self.pr {
+            self.thread_cards(pr, cx, &mut annotations, &mut cards);
         }
         (annotations, markers, cards)
+    }
+
+    /// Fils de la PR en annotations : sous leur ligne et de leur côté ; périmé, sans ligne ou hors du diff
+    /// montré : en tête de son fichier (jamais perdu). Fichier pas encore chargé : à son arrivée.
+    fn thread_cards(
+        &self,
+        pr: &PrLink,
+        cx: &App,
+        annotations: &mut Vec<DiffAnnotation>,
+        cards: &mut HashMap<String, Card>,
+    ) {
+        let state = self.state.as_ref().map(|s| s.read(cx));
+        for t in &pr.threads {
+            let Some(ix) = (0..self.files.len())
+                .find(|&ix| self.patch_of(ix).is_some_and(|p| p.path == t.path))
+            else {
+                continue;
+            };
+            let shown = self.files[ix].path().clone();
+            let side = match t.side.as_str() {
+                "LEFT" => DiffSide::Original,
+                _ => DiffSide::Modified,
+            };
+            let at = (!t.outdated && t.line > 0)
+                .then(|| DiffLinePosition::new(shown.clone(), side, t.line as usize))
+                .filter(|p| state.is_some_and(|s| s.has_line(p)));
+            let id = format!("thread-{}", t.id);
+            annotations.push(match at {
+                Some(at) => DiffAnnotation::line(SharedString::from(id.clone()), at),
+                None => DiffAnnotation::file(SharedString::from(id.clone()), shown),
+            });
+            let label = match t.line {
+                0 => "Fichier".to_owned(),
+                l => format!("Ligne {l}"),
+            };
+            let comments = t
+                .comments
+                .iter()
+                .map(|c| {
+                    let body: String = shown_body(&c.body).chars().take(2_000).collect();
+                    (crate::review::one_line(&c.author, 40), body)
+                })
+                .collect();
+            let card = Card::Thread {
+                id: t.id.clone(),
+                label,
+                comments,
+                outdated: t.outdated,
+                resolved: t.resolved,
+            };
+            cards.insert(id, card);
+        }
+    }
+
+    /// Annotations des fils (tests) : (identifiant, ligne ; `None` en tête de fichier).
+    #[cfg(test)]
+    pub(crate) fn thread_places(&self, cx: &App) -> Vec<(String, Option<usize>)> {
+        let mut annotations = Vec::new();
+        let mut cards = HashMap::new();
+        if let Some(pr) = &self.pr {
+            self.thread_cards(pr, cx, &mut annotations, &mut cards);
+        }
+        annotations
+            .iter()
+            .map(|a| (a.id().to_string(), a.position().map(|p| p.line())))
+            .collect()
+    }
+
+    /// « Commenter sur la PR » : la saisie en commentaire de ligne (`LINE_COMMENT`) sur la tête vue, son
+    /// côté et sa dernière ligne ; ligne de contexte : ses deux numéros ; fichier renommé : son ancien nom.
+    /// Publiée : la saisie se ferme et la page relit ; refusée : elle reste, texte compris.
+    pub(crate) fn pr_comment(&mut self, cx: &mut Context<Self>) {
+        let (Some(c), Some(pr)) = (&self.composer, &self.pr) else {
+            return;
+        };
+        let body = c.input.read(cx).value().to_string();
+        if body.trim().is_empty() || c.saving || !pr.writable {
+            return;
+        }
+        if body.chars().count() > BODY_MAX {
+            let text = "65 536 caractères au plus : rien envoyé";
+            return toast(Notification::warning(text), text, cx);
+        }
+        let ix =
+            (0..self.files.len()).find(|&ix| self.patch_of(ix).is_some_and(|p| p.path == c.path));
+        let (line, right) = (c.lines.1, c.side == DiffSide::Modified);
+        let old_line = match (right, ix.and_then(|ix| self.patch_of(ix))) {
+            (
+                true,
+                Some(v1::DiffPatch {
+                    body: Some(v1::diff_patch::Body::Text(text)),
+                    ..
+                }),
+            ) => old_line_of(text, line).unwrap_or(0),
+            _ => 0,
+        };
+        let old_path = match (&self.combined, ix) {
+            (Some(comb), Some(ix)) => comb.summary.files.get(ix).map(|e| e.old_path.clone()),
+            _ => self.spec.old_path.clone(),
+        }
+        .filter(|o| !o.is_empty() && *o != c.path)
+        .unwrap_or_default();
+        let req = v1::ReviewAction {
+            project_id: pr.project.clone(),
+            number: pr.number,
+            kind: v1::ReviewActionKind::LineComment.into(),
+            body,
+            path: c.path.clone(),
+            line,
+            side: if right { "RIGHT" } else { "LEFT" }.into(),
+            expected_head: pr.head.clone(),
+            old_line,
+            old_path,
+            ..Default::default()
+        };
+        let Some(conn) = self.doc.read(cx).conn.clone() else {
+            return crate::terminal::view::offline_hint(cx);
+        };
+        let posted = pr.posted.clone();
+        if let Some(c) = &mut self.composer {
+            c.saving = true;
+        }
+        let task = crate::sidebar::call(cx, async move { conn.review_action(req).await });
+        cx.spawn(async move |this, cx| {
+            let got = task.await;
+            this.update(cx, |t, cx| match got {
+                Ok(()) => {
+                    t.close_composer(cx);
+                    let text = "Commentaire publié sur la PR";
+                    toast(Notification::success(text), text, cx);
+                    posted(cx);
+                }
+                Err(e) => {
+                    if let Some(c) = &mut t.composer {
+                        c.saving = false;
+                    }
+                    let text = crate::review::error_text(&e);
+                    toast(Notification::error(text.clone()), &text, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// `diff` avec les notes : annotations, marqueurs (après ceux des blocs : un seul par ligne) et
@@ -647,8 +858,13 @@ fn card_element(
             .xsmall()
     };
     match card {
-        Card::Composer(input) => {
-            let (save, cancel) = (this.clone(), this);
+        Card::Composer(input, pr) => {
+            let (save, cancel, post) = (this.clone(), this.clone(), this);
+            let save_label = if *pr {
+                "Note locale"
+            } else {
+                "Ajouter la note"
+            };
             shell
                 .debug_selector({
                     let s = format!("diff-note-composer-{leaf}");
@@ -658,11 +874,18 @@ fn card_element(
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(button("note-save", "", "Ajouter la note").on_click(
-                            move |_, _, cx| {
+                        .child(
+                            button("note-save", "", save_label).on_click(move |_, _, cx| {
                                 save.update(cx, |t, cx| t.save_note(cx)).ok();
-                            },
-                        ))
+                            }),
+                        )
+                        .when(*pr, |row| {
+                            row.child(button("note-pr", "", "Commenter sur la PR").on_click(
+                                move |_, _, cx| {
+                                    post.update(cx, |t, cx| t.pr_comment(cx)).ok();
+                                },
+                            ))
+                        })
                         .child(
                             button("note-cancel", "", "Annuler").on_click(move |_, _, cx| {
                                 cancel.update(cx, |t, cx| t.close_composer(cx)).ok();
@@ -670,6 +893,45 @@ fn card_element(
                         ),
                 )
                 .into_any_element()
+        }
+        Card::Thread {
+            id,
+            label,
+            comments,
+            outdated,
+            resolved,
+        } => {
+            let muted = theme.muted_foreground;
+            let first = comments.first().map_or(String::new(), |(_, b)| b.clone());
+            let name = format!(
+                "Fil {} : {}",
+                label.to_lowercase(),
+                first.lines().next().unwrap_or_default()
+            );
+            let head = h_flex()
+                .gap_2()
+                .text_xs()
+                .text_color(muted)
+                .child(label.clone())
+                .when(*outdated, |h| h.child("Périmé"))
+                .when(*resolved, |h| h.child("Résolu"));
+            let mut card = shell
+                .id(SharedString::from(format!("diff-thread-{id}-{leaf}")))
+                .role(Role::Comment)
+                .aria_label(name)
+                .debug_selector({
+                    let s = format!("diff-thread-{id}-{leaf}");
+                    move || s
+                })
+                .child(head);
+            for (author, body) in comments {
+                card = card.child(
+                    div()
+                        .child(div().text_xs().text_color(muted).child(author.clone()))
+                        .child(div().child(body.clone())),
+                );
+            }
+            card.into_any_element()
         }
         Card::Note {
             id,
@@ -784,6 +1046,20 @@ mod tests {
             focus.focus(w, cx);
         });
         vcx.run_until_parked();
+    }
+
+    /// Ligne de contexte : son numéro ancien (dans un bloc, entre deux blocs, après le dernier) ; ligne
+    /// ajoutée : aucun.
+    #[test]
+    fn old_line_of_context_lines() {
+        let text = "--- a/x\n+++ b/x\n@@ -1,3 +1,4 @@\n a\n-b\n+c\n+d\n e\n@@ -10,2 +11,2 @@\n x\n-y\n+z\n";
+        assert_eq!(old_line_of(text, 1), Some(1));
+        assert_eq!(old_line_of(text, 2), None, "ajoutée");
+        assert_eq!(old_line_of(text, 4), Some(3));
+        assert_eq!(old_line_of(text, 7), Some(6), "entre deux blocs");
+        assert_eq!(old_line_of(text, 11), Some(10));
+        assert_eq!(old_line_of(text, 12), None);
+        assert_eq!(old_line_of(text, 20), Some(19), "après le dernier");
     }
 
     /// ⌘⇧A (`DiffAddNote`) sur les lignes 52 à 40 sélectionnées : la saisie s'ouvre (lots tenus), le

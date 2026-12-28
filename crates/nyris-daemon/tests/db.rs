@@ -15,7 +15,7 @@ fn migrations_create_tables_and_are_idempotent() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 11]);
+    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     for table in [
         "meta",
         "devices",
@@ -31,6 +31,7 @@ fn migrations_create_tables_and_are_idempotent() {
         "review_notes",
         "daemon_settings",
         "workspace_space",
+        "review_cache",
     ] {
         let n: i64 = conn
             .query_row(
@@ -41,6 +42,75 @@ fn migrations_create_tables_and_are_idempotent() {
             .unwrap();
         assert_eq!(n, 1, "table {table}");
     }
+}
+
+/// Base de J5a (migrations 1 à 9) avec un espace importé d'Orca : la 10 s'applique, `review_cache` est là
+/// et vide, l'espace garde ses champs et n'a encore aucun lien (la recopie d'Orca est faite par le démon,
+/// pas par la migration) ; un lien posé survit à l'upsert entier de l'espace.
+#[test]
+fn migration_0010_on_0009() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nyris.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")
+        .unwrap();
+    for (version, sql) in [
+        (1, include_str!("../migrations/0001_init.sql")),
+        (2, include_str!("../migrations/0002_terminals.sql")),
+        (3, include_str!("../migrations/0003_terminal_marks.sql")),
+        (4, include_str!("../migrations/0004_layout_version.sql")),
+        (5, include_str!("../migrations/0005_named_layouts.sql")),
+        (6, include_str!("../migrations/0006_projects.sql")),
+        (7, include_str!("../migrations/0007_worktrees.sql")),
+        (8, include_str!("../migrations/0008_tab_hints.sql")),
+        (9, include_str!("../migrations/0009_git.sql")),
+    ] {
+        conn.execute_batch(sql).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version) VALUES (?1)",
+            [version],
+        )
+        .unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO projects (id, name, kind, badge_color, created_at, updated_at) \
+         VALUES ('p', 'P', 'git', 'blue', 1, 1); \
+         INSERT INTO checkouts (id, project_id, host_id, path, setup_method) \
+         VALUES ('c', 'p', 'h', '/r', 'none'); \
+         INSERT INTO workspaces (id, checkout_id, path, kind, instance_id, origin, last_activity_at, \
+         created_at, extra_json, orca_id) VALUES ('w', 'c', '/r', 'main', 'w', 'orca', 1, 1, \
+         '{\"linkedPR\":12}', 'o1'); \
+         INSERT INTO daemon_settings (key, json) VALUES ('git.fetch', '\"off\"');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let db = db::open(&path).unwrap();
+    let w = db.workspace("w").unwrap().unwrap();
+    assert_eq!(
+        (w.extra_json.as_str(), w.orca_id.as_deref()),
+        (r#"{"linkedPR":12}"#, Some("o1"))
+    );
+    assert_eq!(db.workspace_links("w").unwrap(), (None, None));
+    assert_eq!(
+        db.setting_get("git.fetch").unwrap(),
+        Some(serde_json::json!("off"))
+    );
+    assert!(
+        db.cache_open("github", "github.com", "o/r")
+            .unwrap()
+            .is_empty()
+    );
+    db.set_links("w", Some("github:12"), Some("gitlab:3"))
+        .unwrap();
+    db.workspace_upsert(&w).unwrap();
+    assert_eq!(
+        db.workspace_links("w").unwrap(),
+        (Some("github:12".into()), Some("gitlab:3".into()))
+    );
+    drop(db);
+    // Rouvrir ne réapplique rien.
+    drop(db::open(&path).unwrap());
 }
 
 #[test]
