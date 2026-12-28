@@ -1581,3 +1581,21 @@ J11a2 classe toutes les requêtes de J10 (216 à 259) dans `link::scope::rule`, 
 `Control`, `worker_permission { approve }` par `refusal(conn)` ; `human_answer` en `ControlHuman` ; `tracker_source_set`
 et `tracker_source_remove` en `HumanGesture` ; `j10_settings_set` en `LocalOnly`. J10 n'a rien à écrire dans
 `link/scope.rs`, qui n'existe pas encore à sa fusion.
+
+### 16.2 Ce que J10 possède et ce qui a changé
+
+- **Réseau (C3)** : J10e crée `crates/nyris-daemon/src/net/{mod.rs,curl.rs}` (`net::curl::call`, `locate`,
+  `parse_version`, `MIN_VERSION`, `Provider`, `Call`, `Net`). J11d (mode « cible secrète » des notifications), J12i
+  (`net::fetch`, `guard.rs`, `cache.rs`, `log.rs`), J13a (`Provider::Service`) et J14a (`hosts.rs`, `proxy.rs`, usages)
+  l'étendent. Le faux `curl` des tests est celui de `nyris-fake-tracker` pour tous (M11).
+- **Coffre (C2)** : J10e crée `vault/` (`keyring-core` 1.1 et les trois magasins ; `keyring` n'est pas pris), un seul
+  service de trousseau `dev.nyris.app`, des comptes `<espace de noms>/<nom>` (espace de noms de 16 caractères dans `meta`,
+  clé `vault.namespace`), la constante `CAP_VAULT = "vault.v1"` (annoncée par J13a) et `vault/curl_stdin.rs`. La table
+  `vault_entries` est créée par J10a dans `0015` (§5.21) ; `0018` et `0019` ne la recréent pas. J11a1 (clés du lien),
+  J12e (clé maîtresse du coffre du navigateur, `browser/<id>`), J13a (`SecretOp`, `Fallback::Refuse`) et J14d (variantes
+  de `SecretOp`, migration des anciens emplacements) l'étendent.
+- **Champs partagés (I2)** : `ProjectSettings` 23–32 et `ProjectSettingsSet` 12–21 (premier numéro libre après J9 :
+  `forge_remote` 20 et `ProjectSettingsSet` 9 sont pris par J5d, J9b se décale en 21–22 et 10–11). Les jalons suivants
+  prennent chacun dix numéros : J11 33–42 / 22–31, J12 43–52 / 32–41, J13 53–62 / 42–51, J14 63–72 / 52–61.
+- **Ancienne spec (I8)** : la spec et les cinq plans J10 du 2026-12-24 portent l'encart « Remplacé ».
+- **Chaîne** : J10 → J11 → J12 → J13 → J14 ; J14 part après la fusion de J13.

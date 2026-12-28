@@ -1658,3 +1658,19 @@ ajoute son bras au même commit (règle initiale : lecture → `Read`, carte ou 
 `LocalOnly`) ; J12m T1 ouvre ensuite `Control` et `ControlHuman` selon sa table (variante par variante dans le bras de
 la requête, sans fonction `op_scope`). La preuve est `scope_rule_exhaustive` de J11a2, et non
 `every_request_has_explicit_scope`.
+
+### 11.2 Ce que J12 possède et ce qui a changé
+
+- **Portées (C1)** : plus d'option `(nyris.scope)` ni de type de portée propre à J12 ; chaque plan ajoute son bras dans
+  `link/scope.rs` de J11a2 (§11.1).
+- **Réseau (C3)** : `net/mod.rs` et `net/curl.rs` sont posés par J10e ; J12i les modifie (`net::fetch`, `FetchReq`,
+  `Usage`, `Redirects`, `args` renommé `fetch_args`) et crée `guard.rs`, `cache.rs`, `log.rs`. J13a et J14a étendent
+  `FetchReq` et ses usages sans le redéfinir.
+- **Coffre (C2)** : le coffre du navigateur de J12e reste le sien (mots de passe, `VaultEntry`, `VaultList`), mais sa clé
+  maîtresse est rangée par `vault::Vault` de J10e sous le nom `browser/<vault_id>`, sans repli fichier.
+- **Champs partagés (I2)** : `ProjectSettings` 43 `browser_profile_id`, 44 `localhost_hostnames` ; `ProjectSettingsSet`
+  32, 33 ; bloc libre 45–52 / 34–41.
+- **Messages (I1)** : la variante d'agent de J12c se nomme `BrowserAgentText` (`AgentText` est à J7a) ; J12e garde
+  `ImportSource`, J13e prend `BotImportSource`.
+- **Lettres (I5)** : J12m, J12n et J12o citent les plans J11 du 2026-12-28 (J11e plusieurs machines, J11f SSH, J11i
+  docteur, J11k1 à J11n mobiles).

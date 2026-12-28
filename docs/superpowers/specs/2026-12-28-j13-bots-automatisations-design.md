@@ -1509,3 +1509,17 @@ Chaque plan de J13 qui branche une requête ajoute son bras dans le bloc `// J13
 `scope_rule_exhaustive` et un cas de `tests/link.rs` (lien `read` : une lecture permise, une écriture `scope_denied`).
 Les opérations dont les écrans mobiles ont besoin (§12, I3) sont toutes en `Read`, `Control` ou `HumanGesture` à
 preuve humaine.
+
+### 12.2 Ce que J13 possède et ce qui a changé
+
+- **Coffre (C2)** : J13a n'ajoute aucun crate et ne crée ni `vault/`, ni service de trousseau, ni table : il étend le
+  `vault/` de J10e (`vault/secret_op.rs`), annonce `CAP_VAULT`, lit et écrit `vault_entries` de `0015`, et n'a pas de
+  repli fichier (`Fallback::Refuse`). `SecretOp` (362) et `SecretReply` (171) sont à J13a ; J14d y ajoute des variantes.
+- **Réseau (C3)** : J13a modifie `net/curl.rs` de J10e (`Provider::Service`) ; la fonction reste `call`.
+- **Messages (I1)** : l'import de bots se nomme `BotImportSource` (`ImportSource` est à J12e).
+- **Écrans mobiles (I3)** : J13i, tâches 8 (Android) et 9 (iOS), construit les écrans des automatisations, des bots, des
+  groupes, des flux et des tâches planifiées (l. 642, 644, 645, 672, 673) dans les dépôts de J11m et J11n.
+- **Chaîne** : J13a part après la fusion de J12 (donc de J6 à J11).
+- **Ancienne spec (I8)** : la spec et les dix plans J13 du 2026-12-24 portent l'encart « Remplacé ».
+- **Ouvert (M5, M8)** : l'adresse `bot:<poignée>` dans le courrier de J10 et la réutilisation de `orch_messages` par le
+  courrier de §5.11 restent à trancher par J13d ; les plans J13 n'ont pas de table « ligne de `features.md` → tâche ».

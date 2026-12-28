@@ -2007,3 +2007,23 @@ J14 ajoute le bras de chaque requête qu'il crée dans `link::scope::rule` (J11a
 | 409 `speech_op` | `models` | — | `transcribe_online` | `model_install`, `model_remove` |
 | 410 `forge_account_op` | `list` | `test`, `choose` | — | `add`, `remove` |
 | 411–419 (reports) | classées par l'amendement qui les prend | | | |
+
+### 15.2 Ce que J14 étend au lieu de créer, et ce qui a changé
+
+- **Chaîne (§4.7)** : J14 part après la fusion de J13 ; la question « avant ou après » est close (R15 corrigé).
+- **Coffre (C2)** : J14d étend le `vault/` de J10e et `SecretOp` de J13a (variantes `test`, `request`, `answer` ;
+  `SecretSet.name`, `kind` ; `SecretReply.state`). `VaultOp` n'existe plus : `Request` 397 et `Response` 185 sont
+  `reserved`. Pas de `CREATE TABLE vault_entries` dans `0019`.
+- **Réseau (C3)** : J14a ajoute `net/hosts.rs` et `net/proxy.rs` et modifie `net/mod.rs` et `net/curl.rs` ; il étend
+  `FetchReq` de J12i (pas de `FetchSpec`) ; les erreurs restent `v1::Error`.
+- **WSL (C4)** : J11g possède WSL ; J14j garde `shell_kind`, `Spawn.bundled_conpty`, `terminal.shell_kind.v1` et
+  `register_cli` (variante 7 de `WslHostAction`). `Request` 402 est `reserved` ; les bandes `MachineState` 10–19 et
+  `ExtrasChanged` 31–39 sont libres.
+- **Manifeste (I6)** : `nyris_runtime::release` est créé par J11f au format du §5.5 ; J14b le modifie et l'étend.
+- **Liens (I7)** : `nyris://prompt` suit la grammaire de J11e (`prompt_link::parse`) ; `DeepLink::Prompt(PromptLink)`.
+- **Docteur (I1)** : `nyris doctor` est à J11i ; J14g ajoute des `DoctorLine` ; `DiagOp` 8 et `DiagResult` 6 sont
+  `reserved`. `UsageWindow` est celui de J6d (J14m1 lui ajoute `unit = 5`).
+- **Dictée (I4)** : J14m4, tâche 8b, inscrit son moteur dans `SpeechEngine` de J11d.
+- **Champs partagés (I2)** : `ProjectSettings` 63 `env`, 64 `sparse_presets`, `ProjectSettingsSet` 52, 53 : dans le bloc
+  63–72 / 52–61, inchangés.
+- **Ancienne spec (I8)** : la spec et les vingt-six plans J14 du 2026-12-24 portent l'encart « Remplacé ».

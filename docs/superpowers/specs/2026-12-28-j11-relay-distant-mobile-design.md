@@ -2078,3 +2078,28 @@ suivants l'étendent (« Modify », `ALTER`, variantes neuves) et ne le recréen
 ceux de la spec J10 du 2026-12-28 (§10.1), et non ceux du 2026-12-24 (`worker_stop`, `approval_answer`, `orch_brief`…
 n'existent plus). J12, J13 et J14 ajoutent chacun le bras de chaque requête qu'ils créent, dans la tâche qui la crée,
 d'après la table de leur spec (J12 §11, J13 §12, J14 §15).
+
+### 17.2 Ce que J11 possède et ce qui a changé
+
+- **WSL (C4)** : J11g possède WSL (`hosts/wsl/`, démon invité par distribution, `wsl_distro_list` 300,
+  `wsl_host_action` 301, `wsl_project_move` 302, `WslDistro`, `CAP_WSL`, `nyris wsl`). J14j n'y ajoute que la variante
+  `register_cli = 7` de `WslHostAction` (inscription de la commande `nyris` dans la distribution) et
+  `nyris wsl register` ; la `Request` 402 de J14 reste `reserved`.
+- **Manifeste des publications (I6)** : J11f crée `nyris_runtime::release` au format de J14 §5.5 (`nyris-release.json`,
+  clés par rôle dans `packaging/keys/`, `signed_bytes`, `verify_manifest`) pour le démon géré ; J14b l'étend
+  (fraîcheur, rotation, révocation, rangs de signature) et fond `server-release.yml` dans `release.yml`. Plus de
+  `crates/nyris-daemon/keys/release-p256.pub`.
+- **`nyris://prompt` (I7)** : la seule grammaire est celle de J11e (`nyris_runtime::prompt_link::parse`), qui gagne le
+  paramètre `workspace` ; J14h la réutilise dans `deep_link::parse`.
+- **Docteur (I1)** : `Doctor` 307, `DoctorReport` 147 et `nyris doctor` sont à J11i ; J14g y ajoute ses lignes
+  (`DoctorLine`) sans message neuf.
+- **Dictée (I4)** : `speech_transcribe` 281 et le point d'accroche `SpeechEngine` sont à J11d ; J14m4 (tâche 8b) y inscrit
+  le moteur `sherpa-onnx` du démon.
+- **Écrans mobiles de J13 (I3)** : les lignes 642, 644, 645, 672 et 673 sont construites par J13i (tâches 8 et 9) dans
+  `nyris-android` et `nyris-ios`, sur l'atelier de J11m et J11n : leurs requêtes n'existent qu'à J13.
+- **Coffre et réseau (C2, C3)** : J11 ne prend pas `keyring` ; ses secrets passent par `keyring-core` et le `vault::Vault`
+  de J10e (service `dev.nyris.app`) ; le relais seul garde son `FileStore`. Les notifications passent par `net/curl.rs` de
+  J10e (étendu, jamais recréé).
+- **Noms de J10** : les plans J11 suivent les noms de J10 du 2026-12-28 (`HumanAnswer`, `WorkerPermission`, `WorkerEnd`,
+  `orch_dispatch`), non ceux du 2026-12-24.
+- **Ancienne spec (I8)** : la spec et les treize plans J11 du 2026-12-24 portent l'encart « Remplacé ».
