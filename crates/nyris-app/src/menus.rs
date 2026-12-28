@@ -171,6 +171,10 @@ fn build_menus(cx: &mut App) {
     };
     let choice = state.settings.theme;
     let bar = crate::status_bar::prefs(cx).visible;
+    let agents_open = cx
+        .try_global::<crate::sidebar::model::Current>()
+        .and_then(|c| c.model())
+        .is_none_or(|m| m.read(cx).state().agents_open);
     // « Fenêtre » garde son nom : gpui macOS ne branche sa liste native (`setWindowsMenu`) que sur un
     // menu nommé exactement « Window » ; le renommer mettrait un libellé anglais et doublerait notre
     // liste par la sienne. Nyris liste donc ses fenêtres lui-même.
@@ -225,6 +229,8 @@ fn build_menus(cx: &mut App) {
             MenuItem::action("Graphe", OpenGitGraph),
             MenuItem::action("Espace disque", OpenDiskSpace),
             MenuItem::action("Palette de saut", OpenJumpPalette),
+            MenuItem::action("Section Agents", crate::commands::ToggleAgentsSection)
+                .checked(agents_open),
             MenuItem::separator(),
             MenuItem::submenu(Menu::new("Thème").items([
                 MenuItem::action("Système", ThemeSystem).checked(choice == ThemeChoice::System),
@@ -571,6 +577,7 @@ mod tests {
                         "Graphe",
                         "Espace disque",
                         "Palette de saut",
+                        "✓ Section Agents",
                         "—",
                         "Thème ›",
                     ]),

@@ -22,6 +22,7 @@ use gpui_kit::component::{
 };
 use nyris_protocol::v1;
 
+use super::agents;
 use super::card::{self, CARD_HEIGHT, COMPACT_HEIGHT, Dot, HEADER_HEIGHT, Mark};
 use super::drag::{self, Dragged, DropEffect, Ghost, Zone};
 use super::empty::empty_state;
@@ -101,7 +102,9 @@ pub struct SidebarView {
     /// Ligne (`Row::key`) et zone visées par le glisser en cours, quand le dépôt y ferait quelque
     /// chose ; la clé survit à une relecture du plan qui décale les lignes.
     drop_hint: Option<(String, Zone)>,
-    agents_open: bool,
+    /// Section « Agents » (J6c) : sa liste focalisable et le rang choisi au clavier.
+    agents_focus: FocusHandle,
+    agents_selected: usize,
     menu: Option<Menu>,
     editing: Option<Editing>,
     options: Option<OptionsMenu>,
@@ -186,7 +189,8 @@ impl SidebarView {
             last: Plan::default(),
             scroll: ScrollHandle::new(),
             drop_hint: None,
-            agents_open: false,
+            agents_focus: cx.focus_handle(),
+            agents_selected: 0,
             menu: None,
             editing: None,
             options: None,
@@ -1623,40 +1627,162 @@ impl SidebarView {
             .into_any_element()
     }
 
-    /// Section « Agents » de J1, repliée jusqu'en J6.
-    fn agents(&self, cx: &Context<Self>) -> impl IntoElement {
+    /// Section « Agents » (J6c, spec §5.8) : un rang par terminal d'agent vivant, trié comme Orca ;
+    /// clic ou Entrée : aller au terminal ; ↑/↓ dans la liste focalisable. Masquée sans `agent.v1`.
+    /// Repli gardé dans `ui.sidebar` (`agentsOpen`).
+    fn agents(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+        let model = crate::agent_badge::AgentStates::global(cx)?;
+        let model = model.read(cx);
+        model.conn()?;
         let theme = cx.theme();
-        let open = self.agents_open;
-        v_flex()
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(theme.sidebar_border)
-            .child(
-                section("AGENTS", cx)
-                    .id("sidebar-agents")
-                    .cursor_pointer()
-                    .gap_1p5()
-                    .child(chevron(!open, theme))
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        v.agents_open = !v.agents_open;
-                        cx.notify();
-                    })),
-            )
-            .when(open, |col| {
-                col.child(
-                    v_flex()
+        let tokens = nyris_ui::tokens(cx);
+        let open = self.model.read(cx).state().agents_open;
+        let snap = self.model.read(cx).snapshot();
+        let rows = agents::rows(model, snap);
+        let now = crate::review::now_ms();
+        let selected = self.agents_selected.min(rows.len().saturating_sub(1));
+        let focused = self.agents_focus.is_focused(window);
+        let list = (open && !rows.is_empty()).then(|| {
+            v_flex()
+                .id("sidebar-agents-list")
+                .track_focus(&self.agents_focus)
+                .role(Role::List)
+                .aria_label("Agents")
+                .key_context("SidebarAgents")
+                .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
+                    v.agents_key(&e.keystroke.key, window, cx)
+                }))
+                .pb_1()
+                .children(rows.iter().enumerate().map(|(ix, r)| {
+                    let chosen = ix == selected;
+                    let terminal = r.terminal.clone();
+                    let badge = crate::agent_badge::badge(&r.state, tokens);
+                    let color = badge.as_ref().map_or(theme.muted_foreground, |b| b.color);
+                    let icon = badge.and_then(|b| b.icon);
+                    let name = if r.title.is_empty() {
+                        r.name.clone()
+                    } else {
+                        format!("{} — {}", r.name, r.title)
+                    };
+                    let second = [
+                        format!("{} · {}", r.status, agents::ago(now, r.since_ms)),
+                        r.line.clone(),
+                    ]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                    let key = format!("sidebar-agent-{ix}");
+                    h_flex()
+                        .id(SharedString::from(key.clone()))
+                        .debug_selector(move || key)
+                        .role(Role::ListItem)
+                        .aria_label(agents::row_label(r, now))
+                        .aria_selected(chosen)
+                        .when(chosen && focused, |r| r.aria_active_descendant())
+                        .when(chosen && focused, |row| row.bg(theme.list_active))
                         .px_3()
-                        .pb_2()
-                        .gap_0p5()
-                        .child(div().text_sm().child("Aucun agent en cours"))
+                        .py_0p5()
+                        .gap_1p5()
+                        .items_start()
+                        .cursor_pointer()
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_0p5()
+                                .text_color(color)
+                                .child(div().text_xs().child("●"))
+                                .children(icon.map(|i| {
+                                    gpui_kit::component::Icon::new(i).xsmall().text_color(color)
+                                })),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().text_sm().truncate().child(name))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .truncate()
+                                        .text_color(theme.muted_foreground)
+                                        .child(second),
+                                ),
+                        )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("Les agents arrivent avec les terminaux."),
-                        ),
+                                .child(r.space_label.clone()),
+                        )
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.agents_selected = ix;
+                            crate::attention::reveal_terminal(&terminal, cx);
+                        }))
+                }))
+        });
+        Some(
+            v_flex()
+                .flex_shrink_0()
+                .border_t_1()
+                .border_color(theme.sidebar_border)
+                .child(
+                    section_text(agents::heading(rows.len()).into(), cx)
+                        .id("sidebar-agents")
+                        .debug_selector(|| "sidebar-agents".into())
+                        .role(Role::Button)
+                        .aria_expanded(open)
+                        .cursor_pointer()
+                        .gap_1p5()
+                        .child(chevron(!open, theme))
+                        .on_click(cx.listener(|v, _, _, cx| v.toggle_agents(cx))),
                 )
-            })
+                .when(open && rows.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .px_3()
+                            .pb_2()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("Aucun agent en cours"),
+                    )
+                })
+                .children(list)
+                .into_any_element(),
+        )
+    }
+
+    /// Section « Agents » repliée ou dépliée (`agentsOpen` de `ui.sidebar`).
+    pub(crate) fn toggle_agents(&mut self, cx: &mut Context<Self>) {
+        let open = self.model.read(cx).state().agents_open;
+        self.model.update(cx, |m, cx| {
+            m.update_doc(cx, |d| d.set("agentsOpen", Some(!open)))
+        });
+        cx.notify();
+    }
+
+    /// ↑/↓ : rang choisi ; Entrée ou Espace : aller à son terminal.
+    fn agents_key(&mut self, key: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = crate::agent_badge::AgentStates::global(cx) else {
+            return;
+        };
+        let rows = agents::rows(model.read(cx), self.model.read(cx).snapshot());
+        if rows.is_empty() {
+            return;
+        }
+        let last = rows.len() - 1;
+        match key {
+            "down" => self.agents_selected = (self.agents_selected + 1).min(last),
+            "up" => self.agents_selected = self.agents_selected.saturating_sub(1),
+            "enter" | "space" => {
+                let terminal = rows[self.agents_selected.min(last)].terminal.clone();
+                crate::attention::reveal_terminal(&terminal, cx);
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 }
 
@@ -1856,13 +1982,18 @@ impl Render for SidebarView {
                     ),
             )
             .children(invite)
-            .child(self.agents(cx))
+            .children(self.agents(window, cx))
             .children(menu)
     }
 }
 
 /// Titre de section (« PROJETS », « AGENTS »).
 fn section(title: &'static str, cx: &App) -> Div {
+    section_text(title.into(), cx)
+}
+
+/// `section` d'un texte calculé (« AGENTS 3 »).
+fn section_text(title: SharedString, cx: &App) -> Div {
     let theme = cx.theme();
     div()
         .flex_shrink_0()
@@ -3502,6 +3633,20 @@ mod tests {
         assert_eq!(line(&mut s), "En revue");
         choose(&mut s, "show-branch");
         assert_eq!(line(&mut s), "w2 · En revue");
+    }
+
+    /// Section « Agents » masquée sans connexion `agent.v1` (états seuls posés : toujours masquée).
+    #[gpui::test]
+    fn section_hidden_without_capability(cx: &mut TestAppContext) {
+        use crate::attention::model::tests::st;
+        let mut s = setup(cx);
+        let agents =
+            s.cx.update(|_, cx| crate::agent_badge::AgentStates::install(cx));
+        agents.update(s.cx, |m, cx| {
+            m.set("t", st(v1::AgentStatus::Working, false), cx)
+        });
+        s.frame();
+        assert!(s.cx.debug_bounds("sidebar-agents").is_none());
     }
 
     /// Libellé lu : « api, …, 1 agent travaille ».

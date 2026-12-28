@@ -2079,6 +2079,19 @@ fn space_alive(projects: &ProjectsModel, id: &str) -> bool {
 
 /// Commandes des agents (J6c).
 fn agent_actions(el: Div, _cx: &mut Context<Shell>) -> Div {
+    let el = el
+        .on_action(
+            _cx.listener(|s, _: &crate::commands::GoToNextAgentNeedingYou, _, cx| {
+                let shown = s.shown_terminals(cx);
+                crate::attention::go_to_next_needing_you(&shown, cx);
+            }),
+        )
+        .on_action(
+            _cx.listener(|s, _: &crate::commands::ToggleAgentsSection, _, cx| {
+                s.sidebar.update(cx, |v, cx| v.toggle_agents(cx));
+                crate::menus::set_menus(cx);
+            }),
+        );
     #[cfg(target_os = "macos")]
     let el = el.on_action(
         _cx.listener(|_, _: &crate::commands::ToggleKeepAwake, _, cx| {

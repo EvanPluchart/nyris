@@ -72,11 +72,124 @@ pub(crate) fn sync_seen(visible: &[String], cx: &mut App) {
     .detach();
 }
 
+/// « Marquer comme vu » (menu de l'onglet) : `AgentSeen` des terminaux, sans condition d'état.
+pub(crate) fn mark_seen(terminals: Vec<String>, cx: &mut App) {
+    let Some(conn) = AgentStates::global(cx).and_then(|m| m.read(cx).conn()) else {
+        return;
+    };
+    if terminals.is_empty() {
+        return;
+    }
+    let send = Tokio::spawn(cx, async move { conn.agent_seen(terminals).await });
+    cx.background_spawn(async move {
+        if let Ok(Err(e)) = send.await {
+            tracing::debug!("AgentSeen : {e}");
+        }
+    })
+    .detach();
+}
+
+/// Va au terminal `terminal` (J6c) : l'espace montré (par la fenêtre complète qui le montre, sinon
+/// la dernière fenêtre complète active), l'onglet du terminal activé. Faux si son espace est
+/// inconnu ou qu'aucune fenêtre ne peut le montrer.
+pub(crate) fn reveal_terminal(terminal: &str, cx: &mut App) -> bool {
+    let Some(space) =
+        AgentStates::global(cx).and_then(|m| m.read(cx).space_of(terminal).map(str::to_owned))
+    else {
+        return false;
+    };
+    let tab = crate::windows::space_doc(&space, cx).and_then(|doc| {
+        let doc = doc.read(cx);
+        doc.doc.as_ref()?.tab_of(terminal).map(str::to_owned)
+    });
+    match tab {
+        Some(tab) => reveal_in_window(space, Some(tab), cx),
+        None => reveal_in_window(space, None, cx),
+    }
+}
+
+/// Terminaux qui ont besoin de vous et dont l'espace est connu, par rang puis du plus récent.
+pub(crate) fn needing_you(m: &AgentStates) -> Vec<String> {
+    let mut out: Vec<(&String, &v1::AgentState)> = m
+        .states()
+        .iter()
+        .filter(|(id, s)| model::needs_you(s) && m.space_of(id).is_some())
+        .collect();
+    out.sort_by(|a, b| {
+        model::rank(a.1)
+            .cmp(&model::rank(b.1))
+            .then(b.1.since_ms.cmp(&a.1.since_ms))
+            .then(a.0.cmp(b.0))
+    });
+    out.into_iter().map(|(id, _)| id.clone()).collect()
+}
+
+/// Le suivant de `shown` (terminaux montrés) dans `list`, en boucle ; aucun montré : le premier.
+pub(crate) fn next_after(list: &[String], shown: &[String]) -> Option<String> {
+    let at = list.iter().position(|id| shown.contains(id));
+    let next = match at {
+        Some(i) => (i + 1) % list.len(),
+        None => 0,
+    };
+    list.get(next).cloned()
+}
+
+/// « Aller au prochain agent qui a besoin de vous » ; aucun : un toast.
+pub(crate) fn go_to_next_needing_you(shown: &[String], cx: &mut App) {
+    let list = AgentStates::global(cx)
+        .map(|m| needing_you(m.read(cx)))
+        .unwrap_or_default();
+    match next_after(&list, shown) {
+        Some(terminal) => {
+            reveal_terminal(&terminal, cx);
+        }
+        None => crate::menus::show_toast(
+            gpui_kit::component::notification::Notification::info("Aucun agent n'a besoin de vous"),
+            cx,
+        ),
+    }
+}
+
+fn reveal_in_window(space: String, tab: Option<String>, cx: &mut App) -> bool {
+    if crate::windows::reveal(&space, tab.as_deref(), cx) {
+        return true;
+    }
+    let Some(link) = crate::daemon_link::Link::global(cx) else {
+        return false;
+    };
+    let target = {
+        let l = link.read(cx);
+        l.last_full().and_then(|handle| {
+            l.shells()
+                .into_iter()
+                .find(|(_, h, _)| *h == handle)
+                .map(|(_, h, shell)| (h, shell))
+        })
+    };
+    let Some((handle, shell)) = target else {
+        return false;
+    };
+    // Différé : l'appelant peut être en train de mettre à jour une fenêtre.
+    cx.defer(move |cx| {
+        crate::windows::activate(handle, cx);
+        handle
+            .update(cx, |_, window, cx| {
+                shell.update(cx, |s, cx| match tab {
+                    Some(tab) => crate::jump::activate_tab(s, &space, tab, window, cx),
+                    None => s.activate_workspace(&space, true, window, cx),
+                })
+            })
+            .ok();
+    });
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::TestAppContext;
     use nyris_protocol::v1;
 
+    use super::next_after;
     use crate::agent_badge::AgentStates;
     use crate::view_slot::daemon_tests::{Fake, fake_with};
 
@@ -130,6 +243,24 @@ mod tests {
 
     /// Onglet actif à deux panneaux, l'un `done` non vu : une requête 100 avec ce seul terminal ;
     /// d'autres rendus n'en envoient aucune autre.
+    /// Terminal dont l'espace est inconnu : faux, rien ne bouge.
+    #[gpui::test]
+    fn reveal_unknown_is_false(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            AgentStates::install(cx);
+            assert!(!super::reveal_terminal("inconnu", cx));
+        });
+    }
+
+    #[test]
+    fn next_agent_cycles() {
+        let list: Vec<String> = ["a", "b", "c"].map(String::from).into();
+        assert_eq!(next_after(&list, &[]).as_deref(), Some("a"));
+        assert_eq!(next_after(&list, &["b".into()]).as_deref(), Some("c"));
+        assert_eq!(next_after(&list, &["c".into()]).as_deref(), Some("a"));
+        assert_eq!(next_after(&[], &["c".into()]), None);
+    }
+
     #[gpui::test]
     fn visible_done_sends_seen_once(cx: &mut TestAppContext) {
         let mut f = harness(

@@ -162,7 +162,9 @@ actions!(
         ShowForgeStatus,
         NewWorkspaceFromItem,
         OpenDiskSpace,
-        OpenCleanupPreview
+        OpenCleanupPreview,
+        GoToNextAgentNeedingYou,
+        ToggleAgentsSection
     ]
 );
 
@@ -854,8 +856,21 @@ pub fn commands() -> Vec<CommandInfo> {
 
 /// Agents (J6c, spec §5.20) ; catégorie « Agents » (J6b y ajoute les siennes).
 fn agent_commands() -> Vec<CommandInfo> {
-    #[allow(unused_mut)]
-    let mut v = Vec::new();
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut v = vec![
+        CommandInfo {
+            action: Box::new(GoToNextAgentNeedingYou),
+            label: "Aller au prochain agent qui a besoin de vous",
+            category: "Agents",
+            keywords: &["agent", "attention", "permission", "fini", "suivant"],
+        },
+        CommandInfo {
+            action: Box::new(ToggleAgentsSection),
+            label: "Section Agents",
+            category: "Affichage",
+            keywords: &["agents", "barre", "section", "afficher", "masquer"],
+        },
+    ];
     #[cfg(target_os = "macos")]
     v.push(CommandInfo {
         action: Box::new(ToggleKeepAwake),
@@ -1547,9 +1562,12 @@ mod tests {
         // nettoyage ».
         let espaces = list.iter().filter(|c| c.category == "Espaces").count();
         assert_eq!(espaces, 3);
-        // J6c : « Garder la machine éveillée… » (macOS seulement).
+        // J6c : « Aller au prochain agent qui a besoin de vous », « Garder la machine éveillée… »
+        // (macOS seulement) ; « Section Agents » dans « Affichage ».
         let agents = list.iter().filter(|c| c.category == "Agents").count();
-        assert_eq!(agents, usize::from(cfg!(target_os = "macos")));
+        assert_eq!(agents, 1 + usize::from(cfg!(target_os = "macos")));
+        let affichage = list.iter().filter(|c| c.category == "Affichage").count();
+        assert_eq!(affichage, 1);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

@@ -4897,3 +4897,55 @@ pub(crate) mod tests {
         assert_eq!(stored(cx, &daemon).windows, before.windows);
     }
 }
+
+/// J6c : aller au terminal d'un agent (`attention::reveal_terminal`).
+#[cfg(test)]
+mod reveal_tests {
+    use gpui::TestAppContext;
+
+    use super::tests::{first, launched, new_win, show};
+    use crate::agent_badge::AgentStates;
+    use crate::daemon_link::tests::{Fake, until};
+
+    /// Espace inconnu de la fenêtre : la dernière fenêtre complète le montre.
+    #[gpui::test]
+    fn reveal_switches_space(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[], Vec::new());
+        let link = launched(cx, &fake);
+        let win = first(cx, &link);
+        show(cx, &win, "w2");
+        let agents = cx.update(AgentStates::install);
+        agents.update(cx, |m, _| m.set_space("t", "w10"));
+        assert!(cx.update(|cx| crate::attention::reveal_terminal("t", cx)));
+        until(cx, "w10 montré", |cx| {
+            win.2.read_with(cx, |s, cx| s.shown_space(cx)).as_deref() == Some("w10")
+        });
+    }
+
+    /// Deux fenêtres : celle qui montre l'espace du terminal passe au premier plan ; l'autre garde
+    /// son espace.
+    #[gpui::test]
+    fn reveal_uses_window_showing_space(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[], Vec::new());
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "w2");
+        let b = new_win(cx, &link);
+        show(cx, &b, "w10");
+        let agents = cx.update(AgentStates::install);
+        agents.update(cx, |m, _| m.set_space("t", "w10"));
+        let before = super::ACTIVATED.with(|n| n.get());
+        assert!(cx.update(|cx| crate::attention::reveal_terminal("t", cx)));
+        until(cx, "fenêtre de w10 activée", |_| {
+            super::ACTIVATED.with(|n| n.get()) > before
+        });
+        assert_eq!(
+            a.2.read_with(cx, |s, cx| s.shown_space(cx)).as_deref(),
+            Some("w2")
+        );
+        assert_eq!(
+            b.2.read_with(cx, |s, cx| s.shown_space(cx)).as_deref(),
+            Some("w10")
+        );
+    }
+}
