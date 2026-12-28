@@ -235,6 +235,8 @@ pub(crate) struct Notifier {
     /// Lancée hors d'un paquet sous macOS : rien n'est envoyé (gpui n'en envoie aucune).
     outside_bundle: bool,
     toast_shown: bool,
+    /// Dernier libellé posé au badge du Dock (J6c, tâche 7) ; `None` : jamais posé.
+    badge: Option<Option<String>>,
     _subs: Vec<Subscription>,
 }
 
@@ -279,6 +281,7 @@ impl Notifier {
                 checks: None,
                 outside_bundle,
                 toast_shown: false,
+                badge: None,
                 _subs: subs,
             }
         });
@@ -354,7 +357,36 @@ impl Notifier {
         crate::attention::visible_now(cx).contains(terminal)
     }
 
+    /// Badge du Dock : le nombre de terminaux qui ont besoin de vous hors sourdine, posé seulement s'il
+    /// change ; réglage coupé : effacé une fois.
+    fn sync_badge(&mut self, cx: &mut Context<Self>) {
+        let label = if Prefs::current(cx).dock_badge {
+            let muted: std::collections::HashSet<String> = Link::global(cx)
+                .and_then(|l| {
+                    let snap = l.read(cx).projects.read(cx).snapshot()?;
+                    Some(
+                        snap.workspaces
+                            .iter()
+                            .filter(|w| w.muted)
+                            .map(|w| w.id.clone())
+                            .collect(),
+                    )
+                })
+                .unwrap_or_default();
+            AgentStates::global(cx).and_then(|m| {
+                crate::dock::badge_label(crate::dock::badge_count(m.read(cx), &muted))
+            })
+        } else {
+            None
+        };
+        if self.badge.as_ref() != Some(&label) {
+            crate::dock::set_badge(label.as_deref());
+            self.badge = Some(label);
+        }
+    }
+
     fn agents_changed(&mut self, agents: &Entity<AgentStates>, cx: &mut Context<Self>) {
+        self.sync_badge(cx);
         let (next, synced) = {
             let m = agents.read(cx);
             (m.states().clone(), m.synced())
@@ -388,6 +420,7 @@ impl Notifier {
     }
 
     fn snapshot_changed(&mut self, snap: &v1::ProjectSnapshot, cx: &mut Context<Self>) {
+        self.sync_badge(cx);
         let next: HashMap<String, String> = snap
             .workspaces
             .iter()
@@ -806,6 +839,17 @@ mod tests {
         assert_eq!(shown.len(), 1, "{shown:?}");
         assert_eq!(shown[0].tag.as_ref(), "checks:w10");
         assert_eq!(shown[0].body.as_ref(), "PR #412 Hôtes");
+    }
+
+    /// Badge coupé (défaut) : `set_badge(None)` une seule fois, malgré les changements d'état.
+    #[gpui::test]
+    fn badge_cleared_when_pref_off(cx: &mut TestAppContext) {
+        crate::dock::SET.with(|c| c.borrow_mut().clear());
+        let mut h = harness(cx, vec![agent("y", claude(v1::AgentStatus::Working))]);
+        h.set(vec![agent("y", claude(v1::AgentStatus::Blocked))]);
+        h.set(vec![agent("y", claude(v1::AgentStatus::Working))]);
+        let calls = crate::dock::SET.with(|c| c.borrow().clone());
+        assert_eq!(calls, [None]);
     }
 
     /// Sonnerie : coupée par défaut.
