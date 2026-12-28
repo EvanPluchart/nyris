@@ -325,6 +325,25 @@ mod tests {
         assert!(fires("alt-z->Ω", keys[0], &us));
     }
 
+    /// ⌘⌥T sur un Mac français (J6b) : avec ⌘, `parse_keystroke` prend la touche de la disposition
+    /// sans Option (`events.rs:445-460`), `t` ; Option-T seule y produit « † », jamais lu ici. Lettre
+    /// hors des équivalents de touche : même frappe qu'en QWERTY. Dérivée des règles de gpui (C16),
+    /// la vérification sur un vrai Mac AZERTY reste manuelle.
+    #[test]
+    fn cmd_alt_t_azerty() {
+        let fr = FrenchMapper::new();
+        let keys: Vec<&str> = default_bindings(Os::MacOs)
+            .into_iter()
+            .filter(|(_, a, c)| a.name() == "nyris::NewAgentTab" && c.is_none())
+            .map(|(keys, ..)| keys)
+            .collect();
+        assert_eq!(keys, ["cmd-alt-t"]);
+        assert!(!uses_key_equivalents(Os::MacOs, keys[0]));
+        assert!(fires("cmd-alt-t", keys[0], &fr));
+        assert!(fires("cmd-alt-t->†", keys[0], &fr));
+        assert!(fires("cmd-alt-t", keys[0], &gpui::DummyKeyboardMapper));
+    }
+
     #[test]
     fn function_keys_display_uppercase() {
         let mac = gpui::OperatingSystem::Mac;

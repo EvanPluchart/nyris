@@ -162,7 +162,9 @@ actions!(
         ShowForgeStatus,
         NewWorkspaceFromItem,
         OpenDiskSpace,
-        OpenCleanupPreview
+        OpenCleanupPreview,
+        NewAgentTab,
+        NewAgentDialog
     ]
 );
 
@@ -844,7 +846,30 @@ pub fn commands() -> Vec<CommandInfo> {
     v.extend(git_commands());
     v.extend(forge_commands());
     v.extend(space_commands());
+    v.extend(agent_commands());
     v
+}
+
+/// Agents (J6b, spec J6 §5.20) : masquées de la palette sans `agent.v1` (`agents::shown_in_palette`).
+fn agent_commands() -> Vec<CommandInfo> {
+    let command = |action: Box<dyn Action>, label, keywords: &'static [&'static str]| CommandInfo {
+        action,
+        label,
+        category: crate::agents::CATEGORY,
+        keywords,
+    };
+    vec![
+        command(
+            Box::new(NewAgentTab),
+            "Nouvel onglet d'agent",
+            &["agent", "claude", "codex", "onglet", "lancer"],
+        ),
+        command(
+            Box::new(NewAgentDialog),
+            "Nouvel agent…",
+            &["agent", "claude", "codex", "invite", "modèle", "lancer"],
+        ),
+    ]
 }
 
 /// Hébergeurs (J5d, spec J5 §5.19) : la PR de l'espace de la fenêtre ; sans raccourci (panneau Revue
@@ -1528,6 +1553,9 @@ mod tests {
         // nettoyage ».
         let espaces = list.iter().filter(|c| c.category == "Espaces").count();
         assert_eq!(espaces, 3);
+        // J6b : nouvel onglet d'agent, nouvel agent….
+        let agents = list.iter().filter(|c| c.category == "Agents").count();
+        assert_eq!(agents, 2);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

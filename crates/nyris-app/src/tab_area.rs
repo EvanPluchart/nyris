@@ -717,6 +717,37 @@ impl TabArea {
         });
     }
 
+    /// Un onglet neuf avec l'agent `launch` (J6b, ⌘⌥T, menu ▾, dialogue « Nouvel agent… ») : le
+    /// terminal part dans le dossier du panneau actif, le démon y écrit la commande de l'agent. Arbre
+    /// nu (flottant) : un panneau à droite, comme ⌘T. Démon sans `agent.v1` : rien.
+    pub(crate) fn new_agent_tab(&mut self, launch: v1::AgentLaunch, cx: &mut Context<Self>) {
+        let Some(conn) = self.connection(cx) else {
+            offline_hint(cx);
+            return;
+        };
+        if !conn.supports(nyris_protocol::CAP_AGENT) {
+            return;
+        }
+        let (cwd, size) = match self.active_view(cx) {
+            Some(view) => {
+                let view = view.read(cx);
+                (view.cwd.clone(), view.grid_size())
+            }
+            None => (None, DEFAULT_SIZE),
+        };
+        let tabbed = Self::tabbed(self.doc.read(cx));
+        let scope = self.scope.clone();
+        self.doc.update(cx, |doc, cx| {
+            let placement = match tabbed {
+                true => Placement::Tab {
+                    window: scope.window().map(str::to_owned),
+                },
+                false => doc.after_active(&scope, Axis::H),
+            };
+            doc.create_agent(launch, placement, true, cwd, size, cx)
+        });
+    }
+
     /// Un onglet neuf en fin de barre, actif et focalisé, dont le terminal lance `argv` (`gh auth
     /// login`, J5d) dans le dossier de l'espace.
     pub(crate) fn run_in_new_tab(&mut self, argv: Vec<String>, cx: &mut Context<Self>) {

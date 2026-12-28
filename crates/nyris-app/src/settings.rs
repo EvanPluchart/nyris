@@ -107,6 +107,34 @@ impl Settings {
         self.rest.insert(key.into(), value);
     }
 
+    /// Dernière permission choisie au lancement de l'agent `agent` (`agents.<id>.lastPermission`,
+    /// J6b), telle qu'écrite ; absente ou pas une chaîne : `None`.
+    pub fn last_permission(&self, agent: &str) -> Option<&str> {
+        self.rest
+            .get("agents")?
+            .get(agent)?
+            .get("lastPermission")?
+            .as_str()
+    }
+
+    /// Écrit `agents.<id>.lastPermission` ; les autres clés d'`agents` (lues par le démon) restent.
+    /// `agents` ou `agents.<id>` qui n'est pas un objet (fichier écrit à la main) : rien n'est écrit.
+    pub fn set_last_permission(&mut self, agent: &str, value: &str) {
+        let agents = self
+            .rest
+            .entry("agents")
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(agents) = agents else {
+            return;
+        };
+        let per = agents
+            .entry(agent)
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Value::Object(per) = per {
+            per.insert("lastPermission".into(), Value::from(value));
+        }
+    }
+
     /// Réglages du terminal. Une valeur invalide garde le défaut et ajoute un avertissement (en
     /// français, nommant la clé) ; le reste du fichier reste valide. Les nombres hors bornes sont
     /// ramenés dans leurs bornes, avec un avertissement (`bounded`, pour toute clé bornée).

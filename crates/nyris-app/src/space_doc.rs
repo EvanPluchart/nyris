@@ -1158,6 +1158,34 @@ impl SpaceDoc {
         placement: Placement,
         focus: bool,
         cwd: Option<String>,
+        size: (u16, u16),
+        cx: &mut Context<Self>,
+    ) {
+        self.create_with(argv, None, placement, focus, cwd, size, cx)
+    }
+
+    /// `create`, le démon écrivant dans le shell la commande de l'agent `launch` (J6b,
+    /// `TerminalCreate.agent`) ; refusé : un toast « Agent non lancé ».
+    pub(crate) fn create_agent(
+        &mut self,
+        launch: v1::AgentLaunch,
+        placement: Placement,
+        focus: bool,
+        cwd: Option<String>,
+        size: (u16, u16),
+        cx: &mut Context<Self>,
+    ) {
+        self.create_with(Vec::new(), Some(launch), placement, focus, cwd, size, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_with(
+        &mut self,
+        argv: Vec<String>,
+        agent: Option<v1::AgentLaunch>,
+        placement: Placement,
+        focus: bool,
+        cwd: Option<String>,
         (cols, rows): (u16, u16),
         cx: &mut Context<Self>,
     ) {
@@ -1198,6 +1226,7 @@ impl SpaceDoc {
         // Son dossier, jusqu'au prochain chargement : le démon n'annonce que ses changements.
         let asked = cwd.clone();
         let lister = conn.clone();
+        let is_agent = agent.is_some();
         let create = Tokio::spawn(cx, async move {
             conn.terminal_create(v1::TerminalCreate {
                 cwd,
@@ -1206,6 +1235,7 @@ impl SpaceDoc {
                 rows: rows.into(),
                 background,
                 workspace_id,
+                agent,
                 ..Default::default()
             })
             .await
@@ -1248,7 +1278,11 @@ impl SpaceDoc {
                 Ok(Err(e)) => {
                     let gone =
                         matches!(&e, ClientError::Daemon(e) if e.code == "unknown_workspace");
-                    (e.to_string(), gone)
+                    let text = match is_agent {
+                        true => crate::agents::launch_error_text(&e),
+                        false => e.to_string(),
+                    };
+                    (text, gone)
                 }
                 Err(e) => (e.to_string(), false),
             };
@@ -1269,7 +1303,11 @@ impl SpaceDoc {
             if gone {
                 return;
             }
-            cx.update(|cx| show_toast(Notification::error(error).title("Terminal non créé"), cx));
+            let title = match is_agent {
+                true => "Agent non lancé",
+                false => "Terminal non créé",
+            };
+            cx.update(|cx| show_toast(Notification::error(error).title(title), cx));
         })
         .detach();
     }

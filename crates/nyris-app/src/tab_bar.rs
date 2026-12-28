@@ -894,9 +894,15 @@ pub(crate) fn render_bar(
                         .accessibility_label("Nouveau…")
                         .ghost()
                         .xsmall()
-                        .dropdown_menu(|menu, _, _| {
-                            menu.menu("Nouvel onglet", Box::new(NewTerminal))
-                                .menu("Commandes rapides…", Box::new(OpenQuickCommands))
+                        .dropdown_menu({
+                            let area = cx.weak_entity();
+                            move |menu, _, cx| {
+                                let menu = menu
+                                    .menu("Nouvel onglet", Box::new(NewTerminal))
+                                    .menu("Commandes rapides…", Box::new(OpenQuickCommands));
+                                // J6b : un élément par agent installé et activé, « Nouvel agent… ».
+                                crate::agents::menu::extend(menu, area.clone(), cx)
+                            }
                         }),
                 ),
         );

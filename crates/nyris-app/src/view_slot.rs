@@ -366,6 +366,8 @@ pub(crate) mod daemon_tests {
         /// États rendus par `AgentStatesGet`, et le nombre de ces requêtes reçues.
         pub(crate) agents: Arc<Mutex<Vec<v1::TerminalAgent>>>,
         pub(crate) agent_reads: Arc<std::sync::atomic::AtomicUsize>,
+        /// Chaque `TerminalCreate` reçu, entier (`agent` compris).
+        created: Arc<Mutex<Vec<v1::TerminalCreate>>>,
         _dir: tempfile::TempDir,
     }
 
@@ -409,6 +411,8 @@ pub(crate) mod daemon_tests {
         let agents: Arc<Mutex<Vec<v1::TerminalAgent>>> = Arc::default();
         let agent_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (states, reads) = (agents.clone(), agent_reads.clone());
+        let created: Arc<Mutex<Vec<v1::TerminalCreate>>> = Arc::default();
+        let creates = created.clone();
         let conn =
             cx.update(|cx| Tokio::handle(cx))
                 .block_on(crate::test_support::fake_daemon_answering(
@@ -455,9 +459,17 @@ pub(crate) mod daemon_tests {
                                 typed.lock().unwrap().push(bytes);
                                 response::Result::Ok(v1::Empty {})
                             }
-                            Some(Method::TerminalCreate(_)) => {
+                            Some(Method::TerminalCreate(c)) => {
                                 log.lock().unwrap().push("create".into());
+                                creates.lock().unwrap().push(c.clone());
                                 response::Result::Ok(v1::Empty {})
+                            }
+                            Some(Method::AgentCatalogGet(_)) => {
+                                response::Result::AgentReply(v1::AgentReply {
+                                    kind: Some(v1::agent_reply::Kind::Catalog(
+                                        crate::agents::tests::catalog(),
+                                    )),
+                                })
                             }
                             Some(Method::AgentStatesGet(_)) => {
                                 reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -490,6 +502,7 @@ pub(crate) mod daemon_tests {
             conn,
             agents,
             agent_reads,
+            created,
             _dir: dir,
         }
     }
@@ -518,6 +531,11 @@ pub(crate) mod daemon_tests {
 
         pub(crate) fn noted(&self) -> Vec<String> {
             self.noted.lock().unwrap().clone()
+        }
+
+        /// `TerminalCreate` reçus, dans l'ordre.
+        pub(crate) fn created(&self) -> Vec<v1::TerminalCreate> {
+            self.created.lock().unwrap().clone()
         }
 
         /// Octets reçus par les terminaux, une entrée par envoi.

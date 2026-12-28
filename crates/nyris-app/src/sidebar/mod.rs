@@ -408,6 +408,8 @@ pub fn warning_text(code: &str) -> String {
             "Copie de .worktreeinclude arrêtée : 2 Gio ou 50 000 entrées atteints".into()
         }
         "include_copy_failed" => "Une entrée de .worktreeinclude n'a pas été copiée".into(),
+        // J6b : l'agent demandé à la création n'a pas pu être lancé ; l'espace reste.
+        "agent_launch_failed" => "Agent non lancé : l'espace est créé sans lui".into(),
         "include_not_ignored" => {
             "Fichier de .worktreeinclude non ignoré par la branche du nouvel espace : non copié"
                 .into()
@@ -817,6 +819,15 @@ mod tests {
         assert_eq!(
             warning_text("base_refresh_untrusted"),
             "Branche de base locale non avancée : dépôt non approuvé"
+        );
+        // J6b : agent demandé à la création, non lancé ; un shell occupé.
+        assert_eq!(
+            warning_text("agent_launch_failed"),
+            "Agent non lancé : l'espace est créé sans lui"
+        );
+        assert_eq!(
+            error_text(&refused("busy", "")),
+            "Terminal occupé : réessayez"
         );
     }
 }

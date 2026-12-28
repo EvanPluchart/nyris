@@ -236,6 +236,7 @@ impl Link {
             let projects = cx.new(|_| ProjectsModel::new());
             model::set_current(&projects, cx);
             let agents = AgentStates::install(cx);
+            crate::agents::Catalog::install(cx);
             Link {
                 paths,
                 daemon: DaemonState::Connecting,
@@ -614,6 +615,10 @@ impl Link {
         }
         let agents_conn = conn.clone();
         self.agents.update(cx, |m, cx| m.connected(agents_conn, cx));
+        if let Some(catalog) = crate::agents::Catalog::global(cx) {
+            let conn = conn.clone();
+            catalog.update(cx, |m, cx| m.connected(conn, cx));
+        }
         // Chaque connexion reçoit son `GitWatch`, même vide (sa réponse dit un git trop ancien) ;
         // chaque espace suivi est relu.
         self.git_watched = None;
@@ -774,6 +779,9 @@ impl Link {
         }
         self.projects.update(cx, |m, cx| m.disconnected(cx));
         self.agents.update(cx, |m, cx| m.disconnected(cx));
+        if let Some(catalog) = crate::agents::Catalog::global(cx) {
+            catalog.update(cx, |m, cx| m.disconnected(cx));
+        }
         self.stable = Task::ready(());
         let reconnect = reconnect || std::mem::take(&mut self.restarting);
         self.reconnecting = reconnect;
